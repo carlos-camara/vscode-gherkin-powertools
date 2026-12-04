@@ -92,6 +92,19 @@ program.command('analyze')
         try {
             const format = options.json ? 'json' : String(options.format || 'text').toLowerCase();
             const failOn = String(options.failOn || 'error').toLowerCase() as CliFailLevel;
+
+            const validFormats = ['text', 'json', 'sarif', 'markdown'];
+            if (!validFormats.includes(format)) {
+                console.error(`[Error] Invalid --format "${format}". Allowed values: ${validFormats.join(', ')}.`);
+                process.exit(2);
+            }
+
+            const validFailLevels: CliFailLevel[] = ['error', 'warning', 'info', 'hint', 'none'];
+            if (!validFailLevels.includes(failOn)) {
+                console.error(`[Error] Invalid --fail-on "${failOn}". Allowed values: ${validFailLevels.join(', ')}.`);
+                process.exit(2);
+            }
+
             const silent = format === 'json' || format === 'sarif';
 
             const { graph, symbolCache, configService } = await initializeEngines(silent);

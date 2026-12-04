@@ -13,20 +13,22 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 | **Parsing** | 🟢 Shared Engine | Both interfaces use the exact same AST parser (`src/parser.ts`) to build the document tree. |
 | **Formatting** | 🟢 Shared Engine | Both interfaces use the exact same formatting rules and logic (`src/formatter.ts`). |
 | **Configuration** | 🟢 Shared Engine | Both interfaces read `.gherkin-powertoolsrc.json` and apply the same precedence logic. |
+| **Native Behave Config** | 🟢 Shared Engine | Both interfaces discover `behave.ini`, `.behaverc`, `setup.cfg`, and `pyproject.toml` (`[tool.behave]`) paths. |
+| **Suppression Ledger** | 🟢 Shared Engine | Both interfaces respect `.gherkin-pt-suppressions.json` (CLI can override via `--no-suppressions`). |
 | **Globs** | 🟢 Shared Engine | Both interfaces resolve `behave.stepGlobs` identical patterns (Fast-Glob abstraction). |
 | **Dialects** | 🟢 Shared Engine | Both interfaces support 70+ localized Gherkin dialects exactly the same way. |
 | **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine`. |
 | **Project Statistics** | 🟢 Shared Engine | `stats` CLI command and Gherkin Health Dashboard calculate identical metrics. |
 | **Syntax Linting** | 🟡 VS Code UX | Real-time `missing-colon` or syntax squiggle underlines as you type. |
-| **IntelliSense (Completion)** | 🟡 VS Code UX | Step suggestion and auto-completion. |
-| **Navigation (Hover / Def)** | 🟡 VS Code UX | Tooltips and Go-to-Definition. |
+| **IntelliSense & Inlay Hints** | 🟡 VS Code UX | Context-aware step completion and inline Python parameter name inlay hints. |
+| **Navigation (Hover / Def)** | 🟡 VS Code UX | Step tooltips, Scenario Outline row previews, and `F12` Go to Definition for Python steps and `environment.py` hooks/fixtures. |
 | **Refactoring** | 🟡 VS Code UX | Rename Step (`F2`) and Extract Step Code Actions. |
 | **Impact Analysis** | 🟡 VS Code UX | Blast Radius CodeLenses on Python functions. |
-| **Test Explorer** | 🟡 VS Code UX | Visual test execution, debugging, and line tracking. |
+| **Test Explorer** | 🟡 VS Code UX | Visual test execution, debugging, inherited `TestTag` filtering, live step tracking, and inline step duration badges. |
 | **Historical Trends** | 🟡 VS Code UX | Persisted historical metrics in `workspaceState` (charts). |
 | **Diagnostics Report** | 🟡 Equivalent Outcome | VS Code presents issues in the "Problems View". The CLI outputs to `stdout`/`stderr`. |
-| **Exit Codes** | 🔵 CLI Only | The CLI returns `1` when formatting fails or anti-patterns are found, blocking CI pipelines. |
-| **JSON Output** | 🔵 CLI Only | The `--json` flag exports raw structured analysis data. |
+| **Severity Gates & Exit Codes** | 🔵 CLI Only | Configurable `--fail-on error\|warning\|info\|hint\|none` exit codes for CI pipelines. |
+| **Structured CI Exports** | 🔵 CLI Only | Export findings in `--format json`, **SARIF 2.1.0** (`--format sarif`), or **Markdown** (`--format markdown`). |
 
 ## Conformance Testing
 The shared engine is validated automatically by `src/test/suite/conformance.test.ts`, which runs the exact same test fixtures against the VS Code Extension APIs and the compiled CLI binary, asserting that the outcomes (counts, anti-patterns detected) match perfectly.

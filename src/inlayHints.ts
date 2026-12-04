@@ -16,7 +16,9 @@ export interface ComputedInlayHint {
 function buildCapturingRegexForParse(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): RegExp | null {
     if (matcherType === 're') {
         try {
-            const source = rawPattern.replace(/\(\?P<[^>]+>/g, '(');
+            // Convert Python named capture groups `(?P<name>...)` to JS named groups `(?<name>...)`
+            // so preceding unnamed capturing groups never shift parameter indices.
+            const source = rawPattern.replace(/\(\?P<([^>]+)>/g, '(?<$1>');
             return new RegExp('^' + source + '$', 'id');
         } catch {
             return null;
@@ -71,14 +73,19 @@ export function computeStepInlayHints(
         return [];
     }
 
-    const match = capturingRegex.exec(stepText) as (RegExpExecArray & { indices?: Array<[number, number] | undefined> }) | null;
+    const match = capturingRegex.exec(stepText) as (RegExpExecArray & {
+        indices?: Array<[number, number] | undefined> & { groups?: Record<string, [number, number] | undefined> };
+    }) | null;
     if (!match || !match.indices) {
         return [];
     }
 
     const hints: ComputedInlayHint[] = [];
     for (let idx = 0; idx < params.length; idx++) {
-        const groupRange = match.indices[idx + 1];
+        const param = params[idx];
+        const groupRange = stepDef.matcherType === 're'
+            ? match.indices.groups?.[param.name]
+            : match.indices[idx + 1];
         if (!groupRange) continue;
         const [startOffset, endOffset] = groupRange;
         if (startOffset === endOffset) continue;
@@ -89,7 +96,6 @@ export function computeStepInlayHints(
             continue;
         }
 
-        const param = params[idx];
         const label = param.typeHint ? `${param.name} (${param.typeHint}):` : `${param.name}:`;
         const tooltip = `Python parameter \`${param.name}\`${param.typeHint ? ` (type specifier \`${param.typeHint}\`)` : ''} from \`${stepDef.functionName || 'step_impl'}\``;
 

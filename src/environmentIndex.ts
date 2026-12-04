@@ -102,6 +102,18 @@ export function parseEnvironmentFile(content: string, uri: vscode.Uri): Environm
                         matchedTags.push(val);
                     }
                 }
+
+                // Extract `tag in ("a", "b")`, `tag in ["a", "b"]`, or `tag in {"a", "b"}`
+                const tagInCollectionRegex = /\btag\s+in\s*[\(\[\{]([^\)\]\}]+)[\)\]\}]/g;
+                while ((m = tagInCollectionRegex.exec(body)) !== null) {
+                    const literals = m[1].match(/['"]([^'"]+)['"]/g) || [];
+                    for (const lit of literals) {
+                        const val = lit.slice(1, -1).replace(/^@/, '');
+                        if (val && !matchedTags.includes(val)) {
+                            matchedTags.push(val);
+                        }
+                    }
+                }
             }
 
             symbols.push({

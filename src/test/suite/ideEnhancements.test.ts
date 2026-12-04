@@ -21,6 +21,8 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
             '    """Handles custom tag setup."""',
             '    if tag == "db_reset":',
             '        pass',
+            '    elif tag in ("seed_data", "clean_cache"):',
+            '        pass',
             '    elif tag.startswith("fixture.browser"):',
             '        use_fixture(browser_chrome, context)',
             '',
@@ -39,6 +41,10 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
         const dbMatches = matchEnvironmentSymbolsForTag(symbols, '@db_reset');
         assert.strictEqual(dbMatches.length, 1);
         assert.strictEqual(dbMatches[0].name, 'before_tag');
+
+        const tupleMatches = matchEnvironmentSymbolsForTag(symbols, '@seed_data');
+        assert.strictEqual(tupleMatches.length, 1);
+        assert.strictEqual(tupleMatches[0].name, 'before_tag');
     });
 
     test('computeStepInlayHints computes exact parameter offsets and skips outline placeholders', () => {
@@ -69,6 +75,21 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
         const outlineDef: StepDefinition = { ...def, rawPattern: 'I transfer {amount} {currency}' };
         const outlineHints = computeStepInlayHints(outlineLine, 6, outlineLine.indexOf(outlineStep), outlineStep, outlineDef);
         assert.strictEqual(outlineHints.length, 0);
+
+        // Regex matcher with preceding unnamed capturing group must still align named group offsets accurately
+        const reDef: StepDefinition = {
+            ...def,
+            matcherType: 're',
+            rawPattern: '(the )?user (?P<username>\\w+) buys (?P<qty>\\d+) items'
+        };
+        const reLine = '    When the user alice buys 3 items';
+        const reStep = 'the user alice buys 3 items';
+        const reHints = computeStepInlayHints(reLine, 7, reLine.indexOf(reStep), reStep, reDef);
+        assert.strictEqual(reHints.length, 2);
+        assert.strictEqual(reHints[0].label, 'username:');
+        assert.strictEqual(reHints[0].character, reLine.indexOf('alice'));
+        assert.strictEqual(reHints[1].label, 'qty:');
+        assert.strictEqual(reHints[1].character, reLine.indexOf('3'));
     });
 
     test('buildScenarioOutlineRowPreview interpolates Example row values into scenario steps', () => {
