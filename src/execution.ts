@@ -303,8 +303,14 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
     return new Promise<void>(async (resolve) => {
         let activeSession: vscode.DebugSession | undefined;
         let isResolved = false;
+        let startTimeout: ReturnType<typeof setTimeout> | undefined;
+        let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
 
-        const safeResolve = () => {
+        const cleanupAndResolve = () => {
+            if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
+            if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
+            startDisposable.dispose();
+            terminateDisposable.dispose();
             if (!isResolved) {
                 isResolved = true;
                 resolve();
@@ -319,31 +325,31 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
             ) {
                 activeSession = session;
                 activeExecutions.set(signature, session);
+                if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
                 startDisposable.dispose();
             }
         });
         
         // Safety timeout for the start listener
-        setTimeout(() => startDisposable.dispose(), 5000);
+        startTimeout = setTimeout(() => {
+            startTimeout = undefined;
+            startDisposable.dispose();
+        }, 5000);
 
         const terminateDisposable = vscode.debug.onDidTerminateDebugSession(session => {
             if (activeSession && session === activeSession) {
-                terminateDisposable.dispose();
-                safeResolve();
+                cleanupAndResolve();
             } else if (
                 !activeSession && 
                 (session.name === debugConfig.name || (session.configuration.type === 'python' && session.configuration.module === 'behave' && session.configuration.args?.includes(pathArg)))
             ) {
-                terminateDisposable.dispose();
-                safeResolve();
+                cleanupAndResolve();
             }
         });
 
         const started = await vscode.debug.startDebugging(workspaceFolder, debugConfig);
         if (!started) {
-            startDisposable.dispose();
-            terminateDisposable.dispose();
-            safeResolve();
+            cleanupAndResolve();
             return;
         }
 
@@ -351,10 +357,8 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
         vscode.commands.executeCommand('workbench.panel.repl.view.focus');
 
         // 10 minute absolute fallback timeout to prevent infinite hanging
-        setTimeout(() => {
-            startDisposable.dispose();
-            terminateDisposable.dispose();
-            safeResolve();
+        fallbackTimeout = setTimeout(() => {
+            cleanupAndResolve();
         }, 10 * 60 * 1000);
     });
 }
@@ -426,60 +430,87 @@ export async function runBehaveForTestRun(
             env
         });
 
-        let lineBuffer = '';
-        const handleData = (data: Buffer) => {
-            const text = data.toString('utf8');
-            lineBuffer += text;
-            let newlineIndex;
-            while ((newlineIndex = lineBuffer.indexOf('\n')) !== -1) {
-                const line = lineBuffer.substring(0, newlineIndex + 1);
-                lineBuffer = lineBuffer.substring(newlineIndex + 1);
-                
-                if (line.startsWith('##VSCODE_BEHAVE_EVENT:')) {
-                    if (onEvent) {
-                        try {
-                            const eventJson = line.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
-                            const event = JSON.parse(eventJson);
-                            onEvent(event);
-                        } catch (e) {
-                            // ignore parse errors
-                        }
+        // Isolate stdout and stderr buffers so stderr output can never interleave mid-line
+        // with chunked `##VSCODE_BEHAVE_EVENT:` JSON events emitted on stdout.
+        let stdoutBuffer = '';
+        let stderrBuffer = '';
+        let settled = false;
+
+        const processLine = (line: string, parseEvents: boolean) => {
+            if (parseEvents && line.startsWith('##VSCODE_BEHAVE_EVENT:')) {
+                if (onEvent) {
+                    try {
+                        const eventJson = line.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
+                        const event = JSON.parse(eventJson);
+                        onEvent(event);
+                    } catch {
+                        // ignore malformed event frames
                     }
-                } else {
-                    // Send to VS Code terminal replacing newlines with \r\n
-                    onOutput(line.replace(/(?<!\r)\n/g, '\r\n'));
                 }
+            } else {
+                // Send to VS Code terminal replacing newlines with \r\n
+                onOutput(line.replace(/(?<!\r)\n/g, '\r\n'));
             }
         };
 
-        child.stdout?.on('data', handleData);
-        child.stderr?.on('data', handleData);
+        const handleStdout = (data: Buffer) => {
+            stdoutBuffer += data.toString('utf8');
+            let newlineIndex: number;
+            while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
+                const line = stdoutBuffer.substring(0, newlineIndex + 1);
+                stdoutBuffer = stdoutBuffer.substring(newlineIndex + 1);
+                processLine(line, true);
+            }
+        };
 
-        // Respect cancellation: kill the child process
+        const handleStderr = (data: Buffer) => {
+            stderrBuffer += data.toString('utf8');
+            let newlineIndex: number;
+            while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
+                const line = stderrBuffer.substring(0, newlineIndex + 1);
+                stderrBuffer = stderrBuffer.substring(newlineIndex + 1);
+                processLine(line, false);
+            }
+        };
+
+        child.stdout?.on('data', handleStdout);
+        child.stderr?.on('data', handleStderr);
+
+        const settle = (code: number | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            cancelDisposable.dispose();
+            resolve(code);
+        };
+
+        // Respect cancellation: kill the child process and clear pending timeout
         const cancelDisposable = token.onCancellationRequested(() => {
             child.kill('SIGKILL');
-            cancelDisposable.dispose();
-            resolve(null);
+            settle(null);
         });
 
         // Safety timeout: 5 minutes
         const timeout = setTimeout(() => {
             child.kill('SIGKILL');
-            cancelDisposable.dispose();
-            resolve(null);
+            settle(null);
         }, 5 * 60 * 1000);
 
         child.on('close', (code) => {
-            clearTimeout(timeout);
-            cancelDisposable.dispose();
-            resolve(code ?? null);
+            if (stdoutBuffer.length > 0) {
+                processLine(stdoutBuffer, true);
+                stdoutBuffer = '';
+            }
+            if (stderrBuffer.length > 0) {
+                processLine(stderrBuffer, false);
+                stderrBuffer = '';
+            }
+            settle(code ?? null);
         });
 
         child.on('error', (err) => {
-            clearTimeout(timeout);
-            cancelDisposable.dispose();
             onOutput(`[Gherkin PowerTools] Failed to start Behave: ${err.message}\r\n`);
-            resolve(null);
+            settle(null);
         });
     });
 }

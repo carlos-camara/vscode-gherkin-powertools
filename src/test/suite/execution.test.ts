@@ -456,4 +456,51 @@ suite('Execution Test Suite', () => {
             global.setTimeout = originalSetTimeout;
         }
     });
+
+    test('runBehaveForTestRun isolates stdout event frames from interleaved stderr chunks', async () => {
+        const { runBehaveForTestRun } = require('../../execution');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const receivedEvents: any[] = [];
+        const outputs: string[] = [];
+
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+
+            setTimeout(() => {
+                // Split a single JSON event across two stdout chunks with an interleaved stderr warning in between
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step",'));
+                child.stderr.emit('data', Buffer.from('DeprecationWarning: sample stderr noise\n'));
+                child.stdout.emit('data', Buffer.from('"data":{"line":4,"status":"passed","duration":0.05}}\n'));
+                child.emit('close', 0);
+            }, 10);
+
+            return child;
+        };
+
+        const tokenSource = new vscode.CancellationTokenSource();
+        try {
+            const exitCode = await runBehaveForTestRun(
+                uri,
+                undefined,
+                mockConfigService,
+                (text: string) => outputs.push(text),
+                tokenSource.token,
+                (ev: any) => receivedEvents.push(ev)
+            );
+            assert.strictEqual(exitCode, 0);
+            assert.strictEqual(receivedEvents.length, 1, 'Split stdout JSON event must survive interleaved stderr');
+            assert.strictEqual(receivedEvents[0].event, 'step');
+            assert.strictEqual(receivedEvents[0].data.line, 4);
+            assert.ok(outputs.some(o => o.includes('DeprecationWarning')));
+        } finally {
+            cp.spawn = originalSpawn;
+        }
+    });
 });

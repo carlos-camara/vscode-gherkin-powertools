@@ -121,9 +121,11 @@ export async function activate(context: vscode.ExtensionContext) {
     // Caches and Analytics
     const symbolCache = new SymbolCache();
     symbolCache.setEventBus(eventBus);
+    context.subscriptions.push(symbolCache);
 
     const featureCache = new FeatureCache();
     featureCache.setEventBus(eventBus);
+    context.subscriptions.push(featureCache);
 
     const environmentIndex = new EnvironmentIndexService();
     environmentIndex.setEventBus(eventBus);
@@ -343,4 +345,5 @@ export async function activate(context: vscode.ExtensionContext) {
 
 export function deactivate() {
     discoveryService.dispose();
+    featureDiscoveryService.dispose();
 }

@@ -196,6 +196,11 @@ export class SymbolCache {
     }
 
     public clear(): void {
+        for (const pending of this.updateDebounce.values()) {
+            clearTimeout(pending.timeout);
+            pending.resolves.forEach(r => r());
+        }
+        this.updateDebounce.clear();
         this.cache.clear();
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
@@ -800,5 +805,22 @@ export class FeatureCache {
             }
         }
         return false;
+    }
+
+    public clear(): void {
+        for (const pending of this.updateDebounce.values()) {
+            clearTimeout(pending.timeout);
+            pending.resolves.forEach(r => r());
+        }
+        this.updateDebounce.clear();
+        this.fileTagCounts.clear();
+        this.globalTagCount.clear();
+        this.state = 'uninitialized';
+        this.initPromise = null;
+    }
+
+    public dispose(): void {
+        this.eventBusDisposable?.dispose();
+        this.clear();
     }
 }

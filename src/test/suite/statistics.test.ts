@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -16,6 +16,15 @@ suite('Statistics Security (XSS & Escaping) Test Suite', () => {
         const input = '<svg onload="alert(1)"></svg>';
         const expected = '&lt;svg onload=&quot;alert(1)&quot;&gt;&lt;/svg&gt;';
         assert.strictEqual(escapeHtml(input), expected);
+    });
+
+    test('safeJsonForInlineScript: Prevents </script> breakout and HTML injection', () => {
+        const payload = { tag: '@</script><img src=x onerror=alert(1)>', sep: 'a\u2028b\u2029c' };
+        const serialized = safeJsonForInlineScript(payload);
+        assert.ok(!serialized.includes('</script>'), 'Must escape closing script tags');
+        assert.ok(!serialized.includes('<img'), 'Must escape < characters');
+        assert.ok(!serialized.includes('\u2028') && !serialized.includes('\u2029'), 'Must escape JS line separators');
+        assert.deepStrictEqual(JSON.parse(serialized), payload);
     });
 });
 

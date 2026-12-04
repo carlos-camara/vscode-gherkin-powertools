@@ -17,6 +17,19 @@ export function escapeHtml(unsafe: string) {
         .replace(/'/g, "&#039;");
 }
 
+/**
+ * Safely serializes arbitrary JSON for embedding inside an inline `<script>` block,
+ * preventing `</script>` breakout and HTML entity / line-separator injection.
+ */
+export function safeJsonForInlineScript(value: unknown): string {
+    return JSON.stringify(value)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
 export interface ProjectHealthMetrics {
     totalFiles: number;
     totalFeatures: number;
@@ -111,9 +124,18 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
         panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount);
 
         panel.webview.onDidReceiveMessage(async message => {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
             if (message.command === 'openFile') {
                 try {
+                    if (typeof message.uri !== 'string' || message.uri.trim().length === 0) {
+                        return;
+                    }
                     const uri = vscode.Uri.parse(message.uri);
+                    if (uri.scheme === 'javascript' || uri.scheme === 'data') {
+                        return;
+                    }
                     const doc = await vscode.workspace.openTextDocument(uri);
                     const editor = await vscode.window.showTextDocument(doc, { preview: false });
                     const line = typeof message.line === 'number' && message.line > 0 ? message.line - 1 : 0;
@@ -155,7 +177,8 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
             }
         });
     } catch (error) {
-        panel.webview.html = `<h1>Error generating dashboard</h1><pre>${error}</pre>`;
+        const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
+        panel.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
     }
 }
 
@@ -923,7 +946,16 @@ export function getDashboardHtml(metrics: ProjectHealthMetrics, recommendations:
 
         function filterFeatures(uri) { applyFilters(); }
 
-        const tagsData = ${JSON.stringify(metrics.tagFrequencies)};
+        const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies)};
+
+        function escapeClientHtml(str) {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+        }
 
         function renderTopTags(fileFilter) {
             const container = document.getElementById('tags-leaderboard-container');
@@ -947,12 +979,13 @@ export function getDashboardHtml(metrics: ProjectHealthMetrics, recommendations:
             container.innerHTML = filteredTags.map((t, i) => {
                 const rank = (i + 1) + '.';
                 const barWidth = (t.count / max) * 100;
+                const safeTagName = escapeClientHtml(t.name);
 
                 return '<div class="leaderboard-item">' +
                     '<div class="leaderboard-rank">' + rank + '</div>' +
                     '<div class="leaderboard-content">' +
                         '<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px;">' +
-                            '<span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">' + t.name + '</span>' +
+                            '<span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">' + safeTagName + '</span>' +
                             '<span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: inherit; border: none; padding: 0;">' + t.count + ' usages</span>' +
                         '</div>' +
                         '<div class="leaderboard-bar" style="width: ' + barWidth + '%; background: linear-gradient(90deg, #34c759, #30d158);"></div>' +
@@ -1429,12 +1462,12 @@ export function getDashboardHtml(metrics: ProjectHealthMetrics, recommendations:
     </div> <!-- end second hide-on-search -->
 
     <script>
-        const snapshots = ${JSON.stringify(snapshots)};
-        const recs = ${JSON.stringify(recommendations)};
-        const metrics = ${JSON.stringify(metrics)};
+        const snapshots = ${safeJsonForInlineScript(snapshots)};
+        const recs = ${safeJsonForInlineScript(recommendations)};
+        const metrics = ${safeJsonForInlineScript(metrics)};
 
         const header = document.getElementById('antipatterns-header');
-        if (header) header.innerHTML = \`Actionable Anti-patterns (\${recs.length})\`;
+        if (header) header.textContent = \`Actionable Anti-patterns (\${recs.length})\`;
 
         const style = getComputedStyle(document.body);
         const textColor = style.getPropertyValue('--vscode-foreground') || '#cccccc';
