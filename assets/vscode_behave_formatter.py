@@ -60,6 +60,7 @@ class VSCodeFormatter(Formatter):
 
         data = {
             "name": step.name,
+            "line": getattr(step, 'line', None),
             "status": step.status.name if hasattr(step.status, 'name') else str(step.status),
             "duration": getattr(step, 'duration', 0)
         }

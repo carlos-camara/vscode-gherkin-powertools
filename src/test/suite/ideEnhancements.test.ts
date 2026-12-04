@@ -1,0 +1,133 @@
+import * as assert from 'assert';
+import * as vscode from 'vscode';
+import { parseEnvironmentFile, matchEnvironmentSymbolsForTag } from '../../environmentIndex';
+import { computeStepInlayHints } from '../../inlayHints';
+import { buildScenarioOutlineRowPreview } from '../../hover';
+import { formatStepDurationBadge } from '../../testController';
+import type { StepDefinition } from '../../cache';
+
+suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Durations)', () => {
+    test('parseEnvironmentFile extracts fixtures and before_tag/after_tag rules', () => {
+        const uri = vscode.Uri.file('/workspace/features/environment.py');
+        const py = [
+            'from behave import fixture, use_fixture',
+            '',
+            '@fixture',
+            'def browser_chrome(context):',
+            '    """Starts a headless Chrome browser for UI tests."""',
+            '    yield context',
+            '',
+            'def before_tag(context, tag):',
+            '    """Handles custom tag setup."""',
+            '    if tag == "db_reset":',
+            '        pass',
+            '    elif tag.startswith("fixture.browser"):',
+            '        use_fixture(browser_chrome, context)',
+            '',
+            'def after_scenario(context, scenario):',
+            '    pass'
+        ].join('\n');
+
+        const symbols = parseEnvironmentFile(py, uri);
+        assert.strictEqual(symbols.length, 3);
+
+        const fixtureMatches = matchEnvironmentSymbolsForTag(symbols, '@fixture.browser_chrome');
+        assert.strictEqual(fixtureMatches.length, 2); // fixture + before_tag startswith("fixture.browser")
+        assert.ok(fixtureMatches.some(s => s.kind === 'fixture' && s.name === 'browser_chrome'));
+        assert.ok(fixtureMatches.some(s => s.kind === 'hook' && s.name === 'before_tag'));
+
+        const dbMatches = matchEnvironmentSymbolsForTag(symbols, '@db_reset');
+        assert.strictEqual(dbMatches.length, 1);
+        assert.strictEqual(dbMatches[0].name, 'before_tag');
+    });
+
+    test('computeStepInlayHints computes exact parameter offsets and skips outline placeholders', () => {
+        const def: StepDefinition = {
+            id: 'step-1',
+            type: 'when',
+            rawPattern: 'I transfer {amount:d} {currency:w}',
+            matcherType: 'parse',
+            evaluable: true,
+            decoratorRange: new vscode.Range(0, 0, 0, 10),
+            functionName: 'step_transfer',
+            uri: vscode.Uri.file('/workspace/steps/bank.py')
+        };
+
+        const line = '    When I transfer 250 EUR';
+        const stepText = 'I transfer 250 EUR';
+        const hints = computeStepInlayHints(line, 5, line.indexOf(stepText), stepText, def);
+
+        assert.strictEqual(hints.length, 2);
+        assert.strictEqual(hints[0].label, 'amount (d):');
+        assert.strictEqual(hints[0].character, line.indexOf('250'));
+        assert.strictEqual(hints[1].label, 'currency (w):');
+        assert.strictEqual(hints[1].character, line.indexOf('EUR'));
+
+        // Placeholders like <amount> should be skipped
+        const outlineLine = '    When I transfer <amount> <currency>';
+        const outlineStep = 'I transfer <amount> <currency>';
+        const outlineDef: StepDefinition = { ...def, rawPattern: 'I transfer {amount} {currency}' };
+        const outlineHints = computeStepInlayHints(outlineLine, 6, outlineLine.indexOf(outlineStep), outlineStep, outlineDef);
+        assert.strictEqual(outlineHints.length, 0);
+    });
+
+    test('buildScenarioOutlineRowPreview interpolates Example row values into scenario steps', () => {
+        const mockAst = {
+            feature: {
+                children: [
+                    {
+                        scenario: {
+                            name: 'Withdraw <amount> EUR',
+                            steps: [
+                                { keyword: 'Given ', text: 'balance is <start> EUR' },
+                                { keyword: 'When ', text: 'I withdraw <amount> EUR' },
+                                { keyword: 'Then ', text: 'remaining balance is <end> EUR' }
+                            ],
+                            examples: [
+                                {
+                                    tableHeader: {
+                                        cells: [{ value: 'start' }, { value: 'amount' }, { value: 'end' }]
+                                    },
+                                    tableBody: [
+                                        {
+                                            location: { line: 12 },
+                                            cells: [{ value: '100' }, { value: '40' }, { value: '60' }]
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        };
+
+        // 0-based line 11 corresponds to 1-based AST line 12
+        const preview = buildScenarioOutlineRowPreview(mockAst, 11);
+        assert.ok(preview);
+        assert.strictEqual(preview!.title, 'Scenario Outline Preview — Row 1');
+        assert.ok(preview!.rendered.includes('Scenario: Withdraw 40 EUR'));
+        assert.ok(preview!.rendered.includes('Given balance is 100 EUR'));
+        assert.ok(preview!.rendered.includes('Then remaining balance is 60 EUR'));
+
+        assert.strictEqual(buildScenarioOutlineRowPreview(mockAst, 5), null);
+    });
+
+    test('formatStepDurationBadge formats fast, slow, failed, and skipped steps cleanly', () => {
+        const fast = formatStepDurationBadge(0.014, 'passed', 1000);
+        assert.strictEqual(fast.text, '  ✓ 14ms');
+        assert.strictEqual(fast.isSlow, false);
+        assert.strictEqual(fast.isFailed, false);
+
+        const slow = formatStepDurationBadge(1.85, 'passed', 1000);
+        assert.strictEqual(slow.text, '  ✓ 1.85s 🐢');
+        assert.strictEqual(slow.isSlow, true);
+
+        const failed = formatStepDurationBadge(0.31, 'failed', 1000);
+        assert.strictEqual(failed.text, '  ✗ 310ms');
+        assert.strictEqual(failed.isFailed, true);
+
+        const skipped = formatStepDurationBadge(0, 'skipped', 1000);
+        assert.strictEqual(skipped.text, '  ○ skipped');
+    });
+});

@@ -1,0 +1,247 @@
+import * as path from 'path';
+import type { AntiPattern } from '../antiPatternEngine';
+import type { ProjectHealthMetrics } from '../statistics';
+import type { SuppressionEngine } from '../suppressions';
+
+export type CliFailLevel = 'error' | 'warning' | 'info' | 'hint' | 'none';
+
+const SEVERITY_RANK: Record<string, number> = {
+    error: 4,
+    warning: 3,
+    info: 2,
+    hint: 1,
+    off: 0
+};
+
+/**
+ * Filters anti-pattern findings against a SuppressionEngine ledger, matching VS Code behavior.
+ */
+export function applySuppressionsToAntiPatterns(
+    antiPatterns: AntiPattern[],
+    suppressionEngine: SuppressionEngine
+): AntiPattern[] {
+    const filtered: AntiPattern[] = [];
+
+    for (const pattern of antiPatterns) {
+        if (pattern.affectedItems && pattern.affectedItems.length > 0) {
+            const remainingItems = pattern.affectedItems.filter(
+                item => !suppressionEngine.isSuppressed(pattern.id, item.uri, item.scopeType, item.scopeValue)
+            );
+            if (remainingItems.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedItems: remainingItems,
+                    affectedFiles: Array.from(new Set(remainingItems.map(i => i.uri)))
+                });
+            }
+        } else if (pattern.affectedFiles && pattern.affectedFiles.length > 0) {
+            const remainingFiles = pattern.affectedFiles.filter(
+                uri => !suppressionEngine.isSuppressed(pattern.id, uri)
+            );
+            if (remainingFiles.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedFiles: remainingFiles
+                });
+            }
+        } else {
+            if (!suppressionEngine.isSuppressed(pattern.id, '*')) {
+                filtered.push(pattern);
+            }
+        }
+    }
+
+    return filtered;
+}
+
+/**
+ * Determines whether the CLI should exit with a non-zero code given a `--fail-on` severity threshold.
+ */
+export function shouldFailForSeverity(antiPatterns: AntiPattern[], failOn: CliFailLevel): boolean {
+    if (failOn === 'none') {
+        return false;
+    }
+    const threshold = SEVERITY_RANK[failOn] ?? SEVERITY_RANK.error;
+    return antiPatterns.some(ap => (SEVERITY_RANK[ap.severity] ?? 0) >= threshold);
+}
+
+function toSarifLevel(severity: string): 'error' | 'warning' | 'note' {
+    if (severity === 'error') return 'error';
+    if (severity === 'warning') return 'warning';
+    return 'note';
+}
+
+function toRelativeArtifactUri(rawUri: string, workspaceRoot: string): string {
+    let fsPath = rawUri;
+    if (rawUri.startsWith('file://')) {
+        try {
+            fsPath = decodeURIComponent(rawUri.replace(/^file:\/\/\/?/, process.platform === 'win32' ? '' : '/'));
+        } catch {
+            fsPath = rawUri.replace(/^file:\/\//, '');
+        }
+    }
+    if (path.isAbsolute(fsPath)) {
+        const rel = path.relative(workspaceRoot, fsPath);
+        if (rel && !rel.startsWith('..')) {
+            return rel.replace(/\\/g, '/');
+        }
+    }
+    return fsPath.replace(/\\/g, '/');
+}
+
+/**
+ * Formats anti-pattern findings as a valid SARIF 2.1.0 document suitable for
+ * GitHub Code Scanning (`github/codeql-action/upload-sarif`) and enterprise CI systems.
+ */
+export function formatAntiPatternsAsSarif(
+    antiPatterns: AntiPattern[],
+    toolVersion: string,
+    workspaceRoot: string
+): object {
+    const ruleMap = new Map<string, any>();
+    const results: any[] = [];
+
+    for (const ap of antiPatterns) {
+        if (!ruleMap.has(ap.id)) {
+            ruleMap.set(ap.id, {
+                id: ap.id,
+                name: ap.title,
+                shortDescription: { text: ap.title },
+                fullDescription: { text: ap.rationale },
+                help: {
+                    text: `${ap.rationale}\n\nSuggested fix: ${ap.suggestedFix}`
+                },
+                defaultConfiguration: {
+                    level: toSarifLevel(ap.severity)
+                },
+                properties: {
+                    category: ap.category,
+                    tags: ['bdd', 'gherkin', ap.category.toLowerCase()]
+                }
+            });
+        }
+
+        const level = toSarifLevel(ap.severity);
+
+        if (ap.affectedItems && ap.affectedItems.length > 0) {
+            for (const item of ap.affectedItems) {
+                const startLine = Math.max(1, (item.line ?? 0) + 1);
+                results.push({
+                    ruleId: ap.id,
+                    level,
+                    message: {
+                        text: item.description ? `${ap.title}: ${item.description}` : `${ap.title}: ${item.label}`
+                    },
+                    locations: [
+                        {
+                            physicalLocation: {
+                                artifactLocation: {
+                                    uri: toRelativeArtifactUri(item.uri, workspaceRoot)
+                                },
+                                region: {
+                                    startLine
+                                }
+                            }
+                        }
+                    ]
+                });
+            }
+        } else if (ap.affectedFiles && ap.affectedFiles.length > 0) {
+            for (const fileUri of ap.affectedFiles) {
+                results.push({
+                    ruleId: ap.id,
+                    level,
+                    message: {
+                        text: `${ap.title}: ${ap.explanation}`
+                    },
+                    locations: [
+                        {
+                            physicalLocation: {
+                                artifactLocation: {
+                                    uri: toRelativeArtifactUri(fileUri, workspaceRoot)
+                                },
+                                region: {
+                                    startLine: 1
+                                }
+                            }
+                        }
+                    ]
+                });
+            }
+        } else {
+            results.push({
+                ruleId: ap.id,
+                level,
+                message: {
+                    text: `${ap.title}: ${ap.explanation}`
+                }
+            });
+        }
+    }
+
+    return {
+        $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+        version: '2.1.0',
+        runs: [
+            {
+                tool: {
+                    driver: {
+                        name: 'Gherkin PowerTools',
+                        informationUri: 'https://carlos-camara.github.io/vscode-gherkin-powertools/',
+                        version: toolVersion,
+                        rules: Array.from(ruleMap.values())
+                    }
+                },
+                results
+            }
+        ]
+    };
+}
+
+/**
+ * Formats workspace metrics and anti-pattern findings as a clean Markdown report
+ * ready for GitHub Actions `$GITHUB_STEP_SUMMARY` or PR comments.
+ */
+export function formatAntiPatternsAsMarkdown(
+    antiPatterns: AntiPattern[],
+    metrics: ProjectHealthMetrics,
+    workspaceRoot: string
+): string {
+    const lines: string[] = [];
+    lines.push('## Gherkin PowerTools — BDD Health Report');
+    lines.push('');
+    lines.push('| Metric | Value |');
+    lines.push('| :--- | ---: |');
+    lines.push(`| Overall Health Score | **${metrics.scores.health}/100** |`);
+    lines.push(`| Maintainability Score | ${metrics.scores.maintainability}/100 |`);
+    lines.push(`| Complexity Score | ${metrics.scores.complexity}/100 |`);
+    lines.push(`| Feature Files / Scenarios / Steps | ${metrics.totalFiles} / ${metrics.totalScenarios} / ${metrics.totalSteps} |`);
+    lines.push(`| Active Findings | **${antiPatterns.length}** |`);
+    lines.push('');
+
+    if (antiPatterns.length === 0) {
+        lines.push('No BDD anti-patterns or structural issues detected.');
+        return lines.join('\n');
+    }
+
+    lines.push('### Findings');
+    lines.push('');
+    lines.push('| Severity | Rule | Category | Details | Location |');
+    lines.push('| :--- | :--- | :--- | :--- | :--- |');
+
+    for (const ap of antiPatterns) {
+        const sev = ap.severity.toUpperCase();
+        if (ap.affectedItems && ap.affectedItems.length > 0) {
+            for (const item of ap.affectedItems.slice(0, 20)) {
+                const loc = `${toRelativeArtifactUri(item.uri, workspaceRoot)}:${(item.line ?? 0) + 1}`;
+                const detail = (item.description || item.label || ap.explanation).replace(/\|/g, '\\|');
+                lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | \`${loc}\` |`);
+            }
+        } else {
+            const detail = ap.explanation.replace(/\|/g, '\\|');
+            lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | Workspace |`);
+        }
+    }
+
+    return lines.join('\n');
+}

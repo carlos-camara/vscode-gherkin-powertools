@@ -16,6 +16,9 @@ The Test Explorer populates a live tree of your workspace:
 
 The tree updates automatically as you type in your `.feature` files (debounced by 400ms). You do not need to save the file to see new tests appear. Thanks to native chronological sorting (`sortText`), scenarios are ordered exactly as they appear in your `.feature` files from top to bottom, rather than alphabetically.
 
+### Inherited Test Explorer Tags
+Feature-level, Rule-level, Scenario-level, and `Examples:`-level Gherkin tags are automatically inherited down to every Scenario and Example row `TestItem` using VS Code's native `TestTag` API. You can filter and execute subsets directly from the Test Explorer search bar (for example, `@smoke`, `@regression`, or `-@wip`).
+
 ---
 
 ## Running Scenarios
@@ -53,6 +56,15 @@ As Behave executes your scenarios in the background, Gherkin PowerTools receives
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/live-tracking.gif" alt="Live Step Tracking animating the execution of a Gherkin scenario" width="600" height="340" />
 </div>
+
+### Inline Step Duration Badges (Live Performance Lens)
+As each step completes during a Test Explorer run, Gherkin PowerTools displays a subtle inline duration badge at the end of the executed step line in your `.feature` editor:
+- Passed step: `✓ 14ms`
+- Slow step (exceeding `gherkinPowerTools.execution.slowStepThresholdMs`, default `1000` ms): `✓ 1.85s 🐢`
+- Failed step: `✗ 310ms`
+- Skipped step: `○ skipped`
+
+Badges automatically clear when you start a new run or edit the `.feature` file, and can be toggled with `gherkinPowerTools.execution.showStepDurations`.
 
 ### Final Context State (Context Snapshot)
 When a scenario finishes executing, Gherkin PowerTools automatically inspects the Behave `context` object and extracts all variables that were dynamically set during the run. This snapshot is formatted and injected directly into the **Test Results** output, allowing you to easily verify your test data state without needing to attach a debugger.

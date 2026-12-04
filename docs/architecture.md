@@ -340,7 +340,12 @@ To bring the Workspace Intelligence Engine into CI/CD environments without dupli
 2. **Build-Time Mocking:** Because the domain logic relies on `vscode` APIs (like `vscode.Uri`, `vscode.Range`, `vscode.Diagnostic`), the CLI cannot run in standard Node.js without a reference to `vscode`. Instead of refactoring the entire codebase to abstract away the `vscode` namespace, the build system (esbuild) utilizes an alias plugin (`vscode-mock.ts`).
 3. **The VS Code Shim:** During the `esbuild` compilation step for the CLI (orchestrated by `scripts/build-npm-cli.js`), any `import * as vscode from 'vscode'` is intercepted and redirected to `src/cli/vscode-mock.ts`. This file provides a lightweight, pure-Node.js shim containing functional implementations of `Uri`, `Position`, `Range`, and diagnostic severities.
 4. **Unified Configuration Layer (`defaults.ts`)**: To guarantee 100% feature parity between the CLI and the VS Code Extension, all default configuration values, schema validations, and precedence hierarchies are strictly centralized in a pure-TypeScript module (`defaults.ts`). This ensures both environments resolve profiles and settings identically without code duplication.
-5. **Output Generation:** The CLI consumes the results of the `WorkspaceGraph` or `Formatter` and translates the mocked VS Code diagnostics/edits into standard `stdout` (human-readable console tables or machine-readable JSON), exiting with code `1` if issues are found.
+5. **Output Generation & CI Parity:** The CLI loads `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` identically to VS Code, translating diagnostics into human-readable tables, raw JSON, **SARIF 2.1.0** (`--format sarif`), or **Markdown** (`--format markdown`), with configurable severity gates (`--fail-on error|warning|info|hint|none`).
+
+## `environment.py` Indexing & Native Behave Config
+
+1. **Environment Index (`src/environmentIndex.ts`):** Lazily discovers and watches `**/environment.py` files, parsing Behave lifecycle hooks (`before_tag`, `after_tag`, `before_scenario`, etc.) and `@fixture` decorators. Powers Tag Hover and `F12` Go to Definition from `.feature` tags straight into `environment.py`.
+2. **Native Behave Config Loader (`src/behaveConfig.ts`):** Reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) following Behave's precedence to automatically augment step discovery paths and enrich the `Diagnose Workspace` report.
 
 ## Configuration Loader Architecture
 

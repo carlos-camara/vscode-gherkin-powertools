@@ -17,6 +17,33 @@ export function getCanonicalId(uri: vscode.Uri): string {
     return process.platform === 'linux' ? uri.toString() : uri.toString().toLowerCase();
 }
 
+/**
+ * Formats an inline step execution duration badge shown at the end of executed Gherkin step lines.
+ */
+export function formatStepDurationBadge(
+    durationSeconds: number,
+    status: string,
+    slowThresholdMs: number = 1000
+): { text: string; isSlow: boolean; isFailed: boolean } {
+    const ms = Math.max(0, Math.round(durationSeconds * 1000));
+    const formatted = ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`;
+    const isFailed = ['failed', 'error', 'undefined', 'hook_error'].includes(status);
+    const isSkipped = status === 'skipped' || status === 'untested';
+    const isSlow = !isFailed && !isSkipped && ms >= slowThresholdMs;
+
+    if (isFailed) {
+        return { text: `  ✗ ${formatted}`, isSlow: false, isFailed: true };
+    }
+    if (isSkipped) {
+        return { text: `  ○ skipped`, isSlow: false, isFailed: false };
+    }
+    return {
+        text: isSlow ? `  ✓ ${formatted} 🐢` : `  ✓ ${formatted}`,
+        isSlow,
+        isFailed: false
+    };
+}
+
 
 export class GherkinTestController {
     private controller: vscode.TestController;
@@ -26,6 +53,8 @@ export class GherkinTestController {
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private activeStepDecoration: vscode.TextEditorDecorationType;
     private focusDecoration: vscode.TextEditorDecorationType;
+    private stepDurationDecoration: vscode.TextEditorDecorationType;
+    private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
 
     constructor(context: vscode.ExtensionContext, configService: ConfigurationService, testControllerId?: string) {
         this.configService = configService;
@@ -48,6 +77,22 @@ export class GherkinTestController {
             borderColor: new vscode.ThemeColor('list.highlightForeground')
         });
         context.subscriptions.push(this.focusDecoration);
+
+        this.stepDurationDecoration = vscode.window.createTextEditorDecorationType({
+            after: {
+                margin: '0 0 0 12px',
+                fontStyle: 'italic'
+            }
+        });
+        context.subscriptions.push(this.stepDurationDecoration);
+
+        context.subscriptions.push(
+            vscode.window.onDidChangeActiveTextEditor(editor => {
+                if (editor && editor.document.languageId === 'feature') {
+                    this.applyStepDurationDecorations(editor.document.uri);
+                }
+            })
+        );
 
         context.subscriptions.push(
             vscode.window.onDidChangeTextEditorSelection(e => {
@@ -101,6 +146,10 @@ export class GherkinTestController {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!doc.uri.fsPath.endsWith('.feature')) { return; }
 
+                if (e.type === 'textDocumentChanged') {
+                    this.clearStepDurationDecorations(doc.uri);
+                }
+
                 const key = getCanonicalId(doc.uri);
                 const existing = this.debounceTimers.get(key);
                 if (existing) { clearTimeout(existing); }
@@ -128,6 +177,73 @@ export class GherkinTestController {
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
         this.debounceTimers.clear();
         this.activeStepDecoration.dispose();
+        this.focusDecoration.dispose();
+        this.stepDurationDecoration.dispose();
+        this.stepDurationsByUri.clear();
+    }
+
+    private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number, status: string) {
+        const cfg = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
+        if (!cfg.get<boolean>('execution.showStepDurations', true)) {
+            return;
+        }
+        const slowThresholdMs = cfg.get<number>('execution.slowStepThresholdMs', 1000);
+        const badge = formatStepDurationBadge(durationSeconds, status, slowThresholdMs);
+        const zeroLine = Math.max(0, oneBasedLine - 1);
+        const canonical = getCanonicalId(uri);
+
+        if (!this.stepDurationsByUri.has(canonical)) {
+            this.stepDurationsByUri.set(canonical, new Map());
+        }
+
+        const color = badge.isFailed
+            ? new vscode.ThemeColor('testing.iconFailed')
+            : badge.isSlow
+                ? new vscode.ThemeColor('editorWarning.foreground')
+                : new vscode.ThemeColor('editorCodeLens.foreground');
+
+        const lineEndCol = Number.MAX_SAFE_INTEGER;
+        this.stepDurationsByUri.get(canonical)!.set(zeroLine, {
+            range: new vscode.Range(zeroLine, lineEndCol, zeroLine, lineEndCol),
+            renderOptions: {
+                after: {
+                    contentText: badge.text,
+                    color
+                }
+            }
+        });
+
+        this.applyStepDurationDecorations(uri);
+    }
+
+    private applyStepDurationDecorations(uri: vscode.Uri) {
+        const canonical = getCanonicalId(uri);
+        const map = this.stepDurationsByUri.get(canonical);
+        const decorations = map ? Array.from(map.values()) : [];
+        for (const editor of vscode.window.visibleTextEditors) {
+            if (getCanonicalId(editor.document.uri) === canonical) {
+                editor.setDecorations(this.stepDurationDecoration, decorations);
+            }
+        }
+    }
+
+    private clearStepDurationDecorations(uri?: vscode.Uri) {
+        if (uri) {
+            const canonical = getCanonicalId(uri);
+            if (!this.stepDurationsByUri.has(canonical)) {
+                return;
+            }
+            this.stepDurationsByUri.delete(canonical);
+            this.applyStepDurationDecorations(uri);
+            return;
+        }
+        if (this.stepDurationsByUri.size === 0) {
+            return;
+        }
+        this.stepDurationsByUri.clear();
+        for (const editor of vscode.window.visibleTextEditors) {
+            editor.setDecorations(this.stepDurationDecoration, []);
+        }
     }
 
     private clearActiveStepDecoration(uri?: vscode.Uri) {
@@ -226,8 +342,11 @@ export class GherkinTestController {
             );
             featureItem.description = 'Feature';
             featureItem.sortText = String(feature.location.line).padStart(5, '0');
-            if (feature.tags && Array.isArray(feature.tags)) {
-                featureItem.tags = feature.tags.map((t: any) => new vscode.TestTag(t.name));
+            const featureTags: string[] = (feature.tags && Array.isArray(feature.tags))
+                ? feature.tags.map((t: any) => t.name)
+                : [];
+            if (featureTags.length > 0) {
+                featureItem.tags = featureTags.map(name => new vscode.TestTag(name));
             }
             const fLine = feature.location.line - 1;
             featureItem.range = new vscode.Range(fLine, 0, fLine, 100);
@@ -235,7 +354,7 @@ export class GherkinTestController {
 
             for (const child of feature.children) {
                 if (child.scenario) {
-                    this.addScenario(featureItem, child.scenario, fileItem.uri);
+                    this.addScenario(featureItem, child.scenario, fileItem.uri, featureTags);
                 } else if (child.rule) {
                     const ruleItem = this.controller.createTestItem(
                         `${fileItem.id}#rule:${child.rule.location.line}`,
@@ -244,12 +363,19 @@ export class GherkinTestController {
                     );
                     ruleItem.description = 'Rule';
                     ruleItem.sortText = String(child.rule.location.line).padStart(5, '0');
+                    const ruleOwnTags: string[] = (child.rule.tags && Array.isArray(child.rule.tags))
+                        ? child.rule.tags.map((t: any) => t.name)
+                        : [];
+                    const ruleEffectiveTags = Array.from(new Set([...featureTags, ...ruleOwnTags]));
+                    if (ruleEffectiveTags.length > 0) {
+                        ruleItem.tags = ruleEffectiveTags.map(name => new vscode.TestTag(name));
+                    }
                     const rLine = child.rule.location.line - 1;
                     ruleItem.range = new vscode.Range(rLine, 0, rLine, 100);
                     featureItem.children.add(ruleItem);
                     for (const ruleChild of child.rule.children) {
                         if (ruleChild.scenario) {
-                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri);
+                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri, ruleEffectiveTags);
                         }
                     }
                 }
@@ -259,7 +385,7 @@ export class GherkinTestController {
         }
     }
 
-    private addScenario(parentItem: vscode.TestItem, scenario: any, uri: vscode.Uri) {
+    private addScenario(parentItem: vscode.TestItem, scenario: any, uri: vscode.Uri, inheritedTags: string[] = []) {
         const line = scenario.location.line;
         const isOutline = scenario.keyword?.trim().toLowerCase().includes('outline');
         
@@ -271,8 +397,12 @@ export class GherkinTestController {
         scenarioItem.description = isOutline ? 'Scenario Outline' : 'Scenario';
         scenarioItem.sortText = String(line).padStart(5, '0');
         
-        if (scenario.tags && Array.isArray(scenario.tags)) {
-            scenarioItem.tags = scenario.tags.map((t: any) => new vscode.TestTag(t.name));
+        const scenarioOwnTags: string[] = (scenario.tags && Array.isArray(scenario.tags))
+            ? scenario.tags.map((t: any) => t.name)
+            : [];
+        const effectiveScenarioTags = Array.from(new Set([...inheritedTags, ...scenarioOwnTags]));
+        if (effectiveScenarioTags.length > 0) {
+            scenarioItem.tags = effectiveScenarioTags.map(name => new vscode.TestTag(name));
         }
 
         scenarioItem.range = new vscode.Range(line - 1, 0, line - 1, 100);
@@ -283,6 +413,10 @@ export class GherkinTestController {
             for (const examplesBlock of scenario.examples) {
                 const tableRows: any[] = examplesBlock.tableBody || [];
                 const headerCells: string[] = (examplesBlock.tableHeader?.cells || []).map((c: any) => c.value);
+                const examplesTags: string[] = (examplesBlock.tags && Array.isArray(examplesBlock.tags))
+                    ? examplesBlock.tags.map((t: any) => t.name)
+                    : [];
+                const effectiveExampleTags = Array.from(new Set([...effectiveScenarioTags, ...examplesTags]));
 
                 for (const row of tableRows) {
                     const rowLine = row.location.line;
@@ -296,6 +430,9 @@ export class GherkinTestController {
                     );
                     exampleItem.description = 'Example';
                     exampleItem.sortText = String(rowLine).padStart(5, '0');
+                    if (effectiveExampleTags.length > 0) {
+                        exampleItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
+                    }
                     exampleItem.range = new vscode.Range(rowLine - 1, 0, rowLine - 1, 100);
                     scenarioItem.children.add(exampleItem);
                 }
@@ -370,6 +507,9 @@ export class GherkinTestController {
 
             const line = extractLineFromId(item.id);
             run?.started(item);
+            if (mode === 'run') {
+                this.clearStepDurationDecorations(item.uri);
+            }
 
             if (mode === 'debug') {
                 await vscode.commands.executeCommand(
@@ -429,6 +569,14 @@ export class GherkinTestController {
                         } else if (event.event === 'step') {
                             if (currentScenarioItem && currentScenarioItem.uri) {
                                 this.clearActiveStepDecoration(currentScenarioItem.uri);
+                                if (typeof event.data.line === 'number') {
+                                    this.recordStepDuration(
+                                        currentScenarioItem.uri,
+                                        event.data.line,
+                                        typeof event.data.duration === 'number' ? event.data.duration : 0,
+                                        event.data.status || 'passed'
+                                    );
+                                }
                             }
                             if (['failed', 'undefined', 'error'].includes(event.data.status)) {
                                 currentScenarioFailed = true;

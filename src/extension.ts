@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as os from 'os';
 import { WorkspaceEventBus } from './eventBus';
 import { GherkinFormattingEditProvider } from './formatter';
 import { GherkinDocumentSymbolProvider } from './outline';
@@ -34,6 +35,8 @@ import { ContextualFeatureDiscoveryService } from './contextualDiscovery';
 import { ImpactCodeLensProvider } from './impactCodeLens';
 import { AntiPatternDiagnosticsManager } from './antiPatternDiagnostics';
 import { DeferredBootstrap } from './bootstrap';
+import { EnvironmentIndexService } from './environmentIndex';
+import { GherkinInlayHintsProvider } from './inlayHints';
 
 import { executeMigrations } from './activation/migration';
 import { GherkinContextService } from './activation/contextService';
@@ -121,6 +124,11 @@ export async function activate(context: vscode.ExtensionContext) {
 
     const featureCache = new FeatureCache();
     featureCache.setEventBus(eventBus);
+
+    const environmentIndex = new EnvironmentIndexService();
+    environmentIndex.setEventBus(eventBus);
+    environmentIndex.startWatcher();
+    context.subscriptions.push(environmentIndex);
 
     astRepository.setEventBus(eventBus);
     context.subscriptions.push({ dispose: () => astRepository.dispose() });
@@ -239,7 +247,7 @@ export async function activate(context: vscode.ExtensionContext) {
                     scopeValue,
                     reason,
                     timestamp: new Date().toISOString(),
-                    by: process.env.USER || 'Unknown'
+                    by: process.env.USER || process.env.USERNAME || (() => { try { return os.userInfo().username; } catch { return 'Unknown'; } })()
                 });
                 vscode.window.showInformationMessage(`Suppressed '${ruleId}'`);
                 // Re-lint the file to remove the diagnostic immediately
@@ -270,24 +278,24 @@ export async function activate(context: vscode.ExtensionContext) {
                 vscode.window.showInformationMessage("No safe deterministic fixes available in this file.");
             }
         }),
-        vscode.languages.registerRenameProvider(
-            [{ language: 'feature' }, { language: 'python' }],
-            new GherkinRenameProvider(refactoringService, workspaceGraph)
-        ),
+        vscode.languages.registerRenameProvider({ language: 'python' }, renameProvider),
         vscode.languages.registerReferenceProvider({ language: 'python' }, referenceProvider)
     );
+
+    const inlayHintsProvider = new GherkinInlayHintsProvider(symbolCache);
 
     GHERKIN_LANGUAGES.forEach(language => {
         context.subscriptions.push(
             vscode.languages.registerDocumentFormattingEditProvider({ language }, formatter),
             vscode.languages.registerDocumentRangeFormattingEditProvider({ language }, formatter),
             vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
-            vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache)),
+            vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
             vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache), ' ', '<'),
-            vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache)),
+            vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
             vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
             vscode.languages.registerRenameProvider({ language }, renameProvider),
-            vscode.languages.registerReferenceProvider({ language }, referenceProvider)
+            vscode.languages.registerReferenceProvider({ language }, referenceProvider),
+            vscode.languages.registerInlayHintsProvider({ language }, inlayHintsProvider)
         );
     });
 

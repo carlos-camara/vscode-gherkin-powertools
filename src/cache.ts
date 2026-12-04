@@ -8,6 +8,110 @@ import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { generateStepDefId } from './utils/stepIdentity';
+export interface StepParameterInfo {
+    name: string;
+    typeHint?: string;
+    optional?: boolean;
+}
+
+/**
+ * Compiles a Behave step pattern (`parse`, `cfparse`, or `re`) into a JS RegExp source string.
+ * Supports typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse`
+ * cardinality suffixes (`?`, `+`, `*`) to minimize false-positive ambiguous step collisions.
+ */
+export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): string {
+    let regexPattern = rawPattern;
+    if (matcherType === 're') {
+        regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
+    } else {
+        // Escape regex special characters first, then decode escaped \{...\} placeholders
+        regexPattern = regexPattern
+            .replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')
+            .replace(/\\\{([^}]+)\\\}/g, (_match, rawInside: string) => {
+                // Unescape any characters that were escaped inside the placeholder
+                const inside = rawInside.replace(/\\(.)/g, '$1').trim();
+                const colonIdx = inside.indexOf(':');
+                let typeSpec = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : '';
+                let cardinality = '';
+
+                if (matcherType === 'cfparse' || /[?*+]$/.test(typeSpec) || (colonIdx === -1 && /[?*+]$/.test(inside))) {
+                    const target = colonIdx !== -1 ? typeSpec : inside;
+                    const cardMatch = target.match(/([?*+])$/);
+                    if (cardMatch) {
+                        cardinality = cardMatch[1];
+                        if (colonIdx !== -1) {
+                            typeSpec = typeSpec.slice(0, -1).trim();
+                        }
+                    }
+                }
+
+                // Strip alignment/width modifiers from parse specs (e.g. ':02d' -> 'd')
+                const baseSpec = typeSpec.replace(/^[<>=^0-9.,_+-]*/, '');
+                let atom = '.*';
+                if (baseSpec === 'd' || baseSpec === 'Number' || baseSpec === 'n') {
+                    atom = '[+-]?\\d+';
+                } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
+                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+                } else if (baseSpec === 'w') {
+                    atom = '\\w+';
+                } else if (baseSpec === 'S') {
+                    atom = '\\S+';
+                } else if (baseSpec === 'l') {
+                    atom = '[a-zA-Z]+';
+                } else if (baseSpec === 'b') {
+                    atom = '[01]+';
+                } else if (baseSpec === 'x' || baseSpec === 'X') {
+                    atom = '[0-9a-fA-F]+';
+                }
+
+                if (cardinality === '?') {
+                    return atom === '.*' ? '.*?' : `(?:${atom})?`;
+                }
+                if (cardinality === '+' && atom !== '.*') {
+                    return `(?:${atom}(?:\\s*,\\s*${atom})*)`;
+                }
+                if (cardinality === '*' && atom !== '.*') {
+                    return `(?:${atom}(?:\\s*,\\s*${atom})*)?`;
+                }
+                return atom;
+            });
+    }
+
+    // Prevent exponential backtracking
+    return regexPattern.replace(/(?:\.\*)+/g, '.*');
+}
+
+/**
+ * Extracts parameter names and optional type hints from a Behave step pattern.
+ */
+export function extractStepParameters(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): StepParameterInfo[] {
+    const params: StepParameterInfo[] = [];
+    if (matcherType === 're') {
+        const namedRegex = /\(\?P<([^>]+)>/g;
+        let m: RegExpExecArray | null;
+        while ((m = namedRegex.exec(rawPattern)) !== null) {
+            params.push({ name: m[1] });
+        }
+        return params;
+    }
+
+    const parseRegex = /\{([^}]+)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = parseRegex.exec(rawPattern)) !== null) {
+        const inside = m[1].trim();
+        const colonIdx = inside.indexOf(':');
+        const rawName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim();
+        const rawType = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : undefined;
+        const optional = rawName.endsWith('?') || (rawType ? rawType.endsWith('?') : false);
+        const name = rawName.replace(/[?*+]$/, '');
+        const typeHint = rawType ? rawType.replace(/[?*+]$/, '') : undefined;
+        if (name) {
+            params.push({ name, typeHint: typeHint || undefined, optional });
+        }
+    }
+    return params;
+}
+
 export interface StepDefinition {
     id: string;
     type: 'given' | 'when' | 'then' | 'step';
@@ -172,23 +276,14 @@ export class SymbolCache {
                 const stepType = dec.type;
                 const rawPattern = dec.argumentText;
 
-                let matcherType: 'parse' | 'cfparse' | 're' = 'parse';
+                let matcherType: 'parse' | 'cfparse' | 're' = dec.matcherHint || 'parse';
                 if (dec.rawArg.includes('re.compile') || rawPattern.includes('(?P<')) {
                     matcherType = 're';
-                } else if (rawPattern.includes('{') && rawPattern.includes('}')) {
-                    matcherType = 'parse';
+                } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
+                    matcherType = 'cfparse';
                 }
 
-                let regexPattern = rawPattern;
-                if (matcherType === 're') {
-                    regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
-                } else {
-                    // Escape regex characters and replace \{param\} with .*
-                    regexPattern = regexPattern.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').replace(/\\\{[^}]+\\\}/g, '.*');
-                }
-
-                // Prevent exponential backtracking
-                regexPattern = regexPattern.replace(/(?:\.\*)+/g, '.*');
+                const regexPattern = compileBehavePatternToRegex(rawPattern, matcherType);
 
                 const decoratorRange = new vscode.Range(dec.startLine, dec.startCol, dec.endLine, dec.endCol);
 

@@ -6,6 +6,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [Unreleased]
+
+### 🚀 Added
+- **Standalone CLI Feature Parity (`@carlos-camara/gherkin-pt`)**:
+  - `analyze` now automatically loads `.gherkin-powertoolsrc.json` rule configurations and respects `.gherkin-pt-suppressions.json` (can be bypassed with `--no-suppressions`).
+  - Added `--format sarif` (valid SARIF 2.1.0 output for GitHub Code Scanning) and `--format markdown` (ready for GitHub Actions `$GITHUB_STEP_SUMMARY`), plus `--fail-on error|warning|info|hint|none` severity gates.
+  - CLI version is now synchronized dynamically with `package.json`.
+- **`environment.py` Hooks & Fixtures Intelligence**: Indexed Behave `environment.py` lifecycle hooks (`before_tag`, `after_tag`, `before_scenario`, etc.) and `@fixture` decorators, enabling rich Tag Hover tooltips and `F12` Go to Definition from `.feature` tags straight into `environment.py`.
+- **Inline Step Duration Badges (Live Performance Lens)**: Added subtle end-of-line duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`) on executed steps after Test Explorer runs, configurable via `gherkinPowerTools.execution.showStepDurations` and `gherkinPowerTools.execution.slowStepThresholdMs`.
+- **Parameter Inlay Hints**: Added a `GherkinInlayHintsProvider` displaying inline Python parameter names next to matched step arguments (skipping `<placeholder>` tokens in Scenario Outlines), configurable via `gherkinPowerTools.inlayHints.enabled`.
+- **Scenario Outline Row Hover Preview**: Hovering over any `Examples:` data row now renders the fully interpolated Scenario preview in Gherkin.
+- **Inherited Test Explorer `TestTag`s**: Feature, Rule, Scenario, and Examples tags now propagate cleanly down to all child Scenario and Example `TestItem`s for native VS Code Test Explorer tag filtering.
+- **Behave Matcher Precision & Native Config Discovery**:
+  - Added file-scoped `use_step_matcher("parse" | "cfparse" | "re")` tracking, `@behave.given/when/then/step` module-qualified decorator support, and comment/docstring skipping in `tokenizer.ts`.
+  - Upgraded pattern compilation to honor typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`), cutting false-positive ambiguous step warnings.
+  - Added native `behave.ini`, `.behaverc`, `setup.cfg`, and `pyproject.toml` (`[tool.behave]`) auto-discovery to enrich step discovery and `Diagnose Workspace`.
+- **Developer Tooling**: Added `npm run typecheck` script (`tsc --noEmit`).
+
+### 🐛 Fixed
+- **Duplicate `RenameProvider` Registration**: Removed redundant `feature` language registration in `extension.ts`.
+- **Windows Suppression Author Resolution**: Fixed `suppressFinding` recording `'Unknown'` on Windows by falling back to `process.env.USERNAME` and `os.userInfo().username`.
+- **TestController Decoration Disposal**: Ensured `focusDecoration` and `stepDurationDecoration` are properly disposed in `GherkinTestController.dispose()`.
+- **CLI Package License Copy**: Fixed `scripts/build-npm-cli.js` to copy `LICENSE` (in addition to `LICENSE.txt`) into `dist-cli/`.
+- **Diagnostics Version Fallback**: Replaced hardcoded `'1.7.6'` fallback in `diagnostics.ts` with the live `package.json` version.
+
 ## [1.8.7] - 2026-10-11
 
 ### 🚀 Added

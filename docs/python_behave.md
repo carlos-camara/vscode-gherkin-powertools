@@ -20,6 +20,12 @@ By default, the extension searches for Python steps in:
 - `**/steps/**/*.py`
 - `**/features/steps/**/*.py`
 
+### Native Behave Config Auto-Discovery (`behave.ini` & `pyproject.toml`)
+Gherkin PowerTools automatically discovers native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, and `pyproject.toml` `[tool.behave]`). Any feature `paths` configured there automatically enrich step discovery (`<path>/steps/**/*.py`), giving projects with custom layouts zero-config support out of the box.
+
+### Accurate Behave Matcher Precision
+The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings. Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
+
 ### Custom Step Paths
 If your project uses a custom directory structure (e.g., a monorepo with `shared_steps/`), you can easily add those paths in your configuration:
 
@@ -130,6 +136,17 @@ Hovering over any valid step in your `.feature` file reveals its Python implemen
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-step.gif" alt="Hover on a step - shows the Python function signature and docstring" width="600" height="340" />
 </div>
+
+### Scenario Outline Row Preview
+Hovering over any data row inside a `Scenario Outline`'s `Examples:` table renders an interpolated preview of the full scenario with every `<placeholder>` replaced by that row's values.
+
+### `environment.py` Hooks & Fixtures Intelligence
+Gherkin PowerTools indexes Behave `environment.py` files to extract lifecycle hooks (`before_all`, `after_all`, `before_feature`, `before_scenario`, `before_tag`, `after_tag`, etc.) and `@fixture` definitions:
+- **Tag Hover:** Hovering over a tag such as `@fixture.browser_chrome` or `@db_reset` in a `.feature` file displays the matching `@fixture` and `before_tag`/`after_tag` hooks from `environment.py` along with their first docstring line and clickable source links.
+- **Go to Definition on Tags (`F12`):** Pressing `F12` (or `Ctrl+Click` / `Cmd+Click`) on a tag jumps directly to the matching hook or `@fixture` implementation in `environment.py`.
+
+### Parameter Inlay Hints
+For unambiguously resolved Python steps with named parameters (`{amount:d}`, `(?P<user>...)`), subtle inline parameter hints (`amount (d):`) appear next to each argument value in `.feature` files. Scenario Outline `<placeholder>` tokens are automatically skipped because they are already self-descriptive. Toggle via `gherkinPowerTools.inlayHints.enabled`.
 
 ---
 
