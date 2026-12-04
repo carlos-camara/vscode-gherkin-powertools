@@ -22,9 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added file-scoped `use_step_matcher("parse" | "cfparse" | "re")` tracking, `@behave.given/when/then/step` module-qualified decorator support, and comment/docstring skipping in `tokenizer.ts`.
   - Upgraded pattern compilation to honor typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`), cutting false-positive ambiguous step warnings.
   - Added native `behave.ini`, `.behaverc`, `setup.cfg`, and `pyproject.toml` (`[tool.behave]`) auto-discovery to enrich step discovery and `Diagnose Workspace`.
-- **Developer Tooling**: Added `npm run typecheck` script (`tsc --noEmit`).
+- **Developer Tooling & CI Quality Gates**:
+  - Added `npm run typecheck` (`tsc --noEmit`) and `npm run lint` (zero-dependency TypeScript static linter in `scripts/lint-ts.js`).
+  - Hardened `.github/workflows/lint.yml` with `typecheck`, `lint`, and `npm audit --omit=dev --audit-level=high`, and updated `.github/workflows/test.yml` to run on `push` to `main` and smoke-test the standalone CLI (`dist/cli.js --version` and valid SARIF 2.1.0 output).
+- **Offline-First Health Dashboard (`Chart.js` Vendoring & Nonce CSP)**: Bundled `chart.umd.min.js` locally in `assets/vendor/`, restricted Webview `localResourceRoots` strictly to `assets/vendor`, replaced `cdn.jsdelivr.net` and `script-src 'unsafe-inline'` with per-render cryptographic nonces, and migrated all inline Webview handlers to `data-action` delegated listeners.
 
 ### 🐛 Fixed
+- **Step Rename Refactoring Precision (`src/refactoring.ts`)**: Hardened `StepRefactoringService.renameStep()` to replace full multiline Python decorators cleanly, preserve concrete argument values when renaming parameterized `parse`/`cfparse` steps (safely aborting incompatible or regex renames instead of corrupting `.feature` files), safely quote/escape Python string literals, and bounds-check target lines before applying edits.
+- **Zero-Shell Git Branch Detection (`src/history.ts`)**: Replaced synchronous `execSync('git branch --show-current')` with direct `.git/HEAD` filesystem reading (supporting standard repos, detached HEAD, and linked Git worktrees via `gitdir:`), eliminating event-loop stalls and unsafe shell calls in untrusted workspaces.
+- **Configuration Schema Synchronization**: Synchronized `gherkin-powertools.schema.json` with `package.json` (`docStrings`, `ambiguous-step-definition`, and `anyOf` string/object rule overrides) and expanded `scripts/check-config-sync.js` coverage.
 - **Duplicate `RenameProvider` Registration**: Removed redundant `feature` language registration in `extension.ts`.
 - **Windows Suppression Author Resolution**: Fixed `suppressFinding` recording `'Unknown'` on Windows by falling back to `process.env.USERNAME` and `os.userInfo().username`.
 - **TestController Decoration Disposal**: Ensured `focusDecoration` and `stepDurationDecoration` are properly disposed in `GherkinTestController.dispose()`.

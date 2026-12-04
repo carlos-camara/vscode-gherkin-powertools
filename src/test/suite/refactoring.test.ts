@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
-import { StepRefactoringService } from '../../refactoring';
+import { StepRefactoringService, formatPythonStringLiteral, rewriteStepUsageForRename } from '../../refactoring';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as sinon from 'sinon';
@@ -209,5 +209,40 @@ suite('Step Refactoring Engine Test Suite', () => {
         const pythonEdits = edit.entries().find(e => e[0] && e[0].toString() === pythonUri.toString());
         assert.ok(pythonEdits);
         assert.ok(pythonEdits[1][0].newText.includes('new py name'));
+    });
+
+    test('formatPythonStringLiteral safely quotes apostrophes and double quotes', () => {
+        assert.strictEqual(formatPythonStringLiteral('plain step'), "'plain step'");
+        assert.strictEqual(formatPythonStringLiteral("user's cart is empty"), '"user\'s cart is empty"');
+        assert.strictEqual(formatPythonStringLiteral(`user's "vip" cart`), `'user\\'s "vip" cart'`);
+        assert.strictEqual(formatPythonStringLiteral('user (\\d+)', true), "r'user (\\d+)'");
+    });
+
+    test('rewriteStepUsageForRename preserves concrete arguments for parameterized steps and blocks unsafe renames', () => {
+        const rewritten = rewriteStepUsageForRename(
+            'user {name:w} transfers {amount:d} EUR',
+            'account {name:w} sends {amount:d} EUR',
+            'parse',
+            'user alice transfers 50 EUR'
+        );
+        assert.strictEqual(rewritten, 'account alice sends 50 EUR');
+
+        // Unknown placeholder in newName must abort (return null)
+        const unsafe = rewriteStepUsageForRename(
+            'user {name} logs in',
+            'user {other} signs in',
+            'parse',
+            'user alice logs in'
+        );
+        assert.strictEqual(unsafe, null);
+
+        // Regex pattern with capture groups must abort safely
+        const regexUnsafe = rewriteStepUsageForRename(
+            'user (?P<name>\\w+) logs in',
+            'user (?P<name>\\w+) signs in',
+            're',
+            'user alice logs in'
+        );
+        assert.strictEqual(regexUnsafe, null);
     });
 });
