@@ -31,10 +31,12 @@ To protect our users from supply-chain attacks, we have redesigned our release e
 - **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit. We also extract and validate the internal `extension/package.json` to guarantee the packaged version matches the exact source code version, preventing tampering or clobbering.
 
 ### Execution Security (No Shell Injection)
-When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`. Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
+When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`.
+Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
 
 ### Webview Hardening & Offline Execution
-The Gherkin Health Dashboard Webview runs completely offline using a locally vendored copy of `Chart.js` (`assets/vendor/chart.umd.min.js`) with `localResourceRoots` strictly restricted to `assets/vendor`. A strict Content Security Policy (`default-src 'none'; script-src 'nonce-...'`) with a fresh cryptographic nonce per render blocks inline script injection and external CDN requests, and all interactive actions use delegated `data-action` event listeners with sanitized JSON and HTML payloads.
+The Gherkin Health Dashboard Webview runs completely offline using a locally vendored copy of `Chart.js` (`assets/vendor/chart.umd.min.js`) with `localResourceRoots` strictly restricted to `assets/vendor`.
+A strict Content Security Policy (`default-src 'none'; script-src 'nonce-...'`) with a fresh cryptographic nonce per render blocks inline script injection and external CDN requests, and all interactive actions use delegated `data-action` event listeners with sanitized JSON and HTML payloads.
 
 ### Workspace Trust Integration
 The extension strictly honors VS Code's **Workspace Trust** API. Automated Behave execution is entirely disabled in restricted (untrusted) workspaces to protect against malicious repositories that may attempt to execute arbitrary code via test configurations.

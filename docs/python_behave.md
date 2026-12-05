@@ -24,7 +24,8 @@ By default, the extension searches for Python steps in:
 Gherkin PowerTools automatically discovers native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, and `pyproject.toml` `[tool.behave]`). Any feature `paths` configured there automatically enrich step discovery (`<path>/steps/**/*.py`), giving projects with custom layouts zero-config support out of the box.
 
 ### Accurate Behave Matcher Precision
-The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings. Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
+The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings.
+Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
 
 ### Custom Step Paths
 If your project uses a custom directory structure (e.g., a monorepo with `shared_steps/`), you can easily add those paths in your configuration:

@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -26,7 +26,28 @@ suite('Statistics Security (XSS & Escaping) Test Suite', () => {
         assert.ok(!serialized.includes('\u2028') && !serialized.includes('\u2029'), 'Must escape JS line separators');
         assert.deepStrictEqual(JSON.parse(serialized), payload);
     });
+
+    test('isAllowedOpenFileUri: Enforces strict safe scheme allowlist', () => {
+        assert.ok(isAllowedOpenFileUri('file:///workspace/features/login.feature'), 'file: URIs must be allowed');
+        assert.ok(isAllowedOpenFileUri('untitled:Untitled-1'), 'untitled: URIs must be allowed');
+        assert.ok(isAllowedOpenFileUri('vscode-remote://wsl+ubuntu/workspace/a.feature'), 'vscode-remote: URIs must be allowed');
+        assert.strictEqual(isAllowedOpenFileUri('javascript:alert(1)'), undefined, 'javascript: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('vbscript:msgbox(1)'), undefined, 'vbscript: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('data:text/html,<script>alert(1)</script>'), undefined, 'data: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('https://example.com/evil'), undefined, 'http/https URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri(''), undefined, 'empty URIs must be blocked');
+    });
 });
+
+function extractScriptSrcs(html: string): string[] {
+    const srcs: string[] = [];
+    const re = /<script\b[^>]*\bsrc="([^"]+)"/gi;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(html)) !== null) {
+        srcs.push(match[1]);
+    }
+    return srcs;
+}
 
 suite('Project Health Dashboard Test Suite', () => {
     let symbolCache: SymbolCache;
@@ -83,10 +104,15 @@ suite('Project Health Dashboard Test Suite', () => {
         assert.ok(html.includes('Chart.defaults.color')); // verify script block was included
 
         // Strict CSP & Offline Chart.js guarantees
-        assert.ok(!html.includes('cdn.jsdelivr.net'), 'Dashboard must not depend on external CDN scripts');
+        const scriptSrcs = extractScriptSrcs(html);
+        assert.deepStrictEqual(
+            scriptSrcs,
+            ['vscode-resource://test/assets/vendor/chart.umd.min.js'],
+            'Dashboard must only load the vendored local Chart.js script'
+        );
         assert.ok(!/script-src[^;]*'unsafe-inline'/.test(html), 'CSP script-src must not allow unsafe-inline');
+        assert.ok(!/script-src[^;]*https?:/i.test(html), 'CSP script-src must not allow external HTTP/HTTPS origins');
         assert.ok(/script-src 'nonce-[A-Za-z0-9+/=]+'/.test(html), 'CSP script-src must enforce a cryptographic nonce');
-        assert.ok(html.includes('src="vscode-resource://test/assets/vendor/chart.umd.min.js"'), 'Should reference vendored Chart.js URI');
         assert.ok(!/\son(click|change|input)=/i.test(html), 'Dashboard HTML must not contain inline event handler attributes');
         assert.ok(!html.includes('javascript:void'), 'Dashboard HTML must not contain javascript: links');
     });
@@ -220,13 +246,17 @@ suite('Project Health Dashboard Test Suite', () => {
                 expectedVendorUri.toString(),
                 'localResourceRoots must be strictly restricted to assets/vendor'
             );
-            assert.ok(
-                webviewHtml.includes('chart.umd.min.js'),
-                'Rendered HTML should reference the vendored chart.umd.min.js script'
+            const scriptSrcs = extractScriptSrcs(webviewHtml);
+            assert.strictEqual(scriptSrcs.length, 1, 'Rendered HTML should contain exactly one external script tag');
+            const parsedSrc = new URL(scriptSrcs[0]);
+            assert.strictEqual(
+                parsedSrc.hostname,
+                'file+.vscode-resource.vscode-cdn.net',
+                'Script must be served exclusively from the VS Code webview resource origin'
             );
             assert.ok(
-                !webviewHtml.includes('cdn.jsdelivr.net'),
-                'Rendered HTML must not load scripts from external CDNs'
+                parsedSrc.pathname.endsWith('/assets/vendor/chart.umd.min.js'),
+                'Rendered HTML should reference the vendored chart.umd.min.js script'
             );
         } finally {
             if (onDisposeCb) { onDisposeCb(); }

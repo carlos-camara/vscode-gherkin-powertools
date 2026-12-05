@@ -62,6 +62,19 @@ export interface ProjectHealthMetrics {
 
 let currentPanel: vscode.WebviewPanel | undefined;
 
+const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
+
+export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
+    if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
+        return undefined;
+    }
+    const uri = vscode.Uri.parse(rawUri);
+    if (!ALLOWED_OPEN_FILE_SCHEMES.has(uri.scheme.toLowerCase())) {
+        return undefined;
+    }
+    return uri;
+}
+
 export async function showProjectHealthDashboard(context: vscode.ExtensionContext, graph: WorkspaceGraph, symbolCache: SymbolCache) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
     if (currentPanel) {
@@ -139,11 +152,8 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
             }
             if (message.command === 'openFile') {
                 try {
-                    if (typeof message.uri !== 'string' || message.uri.trim().length === 0) {
-                        return;
-                    }
-                    const uri = vscode.Uri.parse(message.uri);
-                    if (uri.scheme === 'javascript' || uri.scheme === 'data') {
+                    const uri = isAllowedOpenFileUri(message.uri);
+                    if (!uri) {
                         return;
                     }
                     const doc = await vscode.workspace.openTextDocument(uri);
