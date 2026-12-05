@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
     applySuppressionsToAntiPatterns,
+    escapeMarkdownTableCell,
     formatAntiPatternsAsMarkdown,
     formatAntiPatternsAsSarif,
     shouldFailForSeverity
@@ -113,6 +114,23 @@ suite('CLI SARIF, Markdown, Suppressions & Severity Gates Suite', () => {
         assert.ok(md.includes('Overall Health Score | **88/100**'));
         assert.ok(md.includes('`undefined-step`'));
         assert.ok(md.includes('`oversized-feature`'));
+    });
+
+    test('escapeMarkdownTableCell escapes backslashes before pipes and collapses newlines', () => {
+        assert.strictEqual(escapeMarkdownTableCell('a\\|b|c\nd\r\ne'), 'a\\\\\\|b\\|c d e');
+        const withSpecialChars: AntiPattern[] = [
+            {
+                ...sampleAntiPatterns[0],
+                affectedItems: [
+                    {
+                        ...sampleAntiPatterns[0].affectedItems![0],
+                        description: 'Regex C:\\path\\|pipe\nline2'
+                    }
+                ]
+            }
+        ];
+        const md = formatAntiPatternsAsMarkdown(withSpecialChars, sampleMetrics, '/workspace');
+        assert.ok(md.includes('Regex C:\\\\path\\\\\\|pipe line2'));
     });
 
     test('applySuppressionsToAntiPatterns filters findings present in suppression ledger', () => {

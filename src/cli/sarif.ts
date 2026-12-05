@@ -199,6 +199,17 @@ export function formatAntiPatternsAsSarif(
 }
 
 /**
+ * Escapes backslashes, pipe separators, and newlines so arbitrary text
+ * safely renders inside a single Markdown table cell.
+ */
+export function escapeMarkdownTableCell(value: string): string {
+    return value
+        .replace(/\\/g, '\\\\')
+        .replace(/\|/g, '\\|')
+        .replace(/\r?\n/g, ' ');
+}
+
+/**
  * Formats workspace metrics and anti-pattern findings as a clean Markdown report
  * ready for GitHub Actions `$GITHUB_STEP_SUMMARY` or PR comments.
  */
@@ -233,12 +244,12 @@ export function formatAntiPatternsAsMarkdown(
         const sev = ap.severity.toUpperCase();
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems.slice(0, 20)) {
-                const loc = `${toRelativeArtifactUri(item.uri, workspaceRoot)}:${(item.line ?? 0) + 1}`;
-                const detail = (item.description || item.label || ap.explanation).replace(/\|/g, '\\|');
+                const loc = escapeMarkdownTableCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${(item.line ?? 0) + 1}`);
+                const detail = escapeMarkdownTableCell(item.description || item.label || ap.explanation);
                 lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | \`${loc}\` |`);
             }
         } else {
-            const detail = ap.explanation.replace(/\|/g, '\\|');
+            const detail = escapeMarkdownTableCell(ap.explanation);
             lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | Workspace |`);
         }
     }
