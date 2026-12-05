@@ -101,7 +101,7 @@ Gherkin PowerTools acts in two tiers depending on your project:
 - **Step Refactoring:** Safely extract steps or natively rename them across your entire workspace (<kbd>F2</kbd> or Context Menu), featuring progressive disclosure that triggers VS Code's Refactor Preview pane for high-impact renames.
 - **Test Explorer Integration:** Run and debug features with line-by-line execution tracking, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`)**, **inherited native `TestTag` filtering**, pristine Markdown-formatted error traces, and an automated **Focus Mode** that illuminates the active scenario in the editor. You can also re-run failed scenarios directly from their exception trace nodes.
 - **BDD Anti-pattern Detection Engine:** Instant technical debt diagnostics for unused, ambiguous, or duplicated step definitions. Features Object-based Configuration to dynamically scale heuristic severities (e.g. adjust max sizes per rule).
-- **Standalone CLI (`@carlos-camara/gherkin-pt`):** Enforce formatting, run the Anti-pattern Engine with full `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` parity, export **SARIF 2.1.0** for GitHub Code Scanning or **Markdown** for `$GITHUB_STEP_SUMMARY`, and gate CI builds with `--fail-on`. [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli/) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract/). *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
+- **Standalone CLI (`@carlos-camara/gherkin-pt`):** Enforce formatting, run the Anti-pattern Engine with full `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` parity, export **SARIF 2.1.0** for GitHub Code Scanning or **Markdown** for `$GITHUB_STEP_SUMMARY`, and gate CI builds with `--fail-on`. [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html). *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
 
 ---
 
@@ -119,7 +119,7 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
 | `gherkinPowerTools.inlayHints.enabled` | `true` | Display inline Python parameter name inlay hints next to matched step arguments. |
 
-*Visit the **[Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration/)** for all available settings.*
+*Visit the **[Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html)** for all available settings.*
 
 ---
 ## Support & Contributions

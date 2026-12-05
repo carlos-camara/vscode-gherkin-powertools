@@ -99,10 +99,11 @@ npm run lint
 npm run check:config
 ```
 
-### CLI Tests
-To run the integration tests specifically for the Command Line Interface:
+### CLI Build & Conformance Tests
+To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
-npm run test:cli
+npm run build:cli
+node dist/cli.js --version
 ```
 
 ### Unit and Architecture Tests

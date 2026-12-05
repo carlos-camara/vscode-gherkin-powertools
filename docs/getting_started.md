@@ -63,7 +63,7 @@ Place your cursor anywhere on the line with the underlined text and press <kbd>C
 
 When you open a workspace with Behave step definitions, Gherkin PowerTools automatically detects them.
 
-1. **Go to Definition**: <kbd>F12</kbd> (<kbd>F12</kbd>) from a step in your `.feature` file to jump to the python code.
+1. **Go to Definition**: Press <kbd>F12</kbd> from a step in your `.feature` file to jump to the Python implementation.
 2. **Hover Information**: Hover over a step to see its Python signature, documentation string, and source file.
 3. **Step Autocompletion**: Start typing `Given`, `When`, or `Then` to get intelligent step suggestions.
 

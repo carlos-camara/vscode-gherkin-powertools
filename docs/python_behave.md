@@ -97,7 +97,7 @@ Source file paths inside Hover, Autocomplete documentation, Impact Analysis Quic
 If you are inside a `Scenario Outline` table, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table.
 
 This feature natively parses the Gherkin Abstract Syntax Tree (AST), which guarantees 100% accuracy for escaped pipes
-(`\\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks
+(`\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks
 within the same scenario. If your document is temporarily malformed while typing, it automatically falls back to an
 instantaneous text scanner to keep suggestions perfectly fluid.
 
@@ -122,7 +122,7 @@ You can jump from any Gherkin step directly to its implementing Python decorator
 ### Find All References
 Just like Go to Definition connects you *to* the Python code, **Find All References** works in reverse. Pressing <kbd>Shift+F12</kbd> (or right-clicking and selecting *Find All References*) on any Python `@step` decorator will instantly locate every usage of that step across all of your `.feature` files natively using VS Code's references API.
 
-Because the extension relies on its internal `WorkspaceGraph`, searching for usages happens in $O(1)$ time (<5ms). You do not need to wait for a workspace-wide grep or regex search.
+Because the extension relies on its internal `WorkspaceGraph`, searching for usages happens in `O(1)` time (`< 5ms`). You do not need to wait for a workspace-wide grep or regex search.
 
 ---
 
@@ -172,7 +172,7 @@ Clicking the CodeLens opens an interactive menu listing every specific scenario 
 
 ## Diagnostics: Undefined & Ambiguous Steps
 
-The realtime Linter actively validates your steps against the Python backend:
+The real-time linter actively validates your steps against the Python backend:
 
 - **Undefined Steps:** If a step has no matching Python decorator, it is underlined with an error (configurable via `gherkinPowerTools.rules`).
 - **Ambiguous Steps:** If a step matches multiple regular expressions in your Python files (e.g., overlapping wildcards), it is flagged so you can tighten your patterns.
@@ -217,7 +217,7 @@ The native VS Code `Rename Symbol` action (default <kbd>F2</kbd>) on a Gherkin s
 1. Place your cursor on a step in a `.feature` file, or the string inside `@step(...)` in Python.
 2. Press <kbd>F2</kbd> or right-click and select **Rename Symbol**.
 3. Enter the new step name.
-4. The extension updates the Python decorator **and** all matching Gherkin steps in the workspace.
+4. The extension updates the Python decorator (including multiline decorators with safe string quoting) **and** all matching Gherkin steps in the workspace, preserving concrete argument values for parameterized `parse` and `cfparse` steps. Complex `re` matchers or incompatible parameter renames abort safely instead of corrupting `.feature` files.
 
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or >3 scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
@@ -260,4 +260,4 @@ If you write a step in your `.feature` file that doesn't exist yet, Gherkin Powe
 ## Known Limitations
 
 - **Dynamic Python Expressions:** The extension's parser evaluates string literals in decorators (`@given("I login")`). It cannot statically evaluate dynamic Python variables or function calls at runtime (`@given(MY_CONSTANT)`). These dynamic steps will not appear in autocomplete or Go to Definition.
-- **Parse Types:** Behave's custom `parse` types (e.g., `@given(u'I log in as {user:User}')`) are indexed, but autocomplete strictly uses the raw pattern.
+- **Custom Parse Types:** Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled accurately, while custom user-registered `parse` types (e.g., `@given(u'I log in as {user:User}')`) fall back to generic pattern matching.

@@ -116,6 +116,7 @@ To provide a native and non-intrusive VS Code experience, the extension strictly
    The budget is statically capped at ~50MB. Rather than arbitrarily evicting files based on count, it dynamically estimates AST size based on character count and sheds the oldest documents only when memory pressure demands it.
 6. **Diagnostics & Telemetry:** If metrics are enabled, the repository integrates with the `MetricsLogger` to track parse durations, cache hit ratios, cache evictions, real-time memory usage, and parser failures. The logger uses an event-driven configuration listener to avoid synchronous IPC polling, imposing zero overhead when disabled.
    To prevent memory leaks and ensure stable test environments, the `MetricsLogger` lifecycle is formally bound to the extension's initialization phase (`extension.activate()`). Its configuration listeners are explicitly tracked via `context.subscriptions`, and its state is actively isolated between Extension Host test runs using a dedicated `reset()` mechanism.
+
 ### Synchronous Execution & Threading Model
 The native `@cucumber/gherkin` parser operates synchronously within the VS Code Extension Host. While a `worker_threads` architecture was evaluated, benchmark audits revealed that 99% of real-world `.feature` files (under 1,000 scenarios) parse in `<20ms`.
 Serializing the enormous JSON AST across IPC to a background worker would consistently exceed this 20ms baseline, effectively making the extension slower for typical workloads.
@@ -226,7 +227,7 @@ Gherkin PowerTools guarantees accurate, clear, and un-leaked source path present
 
 To prevent redundant document parsing and handle continuation keywords (`And`, `But`, `*`) reliably, Gherkin PowerTools centralizes semantic type resolution in the `DialectService` instead of distributing ad-hoc parsing across individual language features.
 
-1. **Forward-Scanning Context (`resolveKeywordSemanticType`):** Used during AST generation (`outline.ts`, `linter.ts`), this method processes tokens sequentially. It receives the `currentContext` (the last seen `Given`/`When`/`Then` block) and correctly inherits it for continuation keywords, completely eliminating expensive $O(N^2)$ backward scans.
+1. **Forward-Scanning Context (`resolveKeywordSemanticType`):** Used during AST generation (`outline.ts`, `linter.ts`), this method processes tokens sequentially. It receives the `currentContext` (the last seen `Given`/`When`/`Then` block) and correctly inherits it for continuation keywords, completely eliminating expensive `O(N²)` backward scans.
 2. **Backward-Scanning Lookup (`resolveDocumentLineSemanticType`):** Used for cursor-based on-demand features (Hover, Completion, Definition). Rather than parsing the entire document, it scans upwards from the cursor to find the closest `Given`/`When`/`Then` bounding keyword, strictly stopping at `Scenario` or `Background` boundaries to prevent context leakage across test cases.
 
 ### Transactional & Immutable Generation Model

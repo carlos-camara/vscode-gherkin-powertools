@@ -239,7 +239,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.8.0] - 2026-07-30
 
 ### 🚀 Added
-- **Gherkin Health Dashboard**: Redesigned the Statistics feature into a comprehensive Gherkin Health Dashboard that measures Complexity, Maintainability, and Technical Debt (unused/duplicate/undefined steps). The dashboard operates in $O(1)$ time by leveraging the new in-memory `WorkspaceGraph`. Includes a premium Glassmorphism UI redesign with fluid animations and responsive states.
+- **Gherkin Health Dashboard**: Redesigned the Statistics feature into a comprehensive Gherkin Health Dashboard that measures Complexity, Maintainability, and Technical Debt (unused/duplicate/undefined steps). The dashboard operates in `O(1)` time by leveraging the new in-memory `WorkspaceGraph`. Includes a premium Glassmorphism UI redesign with fluid animations and responsive states.
 - **Recommendation Engine**: Introduced a dedicated expert rules engine (`RecommendationEngine`) that statically analyzes your project and provides actionable insights (e.g. flagging Undefined Steps, Ambiguous Steps, Duplicated Steps, and Oversized Scenarios).
 - **Integrated Step Analysis**: The legacy "Analyze Step Definitions" command has been fully integrated into the Gherkin Health Dashboard for a unified experience.
 - **Smart Context-Aware Completion**: Python Behave step autocomplete is now incredibly smart. Instead of sorting suggestions alphabetically, Gherkin PowerTools now uses an intelligent ranking algorithm that tracks your recent usage, understands the current active feature, and prioritizes steps based on contextual tag affinity.
