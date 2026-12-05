@@ -208,7 +208,7 @@ If you need to point to a specific local Python virtual environment via an absol
 2. Run **Gherkin PowerTools: Diagnose Workspace** and check the **Bootstrap Capabilities** section. If the `Workspace Graph` shows a `failed` state, review the error message provided.
 
     <div align="center">
-      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/bootstrap-diagnostics-view.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
+      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
     </div>
 
 3. Check the "Discovered Steps" section.

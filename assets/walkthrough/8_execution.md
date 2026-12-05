@@ -32,7 +32,7 @@ Click **▶** next to any item to run it:
 - **Scenario** — runs only that scenario by line number: `behave <path>:<line>`
 - **Example row** — runs only that specific parameterized case
 
-Live output streams to the integrated **Terminal** panel. After completion, each item receives a **pass ✅** or **fail ❌** badge.
+Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`) and **inherited Test Explorer tag filtering**. After completion, each item receives a **pass ✅** or **fail ❌** badge.
 
 ---
 

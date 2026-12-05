@@ -2,8 +2,8 @@
 
 Gherkin PowerTools includes a standalone CLI (`@carlos-camara/gherkin-pt`) that brings the **Workspace Intelligence Engine** to your terminal and CI/CD pipelines. It runs the exact same AST parser, formatter, rule configuration (`.gherkin-powertoolsrc.json`), suppression ledger (`.gherkin-pt-suppressions.json`), and BDD Anti-pattern Engine as the VS Code extension.
 
-> [!NOTE]
-> During local development, you can build the standalone CLI bundle at any time by running `npm run esbuild && npm run build:cli` (output in `dist-cli/`).
+!!! note
+    During local development, you can build the standalone CLI bundle at any time by running `npm run esbuild && npm run build:cli` (output in `dist-cli/`).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="600" height="340" />

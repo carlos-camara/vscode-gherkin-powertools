@@ -4,7 +4,7 @@ Rename steps across your entire workspace fearlessly. Gherkin PowerTools underst
 
 ## Try it out
 1. Place your cursor on any Gherkin step in a feature file.
-2. Press <kbd>F2</kbd> (or <kbd>Cmd+Shift+R</kbd> on macOS).
+2. Press <kbd>F2</kbd> (or right-click and select **Rename Symbol**).
 3. Type the new step text and press **Enter**.
 
 The extension will instantly rename:

@@ -38,8 +38,9 @@ Try out the AST-powered formatter. Mess up the alignment of an `Examples:` table
 - Or open the Command Palette and type **Format Document**.
 - Or right-click in the editor and select **Gherkin PowerTools > Format Document**.
 
-> [!NOTE]
-> The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted. If you explicitly request formatting (via shortcut or command palette) on an invalid document, you will see a non-intrusive notification explaining why it couldn't format.
+!!! note
+    The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
+    If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="600" height="340" />
@@ -89,8 +90,9 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 
 ---
 
-> [!IMPORTANT]
-> To use Python Behave execution and step generation features, you **MUST** have a valid Workspace Folder opened in VS Code. Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
+!!! warning "Workspace Folder Required"
+    To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+    Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 

@@ -117,7 +117,7 @@ You can jump from any Gherkin step directly to its implementing Python decorator
 - Or place your cursor on the step and press **`F12`**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/go-to-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/goto-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="600" height="340" />
 </div>
 
 ### Find All References
