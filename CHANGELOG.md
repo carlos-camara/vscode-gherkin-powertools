@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [1.8.8] - 2026-12-06
+
+### 📦 Release Preparation
+- Prepared release branch and bumped package version to `1.8.8`.
+
 ## [1.8.7] - 2026-10-11
 
 ### 🚀 Added
