@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
-## [Unreleased]
+## [1.8.8] - 2026-12-06
 
 ### 🚀 Added
 - **Standalone CLI Feature Parity (`@carlos-camara/gherkin-pt`)**:
@@ -36,10 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TestController Decoration Disposal**: Ensured `focusDecoration` and `stepDurationDecoration` are properly disposed in `GherkinTestController.dispose()`.
 - **CLI Package License Copy**: Fixed `scripts/build-npm-cli.js` to copy `LICENSE` (in addition to `LICENSE.txt`) into `dist-cli/`.
 - **Diagnostics Version Fallback**: Replaced hardcoded `'1.7.6'` fallback in `diagnostics.ts` with the live `package.json` version.
-- **Dashboard Webview Security (XSS Hardening)**: Escaped all inline `<script>` JSON payloads (`safeJsonForInlineScript`), client-side tag leaderboard rendering (`escapeClientHtml`), and fallback error HTML (with strict CSP), and hardened Webview `openFile` URI validation.
+- **Dashboard Webview Security (XSS & URI Scheme Hardening)**: Escaped all inline `<script>` JSON payloads (`safeJsonForInlineScript`), client-side tag leaderboard rendering (`escapeClientHtml`), and fallback error HTML (with strict CSP), and enforced an explicit URI scheme allowlist (`file`, `untitled`, `vscode-remote`, `vscode-vfs`) for Webview `openFile` actions.
 - **Execution Stream Isolation & Timer Cleanup**: Isolated `stdout` and `stderr` line buffers in `runBehaveForTestRun` so interleaved `stderr` warnings can never corrupt chunked `##VSCODE_BEHAVE_EVENT:` frames, flushed residual output on close, and cleared all pending timeouts on cancellation and debug session termination.
 - **Cache & Watcher Disposal**: Added `FeatureCache.dispose()` / `clear()`, cleared pending debounce timers in `SymbolCache.clear()` and `FeatureCache.clear()`, registered both caches in `context.subscriptions`, and ensured `featureDiscoveryService.dispose()` runs on deactivation.
 - **VSIX Package Hygiene**: Excluded `__pycache__`, `*.pyc`, `.markdownlint.json`, and documentation-only images (`assets/cli_sarif_export.jpg`) in `.vscodeignore`, shrinking VSIX bundle size by ~40%.
+
+### 📚 Documentation
+- Audited and updated all 39 Markdown files (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, `assets/walkthrough/*.md`, `.github/*.md`), fixing MkDocs `.html` links, broken GIF paths, MkDocs admonitions, command/setting drift, and security/architecture documentation.
+
+### 📦 Dependencies
+- Updated GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS) and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
 
 ## [1.8.7] - 2026-10-11
 
