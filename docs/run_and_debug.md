@@ -54,7 +54,8 @@ Exception stack traces are fully formatted as **Markdown code blocks** for prist
 You can also quickly re-run only the failed scenario directly by clicking the "Run" icon next to the exception node (e.g., `Failed at line X`) in the Test Explorer.
 
 ### Live Step Tracking (Execution Animation)
-As Behave executes your scenarios in the background, Gherkin PowerTools receives real-time `step_start` events. The extension uses VS Code's decoration API to visually highlight the exact step currently executing in the `.feature` file. You can watch your scenario "run" line by line right inside the editor!
+As Behave executes or debugs your scenarios in the background, Gherkin PowerTools receives real-time `step_start` events.
+The extension uses VS Code's decoration API to visually highlight the exact step currently executing (or paused on a breakpoint) in the `.feature` file without stealing editor focus from your Python step definitions. You can watch your scenario "run" line by line right inside the editor!
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/live-tracking.gif" alt="Live Step Tracking animating the execution of a Gherkin scenario" width="600" height="340" />

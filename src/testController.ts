@@ -55,6 +55,7 @@ export class GherkinTestController {
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
+    private activeStepByUri = new Map<string, number>();
 
     constructor(context: vscode.ExtensionContext, configService: ConfigurationService, testControllerId?: string) {
         this.configService = configService;
@@ -90,9 +91,23 @@ export class GherkinTestController {
             vscode.window.onDidChangeActiveTextEditor(editor => {
                 if (editor && editor.document.languageId === 'feature') {
                     this.applyStepDurationDecorations(editor.document.uri);
+                    this.applyActiveStepDecoration(editor);
                 }
             })
         );
+
+        if (typeof vscode.window.onDidChangeVisibleTextEditors === 'function') {
+            context.subscriptions.push(
+                vscode.window.onDidChangeVisibleTextEditors(editors => {
+                    for (const editor of editors) {
+                        if (editor.document.languageId === 'feature') {
+                            this.applyStepDurationDecorations(editor.document.uri);
+                            this.applyActiveStepDecoration(editor);
+                        }
+                    }
+                })
+            );
+        }
 
         context.subscriptions.push(
             vscode.window.onDidChangeTextEditorSelection(e => {
@@ -180,6 +195,7 @@ export class GherkinTestController {
         this.focusDecoration.dispose();
         this.stepDurationDecoration.dispose();
         this.stepDurationsByUri.clear();
+        this.activeStepByUri.clear();
     }
 
     private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number, status: string) {
@@ -246,7 +262,34 @@ export class GherkinTestController {
         }
     }
 
+    private setActiveStepDecoration(uri: vscode.Uri, oneBasedLine: number) {
+        const canonical = getCanonicalId(uri);
+        const zeroLine = Math.max(0, oneBasedLine - 1);
+        this.activeStepByUri.set(canonical, zeroLine);
+        const range = new vscode.Range(zeroLine, 0, zeroLine, 0);
+        for (const editor of vscode.window.visibleTextEditors) {
+            if (getCanonicalId(editor.document.uri) === canonical) {
+                editor.setDecorations(this.activeStepDecoration, [range]);
+                editor.setDecorations(this.focusDecoration, []);
+            }
+        }
+    }
+
+    private applyActiveStepDecoration(editor: vscode.TextEditor) {
+        const zeroLine = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
+        if (zeroLine === undefined) {
+            return;
+        }
+        editor.setDecorations(this.activeStepDecoration, [new vscode.Range(zeroLine, 0, zeroLine, 0)]);
+        editor.setDecorations(this.focusDecoration, []);
+    }
+
     private clearActiveStepDecoration(uri?: vscode.Uri) {
+        if (uri) {
+            this.activeStepByUri.delete(getCanonicalId(uri));
+        } else {
+            this.activeStepByUri.clear();
+        }
         for (const editor of vscode.window.visibleTextEditors) {
             if (!uri || getCanonicalId(editor.document.uri) === getCanonicalId(uri)) {
                 editor.setDecorations(this.activeStepDecoration, []);
@@ -259,6 +302,9 @@ export class GherkinTestController {
 
     private updateFocusDecoration(editor: vscode.TextEditor) {
         if (!editor || editor.document.languageId !== 'feature') {
+            return;
+        }
+        if (this.activeStepByUri.has(getCanonicalId(editor.document.uri))) {
             return;
         }
         
@@ -555,11 +601,24 @@ export class GherkinTestController {
             }
 
             if (mode === 'debug') {
-                await vscode.commands.executeCommand(
-                    line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
-                    item.uri,
-                    line
-                );
+                const debugUri = item.uri;
+                const onDebugEvent = (event: any) => {
+                    if (event.event === 'step_start' && typeof event.data?.line === 'number') {
+                        this.setActiveStepDecoration(debugUri, event.data.line);
+                    } else if (event.event === 'scenario_result' || event.event === 'eof') {
+                        this.clearActiveStepDecoration(debugUri);
+                    }
+                };
+                try {
+                    await vscode.commands.executeCommand(
+                        line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
+                        debugUri,
+                        line,
+                        onDebugEvent
+                    );
+                } finally {
+                    this.clearActiveStepDecoration(debugUri);
+                }
             } else if (run) {
                 // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
                 run.appendOutput(`\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`, undefined, item);
@@ -601,13 +660,8 @@ export class GherkinTestController {
                                 run.started(currentScenarioItem);
                             }
                         } else if (event.event === 'step_start') {
-                            if (currentScenarioItem && currentScenarioItem.uri) {
-                                const editor = vscode.window.visibleTextEditors.find(e => getCanonicalId(e.document.uri) === getCanonicalId(currentScenarioItem!.uri!));
-                                if (editor && event.data.line) {
-                                    const line = event.data.line - 1;
-                                    const range = new vscode.Range(line, 0, line, 0);
-                                    editor.setDecorations(this.activeStepDecoration, [range]);
-                                }
+                            if (currentScenarioItem && currentScenarioItem.uri && typeof event.data.line === 'number') {
+                                this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line);
                             }
                         } else if (event.event === 'step') {
                             if (currentScenarioItem && currentScenarioItem.uri) {

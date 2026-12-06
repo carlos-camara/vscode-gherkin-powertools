@@ -41,7 +41,7 @@ Live output streams to the VS Code **Test Results** panel with **inline step dur
 Click **🐞** next to any item to launch a full VS Code debug session:
 
 - Behave runs under **`debugpy`** — the official Python debug adapter
-- Set a breakpoint in any Python step definition file and execution pauses there
+- Set a breakpoint in any Python step definition file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
 - VS Code automatically switches to the **Debug Console** where Behave output streams in real-time
 - Inspect **variables**, **call stack**, and use the **Debug Console** to evaluate expressions
 - The spinner clears automatically when the session ends

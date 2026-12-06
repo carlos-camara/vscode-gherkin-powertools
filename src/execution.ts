@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
+import * as crypto from 'crypto';
+import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
@@ -244,7 +246,12 @@ export function parseArgsStringToVector(argsString: string): string[] {
     return args;
 }
 
-export async function debugBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
+export async function debugBehave(
+    uri: vscode.Uri,
+    line: number | undefined,
+    configService: ConfigurationService,
+    onEvent?: (event: any) => void
+) {
     const signature = getExecutionSignature(uri, line);
     if (activeExecutions.has(signature)) {
         vscode.window.showWarningMessage('This test is already running.');
@@ -285,28 +292,108 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
         pathArg = `${pathArg}:${line}`;
     }
     
+    if (!workspaceFolder) {
+        vscode.window.showErrorMessage('Open a workspace to start debugging.');
+        return;
+    }
+
+    const debugArgs: string[] = [...additionalArgs];
+    const debugEnv: Record<string, string> = { FORCE_COLOR: '1', BEHAVE_COLOR: 'always' };
+    let eventsFilePath: string | undefined;
+
+    if (onEvent) {
+        const assetsPath = path.join(__dirname, '..', 'assets');
+        eventsFilePath = path.join(
+            os.tmpdir(),
+            `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
+        );
+        try {
+            fs.writeFileSync(eventsFilePath, '', { mode: 0o600 });
+            if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
+                debugArgs.push('-f', 'pretty');
+            }
+            if (
+                line !== undefined &&
+                !debugArgs.includes('--no-skipped') &&
+                !debugArgs.includes('--show-skipped') &&
+                !debugArgs.includes('-k')
+            ) {
+                debugArgs.push('--no-skipped');
+            }
+            debugArgs.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
+            debugEnv.PYTHONPATH = process.env.PYTHONPATH
+                ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
+                : assetsPath;
+            debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsFilePath;
+        } catch {
+            eventsFilePath = undefined;
+        }
+    }
+    debugArgs.push(pathArg);
+
     const debugConfig: vscode.DebugConfiguration = {
         name: "Debug Behave (PowerTools)",
         type: "python",
         request: "launch",
         module: "behave",
-        args: [...additionalArgs, pathArg],
+        args: debugArgs,
         console: "internalConsole",
         justMyCode: true,
-        env: { FORCE_COLOR: '1', BEHAVE_COLOR: 'always' }
+        env: debugEnv
     };
-    
-    if (!workspaceFolder) {
-        vscode.window.showErrorMessage('Open a workspace to start debugging.');
-        return;
-    }
+
     return new Promise<void>(async (resolve) => {
         let activeSession: vscode.DebugSession | undefined;
         let isResolved = false;
         let startTimeout: ReturnType<typeof setTimeout> | undefined;
         let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
+        let pollInterval: ReturnType<typeof setInterval> | undefined;
+        let lastByteOffset = 0;
+        let lineBuffer = '';
+
+        const drainEvents = () => {
+            if (!eventsFilePath || !onEvent) { return; }
+            try {
+                const stat = fs.statSync(eventsFilePath);
+                if (stat.size <= lastByteOffset) { return; }
+                const bytesToRead = stat.size - lastByteOffset;
+                const buf = Buffer.alloc(bytesToRead);
+                const fd = fs.openSync(eventsFilePath, 'r');
+                try {
+                    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, lastByteOffset);
+                    lastByteOffset += bytesRead;
+                    lineBuffer += buf.toString('utf8', 0, bytesRead);
+                } finally {
+                    fs.closeSync(fd);
+                }
+
+                const lines = lineBuffer.split(/\r?\n/);
+                lineBuffer = lines.pop() ?? '';
+                for (const rawLine of lines) {
+                    const trimmed = rawLine.trim();
+                    if (!trimmed) { continue; }
+                    try {
+                        onEvent(JSON.parse(trimmed));
+                    } catch {
+                        // Ignore partial or malformed lines
+                    }
+                }
+            } catch {
+                // Temp file may not exist yet or was cleaned up
+            }
+        };
 
         const cleanupAndResolve = () => {
+            if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
+            drainEvents();
+            if (eventsFilePath) {
+                try {
+                    fs.rmSync(eventsFilePath, { force: true });
+                } catch {
+                    // Best-effort temp file cleanup
+                }
+                eventsFilePath = undefined;
+            }
             if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
             if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
             startDisposable.dispose();
@@ -316,6 +403,10 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
                 resolve();
             }
         };
+
+        if (eventsFilePath && onEvent) {
+            pollInterval = setInterval(drainEvents, 100);
+        }
 
         const startDisposable = vscode.debug.onDidStartDebugSession(session => {
             // Match the session by name or if it's a python session running behave with our pathArg

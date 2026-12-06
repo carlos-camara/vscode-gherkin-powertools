@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import inspect
 from behave.formatter.base import Formatter
@@ -11,6 +12,13 @@ class VSCodeFormatter(Formatter):
         super(VSCodeFormatter, self).__init__(stream_opener, config)
         self._step_queue = []
         self._scenario_executed_step = False
+        self._events_fp = None
+        events_file = os.environ.get("VSCODE_BEHAVE_EVENTS_FILE")
+        if events_file:
+            try:
+                self._events_fp = open(events_file, "a", encoding="utf-8")
+            except OSError:
+                self._events_fp = None
 
     def step(self, step):
         self._step_queue.append(step)
@@ -108,8 +116,25 @@ class VSCodeFormatter(Formatter):
         self._finalize_current_scenario()
         self._emit("eof", {})
 
+    def close(self):
+        if getattr(self, '_events_fp', None):
+            try:
+                self._events_fp.flush()
+                self._events_fp.close()
+            except OSError:
+                pass
+            self._events_fp = None
+        super(VSCodeFormatter, self).close()
+
     def _emit(self, event, data):
         payload = json.dumps({"event": event, "data": data})
+        if getattr(self, '_events_fp', None):
+            try:
+                self._events_fp.write(f"{payload}\n")
+                self._events_fp.flush()
+                return
+            except OSError:
+                pass
         sys.stdout.write(f"\n##VSCODE_BEHAVE_EVENT:{payload}\n")
         sys.stdout.flush()
 

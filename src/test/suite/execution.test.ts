@@ -254,6 +254,37 @@ suite('Execution Test Suite', () => {
         assert.strictEqual(config.console, 'internalConsole');
     });
 
+    test('debugBehave with onEvent streams step events via temp file and cleans it up', async () => {
+        const fs = require('fs');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+        const eventsReceived: any[] = [];
+        let capturedEventsFile = '';
+
+        (vscode.debug as any).startDebugging = async (folder: any, config: any) => {
+            startDebuggingCalledWith = { folder, config };
+            capturedEventsFile = config.env?.VSCODE_BEHAVE_EVENTS_FILE || '';
+            if (capturedEventsFile) {
+                fs.appendFileSync(
+                    capturedEventsFile,
+                    JSON.stringify({ event: 'step_start', data: { name: 'a step', line: 13 } }) + '\n',
+                    'utf8'
+                );
+            }
+            return false;
+        };
+
+        await debugBehave(uri, 11, mockConfigService, (event) => eventsReceived.push(event));
+
+        const config = startDebuggingCalledWith.config;
+        assert.ok(config.args.includes('--no-skipped'), 'Single-scenario debug should pass --no-skipped');
+        assert.ok(config.args.includes('vscode_behave_formatter:VSCodeFormatter'), 'Debug with onEvent should inject VSCodeFormatter');
+        assert.ok(capturedEventsFile.length > 0, 'VSCODE_BEHAVE_EVENTS_FILE should be configured');
+        assert.strictEqual(fs.existsSync(capturedEventsFile), false, 'Temp events file must be deleted on cleanup');
+        assert.strictEqual(eventsReceived.length, 1);
+        assert.strictEqual(eventsReceived[0].event, 'step_start');
+        assert.strictEqual(eventsReceived[0].data.line, 13);
+    });
+
     test('debugBehave prompts for missing Python extension and handles install action', async () => {
         getExtensionMock = () => undefined; 
         

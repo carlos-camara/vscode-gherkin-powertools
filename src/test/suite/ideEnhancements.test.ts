@@ -227,4 +227,62 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
         assert.strictEqual(skippedSteps.length, 1, 'Only trailing skipped steps of executed scenarios should emit skipped step events');
         assert.strictEqual(skippedSteps[0].data.line, 27);
     });
+
+    test('VSCodeFormatter writes events to VSCODE_BEHAVE_EVENTS_FILE without polluting stdout', () => {
+        const fs = require('fs');
+        const os = require('os');
+        const assetsDir = path.resolve(__dirname, '../../../assets');
+        const tmpFile = path.join(os.tmpdir(), `gherkin-pt-fmt-test-${process.pid}-${Date.now()}.ndjson`);
+        const pyScript = [
+            'import sys, types',
+            'sys.path.insert(0, sys.argv[1])',
+            'behave_mod = types.ModuleType("behave")',
+            'formatter_mod = types.ModuleType("behave.formatter")',
+            'base_mod = types.ModuleType("behave.formatter.base")',
+            'class BaseFormatter:',
+            '    def __init__(self, stream_opener, config): pass',
+            '    def close(self): pass',
+            'base_mod.Formatter = BaseFormatter',
+            'sys.modules["behave"] = behave_mod',
+            'sys.modules["behave.formatter"] = formatter_mod',
+            'sys.modules["behave.formatter.base"] = base_mod',
+            'from vscode_behave_formatter import VSCodeFormatter',
+            'class Obj:',
+            '    def __init__(self, **kw): self.__dict__.update(kw)',
+            'fmt = VSCodeFormatter(None, None)',
+            'fmt.scenario(Obj(name="S", filename="f.feature", line=11, status=Obj(name="passed"), error_message=None))',
+            'st = Obj(name="step 1", line=13, status=Obj(name="passed"), duration=0.01)',
+            'fmt.step(st)',
+            'fmt.match(object())',
+            'fmt.result(st)',
+            'fmt.eof()',
+            'fmt.close()'
+        ].join('\n');
+
+        try {
+            const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+            let stdout = '';
+            let ran = false;
+            for (const cmd of candidates) {
+                try {
+                    stdout = cp.execFileSync(cmd, ['-c', pyScript, assetsDir], {
+                        encoding: 'utf8',
+                        env: { ...process.env, VSCODE_BEHAVE_EVENTS_FILE: tmpFile }
+                    });
+                    ran = true;
+                    break;
+                } catch {
+                    // try next binary
+                }
+            }
+            assert.ok(ran, 'Expected python or python3 to be available');
+            assert.strictEqual(stdout.includes('##VSCODE_BEHAVE_EVENT:'), false, 'stdout must remain clean when VSCODE_BEHAVE_EVENTS_FILE is set');
+
+            const lines = fs.readFileSync(tmpFile, 'utf8').trim().split(/\r?\n/).map((l: string) => JSON.parse(l));
+            const stepStarts = lines.filter((e: any) => e.event === 'step_start').map((e: any) => e.data.line);
+            assert.deepStrictEqual(stepStarts, [13]);
+        } finally {
+            try { fs.rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+        }
+    });
 });
