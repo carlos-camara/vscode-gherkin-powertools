@@ -161,6 +161,61 @@ Feature: Outline Feature
         assert.strictEqual(exampleItems[1].label, 'arg=2');
         assert.strictEqual(exampleItems[1].id, `${getCanonicalId(featureUri)}#scenario:8`);
     });
+
+    test('Groups multiple or named Examples tables under intermediate Examples nodes with inherited tags', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'grouped_outline.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            '@suite',
+            'Feature: Grouped Outline Feature',
+            '  @outline',
+            '  Scenario Outline: Multi dataset outline',
+            '    Given value <arg>',
+            '',
+            '    @books',
+            '    Examples: Books',
+            '      | arg |',
+            '      | 1   |',
+            '      | 2   |',
+            '',
+            '    @merch',
+            '    Examples: Merchandise',
+            '      | arg |',
+            '      | 3   |'
+        ].join('\n'));
+
+        const testControllerPrivate = controller as any;
+        const fileItem = testControllerPrivate.getOrCreateFile(featureUri);
+        await testControllerPrivate.parseTestsInFileContents(fileItem);
+
+        let featureItem: vscode.TestItem | undefined;
+        fileItem.children.forEach((item: vscode.TestItem) => { featureItem = item; });
+        assert.ok(featureItem);
+
+        let outlineItem: vscode.TestItem | undefined;
+        featureItem!.children.forEach((item: vscode.TestItem) => { outlineItem = item; });
+        assert.ok(outlineItem);
+        assert.strictEqual(outlineItem!.children.size, 2, 'Should create 2 intermediate Examples group nodes');
+
+        const groupItems: vscode.TestItem[] = [];
+        outlineItem!.children.forEach((item: vscode.TestItem) => { groupItems.push(item); });
+
+        assert.strictEqual(groupItems[0].label, 'Books');
+        assert.strictEqual(groupItems[0].description, 'Examples');
+        assert.ok(groupItems[0].id.includes('#examples:'));
+        assert.deepStrictEqual(
+            groupItems[0].tags.map(t => t.id),
+            ['@suite', '@outline', '@books']
+        );
+        assert.strictEqual(groupItems[0].children.size, 2);
+
+        assert.strictEqual(groupItems[1].label, 'Merchandise');
+        assert.strictEqual(groupItems[1].description, 'Examples');
+        assert.deepStrictEqual(
+            groupItems[1].tags.map(t => t.id),
+            ['@suite', '@outline', '@merch']
+        );
+        assert.strictEqual(groupItems[1].children.size, 1);
+    });
     test('Binds to WorkspaceEventBus correctly', () => {
         const { WorkspaceEventBus } = require('../../eventBus');
         const eventBus = new WorkspaceEventBus();

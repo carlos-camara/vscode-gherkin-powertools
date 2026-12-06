@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { parseEnvironmentFile, matchEnvironmentSymbolsForTag } from '../../environmentIndex';
 import { computeStepInlayHints } from '../../inlayHints';
@@ -150,5 +152,79 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
 
         const skipped = formatStepDurationBadge(0, 'skipped', 1000);
         assert.strictEqual(skipped.text, '  ○ skipped');
+    });
+
+    test('VSCodeFormatter resets step queue across skipped scenarios and emits trailing skipped steps', () => {
+        const assetsDir = path.resolve(__dirname, '../../../assets');
+        const pyScript = [
+            'import json, sys, types',
+            'sys.path.insert(0, sys.argv[1])',
+            'behave_mod = types.ModuleType("behave")',
+            'formatter_mod = types.ModuleType("behave.formatter")',
+            'base_mod = types.ModuleType("behave.formatter.base")',
+            'class BaseFormatter:',
+            '    def __init__(self, stream_opener, config): pass',
+            'base_mod.Formatter = BaseFormatter',
+            'sys.modules["behave"] = behave_mod',
+            'sys.modules["behave.formatter"] = formatter_mod',
+            'sys.modules["behave.formatter.base"] = base_mod',
+            'from vscode_behave_formatter import VSCodeFormatter',
+            'class Obj:',
+            '    def __init__(self, **kw): self.__dict__.update(kw)',
+            'fmt = VSCodeFormatter(None, None)',
+            'fmt.feature(Obj(name="F", filename="f.feature", line=1))',
+            '# Scenario 1 is skipped after queuing its steps',
+            's1 = Obj(name="Fast", filename="f.feature", line=11, status=Obj(name="skipped"), error_message=None)',
+            'fmt.scenario(s1)',
+            'fmt.step(Obj(name="fast step 1", line=12, status=Obj(name="skipped")))',
+            'fmt.step(Obj(name="fast step 2", line=13, status=Obj(name="skipped")))',
+            '# Scenario 2 actually runs; step_start must point to lines 19 and 20, NOT 12 and 13',
+            's2 = Obj(name="Slow", filename="f.feature", line=18, status=Obj(name="passed"), error_message=None)',
+            'fmt.scenario(s2)',
+            'st2_1 = Obj(name="slow step 1", line=19, status=Obj(name="passed"), duration=0.01)',
+            'st2_2 = Obj(name="slow step 2", line=20, status=Obj(name="passed"), duration=1.2)',
+            'fmt.step(st2_1)',
+            'fmt.step(st2_2)',
+            'fmt.match(object())',
+            'fmt.result(st2_1)',
+            'fmt.match(object())',
+            'fmt.result(st2_2)',
+            '# Scenario 3 fails on step 1; trailing step 2 must emit skipped badge and not leak into Scenario 4',
+            's3 = Obj(name="Failing", filename="f.feature", line=25, status=Obj(name="failed"), error_message=None)',
+            'fmt.scenario(s3)',
+            'st3_1 = Obj(name="fail step", line=26, status=Obj(name="failed"), duration=0.02, error_message="boom")',
+            'st3_2 = Obj(name="trailing step", line=27, status=Obj(name="skipped"), duration=0)',
+            'fmt.step(st3_1)',
+            'fmt.step(st3_2)',
+            'fmt.match(object())',
+            'fmt.result(st3_1)',
+            'fmt.eof()'
+        ].join('\n');
+
+        const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+        let rawOutput = '';
+        let ran = false;
+        for (const cmd of candidates) {
+            try {
+                rawOutput = cp.execFileSync(cmd, ['-c', pyScript, assetsDir], { encoding: 'utf8' });
+                ran = true;
+                break;
+            } catch {
+                // try next python binary
+            }
+        }
+        assert.ok(ran, 'Expected python or python3 to be available to test VSCodeFormatter');
+
+        const events = rawOutput
+            .split(/\r?\n/)
+            .filter(line => line.startsWith('##VSCODE_BEHAVE_EVENT:'))
+            .map(line => JSON.parse(line.slice('##VSCODE_BEHAVE_EVENT:'.length)));
+
+        const stepStarts = events.filter(e => e.event === 'step_start').map(e => e.data.line);
+        assert.deepStrictEqual(stepStarts, [19, 20, 26], 'step_start lines must never leak from skipped scenarios');
+
+        const skippedSteps = events.filter(e => e.event === 'step' && e.data.status === 'skipped');
+        assert.strictEqual(skippedSteps.length, 1, 'Only trailing skipped steps of executed scenarios should emit skipped step events');
+        assert.strictEqual(skippedSteps[0].data.line, 27);
     });
 });

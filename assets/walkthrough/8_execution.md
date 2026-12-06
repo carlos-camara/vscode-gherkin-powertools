@@ -2,7 +2,7 @@
 
 Gherkin PowerTools integrates natively with the **VS Code Testing sidebar** — no terminal commands needed.
 
-Open the Testing sidebar with `Cmd+Shift+T` (macOS) or `Ctrl+Shift+T` (Windows/Linux), or click the flask icon in the Activity Bar.
+Open the Testing sidebar by clicking the flask icon in the Activity Bar, or run **View: Show Testing** from the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`).
 
 ---
 
@@ -29,10 +29,10 @@ The tree updates **as you type** (with a 400 ms debounce) — no save required. 
 Click **▶** next to any item to run it:
 
 - **Feature file** — runs the entire file with `behave <path>`
-- **Scenario** — runs only that scenario by line number: `behave <path>:<line>`
+- **Scenario** — runs only that scenario by line number: `behave --no-skipped <path>:<line>`
 - **Example row** — runs only that specific parameterized case
 
-Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`) and **inherited Test Explorer tag filtering**. After completion, each item receives a **pass ✅** or **fail ❌** badge.
+Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `○ skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
 
 ---
 

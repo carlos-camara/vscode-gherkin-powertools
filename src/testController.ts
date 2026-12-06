@@ -408,15 +408,43 @@ export class GherkinTestController {
         scenarioItem.range = new vscode.Range(line - 1, 0, line - 1, 100);
         parentItem.children.add(scenarioItem);
 
-        // Expand each Examples table row as a child TestItem so they can be run individually
+        // Expand each Examples table row as a child TestItem so they can be run individually.
+        // When a Scenario Outline has multiple or named Examples tables, group rows under
+        // an intermediate Examples node so each dataset is visually separated and runnable.
         if (isOutline && scenario.examples) {
-            for (const examplesBlock of scenario.examples) {
+            const shouldGroupExamples =
+                scenario.examples.length > 1 ||
+                scenario.examples.some((ex: any) => Boolean(ex.name && ex.name.trim()));
+
+            for (let exIdx = 0; exIdx < scenario.examples.length; exIdx++) {
+                const examplesBlock = scenario.examples[exIdx];
                 const tableRows: any[] = examplesBlock.tableBody || [];
                 const headerCells: string[] = (examplesBlock.tableHeader?.cells || []).map((c: any) => c.value);
                 const examplesTags: string[] = (examplesBlock.tags && Array.isArray(examplesBlock.tags))
                     ? examplesBlock.tags.map((t: any) => t.name)
                     : [];
                 const effectiveExampleTags = Array.from(new Set([...effectiveScenarioTags, ...examplesTags]));
+
+                let rowParent: vscode.TestItem = scenarioItem;
+                if (shouldGroupExamples) {
+                    const exLine: number = examplesBlock.location?.line ?? line;
+                    const exLabel = (examplesBlock.name && examplesBlock.name.trim())
+                        ? examplesBlock.name.trim()
+                        : `Examples ${exIdx + 1}`;
+                    const examplesItem = this.controller.createTestItem(
+                        `${getCanonicalId(uri)}#examples:${exLine}`,
+                        exLabel,
+                        uri
+                    );
+                    examplesItem.description = 'Examples';
+                    examplesItem.sortText = String(exLine).padStart(5, '0');
+                    if (effectiveExampleTags.length > 0) {
+                        examplesItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
+                    }
+                    examplesItem.range = new vscode.Range(exLine - 1, 0, exLine - 1, 100);
+                    scenarioItem.children.add(examplesItem);
+                    rowParent = examplesItem;
+                }
 
                 for (const row of tableRows) {
                     const rowLine = row.location.line;
@@ -434,7 +462,7 @@ export class GherkinTestController {
                         exampleItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
                     }
                     exampleItem.range = new vscode.Range(rowLine - 1, 0, rowLine - 1, 100);
-                    scenarioItem.children.add(exampleItem);
+                    rowParent.children.add(exampleItem);
                 }
             }
         }
@@ -501,11 +529,26 @@ export class GherkinTestController {
             return undefined;
         };
 
+        // Expand grouped Examples nodes into their individual rows when running so only
+        // the selected Examples table executes (Behave treats the Examples header line as
+        // the whole Scenario Outline).
+        const executionItems: vscode.TestItem[] = [];
         for (const item of itemsToRun) {
+            if (mode === 'run' && item.id.includes('#examples:') && item.children.size > 0) {
+                item.children.forEach(child => executionItems.push(child));
+            } else {
+                executionItems.push(item);
+            }
+        }
+
+        for (const item of executionItems) {
             if (token.isCancellationRequested) break;
             if (!item.uri) continue;
 
-            const line = extractLineFromId(item.id);
+            let line = extractLineFromId(item.id);
+            if (line === undefined && item.id.includes('#examples:') && item.parent) {
+                line = extractLineFromId(item.parent.id);
+            }
             run?.started(item);
             if (mode === 'run') {
                 this.clearStepDurationDecorations(item.uri);

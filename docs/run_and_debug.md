@@ -6,18 +6,20 @@ Gherkin PowerTools integrates directly with the native VS Code **Testing** sideb
 
 ## Test Discovery
 
-Open the Testing sidebar by clicking the flask icon in the Activity Bar, or press <kbd>Ctrl+Shift+T</kbd> (<kbd>Cmd+Shift+T</kbd> on macOS).
+Open the Testing sidebar by clicking the flask icon in the Activity Bar, or run **View: Show Testing** from the Command Palette (<kbd>Ctrl+Shift+P</kbd> / <kbd>Cmd+Shift+P</kbd>).
 
 The Test Explorer populates a live tree of your workspace:
 - **Feature Nodes**
 - **Rule Nodes**
 - **Scenario Nodes**
+- **Examples Group Nodes** (Shown automatically when a `Scenario Outline` defines multiple or named `Examples:` tables, so each dataset is visually separated and runnable on its own)
 - **Scenario Outline Example Rows** (Allows you to run a single row of data from a table!)
 
 The tree updates automatically as you type in your `.feature` files (debounced by 400ms). You do not need to save the file to see new tests appear. Thanks to native chronological sorting (`sortText`), scenarios are ordered exactly as they appear in your `.feature` files from top to bottom, rather than alphabetically.
 
 ### Inherited Test Explorer Tags
-Feature-level, Rule-level, Scenario-level, and `Examples:`-level Gherkin tags are automatically inherited down to every Scenario and Example row `TestItem` using VS Code's native `TestTag` API. You can filter and execute subsets directly from the Test Explorer search bar (for example, `@smoke`, `@regression`, or `-@wip`).
+Feature-level, Rule-level, Scenario-level, and `Examples:`-level Gherkin tags are automatically inherited down to every Scenario and Example row `TestItem` using VS Code's native `TestTag` API.
+Because VS Code namespaces custom `TestTag` filters by controller ID, type `@` (or click the funnel icon) in the Test Explorer search bar to autocomplete filters such as `@gherkin-tests:@smoke`, `@gherkin-tests:@regression`, or `-@gherkin-tests:@wip`.
 
 ---
 
@@ -44,6 +46,7 @@ Version 1.7.8 introduced the ability to run or debug specific data rows within a
 
 ### Console Output & Failure Reporting
 When you execute a test, the VS Code **Test Results** panel will display Behave's live standard output and standard error.
+When targeting a single Scenario or Example row, Gherkin PowerTools automatically passes `--no-skipped` to Behave so unrelated scenarios in the same file do not clutter the output (unless `--show-skipped` is explicitly set in `gherkinPowerTools.behave.additionalArguments`).
 
 If a test fails, the node in the tree will turn red. To keep your editor clean, error messages and stack traces are **collapsed by default**.
 You can view the exact failure details by explicitly clicking on the failed step or the error message within the Test Explorer.

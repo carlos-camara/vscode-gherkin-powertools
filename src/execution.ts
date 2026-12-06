@@ -411,6 +411,17 @@ export async function runBehaveForTestRun(
         details.args.push('--no-capture-stderr');
     }
 
+    // When targeting a single scenario or example row, hide unrelated skipped scenarios from
+    // Test Results output unless the user explicitly requested --show-skipped / -k.
+    if (
+        line !== undefined &&
+        !details.args.includes('--no-skipped') &&
+        !details.args.includes('--show-skipped') &&
+        !details.args.includes('-k')
+    ) {
+        details.args.push('--no-skipped');
+    }
+
     details.args.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
     if (pathArg) {
         details.args.push(pathArg);

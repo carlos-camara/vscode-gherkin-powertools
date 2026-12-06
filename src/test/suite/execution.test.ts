@@ -328,6 +328,51 @@ suite('Execution Test Suite', () => {
         }
     });
 
+    test('runBehaveForTestRun adds --no-skipped for single-scenario runs unless overridden', async () => {
+        const { runBehaveForTestRun } = require('../../execution');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const spawnedArgs: string[][] = [];
+
+        cp.spawn = (_exe: string, args: string[]) => {
+            spawnedArgs.push([...args]);
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => child.emit('close', 0), 5);
+            return child;
+        };
+
+        const tokenSource = new vscode.CancellationTokenSource();
+        const showSkippedConfig = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: 'behave', arguments: [] },
+                    additionalArguments: ['--show-skipped']
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        try {
+            // Single scenario (line provided) -> injects --no-skipped
+            await runBehaveForTestRun(uri, 25, mockConfigService, () => {}, tokenSource.token);
+            // Whole feature (line undefined) -> does NOT inject --no-skipped
+            await runBehaveForTestRun(uri, undefined, mockConfigService, () => {}, tokenSource.token);
+            // Explicit --show-skipped -> respects user preference
+            await runBehaveForTestRun(uri, 25, showSkippedConfig, () => {}, tokenSource.token);
+
+            assert.ok(spawnedArgs[0].includes('--no-skipped'), 'Single-scenario run should pass --no-skipped');
+            assert.ok(!spawnedArgs[1].includes('--no-skipped'), 'Whole-feature run should not force --no-skipped');
+            assert.ok(!spawnedArgs[2].includes('--no-skipped'), 'Explicit --show-skipped should not be overridden');
+        } finally {
+            cp.spawn = originalSpawn;
+        }
+    });
+
     test('runBehaveForTestRun respects cancellation token', async () => {
         const { runBehaveForTestRun } = require('../../execution');
         const uri = vscode.Uri.file('/workspace/features/test.feature');
