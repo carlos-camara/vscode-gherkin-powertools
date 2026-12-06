@@ -28,15 +28,9 @@ You can also configure it manually in your `.vscode/settings.json` or centrally 
 ]
 ```
 
-**Feature file discovery:**
+**Native Behave configuration auto-discovery:**
 
-Gherkin PowerTools centrally resolves all `*.feature` files using a debounced engine. If your project has thousands of feature files and you only want to parse specific folders, configure `featureGlobs`:
-
-```json
-"gherkinPowerTools.featureGlobs": [
-    "**/e2e/features/**/*.feature"
-]
-```
+Gherkin PowerTools automatically reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) in your workspace root and enriches step discovery with any configured feature `paths` (`<path>/steps/**/*.py`).
 
 **Exclusions:**
 

@@ -1,7 +1,10 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
-import { MetricsHistory } from '../../history';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { MetricsHistory, readGitBranchFromRoot } from '../../history';
 import { ProjectHealthMetrics } from '../../statistics';
 
 suite('MetricsHistory Test Suite', () => {
@@ -9,10 +12,20 @@ suite('MetricsHistory Test Suite', () => {
     let mockState: Map<string, any>;
     let history: MetricsHistory;
     let sandbox: sinon.SinonSandbox;
+    let tmpRepoDir: string;
+
+    const setBranch = (branchName: string) => {
+        const gitDir = path.join(tmpRepoDir, '.git');
+        fs.mkdirSync(gitDir, { recursive: true });
+        fs.writeFileSync(path.join(gitDir, 'HEAD'), `ref: refs/heads/${branchName}\n`, 'utf8');
+    };
 
     setup(() => {
         sandbox = sinon.createSandbox();
         mockState = new Map<string, any>();
+        tmpRepoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-history-'));
+        setBranch('main');
+
         context = {
             workspaceState: {
                 get: (key: string, defaultValue?: any) => mockState.has(key) ? mockState.get(key) : defaultValue,
@@ -34,17 +47,15 @@ suite('MetricsHistory Test Suite', () => {
         };
         sandbox.stub(vscode.workspace, 'getConfiguration').returns(config as any);
         
-        // Mock workspace info
+        // Mock workspace info pointing to real temporary .git/HEAD
         sandbox.stub(vscode.workspace, 'name').value('mock-workspace');
-        const folders = [{ uri: vscode.Uri.file('/tmp'), name: 'tmp', index: 0 }];
+        const folders = [{ uri: vscode.Uri.file(tmpRepoDir), name: 'tmp', index: 0 }];
         sandbox.stub(vscode.workspace, 'workspaceFolders').value(folders);
-        
-        // Default git branch stub
-        sandbox.stub(require('child_process'), 'execSync').returns('main\n');
     });
 
     teardown(() => {
         sandbox.restore();
+        fs.rmSync(tmpRepoDir, { recursive: true, force: true });
     });
 
     const createMockMetrics = (health = 80, maintain = 90, complex = 20, debt = 5): ProjectHealthMetrics => ({
@@ -81,12 +92,24 @@ suite('MetricsHistory Test Suite', () => {
         assert.strictEqual(emptyStorage.workspaceName, 'default');
     });
 
-    test('getCurrentBranch falls back when git fails or no folders', () => {
-        const cpStub = require('child_process').execSync;
-        cpStub.throws(new Error('no git'));
-        
+    test('getCurrentBranch falls back when .git is missing or no folders, and supports worktrees/detached HEAD', () => {
+        // Missing .git folder
+        fs.rmSync(path.join(tmpRepoDir, '.git'), { recursive: true, force: true });
         let branch = (history as any).getCurrentBranch();
         assert.strictEqual(branch, 'default');
+
+        // Detached HEAD
+        fs.mkdirSync(path.join(tmpRepoDir, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(tmpRepoDir, '.git', 'HEAD'), 'abcdef1234567890abcdef1234567890abcdef12\n', 'utf8');
+        assert.strictEqual(readGitBranchFromRoot(tmpRepoDir), 'detached-abcdef1');
+
+        // Worktree `.git` file pointing to gitdir
+        fs.rmSync(path.join(tmpRepoDir, '.git'), { recursive: true, force: true });
+        const externalGitDir = path.join(tmpRepoDir, 'worktree-git');
+        fs.mkdirSync(externalGitDir, { recursive: true });
+        fs.writeFileSync(path.join(externalGitDir, 'HEAD'), 'ref: refs/heads/feat/worktree-test\n', 'utf8');
+        fs.writeFileSync(path.join(tmpRepoDir, '.git'), `gitdir: ${externalGitDir}\n`, 'utf8');
+        assert.strictEqual(readGitBranchFromRoot(tmpRepoDir), 'feat/worktree-test');
 
         // Without workspace folders
         sandbox.stub(vscode.workspace, 'workspaceFolders').value(undefined);
@@ -199,21 +222,19 @@ suite('MetricsHistory Test Suite', () => {
         sandbox.stub(vscode.workspace, 'getConfiguration').returns(config as any);
         
         sandbox.stub(vscode.workspace, 'name').value('mock');
-        const folders = [{ uri: vscode.Uri.file('/tmp'), name: 'tmp', index: 0 }];
+        const folders = [{ uri: vscode.Uri.file(tmpRepoDir), name: 'tmp', index: 0 }];
         sandbox.stub(vscode.workspace, 'workspaceFolders').value(folders);
-        
-        const cpStub = sandbox.stub(require('child_process'), 'execSync');
 
         // Add a snapshot in main branch
-        cpStub.returns('main');
+        setBranch('main');
         history.addSnapshot(createMockMetrics(10));
         
         // Add a snapshot in other branch
-        cpStub.returns('other');
+        setBranch('other');
         history.addSnapshot(createMockMetrics(20));
 
         // Add another snapshot in main branch
-        cpStub.returns('main');
+        setBranch('main');
         history.addSnapshot(createMockMetrics(30));
 
         // Let's also create an empty branch directly in the storage to test line 181-182

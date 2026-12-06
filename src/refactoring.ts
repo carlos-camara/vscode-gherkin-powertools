@@ -1,7 +1,105 @@
 import * as vscode from 'vscode';
 import { WorkspaceGraph, StepDefNode } from './graph';
-import { SymbolCache } from './cache';
+import { SymbolCache, compileBehavePatternToRegex, extractStepParameters } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
+
+/**
+ * Formats a string as a syntactically valid Python single- or double-quoted string literal.
+ */
+export function formatPythonStringLiteral(value: string, isRaw: boolean = false): string {
+    const prefix = isRaw ? 'r' : '';
+    if (!value.includes("'")) {
+        return `${prefix}'${value}'`;
+    }
+    if (!value.includes('"')) {
+        return `${prefix}"${value}"`;
+    }
+    const escaped = value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    return `${prefix}'${escaped}'`;
+}
+
+/**
+ * Rewrites a concrete `.feature` step text when renaming a Behave step pattern,
+ * preserving concrete argument values for parameterized `parse`/`cfparse` patterns.
+ * Returns `null` when parameters cannot be mapped safely.
+ */
+export function rewriteStepUsageForRename(
+    oldPattern: string,
+    newPattern: string,
+    matcherType: 'parse' | 'cfparse' | 're',
+    oldStepText: string
+): string | null {
+    const oldParams = extractStepParameters(oldPattern, matcherType);
+    const newParams = extractStepParameters(newPattern, matcherType);
+
+    // Static (non-parameterized) step: direct replacement
+    if (oldParams.length === 0 && newParams.length === 0) {
+        if (matcherType === 're' && /[\\^$*+?.()|[\]{}]/.test(oldPattern)) {
+            return null;
+        }
+        return newPattern;
+    }
+
+    // Regex patterns with capture groups cannot be safely reconstructed into concrete step text
+    if (matcherType === 're') {
+        return null;
+    }
+
+    // Ensure every placeholder in newPattern exists in oldPattern
+    const oldNames = new Set(oldParams.map(p => p.name));
+    for (const np of newParams) {
+        if (!oldNames.has(np.name)) {
+            return null;
+        }
+    }
+
+    // Build capturing regex for oldPattern to extract concrete argument values
+    const parts: string[] = [];
+    const tokenRegex = /\{[^}]+\}/g;
+    let lastIdx = 0;
+    let m: RegExpExecArray | null;
+    const paramOrder: string[] = [];
+
+    while ((m = tokenRegex.exec(oldPattern)) !== null) {
+        const literal = oldPattern.slice(lastIdx, m.index);
+        if (literal) {
+            parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+        }
+        const inside = m[0].slice(1, -1).trim();
+        const colonIdx = inside.indexOf(':');
+        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
+        paramOrder.push(paramName);
+        const atom = compileBehavePatternToRegex(m[0], matcherType);
+        parts.push(`(${atom})`);
+        lastIdx = m.index + m[0].length;
+    }
+    const tail = oldPattern.slice(lastIdx);
+    if (tail) {
+        parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+    }
+
+    let match: RegExpExecArray | null;
+    try {
+        match = new RegExp('^' + parts.join('') + '$', 'i').exec(oldStepText);
+    } catch {
+        return null;
+    }
+    if (!match) {
+        return null;
+    }
+
+    const capturedByName = new Map<string, string>();
+    for (let idx = 0; idx < paramOrder.length; idx++) {
+        capturedByName.set(paramOrder[idx], match[idx + 1] ?? '');
+    }
+
+    return newPattern.replace(/\{([^}]+)\}/g, (full, rawInside: string) => {
+        const inside = rawInside.trim();
+        const colonIdx = inside.indexOf(':');
+        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
+        return capturedByName.has(paramName) ? capturedByName.get(paramName)! : full;
+    });
+}
 
 export class StepRefactoringService {
     private graph: WorkspaceGraph;
@@ -55,28 +153,34 @@ export class StepRefactoringService {
         const defDetails = cachedDefs.find(d => `${ResourceIdentity.getCanonicalUriString(d.uri)}:${d.decoratorRange.start.line}` === targetDefNode!.id);
         
         if (defDetails) {
-            // Find the string inside the decorator
+            // Find the full decorator span (supports multiline decorators)
             const doc = await vscode.workspace.openTextDocument(defDetails.uri);
-            const decoratorLineText = doc.lineAt(defDetails.decoratorRange.start.line).text;
-            
-            const leadingWhitespaceMatch = decoratorLineText.match(/^([ \t]*)/);
+            const startLine = defDetails.decoratorRange.start.line;
+            const endLine = defDetails.decoratorRange.end.line;
+            const decoratorFirstLineText = doc.lineAt(startLine).text;
+
+            const leadingWhitespaceMatch = decoratorFirstLineText.match(/^([ \t]*)/);
             const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
-            
-            // Reconstruct decorator with new name
-            let newDecorator = decoratorLineText;
+
+            // Reconstruct decorator safely with escaped quotes
+            let newDecorator: string;
             if (defDetails.matcherType === 're') {
-                newDecorator = `${leadingWhitespace}@${defDetails.type}(re.compile(r'${newName}'))`;
+                newDecorator = `${leadingWhitespace}@${defDetails.type}(re.compile(${formatPythonStringLiteral(newName, true)}))`;
             } else {
-                newDecorator = `${leadingWhitespace}@${defDetails.type}('${newName}')`;
+                newDecorator = `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(newName, false)})`;
             }
 
-            edit.replace(defDetails.uri, new vscode.Range(defDetails.decoratorRange.start.line, 0, defDetails.decoratorRange.start.line, decoratorLineText.length), newDecorator);
+            const endCol = doc.lineAt(endLine).text.length;
+            edit.replace(defDetails.uri, new vscode.Range(startLine, 0, endLine, endCol), newDecorator);
         }
 
         // 2. Update Feature Usages
         const usages = this.graph.currentGeneration.getUsages(targetDefNode.id);
         const uniqueScenarios = new Set<string>();
         const uniqueFeatures = new Set<string>();
+
+        const oldPattern = defDetails?.rawPattern ?? targetDefNode.pattern;
+        const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as 'parse' | 'cfparse' | 're';
 
         for (const usage of usages) {
             uniqueFeatures.add(usage.uri);
@@ -87,19 +191,30 @@ export class StepRefactoringService {
             const usageUri = vscode.Uri.parse(usage.uri);
             const usageDoc = await vscode.workspace.openTextDocument(usageUri);
             const lineIdx = usage.line - 1;
+            if (lineIdx < 0 || (typeof usageDoc.lineCount === 'number' && lineIdx >= usageDoc.lineCount)) {
+                continue;
+            }
             const lineText = usageDoc.lineAt(lineIdx).text;
-            
-            // Replace the text after the keyword, respecting any dialect
+
+            // Replace the text after the keyword, preserving concrete parameter values when parameterized
             const stepText = usage.text;
+            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText);
+            if (rewrittenStepText === null) {
+                vscode.window.showWarningMessage(
+                    'Safe step rename aborted: parameterized or regex placeholders could not be preserved without overwriting concrete step arguments.'
+                );
+                return undefined;
+            }
+
             const keyword = usage.keyword.trim();
-            
+
             // Find the keyword in the line, and start searching for stepText after it
             const keywordIdx = lineText.indexOf(keyword);
             const searchStartIdx = keywordIdx !== -1 ? keywordIdx + keyword.length : 0;
             const textStartIdx = lineText.indexOf(stepText, searchStartIdx);
-            
+
             if (textStartIdx !== -1) {
-                edit.replace(usageUri, new vscode.Range(lineIdx, textStartIdx, lineIdx, textStartIdx + stepText.length), newName);
+                edit.replace(usageUri, new vscode.Range(lineIdx, textStartIdx, lineIdx, textStartIdx + stepText.length), rewrittenStepText);
             }
         }
 

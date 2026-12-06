@@ -1,6 +1,54 @@
 import * as vscode from 'vscode';
-import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
 import { ProjectHealthMetrics } from './statistics';
+
+/**
+ * Reads the current Git branch name directly from `.git/HEAD` without spawning a subprocess.
+ * Supports standard repositories as well as Git worktrees/submodules where `.git` is a file
+ * pointing to `gitdir: <path>`. Safe in untrusted workspaces.
+ */
+export function readGitBranchFromRoot(workspaceRoot: string): string {
+    try {
+        const dotGitPath = path.join(workspaceRoot, '.git');
+        if (!fs.existsSync(dotGitPath)) {
+            return 'default';
+        }
+
+        let headPath: string;
+        const stat = fs.statSync(dotGitPath);
+        if (stat.isDirectory()) {
+            headPath = path.join(dotGitPath, 'HEAD');
+        } else {
+            const gitFileContent = fs.readFileSync(dotGitPath, 'utf8').trim();
+            const match = gitFileContent.match(/^gitdir:\s*(.+)$/i);
+            if (!match) {
+                return 'default';
+            }
+            const gitDir = path.resolve(workspaceRoot, match[1].trim());
+            headPath = path.join(gitDir, 'HEAD');
+        }
+
+        if (!fs.existsSync(headPath)) {
+            return 'default';
+        }
+
+        const headContent = fs.readFileSync(headPath, 'utf8').trim();
+        const refPrefix = 'ref: refs/heads/';
+        if (headContent.startsWith(refPrefix)) {
+            const branch = headContent.slice(refPrefix.length).trim();
+            return branch || 'default';
+        }
+
+        // Detached HEAD (commit hash)
+        if (/^[0-9a-f]{7,40}$/i.test(headContent)) {
+            return `detached-${headContent.slice(0, 7)}`;
+        }
+    } catch {
+        // Ignore filesystem errors and fall back cleanly
+    }
+    return 'default';
+}
 
 export interface VersionedSnapshot {
     timestamp: string;
@@ -26,14 +74,9 @@ export class MetricsHistory {
     constructor(private context: vscode.ExtensionContext) {}
 
     private getCurrentBranch(): string {
-        try {
-            const folders = vscode.workspace.workspaceFolders;
-            if (folders && folders.length > 0) {
-                const branch = cp.execSync('git branch --show-current', { cwd: folders[0].uri.fsPath, encoding: 'utf8' }).trim();
-                return branch || 'default';
-            }
-        } catch (e) {
-            // Git might not be installed or not a git repo
+        const folders = vscode.workspace.workspaceFolders;
+        if (folders && folders.length > 0) {
+            return readGitBranchFromRoot(folders[0].uri.fsPath);
         }
         return 'default';
     }

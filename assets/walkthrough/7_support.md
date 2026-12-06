@@ -12,12 +12,12 @@ The complete feature documentation is published at:
 
 Topics covered:
 
-- [Formatter & Editing](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_editing/) — indentation, table alignment, tag wrapping
-- [Linter & Quick Fixes](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_editing/#diagnostics-and-linter) — diagnostics, auto-corrections, step stub generation
-- [Test Explorer](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug/) — run, debug, and edit Behave tests from the VS Code Testing sidebar
-- [Python Behave Integration](https://carlos-camara.github.io/vscode-gherkin-powertools/python_behave/) — step completions, Go to Definition, hover docs
-- [Statistics Dashboard](https://carlos-camara.github.io/vscode-gherkin-powertools/analytics/) — workspace BDD metrics
-- [Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration/) — all settings explained
+- [Formatter & Editing](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_editing.html) — indentation, table alignment, tag wrapping
+- [Linter & Quick Fixes](https://carlos-camara.github.io/vscode-gherkin-powertools/diagnostics_and_fixes.html) — diagnostics, auto-corrections, step stub generation
+- [Test Explorer](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html) — run, debug, and edit Behave tests from the VS Code Testing sidebar
+- [Python Behave Integration](https://carlos-camara.github.io/vscode-gherkin-powertools/python_behave.html) — step completions, Go to Definition, hover docs
+- [Gherkin Health Dashboard](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_health.html) — workspace BDD metrics and anti-patterns
+- [Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html) — all settings explained
 
 ---
 

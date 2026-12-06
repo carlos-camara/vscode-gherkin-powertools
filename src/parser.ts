@@ -46,6 +46,7 @@ async function getCucumberModules(): Promise<CucumberModules> {
                 // Fallback to native Node.js dynamic import.
                 if (e.code === 'ERR_REQUIRE_ESM') {
                     try {
+                        // lint-allow: no-eval (preserve native ESM import() under CommonJS tsc output)
                         const dynamicImport = new Function('specifier', 'return import(specifier)');
                         const gherkin = await dynamicImport('@cucumber/gherkin');
                         const messages = await dynamicImport('@cucumber/messages');

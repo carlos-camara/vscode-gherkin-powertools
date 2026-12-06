@@ -73,18 +73,18 @@
 > All boxes **must** be checked before requesting review.
 
 ### Automated Tests
-- [ ] Extension compiles without errors: `npm run compile`
+- [ ] Extension compiles and typechecks without errors: `npm run compile && npm run typecheck`
+- [ ] Static linting & config sync pass: `npm run lint && npm run check:config`
 - [ ] All unit tests pass: `npm test`
-- [ ] All E2E tests pass (Mocha): `npm test` (includes `src/test/e2e/`)
+- [ ] All E2E tests pass: `npm run test:e2e`
 - [ ] Coverage not regressed: `npm run coverage`
-- [ ] Linting passes: `npm run lint`
 
 ### Manual Verification (check what applies)
 
 #### Formatter
 - [ ] Formatted a complex `.feature` with multi-step tables, tags, and `Scenario Outline` — output is pixel-perfect
 - [ ] `Format Selection` (range format) works correctly on partial content
-- [ ] Config `tables.alignToKeyword`, `indentation.steps`, `tags.wrapColumn` applied correctly after dynamic change
+- [ ] Config `tables.alignToKeyword`, `indentation.steps`, `tags.format`, and `tags.sort` applied correctly after dynamic change
 
 #### Linter & Quick Fixes
 - [ ] Missing `:` on `Feature` / `Scenario` is detected and quick-fixed
@@ -115,7 +115,7 @@
 - [ ] All sub-commands in the menu are present and functional
 
 #### Statistics & Onboarding
-- [ ] `Show Statistics Dashboard` opens the Webview and renders correct feature/scenario/step counts
+- [ ] `Show Gherkin Health` opens the Webview and renders correct feature/scenario/step counts and charts offline
 - [ ] First-run onboarding notification appears for a new Behave workspace (or can be re-triggered via command)
 
 ---
@@ -163,7 +163,7 @@ If breaking:
 - [ ] `docs/gherkin_editing.md`
 - [ ] `docs/python_behave.md`
 - [ ] `docs/run_and_debug.md`
-- [ ] `docs/analytics.md`
+- [ ] `docs/gherkin_health.md`
 - [ ] `docs/configuration.md`
 - [ ] `docs/compatibility.md`
 - [ ] `docs/troubleshooting.md`

@@ -252,6 +252,29 @@
           "default": [],
           "markdownDescription": "Extra flags appended to **every** Behave invocation from the Test Explorer.\n\n**Examples:** `[\"--no-capture\"]` · `[\"-D\", \"env=staging\"]` · `[\"--format\", \"progress\"]`"
         },
+        "gherkinPowerTools.execution.showStepDurations": {
+          "type": "boolean",
+          "order": 34,
+          "scope": "resource",
+          "default": true,
+          "markdownDescription": "Display inline execution duration badges (e.g., `✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`) at the end of executed Gherkin step lines after running tests from the Test Explorer."
+        },
+        "gherkinPowerTools.execution.slowStepThresholdMs": {
+          "type": "number",
+          "order": 35,
+          "scope": "resource",
+          "default": 1000,
+          "minimum": 50,
+          "maximum": 60000,
+          "markdownDescription": "Duration threshold in milliseconds above which an inline step duration badge is highlighted as slow (`🐢`)."
+        },
+        "gherkinPowerTools.inlayHints.enabled": {
+          "type": "boolean",
+          "order": 36,
+          "scope": "resource",
+          "default": true,
+          "markdownDescription": "Show inline Python parameter name inlay hints next to matched step arguments in `.feature` files."
+        },
         "gherkinPowerTools.analytics.historicalTrends.enabled": {
           "type": "boolean",
           "order": 40,
@@ -714,6 +737,8 @@
     "build:cli": "node scripts/build-npm-cli.js",
     "vscode:prepublish": "npm run esbuild -- --production",
     "compile": "tsc -p ./",
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint-ts.js",
     "watch": "tsc -watch -p ./",
     "esbuild": "node esbuild.js",
     "esbuild-watch": "node esbuild.js --watch",
@@ -753,6 +778,7 @@
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.0.0",
     "c8": "^12.0.0",
+    "chart.js": "^4.6.2",
     "esbuild": "^0.28.2",
     "mocha": "^11.8.0",
     "mocha-junit-reporter": "^2.2.1",

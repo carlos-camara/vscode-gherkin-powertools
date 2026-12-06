@@ -42,6 +42,63 @@ const expectedSettings = [
     default: true
   },
   {
+    key: 'gherkinPowerTools.docStrings.alignToKeyword',
+    section: 'docStrings',
+    prop: 'alignToKeyword',
+    type: 'boolean',
+    schemaType: 'boolean',
+    default: true
+  },
+  {
+    key: 'gherkinPowerTools.docStrings.formatJson',
+    section: 'docStrings',
+    prop: 'formatJson',
+    type: 'string',
+    schemaType: 'string',
+    default: 'auto',
+    enum: ['tagged', 'auto', 'off']
+  },
+  {
+    key: 'gherkinPowerTools.formatter.enabled',
+    section: 'formatter',
+    prop: 'enabled',
+    type: 'boolean',
+    schemaType: 'boolean',
+    default: true
+  },
+  {
+    key: 'gherkinPowerTools.linter.enabled',
+    section: 'linter',
+    prop: 'enabled',
+    type: 'boolean',
+    schemaType: 'boolean',
+    default: true
+  },
+  {
+    key: 'gherkinPowerTools.execution.showStepDurations',
+    section: 'execution',
+    prop: 'showStepDurations',
+    type: 'boolean',
+    schemaType: null,
+    default: true
+  },
+  {
+    key: 'gherkinPowerTools.execution.slowStepThresholdMs',
+    section: 'execution',
+    prop: 'slowStepThresholdMs',
+    type: 'number',
+    schemaType: null,
+    default: 1000
+  },
+  {
+    key: 'gherkinPowerTools.inlayHints.enabled',
+    section: 'inlayHints',
+    prop: 'enabled',
+    type: 'boolean',
+    schemaType: null,
+    default: true
+  },
+  {
     key: 'gherkinPowerTools.tags.format',
     section: 'tags',
     prop: 'format',

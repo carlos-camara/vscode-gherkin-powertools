@@ -8,8 +8,9 @@ Gherkin PowerTools provides a full suite of navigation and intelligence features
 
 Right-click any Gherkin step (or press `F12`) to jump directly to the Python `@given`, `@when`, or `@then` decorator that implements it.
 
-- Works with **regex-based** and **parse-expression** step matchers
+- Works with **`parse`**, **`cfparse`**, and **`re`** step matchers (respecting `use_step_matcher(...)`)
 - Automatically resolves **`And`** and **`But`** steps by scanning upward to inherit the correct preceding keyword context (`Given`, `When`, `Then`)
+- Also jumps from `@tag` / `@fixture.*` annotations directly to matching hooks and `@fixture` definitions in `environment.py`
 - Supports **multi-file workspaces** — the definition can be in any indexed `.py` file
 
 ---
@@ -22,7 +23,8 @@ Hover over any Gherkin step to instantly see:
 - The **docstring** (if present) of the step implementation
 - Whether the step is matched by **regex** or **parse expression**
 
-Hover over any `@tag` to see its **blast radius** — the number of scenarios across your workspace that carry that tag.
+Hover over any `@tag` to see its **blast radius** (the number of scenarios carrying that tag) and any matching `environment.py` hooks or `@fixture` definitions.
+Hover over any `Examples:` data row to preview the fully interpolated scenario, and view inline Python parameter names via **Parameter Inlay Hints**.
 
 ---
 
