@@ -168,4 +168,48 @@ suite('CLI SARIF, Markdown, Suppressions & Severity Gates Suite', () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+
+    test('formatAntiPatternsAsSarif covers affectedFiles-only, workspace-level findings, and all severities', () => {
+        const workspaceRoot = path.resolve(os.tmpdir(), 'gherkin-pt-sarif-ws');
+        const stylePath = path.join(workspaceRoot, 'features', 'style.feature');
+        const patterns: AntiPattern[] = [
+            {
+                id: 'file-only-info',
+                title: 'File Only Info',
+                category: 'Style',
+                severity: 'info',
+                explanation: 'File-level informational finding',
+                rationale: 'Keeps features tidy',
+                suggestedFix: 'Clean up file',
+                affectedFiles: [stylePath]
+            },
+            {
+                id: 'workspace-hint',
+                title: 'Workspace Hint',
+                category: 'Maintainability',
+                severity: 'hint',
+                explanation: 'Global workspace advisory',
+                rationale: 'General health',
+                suggestedFix: 'Review suite',
+                affectedFiles: []
+            }
+        ];
+
+        const sarif = formatAntiPatternsAsSarif(patterns, '1.8.8', workspaceRoot) as any;
+        assert.strictEqual(sarif.runs[0].results.length, 2);
+        assert.strictEqual(sarif.runs[0].results[0].level, 'note');
+        assert.strictEqual(
+            sarif.runs[0].results[0].locations?.[0].physicalLocation.artifactLocation.uri,
+            'features/style.feature'
+        );
+        assert.strictEqual(sarif.runs[0].results[1].level, 'note');
+        assert.strictEqual(sarif.runs[0].results[1].locations, undefined);
+
+        const mdWithWorkspace = formatAntiPatternsAsMarkdown(patterns, sampleMetrics, workspaceRoot);
+        assert.ok(mdWithWorkspace.includes('| `INFO` | `file-only-info` |'));
+        assert.ok(mdWithWorkspace.includes('| Workspace |'));
+
+        const mdClean = formatAntiPatternsAsMarkdown([], sampleMetrics, '/workspace');
+        assert.ok(mdClean.includes('No BDD anti-patterns or structural issues detected.'));
+    });
 });

@@ -2,8 +2,9 @@ import * as assert from 'assert';
 import * as cp from 'child_process';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { parseEnvironmentFile, matchEnvironmentSymbolsForTag } from '../../environmentIndex';
-import { computeStepInlayHints } from '../../inlayHints';
+import { parseEnvironmentFile, matchEnvironmentSymbolsForTag, EnvironmentIndexService } from '../../environmentIndex';
+import { computeStepInlayHints, GherkinInlayHintsProvider } from '../../inlayHints';
+import { WorkspaceEventBus } from '../../eventBus';
 import { buildScenarioOutlineRowPreview } from '../../hover';
 import { formatStepDurationBadge } from '../../testController';
 import type { StepDefinition } from '../../cache';
@@ -283,6 +284,128 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
             assert.deepStrictEqual(stepStarts, [13]);
         } finally {
             try { fs.rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+        }
+    });
+
+    test('EnvironmentIndexService reacts to EventBus updates, watcher, file reads, and dispose', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-env-'));
+        const envPath = path.join(tmpDir, 'environment.py');
+        const envUri = vscode.Uri.file(envPath);
+        const pyContent = [
+            'from behave import fixture',
+            '',
+            '@fixture',
+            'def seed_db(context):',
+            '    """',
+            '    Multi-line docstring',
+            '    for seed_db fixture.',
+            '    """',
+            '    yield',
+            '',
+            'def after_tag(context, tag):',
+            '    if tag == "cleanup":',
+            '        pass'
+        ].join('\n');
+        fs.writeFileSync(envPath, pyContent, 'utf8');
+
+        const svc = new EnvironmentIndexService();
+        const bus = new WorkspaceEventBus();
+        svc.setEventBus(bus);
+        svc.startWatcher();
+
+        try {
+            await svc.updateFile(envUri);
+            const seedMatches = await svc.getSymbolsForTag('@fixture.seed_db');
+            assert.strictEqual(seedMatches.length, 1);
+            assert.strictEqual(seedMatches[0].name, 'seed_db');
+            assert.ok(seedMatches[0].documentation?.includes('Multi-line docstring'));
+
+            const cleanupMatches = await svc.getSymbolsForTag('cleanup');
+            assert.strictEqual(cleanupMatches.length, 1);
+            assert.strictEqual(cleanupMatches[0].kind, 'hook');
+
+            // Empty tag returns []
+            assert.deepStrictEqual(matchEnvironmentSymbolsForTag(seedMatches, '  @  '), []);
+
+            // Reactive update via EventBus textDocumentChanged
+            bus.publish({
+                type: 'textDocumentChanged',
+                event: {
+                    document: {
+                        uri: envUri,
+                        getText: () => '@fixture\ndef live_fixture(context):\n    yield\n'
+                    }
+                } as any
+            });
+            const liveMatches = await svc.getSymbolsForTag('@fixture.live_fixture');
+            assert.strictEqual(liveMatches.length, 1);
+
+            // Missing file removes cached entry cleanly
+            await svc.updateFile(vscode.Uri.file(path.join(tmpDir, 'nonexistent_environment.py')));
+        } finally {
+            svc.dispose();
+            bus.dispose();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
+
+    test('GherkinInlayHintsProvider provides hints for matched steps and respects disabled setting', async () => {
+        const def: StepDefinition = {
+            id: 'def-inlay-1',
+            type: 'when',
+            rawPattern: 'the user buys {qty:d} items',
+            matcherType: 'parse',
+            regex: /^the user buys (?:<[^<>]+>|[+-]?\d+) items$/i,
+            evaluable: true,
+            decoratorRange: new vscode.Range(0, 0, 0, 35),
+            uri: vscode.Uri.file('/workspace/features/steps/shop.py')
+        };
+
+        const mockCache = {
+            state: 'ready',
+            getStepDefinitions: async (text: string) => (text.includes('buys 3 items') ? [def] : [])
+        } as any;
+
+        const provider = new GherkinInlayHintsProvider(mockCache);
+        const lines = [
+            'Feature: Shop',
+            '  # comment line',
+            '  Scenario: Buy',
+            '    When the user buys 3 items'
+        ];
+        const mockDoc = {
+            uri: vscode.Uri.file('/workspace/features/shop.feature'),
+            version: 1,
+            languageId: 'feature',
+            lineCount: lines.length,
+            getText: () => lines.join('\n'),
+            lineAt: (i: number) => ({ text: lines[i] || '', lineNumber: i })
+        } as unknown as vscode.TextDocument;
+
+        const hints = await provider.provideInlayHints(
+            mockDoc,
+            new vscode.Range(0, 0, 3, 30),
+            { isCancellationRequested: false } as vscode.CancellationToken
+        );
+        assert.strictEqual(hints.length, 1);
+        assert.strictEqual(hints[0].label, 'qty (d):');
+
+        // Disabled setting returns empty array
+        const origGetConfig = vscode.workspace.getConfiguration;
+        (vscode.workspace as any).getConfiguration = () => ({
+            get: (key: string, fallback: any) => (key === 'inlayHints.enabled' ? false : fallback)
+        });
+        try {
+            const disabledHints = await provider.provideInlayHints(
+                mockDoc,
+                new vscode.Range(0, 0, 3, 30),
+                { isCancellationRequested: false } as vscode.CancellationToken
+            );
+            assert.deepStrictEqual(disabledHints, []);
+        } finally {
+            (vscode.workspace as any).getConfiguration = origGetConfig;
         }
     });
 });
