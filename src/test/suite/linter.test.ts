@@ -134,6 +134,31 @@ Feature: Test
         assert.ok(diagnostics.some(d => d.code === 'undefined-step'));
     });
 
+    test('Undefined step defined under another keyword suggests the matching keyword type', async () => {
+        mockCache.getStepDefinitions = (_stepText, semanticType) => {
+            if (semanticType === 'step') {
+                return Promise.resolve([
+                    { type: 'given', rawPattern: 'the order is prepared', regex: /^the order is prepared$/i, decoratorRange: new vscode.Range(0, 0, 0, 0) }
+                ] as any);
+            }
+            return Promise.resolve([]);
+        };
+
+        const text = [
+            'Feature: Test',
+            '  Scenario: Wrong keyword',
+            '    Then the order is prepared'
+        ].join('\n');
+        const doc = createMockDocument(text, 'file:///wrong-keyword-step.feature');
+        await linter.lint(doc);
+
+        const richDiagnostics = diagnosticRegistry.get(doc.uri.toString()) || [];
+        const diag = richDiagnostics.find(d => d.ruleId === 'undefined-step');
+        assert.ok(diag, 'Should generate undefined-step diagnostic');
+        assert.ok(diag.message.includes('defined as @given'), `Unexpected message: ${diag.message}`);
+        assert.deepStrictEqual(diag.actionPayload?.suggestedStepTypes, ['given']);
+    });
+
     test('Ambiguous step should generate a diagnostic', async () => {
         mockCache.getStepDefinitions = (stepText) => {
             if (stepText === 'an ambiguous step') {

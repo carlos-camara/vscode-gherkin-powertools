@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import { parsePythonDecorators } from '../../tokenizer';
-import { compileBehavePatternToRegex, extractStepParameters } from '../../cache';
+import { compileBehavePatternToRegex, extractStepParameters, interpolateOutlineStepText } from '../../cache';
 import { parseBehaveIniContent, parsePyprojectBehaveContent } from '../../behaveConfig';
 
 suite('Behave Engine Precision & Native Config Suite', () => {
@@ -73,6 +73,42 @@ suite('Behave Engine Precision & Native Config Suite', () => {
         const optRegex = new RegExp('^' + compileBehavePatternToRegex('I wait {sec:d?}s', 'cfparse') + '$', 'i');
         assert.ok(optRegex.test('I wait 5s'));
         assert.ok(optRegex.test('I wait s'));
+
+        // Scenario Outline <placeholder> tokens match typed specifiers statically
+        assert.ok(intRegex.test('I have <count> apples'));
+        assert.ok(floatRegex.test('the price is <price> EUR'));
+        assert.ok(wordRegex.test('user <name> exists'));
+        assert.ok(optRegex.test('I wait <sec>s'));
+
+        const numberRegex = new RegExp('^' + compileBehavePatternToRegex('total is {val:Number}', 'parse') + '$', 'i');
+        assert.ok(numberRegex.test('total is 200'));
+        assert.ok(numberRegex.test('total is 19.99'));
+        assert.ok(numberRegex.test('total is <subtotal>'));
+        assert.ok(!numberRegex.test('total is free'));
+    });
+
+    test('interpolateOutlineStepText resolves Scenario Outline placeholders from first Examples row', () => {
+        const scenario = {
+            examples: [
+                {
+                    tableHeader: { cells: [{ value: 'units' }, { value: 'discount' }, { value: 'sku' }] },
+                    tableBody: [{ cells: [{ value: '10' }, { value: '12.5' }, { value: 'BOOK-01' }] }]
+                }
+            ]
+        };
+
+        assert.strictEqual(
+            interpolateOutlineStepText('a discount of <discount>% on <units> of <sku>', scenario),
+            'a discount of 12.5% on 10 of BOOK-01'
+        );
+        assert.strictEqual(
+            interpolateOutlineStepText('no placeholders here', scenario),
+            'no placeholders here'
+        );
+        assert.strictEqual(
+            interpolateOutlineStepText('the warehouse has <units> units', undefined),
+            'the warehouse has <units> units'
+        );
     });
 
     test('extractStepParameters extracts names and types for parse, cfparse, and re', () => {

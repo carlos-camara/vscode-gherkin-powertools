@@ -48,8 +48,10 @@ export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'pa
                 // Strip alignment/width modifiers from parse specs (e.g. ':02d' -> 'd')
                 const baseSpec = typeSpec.replace(/^[<>=^0-9.,_+-]*/, '');
                 let atom = '.*';
-                if (baseSpec === 'd' || baseSpec === 'Number' || baseSpec === 'n') {
+                if (baseSpec === 'd' || baseSpec === 'n') {
                     atom = '[+-]?\\d+';
+                } else if (baseSpec === 'Number') {
+                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)';
                 } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
                     atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
                 } else if (baseSpec === 'w') {
@@ -64,21 +66,55 @@ export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'pa
                     atom = '[0-9a-fA-F]+';
                 }
 
+                // Allow Scenario Outline <placeholder> tokens to match typed specifiers
+                // statically while preserving strict concrete type validation.
+                const typedAtom = atom === '.*' ? atom : `(?:<[^<>]+>|${atom})`;
+
                 if (cardinality === '?') {
-                    return atom === '.*' ? '.*?' : `(?:${atom})?`;
+                    return atom === '.*' ? '.*?' : `(?:${typedAtom})?`;
                 }
                 if (cardinality === '+' && atom !== '.*') {
-                    return `(?:${atom}(?:\\s*,\\s*${atom})*)`;
+                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)`;
                 }
                 if (cardinality === '*' && atom !== '.*') {
-                    return `(?:${atom}(?:\\s*,\\s*${atom})*)?`;
+                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)?`;
                 }
-                return atom;
+                return typedAtom;
             });
     }
 
     // Prevent exponential backtracking
     return regexPattern.replace(/(?:\.\*)+/g, '.*');
+}
+
+/**
+ * Interpolates Scenario Outline `<placeholder>` tokens using the first Examples row
+ * when available, enabling accurate matcher resolution (including typed `parse` and `re`
+ * patterns) without false-positive undefined or ambiguous diagnostics.
+ */
+export function interpolateOutlineStepText(
+    stepText: string,
+    scenario?: { readonly examples?: readonly { readonly tableHeader?: { readonly cells?: readonly { readonly value: string }[] }; readonly tableBody?: readonly { readonly cells?: readonly { readonly value: string }[] }[] }[] }
+): string {
+    if (!stepText.includes('<') || !scenario?.examples || scenario.examples.length === 0) {
+        return stepText;
+    }
+    for (const ex of scenario.examples) {
+        const headers = (ex.tableHeader?.cells || []).map(c => c.value);
+        const firstRow = ex.tableBody?.[0];
+        if (headers.length > 0 && firstRow?.cells) {
+            let resolved = stepText;
+            for (let i = 0; i < headers.length; i++) {
+                const header = headers[i];
+                const val = firstRow.cells[i]?.value;
+                if (header && val !== undefined) {
+                    resolved = resolved.split(`<${header}>`).join(val);
+                }
+            }
+            return resolved;
+        }
+    }
+    return stepText;
 }
 
 /**

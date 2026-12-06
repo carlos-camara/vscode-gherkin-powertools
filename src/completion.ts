@@ -286,8 +286,9 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             if (def.matcherType === 're') {
                 const safeSnippet = generateSafeRegexSnippet(pattern, def.regex);
                 if (safeSnippet !== null) {
-                    finalInsertText = new vscode.SnippetString(safeSnippet);
-                    readableLabel = safeSnippet.replace(/\$\{\d+:([^}]+)\}/g, '<$1>');
+                    const angleSnippet = safeSnippet.replace(/\$\{(\d+):([^}]+)\}/g, '${$1:<$2>}');
+                    finalInsertText = new vscode.SnippetString(angleSnippet);
+                    readableLabel = angleSnippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
                 } else {
                     // Fallback UX for unsupported or unsafe regex
                     finalInsertText = def.rawPattern;
@@ -295,12 +296,13 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 }
             } else {
                 let counter = 1;
-                // Replace {param} or {param:type} -> ${1:param}
+                // Replace {param} or {param:type} -> ${1:<param>} so placeholders are visually unmistakable
+                // and work seamlessly in both Scenarios (selected tabstop) and Scenario Outlines.
                 snippetString = snippetString.replace(/\{([^}:]+)(?::[^}]+)?\}/g, (_match, paramName) => {
-                    return `\${${counter++}:${paramName}}`;
+                    return `\${${counter++}:<${paramName}>}`;
                 });
                 finalInsertText = new vscode.SnippetString(snippetString);
-                readableLabel = snippetString.replace(/\$\{\d+:([^}]+)\}/g, '<$1>');
+                readableLabel = snippetString.replace(/\$\{\d+:([^}]+)\}/g, '$1');
             }
 
             const score = this.rankingService.scoreItem(def, rankingContext);

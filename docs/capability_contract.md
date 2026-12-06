@@ -19,12 +19,12 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 | **Dialects** | 🟢 Shared Engine | Both interfaces support 70+ localized Gherkin dialects exactly the same way. |
 | **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine`. |
 | **Project Statistics** | 🟢 Shared Engine | `stats` CLI command and Gherkin Health Dashboard calculate identical metrics. |
-| **Syntax Linting** | 🟡 VS Code UX | Real-time `missing-colon` or syntax squiggle underlines as you type. |
+| **Syntax Linting** | 🟡 VS Code UX | Real-time `missing-colon`, syntax squiggles, and cross-keyword undefined step Quick Fixes (`Change keyword to '...'`) as you type. |
 | **IntelliSense & Inlay Hints** | 🟡 VS Code UX | Context-aware step completion and inline Python parameter name inlay hints. |
 | **Navigation (Hover / Def)** | 🟡 VS Code UX | Step tooltips, Scenario Outline row previews, and `F12` Go to Definition for Python steps and `environment.py` hooks/fixtures. |
 | **Refactoring** | 🟡 VS Code UX | Rename Step (`F2`) and Extract Step Code Actions. |
 | **Impact Analysis** | 🟡 VS Code UX | Blast Radius CodeLenses on Python functions. |
-| **Test Explorer** | 🟡 VS Code UX | Visual test execution, debugging, inherited `TestTag` filtering, live step tracking, and inline step duration badges. |
+| **Test Explorer** | 🟡 VS Code UX | Visual test execution, debugging, smart `Examples:` grouping, inherited `TestTag` filtering, live step tracking in Run & Debug modes, and inline step duration badges. |
 | **Historical Trends** | 🟡 VS Code UX | Persisted historical metrics in `workspaceState` (charts). |
 | **Diagnostics Report** | 🟡 Equivalent Outcome | VS Code presents issues in the "Problems View". The CLI outputs to `stdout`/`stderr`. |
 | **Severity Gates & Exit Codes** | 🔵 CLI Only | Configurable `--fail-on error\|warning\|info\|hint\|none` exit codes for CI pipelines. |

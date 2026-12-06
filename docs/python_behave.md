@@ -26,6 +26,7 @@ Gherkin PowerTools automatically discovers native Behave configuration files (`b
 ### Accurate Behave Matcher Precision
 The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings.
 Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
+Inside `Scenario Outline` blocks, `<placeholder>` tokens are accepted statically and interpolated against `Examples:` rows during linting and graph analysis so typed steps resolve cleanly without false undefined or ambiguous warnings.
 
 ### Custom Step Paths
 If your project uses a custom directory structure (e.g., a monorepo with `shared_steps/`), you can easily add those paths in your configuration:

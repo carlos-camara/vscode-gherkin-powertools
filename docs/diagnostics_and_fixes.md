@@ -10,7 +10,7 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
 
 ### Instant Diagnostics
 - **Syntax Errors (`syntax-error`)**: The document contains invalid Gherkin syntax that prevents parsing.
-- **Undefined Steps (`undefined-step`)**: No matching Python step definition was found.
+- **Undefined Steps (`undefined-step`)**: No matching Python step definition was found for the current step keyword. If the exact step exists under a different Behave decorator (for example, `@given` instead of `@then`), the diagnostic calls it out directly (`defined as @given`).
 - **Ambiguous Steps (`ambiguous-step`)**: Multiple Python step definitions match the step.
 - **Missing Colon (`missing-colon`)**: A required trailing colon is missing after a keyword (e.g. Feature, Scenario).
 - **Invalid Keyword (`invalid-keyword`)**: The keyword used is not valid for the current Gherkin dialect (short words require an exact match to prevent false positives).
@@ -22,7 +22,7 @@ When the linter detects issues, a lightbulb icon (💡) appears, offering instan
 - **Add Missing Colon**: Fixes structural mistakes like missing colons on `Feature` or `Scenario`.
 - **Change Keyword**: Corrects misspelled keywords to a valid one for your dialect. It safely detects structural misuses of `Examples` or `Scenarios` aliases and strictly converts them back to valid `Scenario` keywords to enforce BDD best practices.
 - **Convert to Scenario Outline**: Automatically changes a `Scenario` to a `Scenario Outline` if a Data Table uses `<var>` template parameters.
-- **Generate Python Step**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters.
+- **Generate Python Step / Change Step Keyword**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters. When the step already exists under another keyword (e.g., `@given`), also offers a dialect-aware **Change keyword to '...'** Quick Fix so you can switch keywords instead of creating a duplicate step.
 - **Fix Table Inconsistency**: Adds empty cells or removes overflowing cells to align the table width.
 
 #### Batch Quick Fixes

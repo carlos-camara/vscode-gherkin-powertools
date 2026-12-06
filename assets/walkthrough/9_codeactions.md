@@ -40,6 +40,7 @@ When a diagnostic appears, click the lightbulb or press `Cmd+.` (macOS) / `Ctrl+
 - **Replace with `Given` / `When` / `Then`** — Levenshtein-distance typo correction for misspelled keywords
 - **Convert to `Scenario Outline`** — converts a `Scenario` that accidentally contains an `Examples:` block
 - **Close table row** — appends the missing `|` to the exact unclosed row (scanned across the entire table)
+- **Change keyword to `'Given'` / `'When'` / `'Then'`** — when an `undefined-step` already exists under a different Behave decorator (e.g., `@given`), switches the step keyword (dialect-aware) instead of duplicating the step
 - **Create step definition** — generates a Python stub (`@given(...)`) in your `steps/` folder; handles emoji, quotes, and `And`/`But` keyword inheritance automatically; guarantees collision-free function names
 
 ---

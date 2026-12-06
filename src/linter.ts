@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SymbolCache } from './cache';
+import { SymbolCache, interpolateOutlineStepText } from './cache';
 import { dialectService } from './dialect';
 import { astRepository } from './ast';
 import type { Step } from '@cucumber/messages';
@@ -416,7 +416,7 @@ export class GherkinLinter {
                             for (const ruleChild of child.rule.children) {
                                 const ruleScenario = ruleChild.scenario || ruleChild.background;
                                 if (ruleScenario) {
-                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document);
+                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario);
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
                                     this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                                 }
@@ -425,7 +425,7 @@ export class GherkinLinter {
                     } else {
                         const scenario = child.scenario || child.background;
                         if (scenario) {
-                            await this.checkSteps(scenario.steps || [], diagnostics, document);
+                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario);
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
                             this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                         }
@@ -878,7 +878,12 @@ export class GherkinLinter {
         }
     }
 
-    private async checkSteps(steps: readonly Step[], diagnostics: vscode.Diagnostic[], document: vscode.TextDocument) {
+    private async checkSteps(
+        steps: readonly Step[],
+        diagnostics: vscode.Diagnostic[],
+        document: vscode.TextDocument,
+        scenario?: any
+    ) {
         if (this.symbolCache.state !== 'ready') {
             return;
         }
@@ -887,12 +892,13 @@ export class GherkinLinter {
 
         for (const step of steps) {
             const stepText = step.text.trim();
+            const matchText = interpolateOutlineStepText(stepText, scenario);
             const keyword = step.keyword ? step.keyword.trim() : '';
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
 
-            const defs = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+            const defs = await this.symbolCache.getStepDefinitions(matchText, semanticType);
             if (defs.length !== 1) {
                 const lineIndex = Math.max(0, step.location.line - 1);
                 const lineText = document.lineAt(lineIndex).text;
@@ -910,13 +916,32 @@ export class GherkinLinter {
                 const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
                 if (defs.length === 0) {
+                    let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                    if (semanticType !== 'step') {
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(matchText, 'step');
+                        matchingOtherTypes = Array.from(
+                            new Set(
+                                anyTypeDefs
+                                    .map(d => d.type)
+                                    .filter((t): t is 'given' | 'when' | 'then' => t !== 'step' && t !== semanticType)
+                            )
+                        );
+                    }
+                    const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const message = matchingOtherTypes.length > 0
+                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                        : `⚠️ Undefined step: "${stepText}"`;
                     const diagnostic = new RuleDiagnostic(
                         range,
-                        `⚠️ Undefined step: "${stepText}"`,
+                        message,
                         vscode.DiagnosticSeverity.Warning,
                         'undefined-step',
                         document.version,
-                        { stepText, stepKeyword: step.keyword.trim() }
+                        {
+                            stepText,
+                            stepKeyword: keyword,
+                            ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                        }
                     );
                     diagnostic.source = 'Gherkin Definition';
 
