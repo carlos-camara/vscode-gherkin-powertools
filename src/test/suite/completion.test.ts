@@ -324,4 +324,55 @@ Característica: Prueba
         const labels = completions.map(c => typeof c.label === 'string' ? c.label : c.label.label);
         assert.deepStrictEqual(labels, ['usuario', 'clave']);
     });
+
+    test('AST Completion: Consumes auto-closed > so <placeholder> never produces double >>', async () => {
+        const textAutoClosed = [
+            'Feature: AutoClose Outline',
+            '  Scenario Outline: Add item',
+            '    When the user adds "<>" to the cart',
+            '    Examples:',
+            '      | item_label |',
+            '      | Book       |'
+        ].join('\n');
+
+        const [docAuto] = createMockDocument(textAutoClosed, 2);
+        // Cursor sits between '<' and auto-closed '>' (index 25)
+        const posBetween = new vscode.Position(2, '    When the user adds "<'.length);
+        const completionsAuto = await provider.provideCompletionItems(
+            docAuto,
+            posBetween,
+            {} as vscode.CancellationToken,
+            {} as vscode.CompletionContext
+        ) as vscode.CompletionItem[];
+
+        assert.ok(completionsAuto && completionsAuto.length === 1);
+        const autoItem = completionsAuto[0];
+        const autoRange = autoItem.range as vscode.Range;
+        assert.strictEqual(autoRange.start.character, posBetween.character);
+        assert.strictEqual(autoRange.end.character, posBetween.character + 1, 'Should consume auto-closed >');
+
+        const line2 = docAuto.lineAt(2).text;
+        const insertedText = (autoItem.insertText as vscode.SnippetString).value.replace('$0', '');
+        const resultingLine =
+            line2.slice(0, autoRange.start.character) +
+            insertedText +
+            line2.slice(autoRange.end.character);
+        assert.strictEqual(resultingLine, '    When the user adds "<item_label>" to the cart');
+
+        // Also test partial prefix inside auto-closed brackets: "<item|>"
+        const textPartialClosed = textAutoClosed.replace('"<>"', '"<item>"');
+        const [docPartial] = createMockDocument(textPartialClosed, 2);
+        const posPartial = new vscode.Position(2, '    When the user adds "<item'.length);
+        const completionsPartial = await provider.provideCompletionItems(
+            docPartial,
+            posPartial,
+            {} as vscode.CancellationToken,
+            {} as vscode.CompletionContext
+        ) as vscode.CompletionItem[];
+
+        assert.ok(completionsPartial && completionsPartial.length === 1);
+        const partialRange = completionsPartial[0].range as vscode.Range;
+        assert.strictEqual(partialRange.start.character, '    When the user adds "<'.length);
+        assert.strictEqual(partialRange.end.character, posPartial.character + 1);
+    });
 });

@@ -212,17 +212,19 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             const headers = await this.getOutlineHeaders(document, position.line, dialect);
 
             if (headers.length > 0) {
+                const fullLineText = document.lineAt(position).text;
+                const hasClosingAngle = fullLineText[position.character] === '>';
                 const replaceRange = new vscode.Range(
                     position.line,
                     position.character - typedParamText.length,
                     position.line,
-                    position.character
+                    hasClosingAngle ? position.character + 1 : position.character
                 );
 
                 const items = headers.map(header => {
                     const item = new vscode.CompletionItem(header, vscode.CompletionItemKind.Variable);
-                    // Add the closing bracket. The SnippetString allows putting the cursor after it.
-                    item.insertText = new vscode.SnippetString(`${header}>$0`);
+                    // Append the closing '>' (replacing any auto-closed '>' at cursor) and place the cursor after it
+                    item.insertText = new vscode.SnippetString().appendText(`${header}>`).appendTabstop(0);
                     item.range = replaceRange;
                     item.detail = 'Examples Table Column';
                     item.sortText = '0_' + header; // Force to the top of the completion list
