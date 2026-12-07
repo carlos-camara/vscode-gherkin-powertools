@@ -28,9 +28,20 @@ fs.copyFileSync(sourceCli, targetCli);
 // Preserve executable permissions
 fs.chmodSync(targetCli, '755');
 
-// Copy docs
-const filesToCopy = ['README.md', 'LICENSE.txt'];
-for (const file of filesToCopy) {
+// Copy CLI-focused README from docs/cli.md (converting MkDocs admonitions to standard blockquotes)
+const cliDocPath = path.join(rootDir, 'docs', 'cli.md');
+if (fs.existsSync(cliDocPath)) {
+    const cliReadme = fs.readFileSync(cliDocPath, 'utf8').replace(
+        /!!! note\r?\n((?: {4}.*\r?\n?)+)/g,
+        (_match, body) => `> **Note:** ${body.replace(/^ {4}/gm, '').trim()}\n`
+    );
+    fs.writeFileSync(path.join(distCliDir, 'README.md'), cliReadme);
+} else if (fs.existsSync(path.join(rootDir, 'README.md'))) {
+    fs.copyFileSync(path.join(rootDir, 'README.md'), path.join(distCliDir, 'README.md'));
+}
+
+// Copy license
+for (const file of ['LICENSE', 'LICENSE.txt']) {
     const sourcePath = path.join(rootDir, file);
     if (fs.existsSync(sourcePath)) {
         fs.copyFileSync(sourcePath, path.join(distCliDir, file));

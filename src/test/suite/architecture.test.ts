@@ -195,9 +195,26 @@ suite('Architecture Validation Test Suite', () => {
     test('Extension manifest does not pollute global VS Code settings', () => {
         assert.ok(
             !packageJson.configurationDefaults,
-            `package.json should not contain a 'configurationDefaults' object. ` +
-            `Global overrides like 'testing.showCoverageInExplorer' affect all extensions in the workspace and should not be enforced by this extension.`
+            `package.json should not contain a top-level 'configurationDefaults' object.`
         );
+
+        const contributedDefaults = packageJson.contributes?.configurationDefaults;
+        if (contributedDefaults) {
+            const keys = Object.keys(contributedDefaults);
+            for (const key of keys) {
+                assert.strictEqual(
+                    key,
+                    '[feature]',
+                    `contributes.configurationDefaults must only contain language-scoped '[feature]' entries, found '${key}'. ` +
+                    `Global overrides like 'testing.showCoverageInExplorer' affect all extensions in the workspace and must not be enforced.`
+                );
+            }
+            assert.strictEqual(
+                contributedDefaults['[feature]']?.['editor.formatOnType'],
+                true,
+                `contributes.configurationDefaults['[feature]'] should enable 'editor.formatOnType' by default for live table alignment.`
+            );
+        }
     });
 
     test('Extension manifest correctly configures the editor context menu and submenus', () => {
@@ -245,5 +262,30 @@ suite('Architecture Validation Test Suite', () => {
 
         // Activation should be very fast, generally under 300ms since heavy IO is deferred.
         assert.ok(duration < 300, `Activation took too long: ${duration}ms`);
+    });
+
+    test('Extension manifest declares a valid language-configuration.json for feature language', () => {
+        const featureLang = packageJson.contributes?.languages?.find((l: any) => l.id === 'feature');
+        assert.ok(featureLang, 'package.json must contribute the feature language');
+        assert.strictEqual(
+            featureLang.configuration,
+            './language-configuration.json',
+            'feature language must point to ./language-configuration.json'
+        );
+
+        const configPath = path.resolve(__dirname, '../../../language-configuration.json');
+        assert.ok(fs.existsSync(configPath), 'language-configuration.json must exist on disk');
+        assert.doesNotThrow(() => JSON.parse(fs.readFileSync(configPath, 'utf8')));
+    });
+
+    test('Extension manifest declares a valid TextMate grammar for feature language', () => {
+        const featureGrammar = packageJson.contributes?.grammars?.find((g: any) => g.language === 'feature');
+        assert.ok(featureGrammar, 'package.json must contribute a TextMate grammar for feature');
+        assert.strictEqual(featureGrammar.scopeName, 'text.gherkin.feature');
+        assert.strictEqual(featureGrammar.path, './syntaxes/gherkin.tmLanguage.json');
+
+        const grammarPath = path.resolve(__dirname, '../../../syntaxes/gherkin.tmLanguage.json');
+        assert.ok(fs.existsSync(grammarPath), 'syntaxes/gherkin.tmLanguage.json must exist on disk');
+        assert.doesNotThrow(() => JSON.parse(fs.readFileSync(grammarPath, 'utf8')));
     });
 });

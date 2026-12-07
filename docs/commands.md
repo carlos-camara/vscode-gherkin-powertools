@@ -7,10 +7,10 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Command Center
 - **Identifier**: `gherkinPowerTools.commandCenter`
 - **Where it appears**: Command Palette.
-- **Required context**: None.
+- **Required context**: None from the Command Palette (default keyboard shortcut applies when an active `.feature` editor has focus: `editorLangId == feature`).
 - **Input**: None.
 - **Result**: Opens a unified QuickPick menu giving access to formatting, statistics, running tests, debugging, and workspace diagnostics.
-- **Default shortcut**: <kbd>Alt+Shift+G</kbd> (<kbd>Option+Shift+G</kbd> on macOS).
+- **Default shortcut**: <kbd>Alt+Shift+G</kbd> (<kbd>Option+Shift+G</kbd> on macOS) in `.feature` files.
 
 ---
 
@@ -19,17 +19,17 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: An active `.feature` file.
 - **Input**: None.
-- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) Quick Fixes (e.g. missing colons, exact spelling corrections, and table alignments) across the entire active document without breaking undo history.
+- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
 - **Default shortcut**: Depends on VS Code's `editor.action.fixAll` shortcut.
 
 ---
 
-## Fix All Auto
+## Fix All Auto (Internal Code Action)
 - **Identifier**: `gherkinPowerTools.fixAllAuto`
-- **Where it appears**: Command Palette.
-- **Required context**: An active `.feature` file.
-- **Input**: None.
-- **Result**: Automatically applies all safe formatting and fixes.
+- **Where it appears**: Internal Code Action command invoked programmatically with a target document URI.
+- **Required context**: Invoked by a Code Action targeting a `.feature` document.
+- **Input**: Target `vscode.Uri` (passed internally by the Code Action).
+- **Result**: Applies all safe auto-fixable diagnostic edits (`generateSafeFixAllEdit`) for the target document.
 - **Default shortcut**: None.
 
 ---
@@ -37,9 +37,9 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Suppress Gherkin Rule Finding
 - **Identifier**: `gherkinPowerTools.suppressFinding`
 - **Where it appears**: Internal Code Action (hidden from Command Palette).
-- **Required context**: Activated via the "Suppress finding" Quick Fix inside the editor.
-- **Input**: The rule ID, file URI, and line range (passed internally by the Code Action). Prompts the user for an optional/required reason.
-- **Result**: Adds an entry to `.gherkin-pt-suppressions.json` for the given rule and document line.
+- **Required context**: Activated via the `Suppress '<rule-id>'` Quick Fix inside the editor.
+- **Input**: `(ruleId, uriString, scopeType?, scopeValue?)` passed internally by the Code Action. Prompts the user for a mandatory reason.
+- **Result**: Adds a scoped entry to `.gherkin-pt-suppressions.json` for the given rule and workspace-relative file URI.
 - **Default shortcut**: None.
 
 ---
@@ -49,7 +49,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette, Editor Context Menu (Gherkin PowerTools submenu).
 - **Required context**: An active `.feature` file.
 - **Input**: None.
-- **Result**: Formats the active Gherkin document or the current selection according to your configuration profile.
+- **Result**: Formats the active Gherkin document according to your configuration profile (selection formatting uses VS Code's built-in **Format Selection** command via the registered range provider).
 - **Related setting**: `gherkinPowerTools.profile`, `gherkinPowerTools.indentation.steps`, etc.
 - **Default shortcut**: Depends on VS Code's `editor.action.formatDocument` (e.g., <kbd>Shift+Alt+F</kbd>).
 
@@ -58,17 +58,17 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Diagnose Workspace
 - **Identifier**: `gherkinPowerTools.diagnoseWorkspace`
 - **Where it appears**: Command Palette, Editor Context Menu (Gherkin PowerTools submenu).
-- **Required context**: An active `.feature` file or workspace.
+- **Required context**: An open workspace (the Editor Context Menu and default keyboard shortcut require an active `.feature` file: `editorLangId == feature`).
 - **Input**: None.
 - **Result**: Analyzes environment versions, workspace layout, discovered feature/step files, indexed definitions, Python extension status, and `.gherkin-powertoolsrc.json` validity. Generates an Output Channel report with a 1-click `Copy Sanitized Report` action.
-- **Default shortcut**: <kbd>Alt+Shift+D</kbd> (<kbd>Option+Shift+D</kbd> on macOS).
+- **Default shortcut**: <kbd>Alt+Shift+D</kbd> (<kbd>Option+Shift+D</kbd> on macOS) in `.feature` files.
 
 ---
 
 ## Show Gherkin Health
 - **Identifier**: `gherkinPowerTools.showGherkinHealth`
 - **Where it appears**: Command Palette, Editor Context Menu (Gherkin PowerTools submenu).
-- **Required context**: An active `.feature` file.
+- **Required context**: An open workspace (the Editor Context Menu and keyboard shortcut require an active `.feature` file).
 - **Input**: None.
 - **Result**: Parses all discovered feature files in the workspace and displays an interactive HTML dashboard containing project health, maintainability, tag impact, and complexity distribution.
 - **Default shortcut**: <kbd>Alt+Shift+H</kbd> (<kbd>Option+Shift+H</kbd> on macOS).
@@ -77,7 +77,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Show Impact Details
 - **Identifier**: `gherkinPowerTools.showImpactDetails`
-- **Where it appears**: CodeLens directly above Python step definitions.
+- **Where it appears**: CodeLens directly above Python step definitions (also contributed in Command Palette).
 - **Required context**: A configured Python Behave workspace and `gherkinPowerTools.impactAnalysis.enabled` must be true.
 - **Input**: Clicking the CodeLens above a step definition.
 - **Result**: Opens a QuickPick menu listing all scenarios that use the selected step definition. Selecting a scenario navigates you directly to it.
@@ -99,9 +99,9 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Explain Completion Ranking
 - **Identifier**: `gherkinPowerTools.diagnostics.explainCompletionRanking`
 - **Where it appears**: Command Palette.
-- **Required context**: The `gherkinPowerTools.diagnostics.metricsEnabled` setting must be enabled, and the editor must have focus in a Gherkin document where completions were recently requested.
+- **Required context**: Cursor positioned on a valid step keyword line in an active `.feature` file.
 - **Input**: None.
-- **Result**: Opens a QuickPick menu detailing the latest semantic and historical factors (e.g., text match, tag affinity, historical usage) that influenced the autocomplete suggestions, helping developers understand why a specific step was ranked higher than another.
+- **Result**: Computes completion rankings on demand and opens a QuickPick menu detailing the semantic and historical factors (text match, semantic match, specificity, local context, tag affinity, and historical usage); selecting an entry prints the full JSON breakdown to the `Gherkin PowerTools: Diagnostics` Output Channel.
 - **Default shortcut**: None.
 
 ---
@@ -111,7 +111,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: None.
 - **Input**: None.
-- **Result**: Prompts for a file path and exports the complete snapshot history of your workspace metrics in JSON format.
+- **Result**: Opens an untitled JSON editor tab containing the complete snapshot history of your workspace metrics for saving or inspection.
 - **Default shortcut**: None.
 
 ---
@@ -120,7 +120,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Identifier**: `gherkinPowerTools.analytics.clearHistory`
 - **Where it appears**: Command Palette.
 - **Required context**: None.
-- **Input**: A confirmation dialog.
+- **Input**: None (clears immediately without a confirmation dialog).
 - **Result**: Irreversibly deletes all historical metric snapshots for the active workspace.
 - **Default shortcut**: None.
 
@@ -136,7 +136,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
-## Reset Contextual Recommendations
+## Reset Feature Recommendations
 - **Identifier**: `gherkinPowerTools.resetContextualRecommendations`
 - **Where it appears**: Command Palette.
 - **Required context**: None.
@@ -148,7 +148,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Demo Quick Fix (Internal)
 - **Identifier**: `gherkinPowerTools.demoQuickFix`
-- **Where it appears**: VS Code Walkthrough.
+- **Where it appears**: VS Code Walkthrough (also contributed in Command Palette).
 - **Required context**: None.
 - **Input**: None.
 - **Result**: Opens a sample feature file to demonstrate the Quick Fix Code Actions.
@@ -158,21 +158,20 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Demo Go to Definition (Internal)
 - **Identifier**: `gherkinPowerTools.demoGoToDefinition`
-- **Where it appears**: VS Code Walkthrough.
+- **Where it appears**: VS Code Walkthrough (also contributed in Command Palette).
 - **Required context**: None.
 - **Input**: None.
-- **Result**: Opens a sample feature file to demonstrate the Go To Definition feature.
+- **Result**: Opens a sample feature file to demonstrate the Go to Definition feature.
 - **Default shortcut**: None.
 
 ---
-
 
 ## Edit Behave args & Run
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
 - **Where it appears**: Testing Sidebar (Title Menu).
 - **Required context**: Active Testing view.
 - **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
-- **Result**: Prompts whether to save the arguments permanently to the workspace settings (`gherkinPowerTools.behave.additionalArguments`) or use them once for the current session. Then executes the selected tests.
+- **Result**: Prompts whether to save the arguments to workspace settings (**Save to Workspace**, updating `gherkinPowerTools.behave.additionalArguments`) or apply them for subsequent runs in the current session (**Just for this session**). Does not automatically trigger a test run.
 - **Related setting**: `gherkinPowerTools.behave.additionalArguments`
 - **Default shortcut**: None.
 
@@ -180,7 +179,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Extract Step
 - **Identifier**: `gherkinPowerTools.refactor.extractStep`
-- **Where it appears**: Code Action / Quick Fix menu.
+- **Where it appears**: Code Action / Quick Fix menu (also contributed in Command Palette).
 - **Required context**: Multiple selected step lines in a `.feature` file.
 - **Input**: Prompts for a new step name, and then presents a file picker to select the target Python step file.
 - **Result**: Extracts the selected steps into a new Python step definition, replacing them in the original feature file.
@@ -190,17 +189,17 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Rename Step
 - **Identifier**: `gherkinPowerTools.refactor.renameStep`
-- **Where it appears**: Gherkin PowerTools Submenu (Dynamic, only when cursor is on a valid Gherkin step).
+- **Where it appears**: Gherkin PowerTools Submenu (dynamic, only when cursor is on a valid Gherkin step) and Command Palette.
 - **Required context**: A Gherkin step in a `.feature` file or a Python step decorator string.
 - **Input**: Prompts for the new step name.
 - **Result**: Renames the step text and updates all usages across `.feature` files and the Python decorator.
 - **Default shortcut**: VS Code Native Rename (<kbd>F2</kbd> by default).
 
+---
 
+## Test Execution Commands (Test Explorer / Gutter)
 
-## Test Execution Commands (CodeLens / Tree Nodes)
-
-These commands typically appear as CodeLens buttons above Scenarios/Features, or are invoked internally by the Test Explorer.
+These commands are invoked from the Test Explorer tree, editor gutter play/debug buttons, or the Command Palette.
 
 ### Run Feature
 - **Identifier**: `gherkinPowerTools.runFeature`
@@ -220,4 +219,5 @@ These commands typically appear as CodeLens buttons above Scenarios/Features, or
 
 ### Edit Feature / Edit Scenario
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
+- **Titles**: `Edit Feature...` / `Edit Scenario...`
 - **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.

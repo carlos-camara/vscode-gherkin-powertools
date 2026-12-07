@@ -10,10 +10,12 @@ Gherkin PowerTools monitors your `.feature` files **as you type** using the offi
 |------------|----------|---------|
 | **Missing colon** | Error | `Feature My App` → should be `Feature: My App` |
 | **Misspelled keyword** | Error | `Givn I login` → did you mean `Given`? |
-| **Semantic structure error** | Error | `Examples:` inside a plain `Scenario` (not `Scenario Outline`) |
-| **Malformed data table** | Error | Row missing closing `\|` pipe |
-| **Undefined step** | Warning | Step has no matching Python `@given`/`@when`/`@then` decorator \* |
-| **Ambiguous step** | Warning | Step matches more than one Python regex — Behave would fail at runtime \* |
+| **Semantic structure error** | Warning (configurable) | `Examples:` inside a plain `Scenario` (not `Scenario Outline`) |
+| **Table column inconsistency** | Error | Rows in a Data Table or `Examples:` table have mismatched cell counts |
+| **Missing Examples column** | Error | `<placeholder>` in a `Scenario Outline` has no matching column in `Examples:` |
+| **Unused Examples column** | Warning | Column in `Examples:` is never referenced in the `Scenario Outline` |
+| **Undefined step** | Error (configurable) | Step has no matching Python `@given`/`@when`/`@then` decorator \* |
+| **Ambiguous step** | Error (configurable) | Step matches more than one Python regex — Behave would fail at runtime \* |
 
 \* *Requires the Symbol Cache to be ready — typically 2–5 seconds after VS Code opens. Syntax and structural diagnostics are always available immediately.*
 
@@ -39,8 +41,12 @@ When a diagnostic appears, click the lightbulb or press `Cmd+.` (macOS) / `Ctrl+
 - **Insert missing `:`** — appends `:` to `Feature`, `Scenario`, `Scenario Outline`, etc.
 - **Replace with `Given` / `When` / `Then`** — Levenshtein-distance typo correction for misspelled keywords
 - **Convert to `Scenario Outline`** — converts a `Scenario` that accidentally contains an `Examples:` block
-- **Close table row** — appends the missing `|` to the exact unclosed row (scanned across the entire table)
-- **Create step definition** — generates a Python stub (`@given(...)`) in your `steps/` folder; handles emoji, quotes, and `And`/`But` keyword inheritance automatically; guarantees collision-free function names
+- **Add missing cells / Remove extra cells** — fixes mismatched column counts across table rows
+- **Add `'<param>'` column to Examples / Remove unused column `'<col>'`** — keeps `Scenario Outline` `<placeholders>` and `Examples:` columns in sync
+- **Change keyword to `'Given'` / `'When'` / `'Then'`** — when an `undefined-step` already exists under a different Behave decorator (e.g., `@given`), switches the step keyword (dialect-aware) instead of duplicating the step
+- **Create empty step definition** — generates a Python stub (`@given(...)`) in your `steps/` folder; handles emoji, quotes, and `And`/`But` keyword inheritance automatically; guarantees collision-free function names
+- **Suppress `'<rule-id>'`** — records a deliberate exception with a mandatory reason in `.gherkin-pt-suppressions.json`
+- **Fix All Safe Auto-Fixable Problems** — run from the Command Palette to apply all deterministic safe fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`) across the active document
 
 ---
 

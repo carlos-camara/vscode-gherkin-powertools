@@ -19,10 +19,19 @@ It generates deep heuristics and scores, including:
 - **Actionable Anti-patterns**: Prioritized rules (configurable as Error, Warning, Info, Hint, Off). The engine actively detects:
   - **Syntax Errors** that cause parse failures
   - **Oversized Features** and **Oversized Scenarios**
-  - **Duplicated**, **Unused**, **Ambiguous**, and **Undefined** Python step definitions
+  - **Duplicated**, **Unused**, and **Ambiguous** Python step definitions, plus **Undefined** and **Ambiguous** `.feature` steps
   - **Excessive Tags**
-  - **Inconsistent Formatting**
-- **Architecture Insights**: Rankings of the top 10 largest features and scenarios by step count, and top 50 most frequent tags.
+  - **Inconsistent Formatting** (trailing whitespace on step lines)
+- **Architecture Insights**: Rankings of the top 10 largest features and scenarios by step count, and top 10 most frequent tags.
+
+```mermaid
+flowchart LR
+    Graph["WorkspaceGraph + StepAnalyzer"] --> Engine["AntiPatternEngine (500ms debounce)"]
+    Engine --> Sup["SuppressionEngine (.gherkin-pt-suppressions.json)"]
+    Sup --> Problems["VS Code Problems View (.feature & .py)"]
+    Sup --> Dash["Gherkin Health Dashboard (Webview)"]
+    Dash --> Hist["MetricsHistory (branch-isolated workspaceState)"]
+```
 
 **Interactive Navigation**: Every metric in the dashboard is clickable. Clicking on an oversized scenario, a duplicated step, or an unused step definition will instantly open the file and scroll to the exact line in your VS Code editor.
 
@@ -41,20 +50,20 @@ To prevent Quick Fixes from applying edits to stale code (e.g. if you continue t
 
 The Anti-pattern Detection Engine's behavior can be customized in your workspace settings or `.gherkin-powertoolsrc.json`. Rules are structured into categories (Correctness, Reliability, Maintainability, Style). While Correctness rules (like syntax errors) are absolute, heuristic rules (like Oversized Scenarios) can be fine-tuned.
 
-### Object-Based Configuration
+### Rule Severity & Threshold Configuration
 
-You can configure rules using simple severity strings or objects to pass custom parameters like thresholds:
+You can configure rule severities in your VS Code settings or `.gherkin-powertoolsrc.json` using severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`), or pass custom thresholds via a `params` object in VS Code settings:
 
 ```json
 "gherkinPowerTools.antiPatterns.enabled": true,
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "maxSteps": 20
+        "params": { "maxSteps": 20 }
     },
     "oversized-feature": {
         "severity": "info",
-        "maxSteps": 100
+        "params": { "maxSteps": 100 }
     },
     "duplicated-steps": "error",
     "ambiguous-step": "error"
@@ -74,14 +83,15 @@ If a heuristic anti-pattern finding (such as an oversized scenario or a specific
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in an external structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 
-The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header will display a shield badge indicating the number of active suppressions. Core parse errors (e.g., `syntax-errors`) cannot be suppressed.
+The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header will display a shield badge indicating the number of active suppressions. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
 
 ---
 
 ## How to View the Dashboard
 
 To generate the dashboard:
-- Open the Command Palette (<kbd>Ctrl+Shift+P</kbd> or <kbd>Cmd+Shift+P</kbd>), type and select **Gherkin PowerTools: Show Gherkin Health**.
+- Press <kbd>Alt+Shift+H</kbd> inside any `.feature` editor.
+- Or open the Command Palette (<kbd>Ctrl+Shift+P</kbd> or <kbd>Cmd+Shift+P</kbd>), type and select **Gherkin PowerTools: Show Gherkin Health**.
 - Or, right-click anywhere in a `.feature` file and select **Gherkin PowerTools > Show Gherkin Health**.
 
 A Webview panel will open in VS Code displaying the generated HTML report. The dashboard is designed with a strict modern aesthetic, ensuring a premium, responsive, and minimalist native feel.
@@ -100,13 +110,13 @@ To help you monitor your project's quality over time, the Gherkin Health Dashboa
 
 Each time you generate the dashboard, a lightweight snapshot is recorded. The dashboard features:
 - **Evolution Charts**: A line chart visualizing how your Overall Health, Maintainability, and Complexity change over time.
-- **Delta Indicators**: Quick visual cues (e.g., `+5 ↗`) showing improvements or regressions compared to the previous dashboard run.
+- **Delta Indicators**: Quick visual cues (e.g., `+5% ↑` / `-5% ↓`) showing improvements or regressions compared to the previous dashboard run.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="600" height="340" />
 </div>
 
-> **Privacy First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. No analytics are sent to any external server.
+> **Privacy & Offline First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
 
 This feature is enabled by default and retains the last 30 snapshots (configurable).
 
@@ -114,7 +124,7 @@ This feature is enabled by default and retains the last 30 snapshots (configurab
 
 The metrics history is designed to be highly reliable:
 - **Versioned Schema**: Data is stored using a versioned schema (`HistorySchemaV1`), ensuring that future updates will not corrupt your history.
-- **Branch Isolation**: To prevent mixing metrics from different streams of work, historical snapshots are isolated per Git branch. Changing branches will automatically load the history specific to that branch.
+- **Branch Isolation**: To prevent mixing metrics from different streams of work, historical snapshots are isolated per Git branch by reading `.git/HEAD` directly from the filesystem (supporting standard repos, detached HEAD, and linked Git worktrees without spawning shell subprocesses). Changing branches automatically loads the history specific to that branch.
 - **Deduplication**: Equivalent consecutive snapshots are automatically deduplicated to save space.
 
 ### Managing History
@@ -129,7 +139,7 @@ You can manage your historical data using the Command Palette:
 
 In addition to the global dashboard, the extension provides inline analytics for tags via Hover.
 
-Hover your mouse over any `@tag` in a `.feature` file to calculate exactly how many Scenarios, Backgrounds, and Example rows that tag affects across your entire workspace.
+Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calculate how many Scenarios and `Scenario Outline` Example rows that tag affects across your entire workspace — and inspect matching `environment.py` `@fixture` and `before_tag`/`after_tag` hooks (with docstrings and `F12` Go to Definition links).
 
 This helps you understand the "blast radius" of executing a specific tag before you push code to CI.
 
@@ -142,6 +152,6 @@ This helps you understand the "blast radius" of executing a specific tag before 
 ## Performance
 
 - The dashboard relies on the internal `WorkspaceGraph` and `SymbolCache`, which parse all `.feature` and Python step files upon workspace load.
-- Thanks to the graph architecture, the dashboard generation is completely $O(1)$ after initial indexing and loads instantaneously, even on enterprise repositories.
+- Thanks to the graph architecture, dashboard generation is `O(1)` after initial indexing and loads instantaneously, even on enterprise repositories.
 - Excluded folders (like `node_modules` or `.venv`) are appropriately ignored during the initial index to maintain performance.
 - To guarantee UI responsiveness in massive workspaces, the Webview employs strict DOM node limits. Rendering of affected items in technical debt lists is capped (e.g., maximum 30 files, 50 items per file). When limits are hit, the dashboard safely displays a "Show more" interactive button or an ellipsis, protecting the VS Code Extension Host from memory exhaustion.

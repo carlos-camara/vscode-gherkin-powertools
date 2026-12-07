@@ -2,6 +2,27 @@
 
 This document describes the high-level architecture of Gherkin PowerTools, focusing on how its internal services interact.
 
+## High-Level System Overview
+
+```mermaid
+flowchart TD
+    Watchers["VS Code Watchers and Editor Events"] --> Bus["WorkspaceEventBus"]
+    Bus --> AST["AstRepository (Weighted LRU Cache)"]
+    Bus --> SymCache["SymbolCache (Python Steps)"]
+    Bus --> FeatCache["FeatureCache (Workspace Tags)"]
+    Bus --> EnvIdx["EnvironmentIndexService (environment.py)"]
+    AST --> Graph["WorkspaceGraph (Transactional Snapshot)"]
+    SymCache --> Graph
+    Graph --> Providers["VS Code Providers (Hover, F12, F2, Completion, InlayHints, CodeLens)"]
+    AST --> EditorOps["Formatter, Linter, Outline and FoldingRangeProvider"]
+    FeatCache --> Providers
+    EnvIdx --> Providers
+    Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
+    AST --> TestCtrl["GherkinTestController (Run and Debug)"]
+    AST --> CLI["Standalone CLI (@carlos-camara/gherkin-pt via vscode-mock)"]
+    AntiPattern --> CLI
+```
+
 ## Workspace Event Bus
 
 To maintain high performance and decouple domain services from VS Code's extension lifecycle and file system watchers, Gherkin PowerTools uses a centralized **Workspace Event Bus** (`WorkspaceEventBus`).
@@ -53,7 +74,9 @@ To mitigate command injection vulnerabilities and protect users from malicious w
 - **Garbage Collection**: Deletes stale `StepDefinition` instances from memory when their parent file is deleted or when the workspace changes.
 
 ### Live Step Tracking
-As the custom formatter receives step events, it emits a `step_start` payload precisely before a Python step function runs. The Test Controller listens to this and dynamically creates a transient text decoration in the active `vscode.TextEditor`. This achieves the real-time "animation" of tests moving down the Gherkin feature file.
+As the custom formatter receives step events, it emits a `step_start` payload precisely before a Python step function runs.
+During Test Explorer **Run** sessions, these frames stream over stdout (`##VSCODE_BEHAVE_EVENT:`); during **Debug** sessions (`debugpy`), they write to an isolated `0o600` temporary NDJSON file (`VSCODE_BEHAVE_EVENTS_FILE`) so the Debug Console stays clean and editor focus never jumps away from Python breakpoints.
+The Test Controller listens to these events and dynamically creates a transient text decoration in the active `vscode.TextEditor`, achieving real-time line-by-line tracking down the Gherkin feature file.
 
 ### Context-Aware Completion Ranking
 To provide intelligent Behave step autocomplete locally and deterministically, the extension implements a local `CompletionRankingService` backed by the `WorkspaceGraph`.
@@ -84,7 +107,7 @@ Every service that calls `eventBus.onEvent()` tracks its subscription with an `e
 To provide a zero-configuration setup experience, Gherkin PowerTools includes a dedicated `FirstRunExperience` module.
 
 ### How Onboarding Works
-1. **Lazy Loading:** The onboarding check is deferred using the `DeferredBootstrap` orchestration layer inside the extension's activation lifecycle. This ensures that the heavy work of scanning the workspace for Python Behave indicators does not block VS Code's critical startup path, adhering to strict performance best practices.
+1. **Non-Blocking Check:** During `extension.activate()`, `showOnboardingNotificationIfNeeded` and `FirstRunExperience.checkAndRun` run asynchronously without blocking critical provider registration.
 2. **State Tracking:** The extension queries `context.globalState` to determine if the user has previously completed or dismissed the onboarding.
 3. **Workspace Discovery:** If it's a first run, the `BehaveDetector` lightly scans the workspace. If it finds `.feature` files and indications of a Behave project, it triggers a welcome notification. If no Behave indicators are found, the extension remains completely silent to avoid annoying non-Behave users.
 4. **Actionable Outcomes:** The notification routes users immediately to the Walkthrough or the Gherkin Health Dashboard, driving immediate time-to-value.
@@ -116,6 +139,7 @@ To provide a native and non-intrusive VS Code experience, the extension strictly
    The budget is statically capped at ~50MB. Rather than arbitrarily evicting files based on count, it dynamically estimates AST size based on character count and sheds the oldest documents only when memory pressure demands it.
 6. **Diagnostics & Telemetry:** If metrics are enabled, the repository integrates with the `MetricsLogger` to track parse durations, cache hit ratios, cache evictions, real-time memory usage, and parser failures. The logger uses an event-driven configuration listener to avoid synchronous IPC polling, imposing zero overhead when disabled.
    To prevent memory leaks and ensure stable test environments, the `MetricsLogger` lifecycle is formally bound to the extension's initialization phase (`extension.activate()`). Its configuration listeners are explicitly tracked via `context.subscriptions`, and its state is actively isolated between Extension Host test runs using a dedicated `reset()` mechanism.
+
 ### Synchronous Execution & Threading Model
 The native `@cucumber/gherkin` parser operates synchronously within the VS Code Extension Host. While a `worker_threads` architecture was evaluated, benchmark audits revealed that 99% of real-world `.feature` files (under 1,000 scenarios) parse in `<20ms`.
 Serializing the enormous JSON AST across IPC to a background worker would consistently exceed this 20ms baseline, effectively making the extension slower for typical workloads.
@@ -125,7 +149,8 @@ As a result, parsing remains on the main Extension Host thread. Massive, patholo
 ### Architecture Validation
 To ensure long-term stability and prevent regressions in these core architectural patterns, Gherkin PowerTools employs an **Architecture Validation Test Suite**. This suite runs in CI and automatically validates that:
 - Every command declared in `package.json` is successfully registered in the extension context.
-- Every registered provider (CodeLens, Hover, Definition, CodeAction, Completion) is properly pushed to the context subscriptions for disposal.
+- Every registered provider (CodeLens, Hover, Definition, CodeAction, Completion, Folding, InlayHints, Rename, References) is properly pushed to the context subscriptions for disposal.
+- The `feature` language contribution declares a valid, parseable `language-configuration.json` and built-in TextMate grammar (`syntaxes/gherkin.tmLanguage.json`), and `contributes.configurationDefaults` only permits `[feature]`-scoped entries.
 - All file watchers and the Event Bus are correctly disposed during deactivation.
 - All core modules and services initialize successfully without exceptions during bootstrap.
 - No duplicate command registrations exist.
@@ -141,7 +166,7 @@ The extension bootstrap is broken down into clean submodules under `src/activati
 1. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
 2. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
 3. **`commands.ts`**: Registers all user-facing Command Palette commands.
-4. **`walkthrough.ts`**: Manages the one-time first-run onboarding experience.
+4. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
 
 ### Lifecycle Diagram
 
@@ -155,21 +180,23 @@ sequenceDiagram
     participant Caches
 
     VSCode->>Extension: activate()
-    Extension->>DeferredBootstrap: new()
-    Extension->>DeferredBootstrap: start(2000)
+    Extension->>DeferredBootstrap: new(delayMs = 2000)
+    Extension->>DeferredBootstrap: start()
     Extension-->>VSCode: Promise<void> resolved
 
     alt Normal Execution
         Note over DeferredBootstrap: 2 seconds pass
         DeferredBootstrap->>CancellationToken: isCancellationRequested?
-        DeferredBootstrap->>Watchers: createFileSystemWatcher() (Essential, Sync)
+        DeferredBootstrap->>Watchers: setupWatchers() & eventBusListeners (Essential, Sync)
         Note over DeferredBootstrap: Watchers run immediately
 
-        par Capability: Symbol Cache
+        par Symbol Chain
             DeferredBootstrap->>Caches: runWithRetry(symbolCache)
-        and Capability: Workspace Graph
+            Caches-->>DeferredBootstrap: symbolCache ready
             DeferredBootstrap->>Caches: runWithRetry(workspaceGraph)
-        and Capability: Feature Cache
+            Caches-->>DeferredBootstrap: workspaceGraph ready
+            DeferredBootstrap->>Caches: impactCodeLens refresh
+        and Feature Cache
             DeferredBootstrap->>Caches: runWithRetry(featureCache)
         end
 
@@ -226,7 +253,7 @@ Gherkin PowerTools guarantees accurate, clear, and un-leaked source path present
 
 To prevent redundant document parsing and handle continuation keywords (`And`, `But`, `*`) reliably, Gherkin PowerTools centralizes semantic type resolution in the `DialectService` instead of distributing ad-hoc parsing across individual language features.
 
-1. **Forward-Scanning Context (`resolveKeywordSemanticType`):** Used during AST generation (`outline.ts`, `linter.ts`), this method processes tokens sequentially. It receives the `currentContext` (the last seen `Given`/`When`/`Then` block) and correctly inherits it for continuation keywords, completely eliminating expensive $O(N^2)$ backward scans.
+1. **Forward-Scanning Context (`resolveKeywordSemanticType`):** Used during AST generation (`outline.ts`, `linter.ts`), this method processes tokens sequentially. It receives the `currentContext` (the last seen `Given`/`When`/`Then` block) and correctly inherits it for continuation keywords, completely eliminating expensive `O(N²)` backward scans.
 2. **Backward-Scanning Lookup (`resolveDocumentLineSemanticType`):** Used for cursor-based on-demand features (Hover, Completion, Definition). Rather than parsing the entire document, it scans upwards from the cursor to find the closest `Given`/`When`/`Then` bounding keyword, strictly stopping at `Scenario` or `Background` boundaries to prevent context leakage across test cases.
 
 ### Transactional & Immutable Generation Model
@@ -250,8 +277,12 @@ To prevent race conditions during heavy background indexing and ensure dependent
    Algorithmic optimizations using the robust `StepDefinitionId` mapping have eliminated previous O(N²) bottlenecks during full-workspace regex re-evaluations, scaling efficiently even in workspaces with 5,000+ steps.
 5. **Dashboard Webviews:** The graph directly powers the Gherkin Health Dashboard. The backend queries the graph for complexity metrics, tag distributions, unused, duplicated, and ambiguous nodes, serializes them into a JSON payload, and injects them into an HTML Webview.
    Standard VS Code message passing (`acquireVsCodeApi().postMessage`) bridges the UI clicks back to the extension host to trigger `vscode.window.showTextDocument` for interactive file navigation.
-   The extension also uses `MetricsHistory` to persist a lightweight snapshot of the metrics securely inside VS Code's `ExtensionContext.workspaceState`. This local storage enables the dashboard to render Historical Trend Analysis charts using Chart.js without sending any data off the machine.
-   - **Metrics Versioning & Isolation:** The storage architecture guarantees resilience by enforcing a strict schema (`HistorySchemaV1`). It implements branch-isolated metrics mapping by interrogating the active Git branch via `WorkspaceEventBus`. Deduplication logic further compresses the storage footprint by intelligently ignoring consecutive identical snapshots.
+   The extension also uses `MetricsHistory` to persist a lightweight snapshot of the metrics securely inside VS Code's `ExtensionContext.workspaceState`.
+   This local storage enables the dashboard to render Historical Trend Analysis charts using a locally vendored copy of Chart.js (`assets/vendor/chart.umd.min.js`)
+   enforced by a strict per-render cryptographic nonce Content Security Policy (`default-src 'none'; script-src 'nonce-...'`), working 100% offline without external CDN requests or data exfiltration.
+   - **Metrics Versioning & Isolation:** The storage architecture guarantees resilience by enforcing a strict schema (`HistorySchemaV1`).
+     It implements branch-isolated metrics mapping by reading `.git/HEAD` directly from the filesystem (supporting standard repos, detached HEAD, and linked Git worktrees without spawning shell subprocesses).
+     Deduplication logic further compresses the storage footprint by intelligently ignoring consecutive identical snapshots.
 6. **Encapsulation:** Internal diagnostics rules (such as `OversizedFeatureRule`, `DuplicatedStepsRule`, etc.) and configuration profiles remain strongly encapsulated.
 
 ### BDD Anti-Pattern Detection Engine
@@ -269,13 +300,13 @@ The extension implements a dedicated `AntiPatternEngine` that operates asynchron
 The `GherkinLinter` validates `.feature` files in real-time, leveraging the shared AST Repository.
 
 ### Batched Invalidation Queue
-To protect the Extension Host against catastrophic event spikes (such as a large `git checkout` mutating 500 files at once), the Linter acts as an event sink. Events (`documentOpened`, `documentChanged`, `diagnosticsConfigChanged`, `stepDefinitionsUpdated`) are deduplicated into an `invalidationQueue`.
+To protect the Extension Host against catastrophic event spikes (such as a large `git checkout` mutating 500 files at once), the Linter acts as an event sink. Event Bus events (`textDocumentOpened`, `textDocumentChanged`, `diagnosticsConfigChanged`, `stepDefinitionsUpdated`, `stepFileDeleted`, and `suppressionsChanged`) are deduplicated into an `invalidationQueue`.
 
 ### Concurrency Limiting
 A centralized `flush()` cycle executes after a short debounce window. During flushing, the Linter processes invalidated documents concurrently, but relies on a strict concurrency limiter (e.g., maximum 5 concurrent AST operations) to maintain a low Extension Host CPU profile.
 
-### Correctness Fallback
-When a global dependency changes (like `stepDefinitionsUpdated`), the Linter attempts to use the `WorkspaceGraph` to identify exclusively affected `.feature` files. If the graph is not yet initialized or the blast radius is too large, it seamlessly falls back to relinting all open Gherkin documents, guaranteeing correctness above all.
+### Correctness-First Global Re-linting
+When a global dependency changes (such as `stepDefinitionsUpdated` or `stepFileDeleted`), the Linter intentionally enqueues all currently open `.feature` documents in `vscode.workspace.textDocuments`, prioritizing diagnostic correctness above partial filtering.
 
 ### Diagnostic to Code Action Communication
 To maintain strict independence between human-readable copy and machine-readable data, Gherkin PowerTools does **not** encode data payloads (like replacement text or parsed step syntax) into the user-facing `Diagnostic.message` or `DiagnosticRelatedInformation`.
@@ -286,13 +317,17 @@ Furthermore, Code Actions enforce a strict `document.version` validation check b
 ### VS Code Integrations
 Gherkin PowerTools strictly implements standard VS Code Language Server Protocol interfaces rather than reinventing custom wheels:
 
-- `GherkinDocumentSymbolProvider` (`DocumentSymbolProvider`): Generates Outline View nodes.
-- `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST nodes to target locations.
-- `GherkinHoverProvider` (`HoverProvider`): Provides rich markdown documentation for step definitions.
-- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for autocomplete.
-- `GherkinDocumentLinkProvider` (`DocumentLinkProvider`): Links step parameter values (in RegEx groups) directly to the step definition line.
+- `GherkinFormattingEditProvider` (`DocumentFormattingEditProvider`, `DocumentRangeFormattingEditProvider`, `OnTypeFormattingEditProvider`): Full AST document formatting, safe-unit range formatting, and live on-type table alignment (`|` and `\n`).
+- `GherkinDocumentSymbolProvider` (`DocumentSymbolProvider`): Generates Outline View and Breadcrumb nodes.
+- `GherkinFoldingRangeProvider` (`FoldingRangeProvider`): Computes AST-backed semantic folding ranges (Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings) and consecutive `#` comment blocks across 70+ dialects.
+- `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST step and `@tag`/`@fixture.*` nodes to Python step definitions and `environment.py` hooks/fixtures.
+- `GherkinHoverProvider` (`HoverProvider`): Provides rich Markdown tooltips for step definitions, Scenario Outline row previews, and `environment.py` tag blast radius.
+- `GherkinInlayHintsProvider` (`InlayHintsProvider`): Displays inline Python parameter names next to matched step arguments.
+- `GherkinCompletionProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step, `<placeholder>`, and `@tag` / `@fixture.*` autocomplete (triggered on `' '`, `'<'`, and `'@'`).
+- `GherkinRenameProvider` (`RenameProvider`): Native workspace-wide step rename (`F2`) with Refactor Preview for high-impact edits.
 - `GherkinReferenceProvider` (`ReferenceProvider`): Maps a Gherkin step or a Python decorator to all its native usages across the entire workspace by querying `WorkspaceGraph.currentGeneration.getUsages()`.
-- **CodeActions & Diagnostics**: Resolves Quick Fixes (e.g. creating steps or fixing anti-patterns) via the Anti-Pattern Engine.
+- `ImpactCodeLensProvider` (`CodeLensProvider`): Displays Blast Radius and ambiguity CodeLenses directly above Python step definitions.
+- **CodeActions & Diagnostics**: Resolves Quick Fixes (creating steps, switching mismatched keywords, fixing structural typos, or suppressing anti-patterns) via `GherkinCodeActionProvider`.
 
 ## Code Generation & I/O Hardening
 
@@ -317,10 +352,10 @@ Leveraging the `WorkspaceGraph`, the extension provides a real-time Impact Analy
 To help users naturally discover advanced capabilities (like formatting, step generation, or the dashboard) without intrusive onboarding popups, the extension implements the **ContextualFeatureDiscoveryService**.
 
 ### How Discovery Works
-1. **Event-Driven Heuristics:** The service subscribes to the `WorkspaceEventBus` (e.g., `featureFileChanged`, `textDocumentOpened`). It applies lightweight heuristic rules to user actions to detect when a specific feature would be highly valuable.
-2. **Rules Engine:** Features are modeled as individual "Rules" (e.g., `FormatterRule`, `GenerateStepRule`). Each rule defines an `evaluate()` condition. For instance, the formatter rule fires if the user saves a `.feature` file that contains unaligned tables, while the generate step rule fires when the user pauses on an undefined step.
+1. **Event-Driven Heuristics:** The service subscribes directly to `vscode.workspace.onDidSaveTextDocument` and `vscode.window.onDidChangeActiveTextEditor` to apply lightweight heuristic checks when a feature would be genuinely helpful.
+2. **Heuristic Checks:** Built-in checks (`checkFormatterRule`, `checkGenerateStepRule`, `checkDashboardRule`, `checkCommandCenterRule`) evaluate workspace state — for example, firing on save when `>= 3` spacing/indentation diagnostics or `>= 2` undefined-step diagnostics exist.
 3. **State Tracking (Dismissals):** To ensure a non-intrusive experience, the service persists the state of recommendations in VS Code's `ExtensionContext.globalState`. If a user dismisses a recommendation or clicks "Don't show again", that specific rule is permanently silenced.
-4. **Notification Debouncing:** The service queues recommendations and prevents rapid consecutive popups, ensuring users are not overwhelmed during fast editing sessions.
+4. **Notification Throttling:** The service prevents repeated prompts once dismissed or triggered, ensuring users are not overwhelmed during fast editing sessions.
 
 ## Dynamic UI Contexts
 
@@ -328,7 +363,7 @@ To reduce UI clutter and ensure contextual relevance, Gherkin PowerTools dynamic
 
 ### How Dynamic Context Works
 1. **Selection Listening:** The extension subscribes to `vscode.window.onDidChangeTextEditorSelection`.
-2. **Debounced Evaluation:** When the cursor moves, a lightweight evaluation checks if the active line matches a valid Gherkin step pattern.
+2. **Lightweight Evaluation:** On selection changes, `updateCursorContext()` checks synchronously whether the active line matches a valid Gherkin step pattern.
 3. **Context Injection:** The result is injected into VS Code's context using `executeCommand('setContext', ...)`. This drives the `when` clauses in `package.json` to dynamically show or hide commands like **Rename Step** only when applicable, maintaining a clean editor context menu.
 
 ## Command Line Interface (CLI) Build Architecture
@@ -337,10 +372,16 @@ To bring the Workspace Intelligence Engine into CI/CD environments without dupli
 
 ### How the CLI Reuses the Extension Core
 1. **Shared Domain Logic:** The CLI directly imports and runs the core services (e.g. `WorkspaceGraph`, `AstRepository`, `Linter`, `Formatter`) that the extension uses.
-2. **Build-Time Mocking:** Because the domain logic relies on `vscode` APIs (like `vscode.Uri`, `vscode.Range`, `vscode.Diagnostic`), the CLI cannot run in standard Node.js without a reference to `vscode`. Instead of refactoring the entire codebase to abstract away the `vscode` namespace, the build system (esbuild) utilizes an alias plugin (`vscode-mock.ts`).
-3. **The VS Code Shim:** During the `esbuild` compilation step for the CLI (orchestrated by `scripts/build-npm-cli.js`), any `import * as vscode from 'vscode'` is intercepted and redirected to `src/cli/vscode-mock.ts`. This file provides a lightweight, pure-Node.js shim containing functional implementations of `Uri`, `Position`, `Range`, and diagnostic severities.
+2. **Build-Time Mocking:** Because the domain logic relies on `vscode` APIs (like `vscode.Uri`, `vscode.Range`, `vscode.Diagnostic`), the CLI cannot run in standard Node.js without a reference to `vscode`. Instead of refactoring the entire codebase to abstract away the `vscode` namespace, the build system (`esbuild.js`) configures an alias to `src/cli/vscode-mock.ts`.
+3. **The VS Code Shim & Package Assembly:** During `npm run esbuild` (`esbuild.js`), any `import * as vscode from 'vscode'` in the CLI bundle (`dist/cli.js`) is redirected to `src/cli/vscode-mock.ts`, providing a lightweight pure-Node.js shim for `Uri`, `Position`, `Range`, and diagnostic severities.
+   Then `npm run build:cli` (`scripts/build-npm-cli.js`) copies `dist/cli.js` and generates the publishable npm package in `dist-cli/`.
 4. **Unified Configuration Layer (`defaults.ts`)**: To guarantee 100% feature parity between the CLI and the VS Code Extension, all default configuration values, schema validations, and precedence hierarchies are strictly centralized in a pure-TypeScript module (`defaults.ts`). This ensures both environments resolve profiles and settings identically without code duplication.
-5. **Output Generation:** The CLI consumes the results of the `WorkspaceGraph` or `Formatter` and translates the mocked VS Code diagnostics/edits into standard `stdout` (human-readable console tables or machine-readable JSON), exiting with code `1` if issues are found.
+5. **Output Generation & CI Parity:** The CLI loads `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` identically to VS Code, translating diagnostics into human-readable tables, raw JSON, **SARIF 2.1.0** (`--format sarif`), or **Markdown** (`--format markdown`), with configurable severity gates (`--fail-on error|warning|info|hint|none`).
+
+## `environment.py` Indexing & Native Behave Config
+
+1. **Environment Index (`src/environmentIndex.ts`):** Lazily discovers and watches `**/environment.py` files, parsing Behave lifecycle hooks (`before_tag`, `after_tag`, `before_scenario`, etc.) and `@fixture` decorators. Powers `@tag` / `@fixture.*` autocompletion, Tag Hover, and `F12` Go to Definition from `.feature` tags straight into `environment.py`.
+2. **Native Behave Config Loader (`src/behaveConfig.ts`):** Reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) following Behave's precedence to automatically augment step discovery paths and enrich the `Diagnose Workspace` report.
 
 ## Configuration Loader Architecture
 

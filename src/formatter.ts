@@ -32,7 +32,11 @@ interface FormattedLine {
 
 
 
-export class GherkinFormattingEditProvider implements vscode.DocumentFormattingEditProvider, vscode.DocumentRangeFormattingEditProvider {
+export class GherkinFormattingEditProvider
+    implements
+        vscode.DocumentFormattingEditProvider,
+        vscode.DocumentRangeFormattingEditProvider,
+        vscode.OnTypeFormattingEditProvider {
 
     constructor(private configService: ConfigurationService) {}
 
@@ -140,6 +144,188 @@ export class GherkinFormattingEditProvider implements vscode.DocumentFormattingE
         }
 
         return [vscode.TextEdit.replace(replacementRange, replacementText)];
+    }
+
+    /**
+     * Auto-aligns the active contiguous Gherkin Data Table or `Examples:` table
+     * as the user closes cells with `|` or finishes rows with `Enter` (`\n`).
+     * Works locally even while the active row or surrounding document is incomplete.
+     */
+    public provideOnTypeFormattingEdits(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        ch: string,
+        _options: vscode.FormattingOptions,
+        token: vscode.CancellationToken
+    ): vscode.TextEdit[] {
+        if (token.isCancellationRequested) {
+            return [];
+        }
+        const config = this.configService.getConfiguration(document.uri);
+        if (config.formatter?.enabled === false) {
+            return [];
+        }
+
+        if (ch !== '|' && ch !== '\n') {
+            return [];
+        }
+
+        // For Enter ('\n'), VS Code invokes on the newly created line, so target the table row right above it
+        const targetLine = ch === '\n' ? position.line - 1 : position.line;
+        if (targetLine < 0 || targetLine >= document.lineCount) {
+            return [];
+        }
+
+        const targetText = document.lineAt(targetLine).text;
+        if (!targetText.trim().startsWith('|')) {
+            return [];
+        }
+
+        // Never format table-like lines inside a `"""` or ```` ``` ```` DocString
+        if (this.isInsideDocString(document, targetLine)) {
+            return [];
+        }
+
+        // Ignore escaped pipes (`\|`) when triggered on `|`
+        if (ch === '|' && position.character >= 2 && this.isPipeEscaped(targetText, position.character - 1)) {
+            return [];
+        }
+
+        const targetPipes = this.findUnescapedPipes(targetText);
+        // Require at least one closed cell (`| value |`) before aligning
+        if (targetPipes.length < 2) {
+            return [];
+        }
+
+        // Expand upward and downward to capture the entire contiguous table block
+        let startLine = targetLine;
+        while (startLine > 0 && document.lineAt(startLine - 1).text.trim().startsWith('|')) {
+            startLine--;
+        }
+        let endLine = targetLine;
+        while (endLine + 1 < document.lineCount && document.lineAt(endLine + 1).text.trim().startsWith('|')) {
+            endLine++;
+        }
+
+        interface ParsedOnTypeRow {
+            lineIndex: number;
+            originalText: string;
+            cells: string[];
+            trailingText: string;
+            hasClosedCells: boolean;
+        }
+
+        const rows: ParsedOnTypeRow[] = [];
+        const colWidths: number[] = [];
+
+        for (let lineIdx = startLine; lineIdx <= endLine; lineIdx++) {
+            const lineText = document.lineAt(lineIdx).text;
+            const pipes = this.findUnescapedPipes(lineText);
+            if (pipes.length < 2) {
+                rows.push({
+                    lineIndex: lineIdx,
+                    originalText: lineText,
+                    cells: [],
+                    trailingText: '',
+                    hasClosedCells: false
+                });
+                continue;
+            }
+
+            const cells: string[] = [];
+            for (let k = 0; k < pipes.length - 1; k++) {
+                const cellText = lineText.substring(pipes[k] + 1, pipes[k + 1]).trim();
+                cells.push(cellText);
+                if (!colWidths[k] || cellText.length > colWidths[k]) {
+                    colWidths[k] = cellText.length;
+                }
+            }
+            const rawTrailing = lineText.substring(pipes[pipes.length - 1] + 1);
+            const trailingText = rawTrailing.trim().length > 0 ? rawTrailing : '';
+
+            rows.push({
+                lineIndex: lineIdx,
+                originalText: lineText,
+                cells,
+                trailingText,
+                hasClosedCells: true
+            });
+        }
+
+        // Preserve the table header's indentation so on-type edits never shift the table horizontally
+        const headerText = document.lineAt(startLine).text;
+        const headerIndentMatch = headerText.match(/^(\s*)/);
+        const tableIndentStr = headerIndentMatch ? headerIndentMatch[1] : '';
+
+        const edits: vscode.TextEdit[] = [];
+        for (const row of rows) {
+            if (!row.hasClosedCells) {
+                continue;
+            }
+            const paddedCells = row.cells.map((cell, idx) => cell.padEnd(colWidths[idx] ?? 0, ' '));
+            const formattedLine = `${tableIndentStr}| ${paddedCells.join(' | ')} |${row.trailingText}`;
+            if (formattedLine !== row.originalText) {
+                edits.push(
+                    vscode.TextEdit.replace(
+                        new vscode.Range(row.lineIndex, 0, row.lineIndex, row.originalText.length),
+                        formattedLine
+                    )
+                );
+            }
+        }
+
+        // When triggered by Enter ('\n'), align whitespace on the new line to match the table indent
+        if (ch === '\n' && position.line < document.lineCount) {
+            const newLineText = document.lineAt(position.line).text;
+            if (newLineText.trim().length === 0 && newLineText !== tableIndentStr) {
+                edits.push(
+                    vscode.TextEdit.replace(
+                        new vscode.Range(position.line, 0, position.line, newLineText.length),
+                        tableIndentStr
+                    )
+                );
+            }
+        }
+
+        return edits;
+    }
+
+    private isPipeEscaped(lineText: string, pipeIdx: number): boolean {
+        if (pipeIdx < 0 || pipeIdx >= lineText.length || lineText[pipeIdx] !== '|') {
+            return false;
+        }
+        let backslashes = 0;
+        for (let j = pipeIdx - 1; j >= 0 && lineText[j] === '\\'; j--) {
+            backslashes++;
+        }
+        return backslashes % 2 === 1;
+    }
+
+    private findUnescapedPipes(lineText: string): number[] {
+        const indices: number[] = [];
+        for (let i = 0; i < lineText.length; i++) {
+            if (lineText[i] === '|' && !this.isPipeEscaped(lineText, i)) {
+                indices.push(i);
+            }
+        }
+        return indices;
+    }
+
+    private isInsideDocString(document: vscode.TextDocument, lineIndex: number): boolean {
+        let openDelimiter: '"""' | '```' | null = null;
+        for (let i = 0; i < lineIndex; i++) {
+            const trimmed = document.lineAt(i).text.trim();
+            if (openDelimiter === null) {
+                if (trimmed.startsWith('"""')) {
+                    openDelimiter = '"""';
+                } else if (trimmed.startsWith('```')) {
+                    openDelimiter = '```';
+                }
+            } else if (trimmed.startsWith(openDelimiter)) {
+                openDelimiter = null;
+            }
+        }
+        return openDelimiter !== null;
     }
 
     public async formatGherkin(document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string }, options: FormatterOptions, token: vscode.CancellationToken): Promise<FormattedLine[] | null> {

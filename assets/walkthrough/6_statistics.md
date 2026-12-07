@@ -4,8 +4,9 @@ Get a data-driven view of your BDD test suite health, architecture, and maintain
 
 **How to open:**
 
-- Open the **Command Palette** (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run `Gherkin PowerTools: Show Gherkin Health`
-- Or select **Gherkin Health** from the **Command Center**
+- Press `Alt+Shift+H` (`Option+Shift+H` on macOS) inside any `.feature` editor
+- Or open the **Command Palette** (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run `Gherkin PowerTools: Show Gherkin Health`
+- Or select **Show Gherkin Health** from the **Command Center**
 
 **What the dashboard shows:**
 
@@ -16,7 +17,7 @@ Get a data-driven view of your BDD test suite health, architecture, and maintain
 | **Complexity Score** | An inverse metric tracking the verbosity of your suite (e.g. overly long scenarios, massive feature files). |
 | **Technical Debt** | Immediate access to unused steps, duplicated steps, ambiguous steps, and undefined steps flagged by the Anti-pattern Engine. |
 | **Actionable Anti-patterns** | Prioritized rules to fix technical debt (configurable as Error, Warning, Info, Hint). |
-| **Architecture Insights** | Rankings of the top 10 largest features and scenarios by step count, and top 50 most frequent tags. |
+| **Architecture Insights** | Rankings of the top 10 largest features and scenarios by step count, and top 10 most frequent tags. |
 | **Historical Trends** | Evolution charts visualizing how your Technical Debt and Complexity change over time, isolated by Git branch. |
 
 **Why it matters:**

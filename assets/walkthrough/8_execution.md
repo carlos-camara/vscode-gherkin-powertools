@@ -2,7 +2,7 @@
 
 Gherkin PowerTools integrates natively with the **VS Code Testing sidebar** — no terminal commands needed.
 
-Open the Testing sidebar with `Cmd+Shift+T` (macOS) or `Ctrl+Shift+T` (Windows/Linux), or click the flask icon in the Activity Bar.
+Open the Testing sidebar by clicking the flask icon in the Activity Bar, or run **View: Show Testing** from the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`).
 
 ---
 
@@ -29,10 +29,10 @@ The tree updates **as you type** (with a 400 ms debounce) — no save required. 
 Click **▶** next to any item to run it:
 
 - **Feature file** — runs the entire file with `behave <path>`
-- **Scenario** — runs only that scenario by line number: `behave <path>:<line>`
+- **Scenario** — runs only that scenario by line number: `behave --no-skipped <path>:<line>`
 - **Example row** — runs only that specific parameterized case
 
-Live output streams to the integrated **Terminal** panel. After completion, each item receives a **pass ✅** or **fail ❌** badge.
+Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `○ skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
 
 ---
 
@@ -41,7 +41,7 @@ Live output streams to the integrated **Terminal** panel. After completion, each
 Click **🐞** next to any item to launch a full VS Code debug session:
 
 - Behave runs under **`debugpy`** — the official Python debug adapter
-- Set a breakpoint in any Python step definition file and execution pauses there
+- Set a breakpoint in any Python step definition file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
 - VS Code automatically switches to the **Debug Console** where Behave output streams in real-time
 - Inspect **variables**, **call stack**, and use the **Debug Console** to evaluate expressions
 - The spinner clears automatically when the session ends
@@ -53,11 +53,11 @@ Click **🐞** next to any item to launch a full VS Code debug session:
 
 ## Custom Arguments (Edit Mode)
 
-Click **✏️** to open the **Edit Args** dialog before running:
+Click **✏️** to open the **Edit Args** dialog:
 
 - Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`)
-- Choose **Save to Workspace** to persist them in `settings.json`, or **Keep for Session** to apply them only to the current VS Code session
-- Saved args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until explicitly cleared
+- Choose **Save to Workspace** to persist them in `settings.json`, or **Just for this session** to apply them to subsequent runs in the current VS Code session
+- Updated args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until changed or cleared
 
 ---
 

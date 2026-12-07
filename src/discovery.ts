@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
+import { loadBehaveProjectConfig } from './behaveConfig';
 
 class BehaveFileDiscoveryService {
     private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', timer: NodeJS.Timeout }>();
@@ -46,10 +47,28 @@ class BehaveFileDiscoveryService {
 
     public getStepGlobs(uri?: vscode.Uri): string[] {
         const globs = this.configService?.getConfiguration(uri)?.behave?.stepGlobs;
-        if (globs && globs.length > 0) {
-            return globs;
+        const baseGlobs = (globs && globs.length > 0)
+            ? [...globs]
+            : ['**/steps/**/*.py', '**/features/steps/**/*.py'];
+
+        // Enrich discovery with paths declared in behave.ini / .behaverc / setup.cfg / pyproject.toml
+        const folder = uri ? vscode.workspace.getWorkspaceFolder(uri) : vscode.workspace.workspaceFolders?.[0];
+        if (folder) {
+            const behaveCfg = loadBehaveProjectConfig(folder.uri.fsPath);
+            if (behaveCfg && behaveCfg.paths.length > 0) {
+                for (const p of behaveCfg.paths) {
+                    const clean = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+                    if (clean && !clean.endsWith('.feature')) {
+                        const candidate = `${clean}/steps/**/*.py`;
+                        if (!baseGlobs.includes(candidate)) {
+                            baseGlobs.push(candidate);
+                        }
+                    }
+                }
+            }
         }
-        return ['**/steps/**/*.py', '**/features/steps/**/*.py'];
+
+        return baseGlobs;
     }
 
     public getIgnoreGlobs(uri?: vscode.Uri): string[] {

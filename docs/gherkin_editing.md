@@ -10,9 +10,31 @@ The built-in formatter is powered by the official `@cucumber/gherkin` AST, ensur
 
 ### Triggering the Formatter
 
-You can format the entire document or just a selection:
+You can format the entire document, just a selection, or align tables automatically as you type:
 - **Format Document:** <kbd>Shift+Alt+F</kbd> (<kbd>Shift+Option+F</kbd> on macOS)
 - **Format Selection:** <kbd>Ctrl+K Ctrl+F</kbd> (<kbd>Cmd+K Cmd+F</kbd> on macOS)
+- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults — automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
+  It works locally even while the current row or other scenarios are incomplete, respects escaped `\|` pipes, and ignores tables inside DocStrings.
+
+To disable live on-type table alignment while keeping manual formatting (`Shift+Alt+F`), override it in your VS Code settings:
+
+```json
+"[feature]": {
+  "editor.formatOnType": false
+}
+```
+
+```mermaid
+flowchart LR
+    subgraph OnType["Live On-Type Formatting ('|' or Enter)"]
+        T1["Contiguous '|' row scan (no full AST required)"] --> T2["Preserves header indent & escaped pipes"]
+        T2 --> T3["Skips DocStrings & aligns new line on Enter"]
+    end
+    subgraph FullFmt["Document / Range Formatting (Shift+Alt+F / Ctrl+K Ctrl+F)"]
+        F1["Official @cucumber/gherkin AST"] --> F2["Safe-Unit Grouping (Range) + Keyword Table Alignment"]
+        F2 --> F3["Wraps/Sorts Tags, Blank Lines & Formats JSON DocStrings"]
+    end
+```
 
 ### Formatter Behavior
 
@@ -40,10 +62,10 @@ The real-time AST linter validates your Gherkin structure **as you type**. It gr
 ### Structural Diagnostics
 - **Missing Colons:** Ensures `Feature:`, `Scenario:`, `Background:`, etc., have their required trailing colon.
 - **Invalid Keywords:** Detects misspelled Gherkin keywords using Levenshtein distance matching for your specific dialect (short words require an exact match to prevent false positives). (The linter intelligently ignores all text inside `"""` DocStrings, preventing false-positive keyword flags on code snippets or JSON data).
-- **Semantic Errors:** Validates nesting (e.g., placing an `Examples:` block inside a plain `Scenario` instead of a `Scenario Outline`).
+- **Semantic Errors:** Validates nesting (e.g., placing an `Examples:` block inside a plain `Scenario` instead of a `Scenario Outline`) as well as missing or unused `Examples:` table columns in `Scenario Outline` blocks (with Quick Fixes to add missing columns or remove unused ones).
 - **Table Inconsistency:** Detects unclosed `|` pipes and inconsistent column counts across rows.
 
-*Note: For Python Behave projects, the linter also provides warnings for Undefined and Ambiguous steps. See [Python Behave](python_behave.md).*
+*Note: For Python Behave projects, the linter also flags Undefined and Ambiguous steps (default severity: `error`). See [Python Behave](python_behave.md).*
 
 ### Quick Fixes
 For common structural errors (like a missing colon or misspelled keyword), place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
@@ -60,7 +82,10 @@ Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to au
 ## Navigation and UI
 
 ### Syntax Highlighting
-Gherkin PowerTools provides curated semantic syntax coloring that works cleanly on any VS Code theme (Dark or Light), highlighting keywords, tags, parameters, and table cells appropriately.
+Gherkin PowerTools ships a built-in, theme-adaptive TextMate grammar (`syntaxes/gherkin.tmLanguage.json`) combined with a 70+ dialect semantic highlighter, giving instant highlighting on any Dark or Light VS Code theme with no extra Gherkin extension required:
+- **Comments & Directives:** `#` comments and `# language:` headers use native TextMate comment scopes (also enabling `notIn: ["comment"]` auto-closing protection).
+- **Embedded DocStrings:** `"""json` / ```` ```json ```` and `"""xml` / ```` ```xml ```` DocStrings highlight with VS Code's native JSON and XML grammars.
+- **Steps, Data & Tags:** Highlights `@tags` / `@fixture.*`, keywords, quoted strings, `<placeholders>`, numeric values, and Data Table pipes (`|` and `\|` escapes).
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/highlighting.gif" alt="Semantic syntax highlighting" width="600" height="340" />
@@ -70,21 +95,37 @@ Gherkin PowerTools provides curated semantic syntax coloring that works cleanly 
 
 The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 - You can navigate large `.feature` files easily by clicking on scenarios or rules in the sidebar.
-- Outline nodes update in real-time as you type, and include the tags associated with each block for easier visual filtering.
+- Outline nodes update in real-time as you type, showing the full `Feature > Rule > Background / Scenario > Steps` hierarchy.
+
+### Semantic Folding & Native Editing Ergonomics
+
+Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
+- **Line Comments (`Toggle Line Comment` — <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
+- **Auto-Closing & Surrounding Pairs:** Typing `"` or `<` automatically closes the pair, and selecting text before typing `"`, `'`, `<`, or `|` wraps the selection cleanly; `"""` and ```` ``` ```` DocStrings auto-close as well.
+- **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized EN/ES/FR/DE/PT keywords) automatically indents the next line.
+- **AST Semantic Folding:** Collapse and expand `Feature`, `Rule`, `Background`, `Scenario`, `Scenario Outline`, `Examples`, Data Tables, multi-line DocStrings (even with internal blank lines), and `#` comment blocks across all 70+ Gherkin dialects.
+  Works seamlessly with native VS Code folding shortcuts such as **Fold All Block Comments** (<kbd>Ctrl+K Ctrl+/</kbd>), **Fold Level 2** (<kbd>Ctrl+K Ctrl+2</kbd>), **Fold All** (<kbd>Ctrl+K Ctrl+0</kbd>), and **Unfold All** (<kbd>Ctrl+K Ctrl+J</kbd>).
 
 ### Find All References
 When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) will instantly resolve all other usages of that step across your entire workspace. It will also link back to the Python `@step` decorator that implements it.
 
 ### Impact-Aware Step Rename
-You can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step.
+When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step that resolves to an indexed Python definition.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
 ### AST-Based Parameter Completion
-When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your Data Tables. This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
+When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).
+This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
 During mid-flight typing where the syntax tree is temporarily broken, it uses an instantaneous, constrained regex fallback to guarantee fluid keystroke responses.
+
+### Tag & `@fixture.*` Autocompletion (`@`)
+Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:
+- **Behave `@fixture.*` & Hooks (`environment.py`):** Surfaces `@fixture.<name>` definitions and tags handled by `before_tag`/`after_tag` hooks right at the top with their Python docstrings and source file locations.
+- **Workspace Tags by Frequency:** Suggests existing project tags (e.g., `@smoke`, `@regression`) ordered by scenario usage count so teams avoid silent tag typos.
+- **Context-Aware Guardrails:** Automatically excludes tags already placed on the same line and never triggers inside step prose (such as emails), `#` comments, Data Tables, or `"""` / ```` ``` ```` DocStrings.
 
 ### Breadcrumbs
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
 
 ### Dialect Support
-The extension supports over 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.
+The extension supports 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.

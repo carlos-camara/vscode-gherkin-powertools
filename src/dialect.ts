@@ -48,6 +48,15 @@ export class DialectService {
         ].filter(k => k.length > 0);
     }
 
+    public getPrimaryKeyword(dialect: Dialect, semanticType: 'given' | 'when' | 'then'): string {
+        const list = dialect[semanticType] || [];
+        const match = list.find(k => k.trim() !== '*' && k.trim().length > 0);
+        if (match) {
+            return match.trim();
+        }
+        return semanticType.charAt(0).toUpperCase() + semanticType.slice(1);
+    }
+
     public getBlockKeywords(dialect: Dialect): string[] {
         return [
             ...dialect.feature,

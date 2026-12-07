@@ -895,4 +895,257 @@ def step_impl(context):
 
         assert.strictEqual(errorThrown, false, 'debugScenario command threw an error');
     });
+
+    test('Simulate Semantic FoldingRangeProvider (AST + Comments)', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                '# Comment line 1',
+                '# Comment line 2',
+                'Feature: E2E Folding',
+                '  Background:',
+                '    Given setup step 1',
+                '    And setup step 2',
+                '',
+                '  Rule: Checkout',
+                '    Scenario Outline: Payload',
+                '      Given JSON payload:',
+                '        """json',
+                '        {',
+                '',
+                '          "ok": true',
+                '        }',
+                '        """',
+                '      When table rows:',
+                '        | k | v |',
+                '        | a | 1 |',
+                '      Examples:',
+                '        | x |',
+                '        | 1 |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        const ranges = await vscode.commands.executeCommand<vscode.FoldingRange[]>(
+            'vscode.executeFoldingRangeProvider',
+            document.uri
+        );
+
+        assert.ok(ranges && ranges.length > 0, 'FoldingRangeProvider returned no folding ranges');
+        assert.ok(
+            ranges.some(r => r.start === 0 && r.end === 1 && r.kind === vscode.FoldingRangeKind.Comment),
+            'Should fold consecutive # comment block'
+        );
+        assert.ok(ranges.some(r => r.start === 2 && r.end === 21), 'Should fold Feature');
+        assert.ok(ranges.some(r => r.start === 3 && r.end === 5), 'Should fold Background');
+        assert.ok(ranges.some(r => r.start === 7 && r.end === 21), 'Should fold Rule');
+        assert.ok(ranges.some(r => r.start === 8 && r.end === 21), 'Should fold Scenario Outline');
+        assert.ok(ranges.some(r => r.start === 10 && r.end === 15), 'Should fold DocString with internal blank line');
+        assert.ok(ranges.some(r => r.start === 17 && r.end === 18), 'Should fold DataTable');
+        assert.ok(ranges.some(r => r.start === 19 && r.end === 21), 'Should fold Examples');
+    });
+
+    test('Simulate Native Line Comment Toggle via language-configuration.json', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: 'Feature: Comments\n  Scenario: Toggle\n    Given a step to comment\n'
+        });
+        const editor = await vscode.window.showTextDocument(document);
+        editor.selection = new vscode.Selection(new vscode.Position(2, 4), new vscode.Position(2, 4));
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        // Comment the step line with native VS Code Ctrl+/ command
+        await vscode.commands.executeCommand('editor.action.commentLine');
+        assert.ok(
+            document.lineAt(2).text.trim().startsWith('#'),
+            `Expected line to be commented with '#', got: "${document.lineAt(2).text}"`
+        );
+
+        // Toggle comment off again
+        await vscode.commands.executeCommand('editor.action.commentLine');
+        assert.strictEqual(
+            document.lineAt(2).text.trim(),
+            'Given a step to comment',
+            'Expected second commentLine toggle to uncomment the step cleanly'
+        );
+    });
+
+    test('Simulate @tag and @fixture.* Autocompletion', async () => {
+        if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+            assert.fail('No workspace folder open for E2E tag completion test');
+        }
+
+        const workspaceUri = vscode.workspace.workspaceFolders[0].uri;
+        const envUri = vscode.Uri.joinPath(workspaceUri, 'src', 'test', 'fixtures', 'behave', 'features', 'environment.py');
+        const envContent = Buffer.from([
+            'from behave import fixture',
+            '',
+            '@fixture',
+            'def e2e_browser(context):',
+            '    """Temp E2E browser fixture."""',
+            '    yield',
+            '',
+            'def before_tag(context, tag):',
+            '    if tag == "e2e_reset":',
+            '        pass'
+        ].join('\n'), 'utf8');
+
+        await vscode.workspace.fs.writeFile(envUri, envContent);
+
+        try {
+            // Open environment.py so EnvironmentIndexService indexes it immediately via EventBus
+            const envDoc = await vscode.workspace.openTextDocument(envUri);
+            await vscode.window.showTextDocument(envDoc);
+            await new Promise(resolve => setTimeout(resolve, 400));
+
+            const featDoc = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: '@local_e2e_tag\nFeature: E2E Tag Completion\n  @\n  Scenario: Demo\n    Given a step\n'
+            });
+            await vscode.window.showTextDocument(featDoc);
+            await new Promise(resolve => setTimeout(resolve, 400));
+
+            const position = new vscode.Position(2, 3); // Right after '  @'
+            const completions = await vscode.commands.executeCommand<vscode.CompletionList>(
+                'vscode.executeCompletionItemProvider',
+                featDoc.uri,
+                position,
+                '@'
+            );
+
+            assert.ok(completions && completions.items.length > 0, 'Tag completion provider returned no items');
+            const labels = completions.items.map(i => typeof i.label === 'string' ? i.label : i.label.label);
+            assert.ok(labels.includes('@fixture.e2e_browser'), `Expected @fixture.e2e_browser in [${labels.join(', ')}]`);
+            assert.ok(labels.includes('@e2e_reset'), `Expected @e2e_reset in [${labels.join(', ')}]`);
+            assert.ok(labels.includes('@local_e2e_tag'), `Expected @local_e2e_tag in [${labels.join(', ')}]`);
+        } finally {
+            try {
+                await vscode.workspace.fs.delete(envUri);
+            } catch {
+                // ignore cleanup errors
+            }
+        }
+    });
+
+    test('Simulate Scenario Outline Examples Column Validation & Quick Fix', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: Outline Validation E2E',
+                '  Scenario Outline: Missing and unused columns',
+                '    Given user <user> gets <discount> off',
+                '    Examples:',
+                '      | user  | extra |',
+                '      | alice | 1     |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+
+        let diags: vscode.Diagnostic[] = [];
+        for (let i = 0; i < 20; i++) {
+            diags = vscode.languages.getDiagnostics(document.uri);
+            if (diags.some(d => d.code === 'missing-example-column') && diags.some(d => d.code === 'unused-example-column')) {
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 400));
+        }
+
+        const missingDiag = diags.find(d => d.code === 'missing-example-column');
+        const unusedDiag = diags.find(d => d.code === 'unused-example-column');
+        assert.ok(missingDiag, 'Expected missing-example-column diagnostic for <discount>');
+        assert.ok(unusedDiag, 'Expected unused-example-column diagnostic for extra');
+
+        const codeActions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+            'vscode.executeCodeActionProvider',
+            document.uri,
+            missingDiag.range,
+            vscode.CodeActionKind.QuickFix.value
+        );
+
+        const addColAction = (codeActions || []).find(a => a.title.includes("Add '<discount>' column to Examples"));
+        assert.ok(addColAction && addColAction.edit, 'Expected Quick Fix to add <discount> column to Examples');
+
+        const applied = await vscode.workspace.applyEdit(addColAction.edit);
+        assert.ok(applied, 'Failed to apply Add <discount> column edit');
+        assert.ok(document.getText().includes('| user  | extra | discount |'), 'Header row should include new discount column');
+        assert.ok(document.getText().includes('| alice | 1     |  |'), 'Body row should include empty cell for new column');
+    });
+
+    test('Simulate On-Type Table Auto-Alignment (| and Enter)', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: OnType E2E',
+                '  Scenario Outline: Table alignment',
+                '    Given tier <tier> with rate <rate>',
+                '    Examples:',
+                '      | tier | rate |',
+                '      | platinum | 30|'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 400));
+
+        const edits = await vscode.commands.executeCommand<vscode.TextEdit[]>(
+            'vscode.executeFormatOnTypeProvider',
+            document.uri,
+            new vscode.Position(5, 22),
+            '|',
+            { tabSize: 2, insertSpaces: true }
+        );
+
+        assert.ok(edits && edits.length > 0, 'OnType formatting provider returned no edits for |');
+        const wsEdit = new vscode.WorkspaceEdit();
+        wsEdit.set(document.uri, edits);
+        const applied = await vscode.workspace.applyEdit(wsEdit);
+        assert.ok(applied, 'Failed to apply on-type table edits');
+
+        assert.strictEqual(document.lineAt(4).text, '      | tier     | rate |');
+        assert.strictEqual(document.lineAt(5).text, '      | platinum | 30   |');
+    });
+
+    test('Simulate Scenario Outline <placeholder> Completion Inside Auto-Closed <>', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: AutoClose Outline E2E',
+                '  Scenario Outline: Add item',
+                '    When the user adds "<>" to the cart',
+                '    Examples:',
+                '      | item_label |',
+                '      | Book       |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 400));
+
+        const posBetween = new vscode.Position(2, '    When the user adds "<'.length);
+        const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+            'vscode.executeCompletionItemProvider',
+            document.uri,
+            posBetween,
+            '<'
+        );
+
+        assert.ok(list && list.items.length > 0, 'Expected outline completion items');
+        const item = list.items.find(i => (typeof i.label === 'string' ? i.label : i.label.label) === 'item_label');
+        assert.ok(item, 'Expected item_label completion item');
+
+        const range = (item!.range instanceof vscode.Range
+            ? item!.range
+            : (item!.range as { inserting: vscode.Range; replacing: vscode.Range }).replacing);
+        assert.strictEqual(range.start.character, posBetween.character);
+        assert.strictEqual(range.end.character, posBetween.character + 1, 'Expected completion range to consume auto-closed >');
+
+        const insertVal = item!.insertText instanceof vscode.SnippetString
+            ? item!.insertText.value.replace('$0', '')
+            : String(item!.insertText || '');
+        const wsEdit = new vscode.WorkspaceEdit();
+        wsEdit.replace(document.uri, range, insertVal);
+        const applied = await vscode.workspace.applyEdit(wsEdit);
+        assert.ok(applied, 'Failed to apply completion edit');
+
+        assert.strictEqual(document.lineAt(2).text, '    When the user adds "<item_label>" to the cart');
+    });
 });

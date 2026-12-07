@@ -24,22 +24,25 @@ The fastest way to install is via the VS Code Marketplace:
 Once installed, open any `.feature` file in your workspace. The extension activates automatically.
 
 You immediately get:
-- **Semantic Highlighting** for keywords, tags, and parameters.
-- **Document Outline** in the explorer sidebar to navigate features and scenarios.
+- **Built-in TextMate & Semantic Highlighting** for keywords, `#` comments, `@tags`, `<placeholders>`, strings, numbers, tables, and embedded JSON/XML DocStrings.
+- **Document Outline & AST Semantic Folding** to navigate and collapse Features, Rules, Scenarios, Examples, Data Tables, DocStrings, and `#` comment blocks.
+- **Native Editor Ergonomics** including live on-type table auto-alignment (`|` and `Enter`), `#` line comments (`Toggle Line Comment`), auto-closing pairs (`"..."`, `<...>`, `"""`), and smart auto-indentation after block headers.
 
 ---
 
 ## 3. Formatting
 
-Try out the AST-powered formatter. Mess up the alignment of an `Examples:` table, then format the document:
+Try out both live table alignment and the AST-powered document formatter:
 
-- **macOS:** <kbd>Shift+Option+F</kbd>
-- **Windows / Linux:** <kbd>Shift+Alt+F</kbd>
+- **Live Table Alignment (Enabled by Default):** Type `|` to close any cell or press <kbd>Enter</kbd> at the end of a Data Table or `Examples:` row to align columns automatically as you type.
+- **Format Document (macOS):** <kbd>Shift+Option+F</kbd>
+- **Format Document (Windows / Linux):** <kbd>Shift+Alt+F</kbd>
 - Or open the Command Palette and type **Format Document**.
-- Or right-click in the editor and select **Gherkin PowerTools > Format Document**.
+- Or right-click in the editor and select **Gherkin PowerTools > Format Gherkin Document**.
 
-> [!NOTE]
-> The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted. If you explicitly request formatting (via shortcut or command palette) on an invalid document, you will see a non-intrusive notification explaining why it couldn't format.
+!!! note
+    The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
+    If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="600" height="340" />
@@ -63,9 +66,9 @@ Place your cursor anywhere on the line with the underlined text and press <kbd>C
 
 When you open a workspace with Behave step definitions, Gherkin PowerTools automatically detects them.
 
-1. **Go to Definition**: <kbd>F12</kbd> (<kbd>F12</kbd>) from a step in your `.feature` file to jump to the python code.
-2. **Hover Information**: Hover over a step to see its Python signature, documentation string, and source file.
-3. **Step Autocompletion**: Start typing `Given`, `When`, or `Then` to get intelligent step suggestions.
+1. **Go to Definition**: Press <kbd>F12</kbd> from a step or `@tag`/`@fixture.*` in your `.feature` file to jump to the Python step implementation or `environment.py` hook/fixture.
+2. **Hover Information & Inlay Hints**: Hover over a step, `Examples:` row, or `@tag` to see signatures, docstrings, or interpolated previews, with inline Python parameter name inlay hints shown next to matched arguments.
+3. **Step & Tag Autocompletion**: Start typing `Given`, `When`, or `Then` for step suggestions, or type `@` on a tag line for `@fixture.*` and workspace tag suggestions.
 
 ---
 
@@ -75,7 +78,8 @@ Gherkin PowerTools strictly adheres to VS Code's **Workspace Trust** model to ke
 
 | Capability | Status in Restricted Mode | Rationale |
 |---|---|---|
-| **Syntax Highlighting** | ✅ Available | Completely safe, relies only on static grammar files. |
+| **Syntax Highlighting** | ✅ Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
+| **Semantic Folding & Native Editing** | ✅ Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
 | **Document Formatting** | ✅ Available | Completely safe, relies on static AST rules without executing workspace code. |
 | **Gherkin Linter & Diagnostics** | ✅ Available | Safe static parsing to detect structural typos and missing colons. |
 | **Behave Step Discovery** | ✅ Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
@@ -89,8 +93,9 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 
 ---
 
-> [!IMPORTANT]
-> To use Python Behave execution and step generation features, you **MUST** have a valid Workspace Folder opened in VS Code. Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
+!!! warning "Workspace Folder Required"
+    To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+    Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 
@@ -98,7 +103,7 @@ On your first run in a Python workspace, the **First-Run Onboarding Experience**
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="600" height="340" />
 </div>
 
-To generate your first Python step, write an undefined step in your `.feature` file, press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS), and select **Generate Python Step Definition**.
+To generate your first Python step, write an undefined step in your `.feature` file, press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS), and select **Create empty step definition**.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="600" height="340" />
@@ -116,11 +121,12 @@ To run your tests, simply open the **Testing** panel in the VS Code sidebar. The
 
 ## 6. Command Center & Context Menus
 
-If you ever forget a command or shortcut, press <kbd>Ctrl+Shift+P</kbd> (<kbd>Cmd+Shift+P</kbd> on macOS) and search for **Gherkin PowerTools: Command Center**.
+If you ever forget a command or shortcut, press <kbd>Alt+Shift+G</kbd> inside any `.feature` file (or open the Command Palette with <kbd>Ctrl+Shift+P</kbd> / <kbd>Cmd+Shift+P</kbd> and search for **Gherkin PowerTools: Command Center**).
+Built-in shortcuts inside `.feature` editors also include <kbd>Alt+Shift+H</kbd> (**Show Gherkin Health**) and <kbd>Alt+Shift+D</kbd> (**Diagnose Workspace**).
 
 This opens an interactive quick-pick menu that groups all the extension's capabilities (formatting, running tests, diagnosing workspace, viewing statistics) into one unified searchable list.
 
-**Editor Context Menus:** You can also access many of these features quickly by right-clicking anywhere in a `.feature` file to open the **Gherkin PowerTools** submenu (which includes Format, Diagnose Workspace, and Show Gherkin Health).
+**Editor Context Menus:** You can also access many of these features quickly by right-clicking anywhere in a `.feature` file to open the **Gherkin PowerTools** submenu (which includes **Format Gherkin Document**, **Diagnose Workspace**, and **Show Gherkin Health**).
 Additionally, if you right-click directly on a valid Gherkin step, a dynamic **Rename Step** option will appear within the **Gherkin PowerTools** submenu, allowing you to instantly rename the step across your entire workspace.
 
 <div align="center">
@@ -159,7 +165,7 @@ You can always dismiss these suggestions or click "Don't show again" to permanen
 ## Next Steps
 
 Explore the full capabilities:
-- [Gherkin Editing](gherkin_editing.md) (Formatting)
+- [Gherkin Editing](gherkin_editing.md) (Formatting, Semantic Folding & Navigation)
 - [Diagnostics & Quick Fixes](diagnostics_and_fixes.md) (Linter & Anti-Patterns)
 - [Python Behave](python_behave.md) (Navigation & Generation)
 - [Run and Debug](run_and_debug.md) (Test Explorer)

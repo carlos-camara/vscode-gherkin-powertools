@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import inspect
 from behave.formatter.base import Formatter
@@ -10,19 +11,33 @@ class VSCodeFormatter(Formatter):
     def __init__(self, stream_opener, config):
         super(VSCodeFormatter, self).__init__(stream_opener, config)
         self._step_queue = []
+        self._scenario_executed_step = False
+        self._events_fp = None
+        events_file = os.environ.get("VSCODE_BEHAVE_EVENTS_FILE")
+        if events_file:
+            try:
+                self._events_fp = open(events_file, "a", encoding="utf-8")
+            except OSError:
+                self._events_fp = None
 
     def step(self, step):
         self._step_queue.append(step)
 
-    def feature(self, feature):
-        self._emit("feature", {
-            "name": feature.name,
-            "filename": feature.filename,
-            "line": feature.line
-        })
-
-    def scenario(self, scenario):
+    def _finalize_current_scenario(self):
         if getattr(self, 'current_scenario', None):
+            if self._scenario_executed_step and self._step_queue:
+                for remaining_step in self._step_queue:
+                    status_obj = getattr(remaining_step, 'status', 'skipped')
+                    status_name = status_obj.name if hasattr(status_obj, 'name') else str(status_obj)
+                    if status_name in ('untested', 'skipped'):
+                        status_name = 'skipped'
+                    self._emit("step", {
+                        "name": getattr(remaining_step, 'name', ''),
+                        "line": getattr(remaining_step, 'line', None),
+                        "status": status_name,
+                        "duration": 0
+                    })
+
             error_msg = getattr(self.current_scenario, "error_message", None)
             if error_msg:
                 error_msg = error_msg.strip()
@@ -32,6 +47,20 @@ class VSCodeFormatter(Formatter):
                 "error_message": error_msg,
                 "context_snapshot": getattr(self, 'last_context_snapshot', None)
             })
+            self.current_scenario = None
+        self._step_queue = []
+        self._scenario_executed_step = False
+
+    def feature(self, feature):
+        self._finalize_current_scenario()
+        self._emit("feature", {
+            "name": feature.name,
+            "filename": feature.filename,
+            "line": feature.line
+        })
+
+    def scenario(self, scenario):
+        self._finalize_current_scenario()
         self.current_scenario = scenario
         self.scenario_context = None
         self.last_context_snapshot = None
@@ -42,6 +71,7 @@ class VSCodeFormatter(Formatter):
         })
 
     def match(self, match):
+        self._scenario_executed_step = True
         if self._step_queue:
             current_step = self._step_queue[0]
             self._emit("step_start", {
@@ -50,6 +80,7 @@ class VSCodeFormatter(Formatter):
             })
 
     def result(self, step):
+        self._scenario_executed_step = True
         if self._step_queue:
             self._step_queue.pop(0)
 
@@ -60,6 +91,7 @@ class VSCodeFormatter(Formatter):
 
         data = {
             "name": step.name,
+            "line": getattr(step, 'line', None),
             "status": step.status.name if hasattr(step.status, 'name') else str(step.status),
             "duration": getattr(step, 'duration', 0)
         }
@@ -81,21 +113,28 @@ class VSCodeFormatter(Formatter):
         self._emit("step", data)
 
     def eof(self):
-        if getattr(self, 'current_scenario', None):
-            error_msg = getattr(self.current_scenario, "error_message", None)
-            if error_msg:
-                error_msg = error_msg.strip()
-            self._emit("scenario_result", {
-                "line": self.current_scenario.line,
-                "status": self.current_scenario.status.name if hasattr(self.current_scenario.status, 'name') else str(self.current_scenario.status),
-                "error_message": error_msg,
-                "context_snapshot": getattr(self, 'last_context_snapshot', None)
-            })
-            self.current_scenario = None
+        self._finalize_current_scenario()
         self._emit("eof", {})
+
+    def close(self):
+        if getattr(self, '_events_fp', None):
+            try:
+                self._events_fp.flush()
+                self._events_fp.close()
+            except OSError:
+                pass
+            self._events_fp = None
+        super(VSCodeFormatter, self).close()
 
     def _emit(self, event, data):
         payload = json.dumps({"event": event, "data": data})
+        if getattr(self, '_events_fp', None):
+            try:
+                self._events_fp.write(f"{payload}\n")
+                self._events_fp.flush()
+                return
+            except OSError:
+                pass
         sys.stdout.write(f"\n##VSCODE_BEHAVE_EVENT:{payload}\n")
         sys.stdout.flush()
 

@@ -32,14 +32,15 @@
 > Check every area that is touched by this PR — even indirectly.
 
 ### Core Engine
-- [ ] **Formatter** — AST-based indentation, table alignment, tag wrapping (`formatter.ts`)
-- [ ] **Linter / Diagnostics** — real-time error detection, cascading error suppression, hybrid parse (`linter.ts`, `diagnostics.ts`)
-- [ ] **Quick Fixes / Code Actions** — insert `:`, fix typos (Levenshtein), convert `Scenario → Outline`, close table row, generate step stub (`codeAction.ts`)
-- [ ] **IntelliSense / Completion** — step suggestions, `<param>` autocompletion from Examples tables (`completion.ts`)
-- [ ] **Hover Provider** — Python function signature + docstring, tag blast-radius counter (`hover.ts`)
-- [ ] **Go to Definition** — jump from Gherkin step to Python `@given/@when/@then` decorator (`definition.ts`)
-- [ ] **Semantic Highlighter** — outline-parameter coloring inside step text (`highlighter.ts`)
-- [ ] **Symbol / Outline Provider** — Feature / Rule / Scenario tree in VS Code sidebar (`outline.ts`)
+- [ ] **Formatter** — AST-based indentation, table alignment, on-type table formatting (`|` / `Enter`), tag wrapping (`formatter.ts`)
+- [ ] **Linter / Diagnostics** — real-time error detection, `Examples:` column validation, cascading error suppression, hybrid parse (`linter.ts`, `diagnostics.ts`, `antiPatternEngine.ts`, `suppressions.ts`)
+- [ ] **Quick Fixes / Code Actions** — insert `:`, fix typos (Levenshtein), convert `Scenario → Outline`, fix table cells, add/remove `Examples:` columns, switch step keyword, create step stub (`codeAction.ts`)
+- [ ] **IntelliSense / Completion & Inlay Hints** — step suggestions, `<param>` & `@tag`/`@fixture.*` completion, parameter inlay hints (`completion.ts`, `inlayHints.ts`, `environmentIndex.ts`)
+- [ ] **Hover Provider** — Python function signature + docstring, Scenario Outline row preview, tag blast-radius & `environment.py` hooks (`hover.ts`)
+- [ ] **Go to Definition & References** — jump between Gherkin steps/`@tags` and Python definitions/hooks, Find All References (`definition.ts`, `references.ts`)
+- [ ] **Refactoring & Impact Analysis** — Rename Step (`F2`), Extract Step, Blast Radius CodeLenses (`renameProvider.ts`, `refactoring.ts`, `impactCodeLens.ts`)
+- [ ] **Grammar, Highlighter, Outline & Folding** — built-in TextMate grammar, language configuration, semantic highlighter, Outline, AST folding (`syntaxes/gherkin.tmLanguage.json`, `language-configuration.json`, `highlighter.ts`, `outline.ts`, `folding.ts`)
+- [ ] **Standalone CLI** — `@carlos-camara/gherkin-pt` commands, SARIF/Markdown/JSON output (`src/cli/`)
 
 ### Execution Engine
 - [ ] **Test Explorer (Test Controller)** — native VS Code Testing sidebar integration, live tree updates, run/debug/edit modes (`testController.ts`)
@@ -73,25 +74,25 @@
 > All boxes **must** be checked before requesting review.
 
 ### Automated Tests
-- [ ] Extension compiles without errors: `npm run compile`
+- [ ] Extension compiles and typechecks without errors: `npm run compile && npm run typecheck`
+- [ ] Static linting & config sync pass: `npm run lint && npm run check:config`
 - [ ] All unit tests pass: `npm test`
-- [ ] All E2E tests pass (Mocha): `npm test` (includes `src/test/e2e/`)
+- [ ] All E2E tests pass: `npm run test:e2e`
 - [ ] Coverage not regressed: `npm run coverage`
-- [ ] Linting passes: `npm run lint`
 
 ### Manual Verification (check what applies)
 
 #### Formatter
 - [ ] Formatted a complex `.feature` with multi-step tables, tags, and `Scenario Outline` — output is pixel-perfect
 - [ ] `Format Selection` (range format) works correctly on partial content
-- [ ] Config `tables.alignToKeyword`, `indentation.steps`, `tags.wrapColumn` applied correctly after dynamic change
+- [ ] Config `tables.alignToKeyword`, `indentation.steps`, `tags.format`, and `tags.sort` applied correctly after dynamic change
 
 #### Linter & Quick Fixes
 - [ ] Missing `:` on `Feature` / `Scenario` is detected and quick-fixed
 - [ ] Misspelled keyword (`Givn`, `Featur`, `Wehn`) is caught and corrected
 - [ ] `Scenario` + `Examples` block triggers "Convert to Scenario Outline" action
-- [ ] Unclosed table row `|` is detected and pipe-closure fix is offered
-- [ ] Undefined step triggers ⚠️ diagnostic + "Create step definition" quick fix
+- [ ] Table column mismatch is detected and `Add missing cells` / `Remove extra cells` Quick Fix is offered
+- [ ] Undefined step triggers ❌ error diagnostic + `Create empty step definition` (and `Change keyword to '...'` if defined under another decorator) Quick Fix
 - [ ] Spanish / French / other dialect `.feature` files linted correctly (no false positives)
 - [ ] Rapid typing → debounce fires correctly — no stale diagnostics
 
@@ -107,7 +108,7 @@
 - [ ] Tree updates live as you type (within ~400 ms, no save required)
 - [ ] ▶ Run button executes the correct item; pass ✅ / fail ❌ badges appear after completion
 - [ ] 🐞 Debug button opens a debug session; Variables / Call Stack panels work; spinner clears correctly after session ends
-- [ ] ✏️ Edit args dialog saves args to Workspace Settings when "Save" is chosen; keeps them volatile when dismissed
+- [ ] ✏️ Edit args dialog saves args to Workspace Settings when "Save to Workspace" is chosen, or applies them to the current session when "Just for this session" is chosen
 - [ ] Cancelling a run/debug mid-way clears the spinner correctly
 
 #### Command Center
@@ -115,7 +116,7 @@
 - [ ] All sub-commands in the menu are present and functional
 
 #### Statistics & Onboarding
-- [ ] `Show Statistics Dashboard` opens the Webview and renders correct feature/scenario/step counts
+- [ ] `Show Gherkin Health` opens the Webview and renders correct feature/scenario/step counts and charts offline
 - [ ] First-run onboarding notification appears for a new Behave workspace (or can be re-triggered via command)
 
 ---
@@ -161,12 +162,19 @@ If breaking:
 - [ ] `mkdocs.yml`
 - [ ] `docs/getting_started.md`
 - [ ] `docs/gherkin_editing.md`
+- [ ] `docs/diagnostics_and_fixes.md`
 - [ ] `docs/python_behave.md`
 - [ ] `docs/run_and_debug.md`
-- [ ] `docs/analytics.md`
+- [ ] `docs/gherkin_health.md`
 - [ ] `docs/configuration.md`
+- [ ] `docs/configuration_profiles.md`
+- [ ] `docs/commands.md`
+- [ ] `docs/cli.md`
+- [ ] `docs/capability_contract.md`
+- [ ] `docs/performance.md`
 - [ ] `docs/compatibility.md`
 - [ ] `docs/troubleshooting.md`
+- [ ] `docs/architecture.md`
 - [ ] `CHANGELOG.md`
 
 ---

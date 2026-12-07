@@ -69,24 +69,24 @@ Virtual environments (`.venv`, `env`, `node_modules`, etc.) are automatically ex
 
 ## I see double squiggles for Undefined, Ambiguous Steps or Syntax Errors
 **Symptom:** Your feature file displays two overlapping underlines (e.g., one yellow, one red) for the same undefined step, ambiguous step, or syntax error (such as a misspelled keyword). The generic `Syntax Error` might also mask the Quick Fix bulb.
-**Likely Causes:** Both the realtime Linter and the BDD Anti-pattern Detection Engine are configured to report on the same file, but the filtering mechanism failed or configuration is conflicting.
-**Diagnostic Steps:** Check if `"gherkinPowerTools.antiPatterns.enabled": true` is set. The Anti-pattern Diagnostics Manager is designed to automatically filter out `undefined-steps`, `ambiguous-steps`, and `syntax-errors` from visual editor diagnostics to prevent conflicts with the realtime Linter (which provides the highly-granular Quick Fixes).
+**Likely Causes:** Both the real-time linter and the BDD Anti-pattern Detection Engine are configured to report on the same file, but the filtering mechanism failed or configuration is conflicting.
+**Diagnostic Steps:** Check if `"gherkinPowerTools.antiPatterns.enabled": true` is set. The Anti-pattern Diagnostics Manager is designed to automatically filter out `undefined-step`, `ambiguous-step`, and `syntax-error` from visual editor diagnostics to prevent conflicts with the real-time linter (which provides the highly-granular Quick Fixes).
 **Resolution:** This should be handled automatically by the extension (as of version 1.8.7). If you still see it, try reloading the VS Code window, or temporarily set the conflicting rule to `"off"` in `gherkinPowerTools.rules`.
 
-## Diagnostic suppression (Ignore this error) doesn't seem to work
-**Symptom:** You clicked "Ignore this error" on a diagnostic (like `oversized-scenario`), but the warning still appears.
+## Diagnostic suppression (`Suppress '<rule-id>'`) doesn't seem to work
+**Symptom:** You clicked `Suppress '<rule-id>'` on a diagnostic (like `oversized-scenario`), but the warning still appears.
 **Likely Causes:** In older versions, suppressions were strictly case-sensitive and didn't support multi-root workspaces correctly.
 **Resolution:** Upgrade to version 1.8.6+. Suppressions are now safely canonicalized across macOS and Windows, and properly scoped to the active workspace folder. Check your `.gherkin-pt-suppressions.json` in the root of the specific workspace folder.
 
-## Rule Configuration (like maxSteps) is ignored
+## Rule Configuration (like `maxSteps`) is ignored
 **Symptom:** You configured a rule like `oversized-scenario` to use a custom threshold (e.g. `maxSteps: 20`), but the engine still uses the default threshold.
-**Likely Causes:** You might have used the legacy string-based format or incorrectly nested the object.
-**Resolution:** Ensure you are using the Object-based configuration correctly in `gherkinPowerTools.rules`. It must look like this:
+**Likely Causes:** You placed `maxSteps` at the top level of the rule object instead of nesting it under `params`, or placed an object-form rule inside `.gherkin-powertoolsrc.json` (which currently only accepts string severities).
+**Resolution:** Configure custom rule parameters inside VS Code settings using a nested `params` object:
 ```json
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "maxSteps": 20
+        "params": { "maxSteps": 20 }
     }
 }
 ```
@@ -116,8 +116,6 @@ If you are in a **Multi-Root Workspace**, and the feature file being edited does
 **Likely Causes:** The target Python file exists but is unreadable (e.g., due to strict filesystem permissions or a temporarily disconnected remote filesystem like SSH/WSL).
 **Resolution:** This is a deliberate safety mechanism to prevent the extension from assuming the file is empty and injecting conflicting boilerplate. Verify your file permissions and remote connection status, then try generating the step again.
 
-## Test Explorer and Debugging
-
 ## Test Explorer is empty
 **Symptom:** You open the Testing sidebar, but no feature files or scenarios appear.
 **Likely Causes:** The extension hasn't finished indexing, or there are no valid `.feature` files in the workspace.
@@ -126,7 +124,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 **Resolution:** Fix any critical syntax errors in your Gherkin.
 
 ## Test Execution is Blocked (Untrusted Workspace or External File)
-**Symptom:** You attempt to run a test from the Test Explorer or CodeLens, but VS Code blocks the execution or throws a "Cannot run Behave against a file outside of a workspace folder" error.
+**Symptom:** You attempt to run a test from the Test Explorer or editor gutter, but VS Code blocks the execution or throws a "Cannot run Behave against a file outside of a workspace folder" error.
 **Likely Causes:**
 
 1. The extension uses VS Code's Workspace Trust API. If your workspace is marked as "Untrusted" (Restricted Mode), test execution is disabled.
@@ -185,10 +183,10 @@ If you need to point to a specific local Python virtual environment via an absol
 2. Ensure you have installed the Behave dependencies on the remote host/container.
 3. If using the CLI (`npx @carlos-camara/gherkin-pt`), ensure you run it from the **Integrated Terminal** in VS Code, which is connected to your remote environment, rather than your local OS terminal.
 
-## Statistics are empty or incomplete
-**Symptom:** The Project Statistics dashboard shows 0 features.
-**Likely Causes:** The workspace indexer was interrupted, or you opened the dashboard immediately upon launching VS Code before the 2-second background scan completed.
-**Resolution:** Wait a few seconds, then close and reopen the dashboard.
+## Gherkin Health Dashboard is empty or incomplete
+**Symptom:** Running **Show Gherkin Health** shows `0` features or `0 Total Step Defs`, or misses files you know exist.
+**Likely Causes:** The dashboard was opened immediately upon launching VS Code before the ~2-second deferred background scan completed, or `gherkinPowerTools.behave.stepGlobs` does not cover the locations of all your Python step files.
+**Resolution:** Wait a few seconds and refresh the dashboard, and verify that `gherkinPowerTools.behave.stepGlobs` (or your native `behave.ini` / `pyproject.toml` paths) includes all step directories.
 
 ## Large workspace performance is poor
 **Symptom:** VS Code feels slow when typing in `.feature` files.
@@ -201,11 +199,6 @@ If you need to point to a specific local Python virtual environment via an absol
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing AST Parser and Cache performance metrics" width="600" height="340" />
 </div>
 
-## Gherkin Health Dashboard is empty or incomplete
-**Symptom:** You run "Show Gherkin Health" but the dashboard says "0 Total Step Defs" or misses files you know exist.
-**Likely Causes:** Your `gherkinPowerTools.behave.stepGlobs` configuration does not cover the locations of all your steps.
-**Resolution:** Ensure your Python step paths are correctly set in settings (`gherkinPowerTools.behave.stepGlobs`). The proactive indexer will automatically scan them upon running the command.
-
 ## Rename Step does not find all usages
 **Symptom:** You invoke the native VS Code `Rename Symbol` command (e.g., <kbd>F2</kbd>) on a Gherkin step, rename it, but some `.feature` files still use the old step name.
 **Likely Causes:** The affected `.feature` files were not yet indexed in the `WorkspaceGraph`, or the Workspace Graph failed to initialize.
@@ -215,11 +208,11 @@ If you need to point to a specific local Python virtual environment via an absol
 2. Run **Gherkin PowerTools: Diagnose Workspace** and check the **Bootstrap Capabilities** section. If the `Workspace Graph` shows a `failed` state, review the error message provided.
 
     <div align="center">
-      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/bootstrap-diagnostics-view.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
+      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
     </div>
 
 3. Check the "Discovered Steps" section.
-**Resolution:** Verify `stepGlobs` covers all relevant step files. If a capability failed, you can restart the extension Host. The graph is rebuilt automatically when files are saved.
+**Resolution:** Verify `stepGlobs` covers all relevant step files. If a capability failed, you can restart the Extension Host. The graph is rebuilt automatically when files are saved.
 
 ## Rename Step is not visible in the Context Menu
 **Symptom:** You right-click in the editor, but "Rename Step" does not appear in the Gherkin PowerTools context submenu.
@@ -231,8 +224,8 @@ If you need to point to a specific local Python virtual environment via an absol
 **Likely Causes:** The selection may not span multiple step lines, or no Python step files were found in the workspace.
 **Diagnostic Steps:**
 1. Ensure you have selected at least two step lines (the selection must include both start and end lines).
-2. Confirm that at least one Python step file exists within your `stepGlobs`.
-**Resolution:** If no Python files appear in the file picker, add the correct glob to `gherkinPowerTools.behave.stepGlobs`.
+2. Confirm that at least one Python step file exists under a `steps/` directory (`**/steps/*.py`).
+**Resolution:** Ensure your workspace has at least one `**/steps/*.py` file so it appears in the target file picker.
 
 ## VS Code Freezes or Stutters on Massive Feature Files
 
@@ -252,16 +245,16 @@ If you need to point to a specific local Python virtual environment via an absol
 
 ## I accidentally dismissed a Contextual Recommendation
 **Symptom:** You clicked "Don't show again" on a helpful popup (like the Formatting or Dashboard recommendation) and want it back.
-**Likely Causes:** The extension saved your dismissal in the workspace state.
-**Resolution:** Run the **Gherkin PowerTools: Reset Contextual Recommendations** command from the Command Palette to clear dismissals and allow helpful prompts to appear again.
+**Likely Causes:** The extension saved your dismissal in VS Code's `globalState`.
+**Resolution:** Run the **Gherkin PowerTools: Reset Feature Recommendations** command from the Command Palette to clear dismissals and allow helpful prompts to appear again.
 
 ## Standalone CLI fails to resolve dependencies
 **Symptom:** Running `npx @carlos-camara/gherkin-pt analyze` fails with a "Cannot find module '@cucumber/gherkin'" error.
 **Likely Causes:** The CLI was installed globally or npm cached an outdated, non-scoped version of the CLI package.
-**Resolution:** Ensure you are using the explicitly scoped package (`@carlos-camara/gherkin-pt`) and force a cache clear by running `npx --yes --clear-cache @carlos-camara/gherkin-pt`.
+**Resolution:** Ensure you are using the explicitly scoped package at the latest version by running `npx --yes @carlos-camara/gherkin-pt@latest` (or run `npm cache clean --force` if npm cached a broken version).
 
 ## Formatter or Parser fails to load entirely
-**Symptom:** Formatting, diagnostics, and step generation suddenly stop working, and the VS Code Output Channel (Gherkin PowerTools) displays "Failed to load Cucumber modules after 3 retries".
+**Symptom:** Formatting, diagnostics, and step generation suddenly stop working, and the VS Code Output Channel (`Gherkin PowerTools`) displays `[Parser] Exhausted all retries for loading Cucumber modules. Parsing will fail.`.
 **Likely Causes:** Extremely slow Extension Host initialization or temporary filesystem locks preventing the loading of `@cucumber/gherkin` and `@cucumber/messages` modules.
 **Resolution:** The parser attempts to heal itself by retrying up to 3 times. If all retries are exhausted, you can manually force a reload of the VS Code window (`Developer: Reload Window`). This is exceedingly rare in production builds (VSIX) but can happen during local development.
 

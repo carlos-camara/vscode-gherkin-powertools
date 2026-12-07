@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SymbolCache } from './cache';
+import { SymbolCache, interpolateOutlineStepText } from './cache';
 import { dialectService } from './dialect';
 import { astRepository } from './ast';
 import type { Step } from '@cucumber/messages';
@@ -416,7 +416,7 @@ export class GherkinLinter {
                             for (const ruleChild of child.rule.children) {
                                 const ruleScenario = ruleChild.scenario || ruleChild.background;
                                 if (ruleScenario) {
-                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document);
+                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario);
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
                                     this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                                 }
@@ -425,7 +425,7 @@ export class GherkinLinter {
                     } else {
                         const scenario = child.scenario || child.background;
                         if (scenario) {
-                            await this.checkSteps(scenario.steps || [], diagnostics, document);
+                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario);
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
                             this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                         }
@@ -876,9 +876,217 @@ export class GherkinLinter {
             diagnostic.source = 'Gherkin Semantic';
             diagnostics.push(diagnostic);
         }
+
+        if (scenario && Array.isArray(scenario.examples) && scenario.examples.length > 0) {
+            this.checkOutlineExampleColumns(scenario, diagnostics, document);
+        }
     }
 
-    private async checkSteps(steps: readonly Step[], diagnostics: vscode.Diagnostic[], document: vscode.TextDocument) {
+    private checkOutlineExampleColumns(scenario: any, diagnostics: vscode.Diagnostic[], document: vscode.TextDocument) {
+        const examplesWithHeaders = (scenario.examples || []).filter(
+            (ex: any) => ex?.tableHeader && Array.isArray(ex.tableHeader.cells) && ex.tableHeader.cells.length > 0
+        );
+        if (examplesWithHeaders.length === 0) {
+            return;
+        }
+
+        interface ParsedExampleTable {
+            name: string;
+            headerLine: number;
+            bodyLines: number[];
+            headers: Set<string>;
+            cells: Array<{ value: string; line: number; column: number }>;
+        }
+
+        const tables: ParsedExampleTable[] = examplesWithHeaders.map((ex: any, idx: number) => {
+            const headerLine = Math.max(0, (ex.tableHeader.location?.line || 1) - 1);
+            const bodyLines = (ex.tableBody || []).map((row: any) => Math.max(0, (row.location?.line || 1) - 1));
+            const cells = (ex.tableHeader.cells || []).map((c: any) => ({
+                value: String(c.value || '').trim(),
+                line: Math.max(0, (c.location?.line || ex.tableHeader.location?.line || 1) - 1),
+                column: Math.max(0, (c.location?.column || 1) - 1)
+            }));
+            const headers = new Set<string>(cells.map((c: { value: string }) => c.value).filter(Boolean));
+            const rawName = (ex.name || '').trim();
+            return {
+                name: rawName || `Examples #${idx + 1}`,
+                headerLine,
+                bodyLines,
+                headers,
+                cells
+            };
+        });
+
+        const placeholderUsages: Array<{ name: string; range: vscode.Range }> = [];
+        const usedColumnNames = new Set<string>();
+
+        const collectPlaceholdersFromLine = (text: string, lineIndex: number, searchFromCol: number) => {
+            if (lineIndex < 0 || lineIndex >= document.lineCount) {
+                return;
+            }
+            const fullLine = document.lineAt(lineIndex).text;
+            let cursor = Math.max(0, searchFromCol);
+            for (const match of this.extractOutlinePlaceholders(text)) {
+                usedColumnNames.add(match.name);
+                const foundCol = fullLine.indexOf(match.token, cursor);
+                const startCol = foundCol !== -1 ? foundCol : Math.max(0, searchFromCol + match.index);
+                const endCol = Math.min(fullLine.length, startCol + match.token.length);
+                placeholderUsages.push({
+                    name: match.name,
+                    range: new vscode.Range(lineIndex, startCol, lineIndex, Math.max(startCol + 1, endCol))
+                });
+                cursor = endCol;
+            }
+        };
+
+        // 1. Collect placeholders from Scenario Outline title
+        if (scenario.name && scenario.location?.line) {
+            const titleLine = Math.max(0, scenario.location.line - 1);
+            const colonIdx = titleLine < document.lineCount ? document.lineAt(titleLine).text.indexOf(':') : -1;
+            collectPlaceholdersFromLine(scenario.name, titleLine, colonIdx !== -1 ? colonIdx + 1 : 0);
+        }
+
+        // 2. Collect placeholders from steps, step DataTables, and check DocStrings for used columns
+        const allHeaderNames = new Set<string>();
+        for (const t of tables) {
+            for (const h of t.headers) {
+                allHeaderNames.add(h);
+            }
+        }
+
+        for (const step of scenario.steps || []) {
+            const stepLine = Math.max(0, (step.location?.line || 1) - 1);
+            if (step.text) {
+                const lineText = stepLine < document.lineCount ? document.lineAt(stepLine).text : '';
+                const stepCol = Math.max(0, (step.location?.column || 1) - 1);
+                const textIdx = lineText.indexOf(step.text, stepCol);
+                collectPlaceholdersFromLine(step.text, stepLine, textIdx !== -1 ? textIdx : stepCol);
+            }
+
+            if (step.dataTable && Array.isArray(step.dataTable.rows)) {
+                for (const row of step.dataTable.rows) {
+                    const rowLine = Math.max(0, (row.location?.line || 1) - 1);
+                    for (const cell of row.cells || []) {
+                        if (cell.value) {
+                            const cellCol = Math.max(0, (cell.location?.column || 1) - 1);
+                            collectPlaceholdersFromLine(cell.value, rowLine, cellCol);
+                        }
+                    }
+                }
+            }
+
+            // For DocStrings, count any `<headerName>` occurrence as used so XML/HTML tags do not trigger false missing errors
+            if (step.docString && typeof step.docString.content === 'string') {
+                for (const headerName of allHeaderNames) {
+                    if (step.docString.content.includes(`<${headerName}>`)) {
+                        usedColumnNames.add(headerName);
+                    }
+                }
+            }
+        }
+
+        // 3. Flag placeholders missing from any Examples table in this outline
+        for (const usage of placeholderUsages) {
+            const missingTables = tables.filter(t => !t.headers.has(usage.name));
+            if (missingTables.length > 0) {
+                const message = tables.length === 1 || missingTables.length === tables.length
+                    ? `Placeholder '<${usage.name}>' is missing a matching column in Examples.`
+                    : `Placeholder '<${usage.name}>' is missing from Examples table(s): ${missingTables.map(t => t.name).join(', ')}.`;
+
+                const diagnostic = new RuleDiagnostic(
+                    usage.range,
+                    message,
+                    vscode.DiagnosticSeverity.Error,
+                    'missing-example-column',
+                    document.version,
+                    {
+                        columnName: usage.name,
+                        exampleTables: missingTables.map(t => ({
+                            headerLine: t.headerLine,
+                            bodyLines: t.bodyLines
+                        }))
+                    }
+                );
+                diagnostic.source = 'Gherkin Semantic';
+                diagnostics.push(diagnostic);
+            }
+        }
+
+        // 4. Flag Examples columns that are never referenced in this outline
+        for (const table of tables) {
+            for (let colIdx = 0; colIdx < table.cells.length; colIdx++) {
+                const cell = table.cells[colIdx];
+                if (!cell.value || usedColumnNames.has(cell.value)) {
+                    continue;
+                }
+                if (cell.line < 0 || cell.line >= document.lineCount) {
+                    continue;
+                }
+                const headerText = document.lineAt(cell.line).text;
+                const foundIdx = headerText.indexOf(cell.value, cell.column);
+                const startCol = foundIdx !== -1 ? foundIdx : Math.min(cell.column, headerText.length);
+                const endCol = Math.min(headerText.length, startCol + cell.value.length);
+                const range = new vscode.Range(cell.line, startCol, cell.line, Math.max(startCol + 1, endCol));
+
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `Examples column '${cell.value}' is never used in this Scenario Outline.`,
+                    vscode.DiagnosticSeverity.Warning,
+                    'unused-example-column',
+                    document.version,
+                    {
+                        columnName: cell.value,
+                        columnIndex: colIdx,
+                        totalColumns: table.cells.length,
+                        exampleTables: [{
+                            headerLine: table.headerLine,
+                            bodyLines: table.bodyLines
+                        }]
+                    }
+                );
+                diagnostic.source = 'Gherkin Semantic';
+                diagnostic.tags = [vscode.DiagnosticTag.Unnecessary];
+                diagnostics.push(diagnostic);
+            }
+        }
+    }
+
+    /**
+     * Extracts Gherkin Scenario Outline `<placeholder>` tokens in O(N) time without
+     * using angle-bracket regular expressions (avoiding ReDoS and CodeQL HTML-filter false positives).
+     */
+    private extractOutlinePlaceholders(text: string): Array<{ token: string; name: string; index: number }> {
+        const results: Array<{ token: string; name: string; index: number }> = [];
+        for (let i = 0; i < text.length; i++) {
+            if (text[i] !== '<') {
+                continue;
+            }
+            let j = i + 1;
+            while (j < text.length && text[j] !== '<' && text[j] !== '>') {
+                j++;
+            }
+            if (j >= text.length) {
+                break;
+            }
+            if (text[j] === '<') {
+                i = j - 1;
+                continue;
+            }
+            const inner = text.slice(i + 1, j);
+            if (inner.length > 0 && !/\s/.test(inner[0]) && !/\s/.test(inner[inner.length - 1])) {
+                results.push({ token: text.slice(i, j + 1), name: inner, index: i });
+            }
+            i = j;
+        }
+        return results;
+    }
+
+    private async checkSteps(
+        steps: readonly Step[],
+        diagnostics: vscode.Diagnostic[],
+        document: vscode.TextDocument,
+        scenario?: any
+    ) {
         if (this.symbolCache.state !== 'ready') {
             return;
         }
@@ -887,12 +1095,13 @@ export class GherkinLinter {
 
         for (const step of steps) {
             const stepText = step.text.trim();
+            const matchText = interpolateOutlineStepText(stepText, scenario);
             const keyword = step.keyword ? step.keyword.trim() : '';
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
 
-            const defs = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+            const defs = await this.symbolCache.getStepDefinitions(matchText, semanticType);
             if (defs.length !== 1) {
                 const lineIndex = Math.max(0, step.location.line - 1);
                 const lineText = document.lineAt(lineIndex).text;
@@ -910,13 +1119,32 @@ export class GherkinLinter {
                 const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
                 if (defs.length === 0) {
+                    let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                    if (semanticType !== 'step') {
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(matchText, 'step');
+                        matchingOtherTypes = Array.from(
+                            new Set(
+                                anyTypeDefs
+                                    .map(d => d.type)
+                                    .filter((t): t is 'given' | 'when' | 'then' => t !== 'step' && t !== semanticType)
+                            )
+                        );
+                    }
+                    const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const message = matchingOtherTypes.length > 0
+                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                        : `⚠️ Undefined step: "${stepText}"`;
                     const diagnostic = new RuleDiagnostic(
                         range,
-                        `⚠️ Undefined step: "${stepText}"`,
+                        message,
                         vscode.DiagnosticSeverity.Warning,
                         'undefined-step',
                         document.version,
-                        { stepText, stepKeyword: step.keyword.trim() }
+                        {
+                            stepText,
+                            stepKeyword: keyword,
+                            ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                        }
                     );
                     diagnostic.source = 'Gherkin Definition';
 

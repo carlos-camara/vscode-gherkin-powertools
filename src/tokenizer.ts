@@ -1,4 +1,4 @@
-interface TokenizedDecorator {
+export interface TokenizedDecorator {
     type: 'given' | 'when' | 'then' | 'step';
     argumentText: string;
     isStringLiteral: boolean;
@@ -7,6 +7,7 @@ interface TokenizedDecorator {
     endLine: number;
     endCol: number;
     rawArg: string;
+    matcherHint?: 'parse' | 'cfparse' | 're';
 }
 
 export function parsePythonDecorators(content: string): TokenizedDecorator[] {
@@ -14,26 +15,75 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
     const len = content.length;
     let line = 0;
     let col = 0;
+    let currentMatcher: 'parse' | 'cfparse' | 're' | undefined;
 
     let i = 0;
     while (i < len) {
         const char = content[i];
 
+        // Skip line comments outside strings
+        if (char === '#') {
+            while (i < len && content[i] !== '\n') {
+                advance(1);
+            }
+            continue;
+        }
+
+        // Skip top-level / body string literals (including triple-quoted docstrings)
+        // so '@given(...)' inside strings or docstrings is never treated as a decorator.
+        if (char === '\'' || char === '"') {
+            skipStringLiteral();
+            continue;
+        }
+        if ((char === 'r' || char === 'R' || char === 'u' || char === 'U' || char === 'f' || char === 'F' || char === 'b' || char === 'B') && i + 1 < len) {
+            const next = content[i + 1];
+            const prev = i > 0 ? content[i - 1] : '';
+            const isIdentBoundary = !/[a-zA-Z0-9_]/.test(prev);
+            if (isIdentBoundary && (next === '\'' || next === '"')) {
+                advance(1);
+                skipStringLiteral();
+                continue;
+            }
+            if (isIdentBoundary && i + 2 < len && (content[i + 2] === '\'' || content[i + 2] === '"')) {
+                const pair = content.substring(i, i + 2).toLowerCase();
+                if (pair === 'rf' || pair === 'fr' || pair === 'rb' || pair === 'br') {
+                    advance(2);
+                    skipStringLiteral();
+                    continue;
+                }
+            }
+        }
+
+        // Track file-scoped Behave use_step_matcher("re" | "cfparse" | "parse") calls
+        if (char === 'u' && content.startsWith('use_step_matcher', i)) {
+            const prev = i > 0 ? content[i - 1] : '';
+            if (!/[a-zA-Z0-9_]/.test(prev)) {
+                const matcherMatch = content.substring(i, Math.min(len, i + 80)).match(/^use_step_matcher\s*\(\s*['"](parse|cfparse|re)['"]\s*\)/);
+                if (matcherMatch) {
+                    currentMatcher = matcherMatch[1] as 'parse' | 'cfparse' | 're';
+                    advance(matcherMatch[0].length);
+                    continue;
+                }
+            }
+        }
+
         if (char === '@') {
             const startLine = line;
             const startCol = col;
 
-            // Check for given/when/then/step
+            // Check for @given/@when/@then/@step or module-qualified @behave.given(...)
             let matchType: 'given' | 'when' | 'then' | 'step' | null = null;
-            const rest = content.substring(i + 1, i + 10).toLowerCase();
-            if (rest.startsWith('given')) matchType = 'given';
-            else if (rest.startsWith('when')) matchType = 'when';
-            else if (rest.startsWith('then')) matchType = 'then';
-            else if (rest.startsWith('step')) matchType = 'step';
+            let keywordAdvanceLen = 0;
+            const rest = content.substring(i + 1, i + 25);
+            const decMatch = rest.match(/^(?:(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*)(given|when|then|step)(?=\s*\()/i);
+            if (decMatch) {
+                matchType = decMatch[1].toLowerCase() as 'given' | 'when' | 'then' | 'step';
+                keywordAdvanceLen = decMatch[0].length + 1; // +1 for '@'
+            }
 
             if (matchType) {
-                // Move i past the keyword
-                advance(matchType.length + 1); // +1 for '@'
+                // Move i past the decorator name
+                advance(keywordAdvanceLen);
 
                 // Find '('
                 let foundParen = false;
@@ -166,7 +216,8 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                             startCol,
                             endLine: line,
                             endCol: col,
-                            rawArg
+                            rawArg,
+                            matcherHint: currentMatcher
                         });
                         continue;
                     }
@@ -181,6 +232,24 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
     }
 
     return decorators;
+
+    function skipStringLiteral() {
+        const quoteChar = content[i];
+        const isTriple = i + 2 < len && content[i + 1] === quoteChar && content[i + 2] === quoteChar;
+        const boundary = isTriple ? quoteChar + quoteChar + quoteChar : quoteChar;
+        advance(boundary.length);
+        while (i < len) {
+            if (content.startsWith(boundary, i)) {
+                advance(boundary.length);
+                return;
+            }
+            if (content[i] === '\\') {
+                advance(2);
+            } else {
+                advance(1);
+            }
+        }
+    }
 
     function advance(n: number) {
         for (let k = 0; k < n && i < len; k++) {

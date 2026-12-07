@@ -8,6 +8,146 @@ import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { generateStepDefId } from './utils/stepIdentity';
+export interface StepParameterInfo {
+    name: string;
+    typeHint?: string;
+    optional?: boolean;
+}
+
+/**
+ * Compiles a Behave step pattern (`parse`, `cfparse`, or `re`) into a JS RegExp source string.
+ * Supports typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse`
+ * cardinality suffixes (`?`, `+`, `*`) to minimize false-positive ambiguous step collisions.
+ */
+export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): string {
+    let regexPattern = rawPattern;
+    if (matcherType === 're') {
+        regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
+    } else {
+        // Escape regex special characters first, then decode escaped \{...\} placeholders
+        regexPattern = regexPattern
+            .replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')
+            .replace(/\\\{([^}]+)\\\}/g, (_match, rawInside: string) => {
+                // Unescape any characters that were escaped inside the placeholder
+                const inside = rawInside.replace(/\\(.)/g, '$1').trim();
+                const colonIdx = inside.indexOf(':');
+                let typeSpec = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : '';
+                let cardinality = '';
+
+                if (matcherType === 'cfparse' || /[?*+]$/.test(typeSpec) || (colonIdx === -1 && /[?*+]$/.test(inside))) {
+                    const target = colonIdx !== -1 ? typeSpec : inside;
+                    const cardMatch = target.match(/([?*+])$/);
+                    if (cardMatch) {
+                        cardinality = cardMatch[1];
+                        if (colonIdx !== -1) {
+                            typeSpec = typeSpec.slice(0, -1).trim();
+                        }
+                    }
+                }
+
+                // Strip alignment/width modifiers from parse specs (e.g. ':02d' -> 'd')
+                const baseSpec = typeSpec.replace(/^[<>=^0-9.,_+-]*/, '');
+                let atom = '.*';
+                if (baseSpec === 'd' || baseSpec === 'n') {
+                    atom = '[+-]?\\d+';
+                } else if (baseSpec === 'Number') {
+                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)';
+                } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
+                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+                } else if (baseSpec === 'w') {
+                    atom = '\\w+';
+                } else if (baseSpec === 'S') {
+                    atom = '\\S+';
+                } else if (baseSpec === 'l') {
+                    atom = '[a-zA-Z]+';
+                } else if (baseSpec === 'b') {
+                    atom = '[01]+';
+                } else if (baseSpec === 'x' || baseSpec === 'X') {
+                    atom = '[0-9a-fA-F]+';
+                }
+
+                // Allow Scenario Outline <placeholder> tokens to match typed specifiers
+                // statically while preserving strict concrete type validation.
+                const typedAtom = atom === '.*' ? atom : `(?:<[^<>]+>|${atom})`;
+
+                if (cardinality === '?') {
+                    return atom === '.*' ? '.*?' : `(?:${typedAtom})?`;
+                }
+                if (cardinality === '+' && atom !== '.*') {
+                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)`;
+                }
+                if (cardinality === '*' && atom !== '.*') {
+                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)?`;
+                }
+                return typedAtom;
+            });
+    }
+
+    // Prevent exponential backtracking
+    return regexPattern.replace(/(?:\.\*)+/g, '.*');
+}
+
+/**
+ * Interpolates Scenario Outline `<placeholder>` tokens using the first Examples row
+ * when available, enabling accurate matcher resolution (including typed `parse` and `re`
+ * patterns) without false-positive undefined or ambiguous diagnostics.
+ */
+export function interpolateOutlineStepText(
+    stepText: string,
+    scenario?: { readonly examples?: readonly { readonly tableHeader?: { readonly cells?: readonly { readonly value: string }[] }; readonly tableBody?: readonly { readonly cells?: readonly { readonly value: string }[] }[] }[] }
+): string {
+    if (!stepText.includes('<') || !scenario?.examples || scenario.examples.length === 0) {
+        return stepText;
+    }
+    for (const ex of scenario.examples) {
+        const headers = (ex.tableHeader?.cells || []).map(c => c.value);
+        const firstRow = ex.tableBody?.[0];
+        if (headers.length > 0 && firstRow?.cells) {
+            let resolved = stepText;
+            for (let i = 0; i < headers.length; i++) {
+                const header = headers[i];
+                const val = firstRow.cells[i]?.value;
+                if (header && val !== undefined) {
+                    resolved = resolved.split(`<${header}>`).join(val);
+                }
+            }
+            return resolved;
+        }
+    }
+    return stepText;
+}
+
+/**
+ * Extracts parameter names and optional type hints from a Behave step pattern.
+ */
+export function extractStepParameters(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): StepParameterInfo[] {
+    const params: StepParameterInfo[] = [];
+    if (matcherType === 're') {
+        const namedRegex = /\(\?P<([^>]+)>/g;
+        let m: RegExpExecArray | null;
+        while ((m = namedRegex.exec(rawPattern)) !== null) {
+            params.push({ name: m[1] });
+        }
+        return params;
+    }
+
+    const parseRegex = /\{([^}]+)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = parseRegex.exec(rawPattern)) !== null) {
+        const inside = m[1].trim();
+        const colonIdx = inside.indexOf(':');
+        const rawName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim();
+        const rawType = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : undefined;
+        const optional = rawName.endsWith('?') || (rawType ? rawType.endsWith('?') : false);
+        const name = rawName.replace(/[?*+]$/, '');
+        const typeHint = rawType ? rawType.replace(/[?*+]$/, '') : undefined;
+        if (name) {
+            params.push({ name, typeHint: typeHint || undefined, optional });
+        }
+    }
+    return params;
+}
+
 export interface StepDefinition {
     id: string;
     type: 'given' | 'when' | 'then' | 'step';
@@ -92,6 +232,11 @@ export class SymbolCache {
     }
 
     public clear(): void {
+        for (const pending of this.updateDebounce.values()) {
+            clearTimeout(pending.timeout);
+            pending.resolves.forEach(r => r());
+        }
+        this.updateDebounce.clear();
         this.cache.clear();
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
@@ -172,23 +317,14 @@ export class SymbolCache {
                 const stepType = dec.type;
                 const rawPattern = dec.argumentText;
 
-                let matcherType: 'parse' | 'cfparse' | 're' = 'parse';
+                let matcherType: 'parse' | 'cfparse' | 're' = dec.matcherHint || 'parse';
                 if (dec.rawArg.includes('re.compile') || rawPattern.includes('(?P<')) {
                     matcherType = 're';
-                } else if (rawPattern.includes('{') && rawPattern.includes('}')) {
-                    matcherType = 'parse';
+                } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
+                    matcherType = 'cfparse';
                 }
 
-                let regexPattern = rawPattern;
-                if (matcherType === 're') {
-                    regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
-                } else {
-                    // Escape regex characters and replace \{param\} with .*
-                    regexPattern = regexPattern.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').replace(/\\\{[^}]+\\\}/g, '.*');
-                }
-
-                // Prevent exponential backtracking
-                regexPattern = regexPattern.replace(/(?:\.\*)+/g, '.*');
+                const regexPattern = compileBehavePatternToRegex(rawPattern, matcherType);
 
                 const decoratorRange = new vscode.Range(dec.startLine, dec.startCol, dec.endLine, dec.endCol);
 
@@ -693,6 +829,20 @@ export class FeatureCache {
         return this.globalTagCount.get(tag) || 0;
     }
 
+    /**
+     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count).
+     */
+    public async getAllTagCounts(): Promise<Map<string, number>> {
+        await this.ensureInitialized();
+        const result = new Map<string, number>();
+        for (const [tag, count] of this.globalTagCount.entries()) {
+            if (count > 0) {
+                result.set(tag, count);
+            }
+        }
+        return result;
+    }
+
     public getFileState(uri: vscode.Uri): FileState | undefined {
         return this.fileTagCounts.get(this.getCanonicalUri(uri));
     }
@@ -705,5 +855,22 @@ export class FeatureCache {
             }
         }
         return false;
+    }
+
+    public clear(): void {
+        for (const pending of this.updateDebounce.values()) {
+            clearTimeout(pending.timeout);
+            pending.resolves.forEach(r => r());
+        }
+        this.updateDebounce.clear();
+        this.fileTagCounts.clear();
+        this.globalTagCount.clear();
+        this.state = 'uninitialized';
+        this.initPromise = null;
+    }
+
+    public dispose(): void {
+        this.eventBusDisposable?.dispose();
+        this.clear();
     }
 }

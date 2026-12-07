@@ -8,10 +8,13 @@ const CONFIG = {
     maxUncompressedSizeBytes: 15 * 1024 * 1024, // 15 MB
     requiredFiles: [
         'extension/package.json',
+        'extension/language-configuration.json',
+        'extension/syntaxes/gherkin.tmLanguage.json',
         'extension/dist/extension.js',
         'extension/readme.md',
         'extension/assets/logo-transparent.png',
         'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',
         'extension/assets/walkthrough/1_open.md',
         'extension/assets/walkthrough/2_format.md',

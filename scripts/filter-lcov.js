@@ -10,14 +10,22 @@ const lines = fs.readFileSync(lcovPath, 'utf8').split('\n');
 let keep = false;
 const filtered = [];
 
+function isProductionSourceFile(filePath) {
+    const normalized = filePath.replace(/\\/g, '/');
+    return (
+        normalized.includes('src/') &&
+        !normalized.includes('node_modules/') &&
+        !normalized.includes('src/test/') &&
+        !normalized.includes('dist/') &&
+        !normalized.includes('out/') &&
+        !normalized.includes('scripts/')
+    );
+}
+
 for (const line of lines) {
     if (line.startsWith('SF:')) {
         const file = line.substring(3);
-        if (file.includes('src/') && !file.includes('dist/') && !file.includes('out/') && !file.includes('scripts/')) {
-            keep = true;
-        } else {
-            keep = false;
-        }
+        keep = isProductionSourceFile(file);
     }
     if (keep) {
         filtered.push(line);
@@ -37,7 +45,7 @@ if (fs.existsSync(summaryPath)) {
     
     for (const key of Object.keys(summary)) {
         if (key !== 'total') {
-            if (key.includes('src/') && !key.includes('dist/') && !key.includes('out/') && !key.includes('scripts/')) {
+            if (isProductionSourceFile(key)) {
                 totalLines.total += summary[key].lines.total;
                 totalLines.covered += summary[key].lines.covered;
                 totalStatements.total += summary[key].statements.total;

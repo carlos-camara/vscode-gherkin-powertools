@@ -8,19 +8,19 @@ The extension uses **lazy activation** (`onLanguage:feature`). It will not start
 
 ## Workspaces without Behave
 
-If you open a Gherkin document in a project that does not use Python Behave, Gherkin PowerTools gracefully functions as a pure formatter and structural linter. It automatically disables the Python step discovery engine, ensuring zero overhead from file watchers or AST parsing of irrelevant languages.
+If you open a Gherkin document in a project that does not use Python Behave, Gherkin PowerTools gracefully functions as a pure formatter, TextMate/semantic highlighter, and structural linter. When no Python step files match `stepGlobs`, the symbol index stays empty with minimal background overhead and zero Python AST parsing.
 
 ## Large-Workspace Behavior
 
 When Behave is detected, the extension builds a robust index to provide navigation and IntelliSense.
 
-- **Deferred Indexing**: Heavy workspace scanning is offloaded to background threads and does not block the VS Code Extension Host. Editor features (like formatting and syntax highlighting) are immediately available.
+- **Deferred Indexing**: Heavy workspace scanning is deferred asynchronously (default `2000ms` delay via `DeferredBootstrap`) on the Extension Host event loop so activation stays instant and editor features (like formatting and syntax highlighting) are immediately available.
 - **Fault-Isolated Capabilities**: Core systems (like Symbol Cache and Workspace Graph) boot up as isolated capabilities. If an optional cache takes too long or fails to read from the disk due to locking, it automatically retries with exponential backoff without halting the essential file-watching systems, ensuring immediate responsiveness.
 - **Debounced Watchers**: File system changes are debounced. Rapid modifications during saving or git branch switches will not flood the system with redundant re-indexing events.
 - **Batched Linter Invalidation**: The Linter engine aggregates file events (`documentOpened`, `documentChanged`, `stepDefinitionsUpdated`) into a shared, debounced invalidation queue.
   This buffers event spikes and executes validation in concurrent batches governed by a strict concurrency limit (maximum 5 concurrent parses).
   During massive branch switches where hundreds of documents might update simultaneously, this architecture entirely prevents CPU starvation and Extension Host freezing, while still ensuring diagnostics eventually stabilize.
-- **Dormant Linter Execution**: When `gherkinPowerTools.linter.enabled` is set to `false`, the Linter instantly enters a completely dormant state—it bypasses enqueueing, timeout tracking, and AST parsing entirely, guaranteeing zero CPU overhead on file modifications.
+- **Dormant Linter Execution**: When `gherkinPowerTools.linter.enabled` is set to `false`, the Linter skips AST parsing and diagnostic emission on flush, keeping CPU usage negligible on file modifications.
 - **Weighted LRU AST Caching (Soft Memory Budget)**: Gherkin document parsing is centralized via the `AstRepository`. When multiple language features request the abstract syntax tree simultaneously, they share the exact same parsed object.
   To safely handle massive workspaces (e.g. 1000+ files), the AST cache dynamically tracks estimated memory size and enforces a **~50MB soft limit**, selectively evicting only the oldest documents to keep hit ratios maximized without exhausting Extension Host memory limits.
 - **Robust Autocomplete Syntax Fallback**: While active typing in a `.feature` file might temporarily break the Abstract Syntax Tree (e.g., before finishing a step or a table), the autocomplete engine features an instantaneous, constrained text-scanning fallback to guarantee perfectly fluid keystroke responses and parameter suggestions without stuttering.
@@ -28,7 +28,7 @@ When Behave is detected, the extension builds a robust index to provide navigati
   hot-path now uses a strict `CompletionContextCache`. The engine fetches semantic tags and local step texts directly
   from the memoized AST, binding the context snapshot to the document version. Subsequent completions fetch this
   context in `~0.0004ms`, rendering the autocomplete engine completely independent of file size.
-- **Reference Resolution (<kbd>Shift+F12</kbd>)**: Because every `StepNode` maintains a direct structural link to its `StepDefNode`, resolving usages globally does not require a workspace-wide grep or regex search. It operates in $O(1)$ time, returning results instantly regardless of project scale.
+- **Reference Resolution (<kbd>Shift+F12</kbd>)**: Because every `StepNode` maintains a direct structural link to its `StepDefNode`, resolving usages globally does not require a workspace-wide grep or regex search. It operates in `O(1)` time, returning results instantly regardless of project scale.
 - **Transactional Mass Updates**: During massive file changes (e.g., switching git branches where thousands of files change simultaneously), the `WorkspaceGraph` employs an immutable `WorkspaceGraphGeneration` model. It coalesces all file events, safely aborts stale index requests, and commits updates atomically.
   This guarantees O(1) structural indexing across the entire workspace without locking the extension host or causing event-loop delays.
 - **Authoritative Feature Discovery**: The `FeatureDiscoveryService` acts as a single, debounced source of truth for all `*.feature` files, avoiding redundant file system scans by the Test Explorer, diagnostics engine, and caching layers.
@@ -58,6 +58,7 @@ To maintain a smooth 60fps typing experience, the extension strictly governs its
 - Benchmarks show that 99% of real-world `.feature` files (under 1,000 scenarios) parse in `<20ms`, fitting perfectly within acceptable Extension Host latency budgets without the severe IPC overhead of `worker_threads`.
 - Massive, pathologically large files (>10,000 scenarios or >1MB) may block the thread for `~75ms`, causing a momentary stutter upon opening or pasting, but remain well below the 500ms critical threshold.
 - Aggressive *debouncing* ensures this synchronous parse only fires when the user pauses typing, completely eliminating typing latency.
+
 ## Parser Diagnostics & Developer Metrics
 
 To monitor the performance of the `AstRepository`, you can enable parser metrics by setting `"gherkinPowerTools.diagnostics.metricsEnabled": true` in your configuration. This activates the **Gherkin PowerTools: Show Developer Metrics** command, which provides:

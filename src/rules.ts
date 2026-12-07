@@ -75,6 +75,28 @@ export const RULES_REGISTRY: Record<string, RuleDefinition> = {
         aliases: ['INCONSISTENT_CELL_COUNT', 'TABLE_INCONSISTENCY'],
         documentationAnchor: 'table-inconsistency'
     },
+    'missing-example-column': {
+        id: 'missing-example-column',
+        title: 'Missing Examples Column',
+        description: 'A Scenario Outline placeholder (<param>) is not defined as a column in its Examples table.',
+        category: 'Semantic',
+        defaultSeverity: 'error',
+        enabledByDefault: true,
+        supportsQuickFix: true,
+        aliases: ['MISSING_EXAMPLE_COLUMN'],
+        documentationAnchor: 'missing-example-column'
+    },
+    'unused-example-column': {
+        id: 'unused-example-column',
+        title: 'Unused Examples Column',
+        description: 'An Examples table column is never referenced in the Scenario Outline.',
+        category: 'Semantic',
+        defaultSeverity: 'warning',
+        enabledByDefault: true,
+        supportsQuickFix: true,
+        aliases: ['UNUSED_EXAMPLE_COLUMN'],
+        documentationAnchor: 'unused-example-column'
+    },
     'undefined-step': {
         id: 'undefined-step',
         title: 'Undefined Step',
@@ -178,12 +200,22 @@ export function isValidSeverity(severity: string): severity is RuleSeverity {
     return ['error', 'warning', 'info', 'hint', 'off'].includes(severity);
 }
 
+export interface ExampleTableEditTarget {
+    headerLine: number;
+    bodyLines: number[];
+}
+
 interface CodeActionPayload {
     replacementText?: string;
     stepText?: string;
     stepKeyword?: string;
+    suggestedStepTypes?: Array<'given' | 'when' | 'then'>;
     scopeType?: string;
     scopeValue?: string;
+    columnName?: string;
+    exampleTables?: ExampleTableEditTarget[];
+    columnIndex?: number;
+    totalColumns?: number;
 }
 
 export class RuleDiagnostic extends vscode.Diagnostic {

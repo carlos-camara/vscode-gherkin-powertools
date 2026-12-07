@@ -5,8 +5,7 @@ The Gherkin PowerTools parsing and diagnostic engine is available as a standalon
 ## Requirements
 - **Node.js** >= 18.0.0
 
-> [!NOTE]
-> The `@carlos-camara/gherkin-pt` package is currently in preview. If you receive a `404 Not Found` error, the package has not yet been published to the public npm registry for your version.
+> **Note:** The `@carlos-camara/gherkin-pt` package is currently in preview. If you receive a `404 Not Found` error, the package has not yet been published to the public npm registry for your version.
 
 ## Installation
 You can install the CLI globally via `npm`:

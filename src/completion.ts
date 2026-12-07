@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { SymbolCache, StepDefinition } from './cache';
+import { SymbolCache, StepDefinition, FeatureCache } from './cache';
+import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { dialectService } from './dialect';
 import type { Dialect } from '@cucumber/gherkin';
 import { CompletionRankingService, RankingContext, RankingScore } from './completionRanking';
@@ -166,11 +167,21 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
     private symbolCache: SymbolCache;
     private rankingService: CompletionRankingService;
     private contextCache: CompletionContextCache;
+    private featureCache?: FeatureCache;
+    private environmentIndex?: EnvironmentIndexService;
 
-    constructor(symbolCache: SymbolCache, rankingService: CompletionRankingService, contextCache: CompletionContextCache) {
+    constructor(
+        symbolCache: SymbolCache,
+        rankingService: CompletionRankingService,
+        contextCache: CompletionContextCache,
+        featureCache?: FeatureCache,
+        environmentIndex?: EnvironmentIndexService
+    ) {
         this.symbolCache = symbolCache;
         this.rankingService = rankingService;
         this.contextCache = contextCache;
+        this.featureCache = featureCache;
+        this.environmentIndex = environmentIndex;
     }
 
     public async provideCompletionItems(
@@ -179,8 +190,18 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         token: vscode.CancellationToken,
         _context: vscode.CompletionContext
     ): Promise<vscode.CompletionItem[] | vscode.CompletionList | undefined> {
+        if (token.isCancellationRequested) {
+            return undefined;
+        }
 
         const linePrefix = document.lineAt(position).text.substring(0, position.character);
+
+        // Check if we are typing a Gherkin tag on a tag line (e.g., "@", "  @sm", "  @smoke @fixture.")
+        const tagMatch = linePrefix.match(/^\s*(?:@[^\s@]+\s+)*@([^\s@]*)$/);
+        if (tagMatch && !this.isInsideDocString(document, position.line)) {
+            return this.provideTagCompletions(document, position, tagMatch[1], token);
+        }
+
         const dialect = dialectService.getDialect(document);
 
         // Check if we are inside a parameter typing state: e.g. "Given I do <fo"
@@ -191,17 +212,19 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             const headers = await this.getOutlineHeaders(document, position.line, dialect);
 
             if (headers.length > 0) {
+                const fullLineText = document.lineAt(position).text;
+                const hasClosingAngle = fullLineText[position.character] === '>';
                 const replaceRange = new vscode.Range(
                     position.line,
                     position.character - typedParamText.length,
                     position.line,
-                    position.character
+                    hasClosingAngle ? position.character + 1 : position.character
                 );
 
                 const items = headers.map(header => {
                     const item = new vscode.CompletionItem(header, vscode.CompletionItemKind.Variable);
-                    // Add the closing bracket. The SnippetString allows putting the cursor after it.
-                    item.insertText = new vscode.SnippetString(`${header}>$0`);
+                    // Append the closing '>' (replacing any auto-closed '>' at cursor) and place the cursor after it
+                    item.insertText = new vscode.SnippetString().appendText(`${header}>`).appendTabstop(0);
                     item.range = replaceRange;
                     item.detail = 'Examples Table Column';
                     item.sortText = '0_' + header; // Force to the top of the completion list
@@ -286,8 +309,9 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             if (def.matcherType === 're') {
                 const safeSnippet = generateSafeRegexSnippet(pattern, def.regex);
                 if (safeSnippet !== null) {
-                    finalInsertText = new vscode.SnippetString(safeSnippet);
-                    readableLabel = safeSnippet.replace(/\$\{\d+:([^}]+)\}/g, '<$1>');
+                    const angleSnippet = safeSnippet.replace(/\$\{(\d+):([^}]+)\}/g, '${$1:<$2>}');
+                    finalInsertText = new vscode.SnippetString(angleSnippet);
+                    readableLabel = angleSnippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
                 } else {
                     // Fallback UX for unsupported or unsafe regex
                     finalInsertText = def.rawPattern;
@@ -295,12 +319,13 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 }
             } else {
                 let counter = 1;
-                // Replace {param} or {param:type} -> ${1:param}
+                // Replace {param} or {param:type} -> ${1:<param>} so placeholders are visually unmistakable
+                // and work seamlessly in both Scenarios (selected tabstop) and Scenario Outlines.
                 snippetString = snippetString.replace(/\{([^}:]+)(?::[^}]+)?\}/g, (_match, paramName) => {
-                    return `\${${counter++}:${paramName}}`;
+                    return `\${${counter++}:<${paramName}>}`;
                 });
                 finalInsertText = new vscode.SnippetString(snippetString);
-                readableLabel = snippetString.replace(/\$\{\d+:([^}]+)\}/g, '<$1>');
+                readableLabel = snippetString.replace(/\$\{\d+:([^}]+)\}/g, '$1');
             }
 
             const score = this.rankingService.scoreItem(def, rankingContext);
@@ -523,5 +548,215 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             }
         }
         return [];
+    }
+
+    private isInsideDocString(document: vscode.TextDocument, lineIndex: number): boolean {
+        let openDelimiter: '"""' | '```' | null = null;
+        for (let i = 0; i < lineIndex; i++) {
+            const trimmed = document.lineAt(i).text.trim();
+            if (openDelimiter === null) {
+                if (trimmed.startsWith('"""')) {
+                    openDelimiter = '"""';
+                } else if (trimmed.startsWith('```')) {
+                    openDelimiter = '```';
+                }
+            } else if (trimmed.startsWith(openDelimiter)) {
+                openDelimiter = null;
+            }
+        }
+        return openDelimiter !== null;
+    }
+
+    private async provideTagCompletions(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        typedTag: string,
+        token: vscode.CancellationToken
+    ): Promise<vscode.CompletionItem[]> {
+        interface TagCandidate {
+            tag: string;
+            usageCount: number;
+            fixtures: EnvironmentSymbol[];
+            hooks: EnvironmentSymbol[];
+            isLocalOnly: boolean;
+        }
+
+        const atStartCol = position.character - typedTag.length - 1;
+        const replaceRange = new vscode.Range(position.line, atStartCol, position.line, position.character);
+
+        // Exclude tags already written elsewhere on this exact tag line
+        const fullLineText = document.lineAt(position.line).text;
+        const beforeToken = fullLineText.substring(0, atStartCol);
+        const afterToken = fullLineText.substring(position.character);
+        const existingLineTags = new Set<string>();
+        for (const segment of [beforeToken, afterToken]) {
+            const matches = segment.match(/@[^\s@]+/g) || [];
+            for (const m of matches) {
+                existingLineTags.add(m.toLowerCase());
+            }
+        }
+
+        const candidates = new Map<string, TagCandidate>();
+        const getOrCreate = (rawTag: string, isLocalOnly = false): TagCandidate => {
+            const normalized = rawTag.startsWith('@') ? rawTag : `@${rawTag}`;
+            const key = normalized.toLowerCase();
+            let candidate = candidates.get(key);
+            if (!candidate) {
+                candidate = {
+                    tag: normalized,
+                    usageCount: 0,
+                    fixtures: [],
+                    hooks: [],
+                    isLocalOnly
+                };
+                candidates.set(key, candidate);
+            } else if (!isLocalOnly) {
+                candidate.isLocalOnly = false;
+            }
+            return candidate;
+        };
+
+        // 1. Behave environment.py fixtures and lifecycle hooks (in-memory)
+        const envSymbols: EnvironmentSymbol[] = this.environmentIndex
+            ? await this.environmentIndex.getAllSymbols()
+            : [];
+        if (token.isCancellationRequested) {
+            return [];
+        }
+
+        for (const sym of envSymbols) {
+            if (sym.kind === 'fixture') {
+                const candidate = getOrCreate(`@fixture.${sym.name}`);
+                candidate.fixtures.push(sym);
+            } else if (sym.kind === 'hook') {
+                for (const matchedTag of sym.matchedTags) {
+                    const candidate = getOrCreate(matchedTag);
+                    candidate.hooks.push(sym);
+                }
+            }
+        }
+
+        // 2. Workspace tags and scenario blast-radius frequencies from FeatureCache (in-memory)
+        if (this.featureCache) {
+            const tagCounts = await this.featureCache.getAllTagCounts();
+            if (token.isCancellationRequested) {
+                return [];
+            }
+            for (const [tag, count] of tagCounts.entries()) {
+                if (count > 0 && tag.length > 1) {
+                    const candidate = getOrCreate(tag);
+                    candidate.usageCount = count;
+                }
+            }
+        }
+
+        // 3. Local tags from other tag lines in the current document (for unsaved/untitled files)
+        for (let i = 0; i < document.lineCount; i++) {
+            if (i === position.line) continue;
+            const trimmed = document.lineAt(i).text.trim();
+            if (!trimmed.startsWith('@')) continue;
+            const lineTags = trimmed.match(/@[^\s@]+/g) || [];
+            for (const localTag of lineTags) {
+                if (localTag.length > 1 && !candidates.has(localTag.toLowerCase())) {
+                    getOrCreate(localTag, true);
+                }
+            }
+        }
+
+        // Attach prefix-matching hooks (e.g. `tag.startswith("fixture.")`) to matching candidates
+        const prefixHooks = envSymbols.filter(s => s.kind === 'hook' && s.matchedTagPrefixes.length > 0);
+        if (prefixHooks.length > 0) {
+            for (const candidate of candidates.values()) {
+                const bare = candidate.tag.slice(1).toLowerCase();
+                for (const hook of prefixHooks) {
+                    if (
+                        hook.matchedTagPrefixes.some(p => bare.startsWith(p.toLowerCase())) &&
+                        !candidate.hooks.includes(hook)
+                    ) {
+                        candidate.hooks.push(hook);
+                    }
+                }
+            }
+        }
+
+        const items: vscode.CompletionItem[] = [];
+        for (const [key, candidate] of candidates.entries()) {
+            if (existingLineTags.has(key)) {
+                continue;
+            }
+
+            const hasFixture = candidate.fixtures.length > 0;
+            const hasHook = candidate.hooks.length > 0;
+            const kind = hasFixture
+                ? vscode.CompletionItemKind.Function
+                : hasHook
+                    ? vscode.CompletionItemKind.Event
+                    : vscode.CompletionItemKind.EnumMember;
+
+            const item = new vscode.CompletionItem(candidate.tag, kind);
+            item.insertText = candidate.tag;
+            item.filterText = candidate.tag;
+            item.range = replaceRange;
+
+            const usageSuffix = candidate.usageCount > 0
+                ? `${candidate.usageCount} ${candidate.usageCount === 1 ? 'scenario' : 'scenarios'}`
+                : '';
+
+            if (hasFixture) {
+                item.detail = usageSuffix ? `Behave @fixture • ${usageSuffix}` : 'Behave @fixture (environment.py)';
+            } else if (hasHook) {
+                const hookNames = Array.from(new Set(candidate.hooks.map(h => h.name))).join(', ');
+                item.detail = usageSuffix
+                    ? `environment.py (${hookNames}) • ${usageSuffix}`
+                    : `environment.py (${hookNames})`;
+            } else if (candidate.usageCount > 0) {
+                item.detail = `Workspace tag • ${usageSuffix}`;
+            } else {
+                item.detail = 'Document tag';
+            }
+
+            const md = new vscode.MarkdownString();
+            const docSections: string[] = [];
+
+            for (const f of candidate.fixtures) {
+                const loc = `${SourceLocationPresenter.formatPath(f.uri)}:${f.line + 1}`;
+                let section = `**Behave Fixture** \`@fixture.${f.name}\`\n\n*Defined in* \`${loc}\``;
+                if (f.documentation) {
+                    section += `\n\n${f.documentation}`;
+                }
+                docSections.push(section);
+            }
+
+            for (const h of candidate.hooks) {
+                const loc = `${SourceLocationPresenter.formatPath(h.uri)}:${h.line + 1}`;
+                let section = `**Behave Hook** \`def ${h.name}(...)\`\n\n*Defined in* \`${loc}\``;
+                if (h.documentation) {
+                    section += `\n\n${h.documentation}`;
+                }
+                docSections.push(section);
+            }
+
+            if (candidate.usageCount > 0) {
+                docSections.push(
+                    `Used across **${candidate.usageCount}** ` +
+                    `${candidate.usageCount === 1 ? 'scenario / example row' : 'scenarios / example rows'} in this workspace.`
+                );
+            } else if (candidate.isLocalOnly) {
+                docSections.push('Tag found in the current `.feature` document.');
+            }
+
+            if (docSections.length > 0) {
+                md.appendMarkdown(docSections.join('\n\n---\n\n'));
+                item.documentation = md;
+            }
+
+            const tier = hasFixture ? 0 : hasHook ? 1 : candidate.isLocalOnly ? 3 : 2;
+            const invFreq = String(Math.max(0, 999999 - Math.min(candidate.usageCount, 999999))).padStart(6, '0');
+            item.sortText = `${tier}_${invFreq}_${key}`;
+
+            items.push(item);
+        }
+
+        return items;
     }
 }
