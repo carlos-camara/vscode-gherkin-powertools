@@ -6,7 +6,7 @@ This document serves as the official security and privacy contract for the Gherk
 
 ## 1. Supported Versions
 
-Currently, the following versions of the extension receive security updates. This repository includes automated tests to ensure this support matrix accurately tracks the active `package.json` version.
+Currently, the following versions of the extension receive security updates (`scripts/check-security-version.js` can be run locally to verify this support matrix tracks the active `package.json` version).
 
 | Version | Supported          |
 | ------- | ------------------ |
@@ -55,7 +55,7 @@ Gherkin PowerTools uses local storage provided by VS Code to persist certain con
 | Storage Location | Purpose | Contents Stored | How to Reset |
 | :--- | :--- | :--- | :--- |
 | **`workspaceState`** | Gherkin Health Dashboard Historical Trends | Aggregated numeric counts (e.g., number of steps) and branch names. **Does not store source code or file paths.** | Run the `Gherkin PowerTools: Clear History` command. |
-| **`globalState`** | Contextual Feature Discovery | Simple boolean flags to remember if you dismissed a specific UI hint (e.g., `discovery.formatter.dismissed`). | Run the `Gherkin PowerTools: Reset Feature Recommendations` command. |
+| **`globalState`** | Contextual Feature Discovery | Simple boolean flags to remember if you dismissed a specific UI hint (e.g., `discovery.formatterRule.dismissed`). | Run the `Gherkin PowerTools: Reset Feature Recommendations` command. |
 | **Clipboard** | Diagnostic Reports | Only written when you explicitly click "Copy Sanitized Report". Paths are sanitized to hide local usernames. | N/A (Standard OS clipboard action) |
 
 ## 5. Reporting a Vulnerability

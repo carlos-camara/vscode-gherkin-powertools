@@ -53,11 +53,11 @@ Click **🐞** next to any item to launch a full VS Code debug session:
 
 ## Custom Arguments (Edit Mode)
 
-Click **✏️** to open the **Edit Args** dialog before running:
+Click **✏️** to open the **Edit Args** dialog:
 
 - Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`)
-- Choose **Save to Workspace** to persist them in `settings.json`, or **Keep for Session** to apply them only to the current VS Code session
-- Saved args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until explicitly cleared
+- Choose **Save to Workspace** to persist them in `settings.json`, or **Just for this session** to apply them to subsequent runs in the current VS Code session
+- Updated args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until changed or cleared
 
 ---
 

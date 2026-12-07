@@ -9,7 +9,7 @@ Gherkin PowerTools supports **Configuration Profiles** via the `.gherkin-powerto
 
 ## File Format and Storage Location
 
-Create a `.gherkin-powertoolsrc.json` (or `.gherkin-powertoolsrc`) file in the root of your workspace.
+Create a `.gherkin-powertoolsrc.json` file in the root of your workspace.
 
 ```json
 {
@@ -36,7 +36,7 @@ You can specify a base `profile` to inherit a predefined set of formatting rules
 - `custom` (Default): Extension defaults — configure individual settings manually.
 - `strict`: Strict consistency: 4-space indent, alphabetical tags, 1 blank line between scenarios.
 - `team`: Standard team baseline: sensible defaults for large projects without being restrictive.
-- `minimal`: Low-interference: 2-space indent, table alignment off, tags on one line, no blank line enforcement.
+- `minimal`: Low-interference: 2-space indent, table and DocString keyword alignment off, tags on one line, no blank line enforcement.
 - `legacy`: Targets older Gherkin/SpecFlow codebases: 2-space indent, table alignment off.
 
 ## Validation and Schema
@@ -47,7 +47,8 @@ Gherkin PowerTools automatically contributes a JSON schema for `.gherkin-powerto
 
 When you save changes to `.gherkin-powertoolsrc.json`, the extension automatically detects the changes and re-evaluates the active configuration.
 
-To prevent expensive, full-workspace rebuilds when configuration changes, Gherkin PowerTools emits fine-grained invalidation events (`stepDiscoveryConfigChanged`, `featureDiscoveryConfigChanged`). The caching layers intercept these events and selectively rebuild *only* the specific workspace folder's cache that was affected by the profile change.
+To prevent expensive, full-workspace rebuilds when configuration changes, Gherkin PowerTools emits fine-grained invalidation events (`stepDiscoveryConfigChanged`, `featureDiscoveryConfigChanged`, `diagnosticsConfigChanged`, `formattingConfigChanged`, and `executionConfigChanged`).
+The caching layers intercept these events and selectively rebuild *only* the specific workspace folder's cache that was affected by the profile change.
 
 ## Precedence and Overrides
 

@@ -66,6 +66,11 @@
         "path": "./syntaxes/gherkin.tmLanguage.json"
       }
     ],
+    "configurationDefaults": {
+      "[feature]": {
+        "editor.formatOnType": true
+      }
+    },
     "configuration": {
       "title": "Gherkin PowerTools",
       "properties": {

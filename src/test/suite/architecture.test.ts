@@ -195,9 +195,26 @@ suite('Architecture Validation Test Suite', () => {
     test('Extension manifest does not pollute global VS Code settings', () => {
         assert.ok(
             !packageJson.configurationDefaults,
-            `package.json should not contain a 'configurationDefaults' object. ` +
-            `Global overrides like 'testing.showCoverageInExplorer' affect all extensions in the workspace and should not be enforced by this extension.`
+            `package.json should not contain a top-level 'configurationDefaults' object.`
         );
+
+        const contributedDefaults = packageJson.contributes?.configurationDefaults;
+        if (contributedDefaults) {
+            const keys = Object.keys(contributedDefaults);
+            for (const key of keys) {
+                assert.strictEqual(
+                    key,
+                    '[feature]',
+                    `contributes.configurationDefaults must only contain language-scoped '[feature]' entries, found '${key}'. ` +
+                    `Global overrides like 'testing.showCoverageInExplorer' affect all extensions in the workspace and must not be enforced.`
+                );
+            }
+            assert.strictEqual(
+                contributedDefaults['[feature]']?.['editor.formatOnType'],
+                true,
+                `contributes.configurationDefaults['[feature]'] should enable 'editor.formatOnType' by default for live table alignment.`
+            );
+        }
     });
 
     test('Extension manifest correctly configures the editor context menu and submenus', () => {

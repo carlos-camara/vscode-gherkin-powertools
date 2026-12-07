@@ -4,7 +4,8 @@ Everything Gherkin PowerTools can do, from a single searchable menu.
 
 **How to open:**
 
-- `Cmd+Shift+P` (macOS) or `Ctrl+Shift+P` (Windows/Linux) → `Gherkin PowerTools: Command Center`
+- Press `Alt+Shift+G` (`Option+Shift+G` on macOS) inside any `.feature` editor
+- Or open the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) → `Gherkin PowerTools: Command Center`
 
 ---
 
@@ -14,8 +15,7 @@ Everything Gherkin PowerTools can do, from a single searchable menu.
 
 | Action | What it does |
 |--------|-------------|
-| **Format Document** | Reformat the entire active `.feature` file using the AST engine |
-| **Format Selection** | Reformat only the selected range |
+| **Format Gherkin Document** | Reformat the entire active `.feature` file using the AST engine |
 
 ### ▶️ Execution
 

@@ -292,6 +292,7 @@ export async function activate(context: vscode.ExtensionContext) {
         context.subscriptions.push(
             vscode.languages.registerDocumentFormattingEditProvider({ language }, formatter),
             vscode.languages.registerDocumentRangeFormattingEditProvider({ language }, formatter),
+            vscode.languages.registerOnTypeFormattingEditProvider({ language }, formatter, '|', '\n'),
             vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
             vscode.languages.registerFoldingRangeProvider({ language }, foldingRangeProvider),
             vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),

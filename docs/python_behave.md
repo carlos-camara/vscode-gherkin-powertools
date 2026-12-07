@@ -63,25 +63,24 @@ It natively understands the state of your scenario. A `@when` step will only be 
 
 When navigating the Autocomplete suggestion list, the details panel (hover) will explicitly display:
 - The underlying Python function name and its docstring.
-- The **exact Regex** (or raw pattern) the parser generated.
+- The **raw decorator pattern** and matcher type badge (`parse`, `cfparse`, or `re`).
 - The **Source** file path where the definition is located.
 
 ### Smart Context-Aware Ranking
-Autocomplete suggestions intelligently adapt based on your cursor's context:
+Autocomplete suggestions intelligently adapt based on your cursor's context once you type a step keyword (`Given`, `When`, `Then`, `And`, `But`, or `*`):
 
-1. **Context-Aware Keywords**: Suggests `Given`, `When`, `Then` based on the previous step's semantic type.
-2. **Context-Aware Step Discovery**: Suggests only step definitions that match the current semantic keyword, drastically reducing noise.
-3. **Lexicographical Ranking**: Autocomplete utilizes a strict 5-tier semantic ranking model. Exact text matches (Tier 1) and semantic matches (Tier 2) will mathematically outrank steps based merely on popularity (Tier 5) to guarantee the best contextual result.
-4. **Robust Regex Snippet Generation**: When a complex `RegExp` Behave step is discovered, the engine intelligently
+1. **Context-Aware Step Discovery**: Resolves `And`/`But` to the preceding step's semantic keyword (`Given`, `When`, or `Then`) and suggests only compatible Python step definitions, drastically reducing noise.
+2. **Lexicographical Ranking**: Autocomplete utilizes a strict 5-tier semantic ranking model. Exact text matches (Tier 1) and semantic matches (Tier 2) will mathematically outrank steps based merely on popularity (Tier 5) to guarantee the best contextual result.
+3. **Robust Regex Snippet Generation**: When a complex `RegExp` Behave step is discovered, the engine intelligently
    extracts capture groups (`(?P<name>...)`), optionals, and character classes into tab-stoppable Snippet placeholders
-   (e.g. `${1:name}`). Every generated snippet is strictly validated against the original `RegExp` to prevent invalid
+   (e.g. `${1:<name>}`). Every generated snippet is strictly validated against the original `RegExp` to prevent invalid
    syntaxes. Unsupported constructs fall back cleanly to a safe pattern preview.
 
 - **Tier 1 (Text Compatibility)**: Exact text matches or token prefixes to what you've typed are strictly prioritized.
 - **Tier 2 (Semantic Compatibility)**: Steps that precisely match your Gherkin keyword (`Given`/`When`/`Then`) are prioritized over generic `@step` definitions.
 - **Tier 3 (Matcher Specificity)**: Punishes highly permissive or overly broad regex matchers.
-- **Tier 4 (Context Affinity)**: Using the mathematically robust `WorkspaceGraph`, the extension checks which steps are used in your current `.feature` file or are frequently found alongside your scenario's tags (e.g., `@ui`).
-- **Tier 5 (Learned Signals)**: Your recently accepted completions (LRU cache) and global workspace usage counts act as the final tiebreakers.
+- **Tier 4 (Local Context Affinity)**: Checks which steps are already used in your current `.feature` file.
+- **Tier 5 (Learned Signals)**: Combines tag affinity (steps frequently used alongside your scenario's `@tags` via `WorkspaceGraph`), your recently accepted completions (LRU cache), and global workspace usage counts as the final tiebreakers.
 
 ### O(1) Autocomplete Hot-Path
 The interactive IntelliSense engine uses a specialized `CompletionContextCache` to fetch semantic tags and local step texts directly from the memoized AST. Subsequent completions fetch this context in `~0.0004ms`, rendering the autocomplete engine completely independent of file size.
@@ -97,7 +96,7 @@ accurate blast-radius impact analysis and autocomplete ranking even during major
 If your project contains identical step definitions (ambiguous steps), Gherkin PowerTools automatically groups them in the Autocomplete list to prevent cluttering the menu with identical duplicates.
 - The grouped item visually displays how many matches were found (e.g. `(2 matching definitions)`).
 - The Markdown documentation (hover) aggregates and lists every source file causing the ambiguity.
-- If the ambiguity spans different semantic types (e.g. `@step` vs `@given`), the item's icon is elevated to a generic `Event` to denote its dual nature.
+- If the ambiguity spans different semantic types (e.g. `@given` vs `@step`), the grouped item displays the highest-priority semantic icon (`Event` for `@given` > `Method` for `@when` > `Value` for `@then` > `Function` for `@step`).
 - Accepting a grouped item accurately tracks and boosts the ranking of all underlying Python definitions.
 - **Relaxed Ambiguity Policy for Usage**: The usage indexer correctly tracks and records usages for ambiguous step candidates, ensuring that colliding steps are accurately reflected in Impact Analysis rather than incorrectly appearing as "Unused".
 
@@ -109,7 +108,7 @@ Source file paths inside Hover, Autocomplete documentation, Impact Analysis Quic
 </div>
 
 ### Scenario Outline Parameters
-If you are inside a `Scenario Outline` table, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table.
+If you are inside a `Scenario Outline`, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table.
 
 This feature natively parses the Gherkin Abstract Syntax Tree (AST), which guarantees 100% accuracy for escaped pipes
 (`\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks
@@ -171,10 +170,10 @@ For unambiguously resolved Python steps with named parameters (`{amount:d}`, `(?
 When modifying existing Python step definitions, it is critical to know how many scenarios will be affected. Gherkin PowerTools includes a real-time **Impact Analysis** engine.
 
 A CodeLens appears directly above every step definition in your `.py` files showing its usage impact:
-- **⚠️ Impact: Ambiguous** (Step matches multiple definitions and causes ambiguity)
-- **Impact: High** (Used in 20+ scenarios)
-- **Impact: Medium** (Used in 5+ scenarios)
-- **Impact: Low** (Used in 1 to 4 scenarios)
+- **Impact: Ambiguous (N Scenarios)** (Step matches multiple definitions and causes ambiguity)
+- **Impact: High (N Scenarios)** (Used in 20+ scenarios)
+- **Impact: Medium (N Scenarios)** (Used in 5 to 19 scenarios)
+- **Impact: Low (N Scenarios)** (Used in 1 to 4 scenarios)
 - **Impact: Unused** (Not referenced anywhere)
 
 Clicking the CodeLens opens an interactive menu listing every specific scenario that uses this step. The QuickPick menu uses a simplified path display for better readability. Selecting a scenario instantly opens the `.feature` file and navigates directly to the exact step (rather than just the top of the scenario), allowing you to quickly prioritize your testing when refactoring.
@@ -191,6 +190,7 @@ Clicking the CodeLens opens an interactive menu listing every specific scenario 
 The real-time linter actively validates your steps against the Python backend:
 
 - **Undefined Steps:** If a step has no matching Python decorator, it is underlined with an error (configurable via `gherkinPowerTools.rules`).
+  If the same step text already exists under a different keyword (e.g., `@given` instead of `@then`), the diagnostic notes `defined as @given` and offers a preferred dialect-aware **Change keyword to '...'** Quick Fix alongside **Create empty step definition**.
 - **Ambiguous Steps:** If a step matches multiple regular expressions in your Python files (e.g., overlapping wildcards), it is flagged so you can tighten your patterns.
 - **Semantic And/But Matching:** Steps using the `And` or `But` keywords inherit the semantic context of their preceding step (`Given`, `When`, or `Then`). This ensures precise pattern matching, preventing false positives for "Unused Steps" and accurately disambiguating steps that share the same regex but have different keyword decorators.
 
@@ -247,7 +247,7 @@ Gherkin PowerTools features **progressive disclosure**: if the blast radius of y
 4. Enter a name for the new step.
 5. Choose the target Python step file from the list.
 
-The extension inserts a Python stub decorated with the correct `@given`, `@when`, or `@then` keyword, inferred from the keywords present in your selection.
+The extension inserts a Python stub decorated with the inferred `@given`, `@when`, or `@then` keyword (falling back to `@step` and `*` when only `And`/`But`/`*` steps are selected).
 
 ---
 
@@ -258,7 +258,7 @@ If you write a step in your `.feature` file that doesn't exist yet, Gherkin Powe
 
 1. Write the undefined step.
 2. Place your cursor on the underlined step and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS).
-3. Select **Generate Python Step Definition**.
+3. Select **Create empty step definition**.
 4. The extension will automatically extract string and integer parameters into variables, create the correct `@given/@when/@then` decorator, and determine the safest destination for the stub:
    - **Workspace Aware Destination**: Instead of blindly generating files in `features/steps`, the engine inspects your `gherkinPowerTools.behave.stepGlobs` configuration to understand your specific project architecture.
    - **Intelligent Inference**: If there is a clear, standard destination (e.g. an existing step file next to your feature, or a single configured step directory), the engine will automatically select or create the correct `steps.py` file there.

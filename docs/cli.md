@@ -23,6 +23,8 @@ flowchart LR
 
 ## Installation
 
+**Prerequisite:** Node.js `>= 18.0.0`.
+
 Install the CLI as a dev dependency in your project:
 
 ```bash
@@ -98,6 +100,16 @@ Calculates workspace BDD metrics and project health scores (Health, Maintainabil
 npx @carlos-camara/gherkin-pt stats
 npx @carlos-camara/gherkin-pt stats --json > bdd_metrics.json
 ```
+
+---
+
+## Exit Codes
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Success (no findings meeting `--fail-on`, or all files already formatted under `format --check`). |
+| `1` | Quality gate failure (findings met/exceeded `--fail-on`, or `format --check` detected unformatted files). |
+| `2` | Invalid CLI usage or unsupported flag value (e.g., invalid `--format` or `--fail-on` option). |
 
 ---
 

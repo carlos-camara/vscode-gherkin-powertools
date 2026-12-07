@@ -10,9 +10,31 @@ The built-in formatter is powered by the official `@cucumber/gherkin` AST, ensur
 
 ### Triggering the Formatter
 
-You can format the entire document or just a selection:
+You can format the entire document, just a selection, or align tables automatically as you type:
 - **Format Document:** <kbd>Shift+Alt+F</kbd> (<kbd>Shift+Option+F</kbd> on macOS)
 - **Format Selection:** <kbd>Ctrl+K Ctrl+F</kbd> (<kbd>Cmd+K Cmd+F</kbd> on macOS)
+- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults — automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
+  It works locally even while the current row or other scenarios are incomplete, respects escaped `\|` pipes, and ignores tables inside DocStrings.
+
+To disable live on-type table alignment while keeping manual formatting (`Shift+Alt+F`), override it in your VS Code settings:
+
+```json
+"[feature]": {
+  "editor.formatOnType": false
+}
+```
+
+```mermaid
+flowchart LR
+    subgraph OnType["Live On-Type Formatting ('|' or Enter)"]
+        T1["Contiguous '|' row scan (no full AST required)"] --> T2["Preserves header indent & escaped pipes"]
+        T2 --> T3["Skips DocStrings & aligns new line on Enter"]
+    end
+    subgraph FullFmt["Document / Range Formatting (Shift+Alt+F / Ctrl+K Ctrl+F)"]
+        F1["Official @cucumber/gherkin AST"] --> F2["Safe-Unit Grouping (Range) + Keyword Table Alignment"]
+        F2 --> F3["Wraps/Sorts Tags, Blank Lines & Formats JSON DocStrings"]
+    end
+```
 
 ### Formatter Behavior
 
@@ -43,7 +65,7 @@ The real-time AST linter validates your Gherkin structure **as you type**. It gr
 - **Semantic Errors:** Validates nesting (e.g., placing an `Examples:` block inside a plain `Scenario` instead of a `Scenario Outline`) as well as missing or unused `Examples:` table columns in `Scenario Outline` blocks (with Quick Fixes to add missing columns or remove unused ones).
 - **Table Inconsistency:** Detects unclosed `|` pipes and inconsistent column counts across rows.
 
-*Note: For Python Behave projects, the linter also provides warnings for Undefined and Ambiguous steps. See [Python Behave](python_behave.md).*
+*Note: For Python Behave projects, the linter also flags Undefined and Ambiguous steps (default severity: `error`). See [Python Behave](python_behave.md).*
 
 ### Quick Fixes
 For common structural errors (like a missing colon or misspelled keyword), place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
@@ -73,7 +95,7 @@ Gherkin PowerTools ships a built-in, theme-adaptive TextMate grammar (`syntaxes/
 
 The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 - You can navigate large `.feature` files easily by clicking on scenarios or rules in the sidebar.
-- Outline nodes update in real-time as you type, and include the tags associated with each block for easier visual filtering.
+- Outline nodes update in real-time as you type, showing the full `Feature > Rule > Background / Scenario > Steps` hierarchy.
 
 ### Semantic Folding & Native Editing Ergonomics
 
@@ -88,11 +110,12 @@ Gherkin PowerTools ships a native `language-configuration.json` and an AST-backe
 When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) will instantly resolve all other usages of that step across your entire workspace. It will also link back to the Python `@step` decorator that implements it.
 
 ### Impact-Aware Step Rename
-You can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step.
+When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step that resolves to an indexed Python definition.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
 ### AST-Based Parameter Completion
-When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your Data Tables. This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
+When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables.
+This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
 During mid-flight typing where the syntax tree is temporarily broken, it uses an instantaneous, constrained regex fallback to guarantee fluid keystroke responses.
 
 ### Tag & `@fixture.*` Autocompletion (`@`)
@@ -105,4 +128,4 @@ Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed 
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
 
 ### Dialect Support
-The extension supports over 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.
+The extension supports 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.

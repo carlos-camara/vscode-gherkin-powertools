@@ -33,12 +33,16 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`parser.ts`**: Handles AST parsing and caching of Gherkin documents.
 - **`dialect.ts`**: Provides i18n support by matching localized Gherkin keywords.
 - **`discovery.ts`**: Centralized service for Behave step-file discovery, configuration normalization, and reactive file watchers.
-- **`diagnostics.ts`**: Diagnostic engine (`Gherkin: Diagnose Workspace`) collecting system metrics, discovery stats, and redacting paths for safe troubleshooting.
+- **`diagnostics.ts`**: Diagnostic engine (`Gherkin PowerTools: Diagnose Workspace`) collecting system metrics, discovery stats, and redacting paths for safe troubleshooting.
+- **`ast.ts`**, **`graph.ts`**, **`bootstrap.ts`**: Centralized memoized AST repository, transactional `WorkspaceGraph`, and cancellable `DeferredBootstrap` lifecycle.
+- **`configuration.ts`**, **`defaults.ts`**, **`rules.ts`**, **`suppressions.ts`**: Unified configuration resolution, rule metadata registry, and `.gherkin-pt-suppressions.json` ledger.
+- **`refactoring.ts`**, **`impactAnalysis.ts`**, **`commandCenter.ts`**, **`onboarding.ts`**, **`contextualDiscovery.ts`**, **`history.ts`**, **`src/cli/`**: Refactoring engine, blast-radius analysis, Command Center, first-run onboarding, contextual discovery, branch-isolated metrics history, and standalone CLI entrypoints.
 
 ### Architecture Rules
 
 To maintain compatibility and prevent side effects in users' workspaces, developers must adhere to the following strict boundaries:
-- **No Global Configuration Overrides**: The extension must *never* specify overrides for native VS Code settings (e.g., `testing.*`, `editor.*`) inside the `configurationDefaults` block in `package.json`. Doing so silently breaks other extensions installed by the user. If an integration problem exists, it must be solved inside our own controllers, not by altering the global user workspace.
+- **No Global Configuration Overrides**: The extension must *never* specify global (unscoped) overrides for native VS Code settings (e.g., `testing.*` or global `editor.*`) in `package.json`.
+  `contributes.configurationDefaults` is strictly restricted to language-scoped `"[feature]"` entries (such as `"[feature]": { "editor.formatOnType": true }`), enforced by `src/test/suite/architecture.test.ts`. Global overrides silently break other extensions installed by the user.
 - **Test Controller Coexistence**: The extension must safely coexist with other extensions that provide their own Test Controllers and Profiles (like Python `pytest` or `Coverage`). Our Test Controller should not assume it is the only one in the workspace. Any E2E UI test must instantiate Mock controllers with unique IDs to avoid ID collisions with the real extension background processes.
 - **Transactional Graph State**: The `WorkspaceGraph` coordinates the semantic index. Any mutation of the graph state *must* occur inside the `graph.executeTransaction()` wrapper to guarantee atomic commits and failure isolation.
   Services requiring graph reads must query the immutable `graph.currentGeneration` object. Tests needing to inject state outside of the transaction queue should exclusively use the test-only helper `graph.setNodeForTest()`.
@@ -98,7 +102,7 @@ node dist/cli.js --help
 The official `@vscode/test-electron` framework coupled with Mocha is used to run tests. Tests are split into two categories to maximize efficiency and reliability:
 
 ### Type Checking, Static Lint & Configuration Drift Check
-To verify strict TypeScript types, static security/quality rules, and 100% synchronization across `package.json`, `gherkin-powertools.schema.json`, `src/configuration.ts`, `README.md`, and documentation:
+To verify strict TypeScript types, static security/quality rules, and 100% synchronization across `package.json`, `gherkin-powertools.schema.json`, and `docs/configuration.md`:
 ```bash
 npm run typecheck
 npm run lint
@@ -142,7 +146,7 @@ The CI/CD pipeline ensures that all code meets our quality and security standard
 To prevent supply-chain attacks, **all third-party GitHub Actions must be pinned to a full 40-character commit SHA**, not a mutable tag or branch (e.g., `@v2` or `@main`).
 This guarantees that the exact execution logic cannot be silently altered by an upstream provider.
 - You must leave a readable comment next to the SHA indicating the intended version/tag (e.g., `# v2.1.0`).
-- If you add or modify a GitHub workflow, you must run `npm run check:config` locally. This executes our static workflow policy checker (`scripts/test-workflow-policy.js`) which will fail the build if any unpinned, mutable action references are found.
+- If you add or modify a GitHub workflow, run `node scripts/test-workflow-policy.js` locally to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.
 

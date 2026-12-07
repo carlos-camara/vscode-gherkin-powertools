@@ -8,10 +8,11 @@ When multiple configuration sources are present, settings merge from highest pri
 
 ```mermaid
 flowchart TD
-    Local["1. Machine Override: gherkinPowerTools.behave.localExecutable (User Settings)"] --> Workspace["2. VS Code Workspace / Folder Settings (.vscode/settings.json)"]
-    Workspace --> ProjectRC["3. Team Config File (.gherkin-powertoolsrc.json)"]
-    ProjectRC --> Profile["4. Formatting Profile Preset (strict / team / minimal / legacy)"]
-    Profile --> Defaults["5. Built-in Defaults (src/defaults.ts)"]
+    Local["1. Machine Override: gherkinPowerTools.behave.localExecutable (User Settings)"] --> ProjectRC["2. Team Config File (.gherkin-powertoolsrc.json)"]
+    ProjectRC --> Workspace["3. VS Code Workspace / Folder Settings (.vscode/settings.json)"]
+    Workspace --> User["4. VS Code User Settings (Global settings.json)"]
+    User --> Profile["5. Formatting Profile Preset (strict / team / minimal / legacy)"]
+    Profile --> Defaults["6. Built-in Defaults (src/defaults.ts)"]
     Native["Native Behave Discovery (behave.ini, .behaverc, setup.cfg, pyproject.toml)"] -.->|"Augments step paths"| Workspace
 ```
 
@@ -21,13 +22,13 @@ flowchart TD
 
 Profiles establish a baseline formatting configuration.
 
-| Profile | Indentation | Tables | Tags | Empty Lines |
-|---|---|---|---|---|
-| `custom` *(default)* | 4 spaces | Aligned to keyword | Wrap, preserve order | 1 line |
-| `strict` | 4 spaces | Aligned to keyword | Wrap, **alphabetical** | 1 line |
-| `team` | 4 spaces | Aligned to keyword | Wrap, preserve order | 1 line |
-| `minimal` | 2 spaces | Fixed column | Single line, preserve | 0 lines |
-| `legacy` | 2 spaces | Fixed column | Wrap, preserve order | 1 line |
+| Profile | Indentation | Tables | DocStrings | Tags | Empty Lines |
+|---|---|---|---|---|---|
+| `custom` *(default)* | 4 spaces | Aligned to keyword | Aligned to keyword | Wrap, preserve order | 1 line |
+| `strict` | 4 spaces | Aligned to keyword | Aligned to keyword | Wrap, **alphabetical** | 1 line |
+| `team` | 4 spaces | Aligned to keyword | Aligned to keyword | Wrap, preserve order | 1 line |
+| `minimal` | 2 spaces | Fixed column | Fixed column | Single line, preserve | 0 lines |
+| `legacy` | 2 spaces | Fixed column | Aligned to keyword | Wrap, preserve order | 1 line |
 
 Set a profile in your workspace `.vscode/settings.json` or globally:
 
@@ -72,7 +73,7 @@ Individual settings (like `indentation.steps`) always override the profile defau
 
 ### `gherkinPowerTools.docStrings.formatJson`
 - **Purpose:** Controls JSON formatting inside DocStrings. `"tagged"` requires `"""json`. `"auto"` heuristically detects JSON. `"off"` disables it.
-- **Type:** `string`
+- **Type:** `string` (`"tagged"`, `"auto"`, `"off"`)
 - **Default:** `"auto"`
 
 ### `gherkinPowerTools.emptyLines.betweenScenarios`
@@ -89,6 +90,10 @@ Individual settings (like `indentation.steps`) always override the profile defau
 - **Purpose:** Tag ordering applied on format.
 - **Type:** `string` (`"preserve"`, `"alphabetical"`)
 - **Default:** `"preserve"`
+
+### Language-Scoped VS Code Default (`[feature] editor.formatOnType`)
+- **Purpose:** Gherkin PowerTools contributes `"configurationDefaults": { "[feature]": { "editor.formatOnType": true } }` in `package.json` so Data Tables and `Examples:` tables auto-align live on `|` and `Enter` out of the box without affecting any other language or global VS Code setting.
+- **Opt-out:** Add `"[feature]": { "editor.formatOnType": false }` to your VS Code `settings.json` to keep manual `Shift+Alt+F` formatting while disabling live on-type alignment.
 
 ---
 
@@ -145,18 +150,18 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `excessive-tags` (info)
   - `inconsistent-formatting` (info)
 
-- **Example:**
+- **Example (VS Code settings with custom `params` thresholds; `.gherkin-powertoolsrc.json` uses severity strings):**
   ```json
   {
       "syntax-error": "error",
       "ambiguous-step": "error",
       "oversized-scenario": {
           "severity": "warning",
-          "maxSteps": 20
+          "params": { "maxSteps": 20 }
       },
       "oversized-feature": {
           "severity": "info",
-          "maxSteps": 100
+          "params": { "maxSteps": 100 }
       }
   }
   ```
@@ -165,7 +170,7 @@ Individual settings (like `indentation.steps`) always override the profile defau
 
 ## Suppressing Findings
 
-You can suppress heuristic rules directly from the editor using the **Suppress finding** Quick Fix. This creates an entry in an external structural ledger (`.gherkin-pt-suppressions.json`) at the root of your workspace. Any manual edits made to this file are detected instantly and will update your editor diagnostics in real-time.
+You can suppress heuristic rules directly from the editor using the **Suppress 'rule-id'** Quick Fix. This creates an entry in an external structural ledger (`.gherkin-pt-suppressions.json`) at the root of your workspace. Any manual edits made to this file are detected instantly and will update your editor diagnostics in real-time.
 
 Example `.gherkin-pt-suppressions.json`:
 ```json
@@ -246,7 +251,7 @@ Gherkin PowerTools automatically reads native Behave configuration files (`behav
 
 ### `gherkinPowerTools.analytics.historicalTrends.retentionSnapshots`
 - **Purpose:** Maximum number of historical snapshots to retain for trend analysis per branch.
-- **Type:** `number`
+- **Type:** `number` (1–365)
 - **Default:** `30`
 
 ### `gherkinPowerTools.analytics.historicalTrends.maxStorageBytes`
