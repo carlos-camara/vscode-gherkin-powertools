@@ -1104,4 +1104,48 @@ def step_impl(context):
         assert.strictEqual(document.lineAt(4).text, '      | tier     | rate |');
         assert.strictEqual(document.lineAt(5).text, '      | platinum | 30   |');
     });
+
+    test('Simulate Scenario Outline <placeholder> Completion Inside Auto-Closed <>', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: AutoClose Outline E2E',
+                '  Scenario Outline: Add item',
+                '    When the user adds "<>" to the cart',
+                '    Examples:',
+                '      | item_label |',
+                '      | Book       |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 400));
+
+        const posBetween = new vscode.Position(2, '    When the user adds "<'.length);
+        const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+            'vscode.executeCompletionItemProvider',
+            document.uri,
+            posBetween,
+            '<'
+        );
+
+        assert.ok(list && list.items.length > 0, 'Expected outline completion items');
+        const item = list.items.find(i => (typeof i.label === 'string' ? i.label : i.label.label) === 'item_label');
+        assert.ok(item, 'Expected item_label completion item');
+
+        const range = (item!.range instanceof vscode.Range
+            ? item!.range
+            : (item!.range as { inserting: vscode.Range; replacing: vscode.Range }).replacing);
+        assert.strictEqual(range.start.character, posBetween.character);
+        assert.strictEqual(range.end.character, posBetween.character + 1, 'Expected completion range to consume auto-closed >');
+
+        const insertVal = item!.insertText instanceof vscode.SnippetString
+            ? item!.insertText.value.replace('$0', '')
+            : String(item!.insertText || '');
+        const wsEdit = new vscode.WorkspaceEdit();
+        wsEdit.replace(document.uri, range, insertVal);
+        const applied = await vscode.workspace.applyEdit(wsEdit);
+        assert.ok(applied, 'Failed to apply completion edit');
+
+        assert.strictEqual(document.lineAt(2).text, '    When the user adds "<item_label>" to the cart');
+    });
 });

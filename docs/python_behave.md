@@ -108,7 +108,7 @@ Source file paths inside Hover, Autocomplete documentation, Impact Analysis Quic
 </div>
 
 ### Scenario Outline Parameters
-If you are inside a `Scenario Outline`, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table.
+If you are inside a `Scenario Outline`, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table, cleanly consuming any auto-closed `>` right after the cursor without creating duplicate `>>` brackets.
 
 This feature natively parses the Gherkin Abstract Syntax Tree (AST), which guarantees 100% accuracy for escaped pipes
 (`\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks

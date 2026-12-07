@@ -374,5 +374,33 @@ Característica: Prueba
         const partialRange = completionsPartial[0].range as vscode.Range;
         assert.strictEqual(partialRange.start.character, '    When the user adds "<'.length);
         assert.strictEqual(partialRange.end.character, posPartial.character + 1);
+
+        // Also test unclosed prefix ("<item") and snippet-special '$' in header name
+        const textUnclosedDollar = [
+            'Feature: Unclosed Outline',
+            '  Scenario Outline: Dollar column',
+            '    When the price is "<price"',
+            '    Examples:',
+            '      | price$usd |',
+            '      | 10        |'
+        ].join('\n');
+        const [docUnclosed] = createMockDocument(textUnclosedDollar, 2);
+        const posUnclosed = new vscode.Position(2, '    When the price is "<price'.length);
+        const completionsUnclosed = await provider.provideCompletionItems(
+            docUnclosed,
+            posUnclosed,
+            {} as vscode.CancellationToken,
+            {} as vscode.CompletionContext
+        ) as vscode.CompletionItem[];
+
+        assert.ok(completionsUnclosed && completionsUnclosed.length === 1);
+        const unclosedRange = completionsUnclosed[0].range as vscode.Range;
+        assert.strictEqual(unclosedRange.start.character, '    When the price is "<'.length);
+        assert.strictEqual(unclosedRange.end.character, posUnclosed.character, 'Must not eat trailing quote when no > exists');
+        assert.strictEqual(
+            (completionsUnclosed[0].insertText as vscode.SnippetString).value,
+            'price\\$usd>$0',
+            'SnippetString.appendText should escape $ in column names'
+        );
     });
 });
