@@ -1027,4 +1027,48 @@ def step_impl(context):
             }
         }
     });
+
+    test('Simulate Scenario Outline Examples Column Validation & Quick Fix', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: Outline Validation E2E',
+                '  Scenario Outline: Missing and unused columns',
+                '    Given user <user> gets <discount> off',
+                '    Examples:',
+                '      | user  | extra |',
+                '      | alice | 1     |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+
+        let diags: vscode.Diagnostic[] = [];
+        for (let i = 0; i < 20; i++) {
+            diags = vscode.languages.getDiagnostics(document.uri);
+            if (diags.some(d => d.code === 'missing-example-column') && diags.some(d => d.code === 'unused-example-column')) {
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 400));
+        }
+
+        const missingDiag = diags.find(d => d.code === 'missing-example-column');
+        const unusedDiag = diags.find(d => d.code === 'unused-example-column');
+        assert.ok(missingDiag, 'Expected missing-example-column diagnostic for <discount>');
+        assert.ok(unusedDiag, 'Expected unused-example-column diagnostic for extra');
+
+        const codeActions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+            'vscode.executeCodeActionProvider',
+            document.uri,
+            missingDiag.range,
+            vscode.CodeActionKind.QuickFix.value
+        );
+
+        const addColAction = (codeActions || []).find(a => a.title.includes("Add '<discount>' column to Examples"));
+        assert.ok(addColAction && addColAction.edit, 'Expected Quick Fix to add <discount> column to Examples');
+
+        const applied = await vscode.workspace.applyEdit(addColAction.edit);
+        assert.ok(applied, 'Failed to apply Add <discount> column edit');
+        assert.ok(document.getText().includes('| user  | extra | discount |'), 'Header row should include new discount column');
+        assert.ok(document.getText().includes('| alice | 1     |  |'), 'Body row should include empty cell for new column');
+    });
 });

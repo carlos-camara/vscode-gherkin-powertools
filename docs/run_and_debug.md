@@ -57,6 +57,28 @@ You can also quickly re-run only the failed scenario directly by clicking the "R
 As Behave executes or debugs your scenarios in the background, Gherkin PowerTools receives real-time `step_start` events.
 The extension uses VS Code's decoration API to visually highlight the exact step currently executing (or paused on a breakpoint) in the `.feature` file without stealing editor focus from your Python step definitions. You can watch your scenario "run" line by line right inside the editor!
 
+```mermaid
+sequenceDiagram
+    participant UI as Test Explorer
+    participant Ext as GherkinTestController
+    participant Behave as Python Behave + vscode_behave_formatter.py
+    participant Editor as Active .feature Editor
+
+    alt Run Mode (cp.spawn with shell=false)
+        UI->>Ext: Run Feature / Scenario / Example Row
+        Ext->>Behave: Spawn Behave with custom formatter
+        Behave-->>Ext: stdout ##VSCODE_BEHAVE_EVENT (step_start / step_end / context)
+        Ext->>Editor: Highlight active step + inline duration badge
+    else Debug Mode (debugpy)
+        UI->>Ext: Debug Feature / Scenario
+        Ext->>Behave: Launch debugpy + VSCODE_BEHAVE_EVENTS_FILE (0o600 NDJSON)
+        Behave-->>Ext: Append NDJSON events (keeps Debug Console clean)
+        Ext->>Editor: Update active step highlight without stealing Python focus
+    end
+    Behave-->>Ext: Final Context Snapshot + pass/fail status
+    Ext->>UI: Update Test Explorer status and Test Results output
+```
+
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/live-tracking.gif" alt="Live Step Tracking animating the execution of a Gherkin scenario" width="600" height="340" />
 </div>

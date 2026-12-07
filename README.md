@@ -89,7 +89,7 @@ Gherkin PowerTools acts in two tiers depending on your project:
 ### Generic BDD Frameworks (Cucumber, SpecFlow, Playwright)
 - **AST-Powered Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), including automatic formatting for embedded JSON DocStrings.
 - **Native Editor Experience, TextMate Grammar & Semantic Folding:** Built-in theme-adaptive TextMate syntax highlighting (comments, strings, `<placeholders>`, numbers, tables, `@tags`, and embedded JSON/XML DocStrings), `#` line comments (<kbd>Ctrl+/</kbd>), auto-closing/surrounding pairs, smart auto-indentation, AST-backed folding across 70+ dialects, and workspace `@tag` autocomplete on `@`.
-- **Structural Linting:** Catch malformed scenarios across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
+- **Structural Linting:** Catch malformed scenarios, missing/unused `Scenario Outline` `Examples:` columns (with 1-click Quick Fixes to add missing or remove unused columns), and syntax typos across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
 - **Find All References:** Instantly locate all usages of a Gherkin step across your entire workspace (<kbd>Shift+F12</kbd> or Context Menu).
 - **Document Outline:** Navigate complex `.feature` structures from the VS Code sidebar.
 - **Gherkin Health Dashboard:** Interactive modern webview to analyze oversized features, tag usage, and architectural anti-patterns with built-in DOM node limits for massive workspaces.

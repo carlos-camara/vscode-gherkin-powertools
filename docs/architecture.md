@@ -2,6 +2,27 @@
 
 This document describes the high-level architecture of Gherkin PowerTools, focusing on how its internal services interact.
 
+## High-Level System Overview
+
+```mermaid
+flowchart TD
+    Watchers["VS Code Watchers and Editor Events"] --> Bus["WorkspaceEventBus"]
+    Bus --> AST["AstRepository (Weighted LRU Cache)"]
+    Bus --> SymCache["SymbolCache (Python Steps)"]
+    Bus --> FeatCache["FeatureCache (Workspace Tags)"]
+    Bus --> EnvIdx["EnvironmentIndexService (environment.py)"]
+    AST --> Graph["WorkspaceGraph (Transactional Snapshot)"]
+    SymCache --> Graph
+    Graph --> Providers["VS Code Providers (Hover, F12, F2, Completion, InlayHints, CodeLens)"]
+    AST --> EditorOps["Formatter, Linter, Outline and FoldingRangeProvider"]
+    FeatCache --> Providers
+    EnvIdx --> Providers
+    Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
+    AST --> TestCtrl["GherkinTestController (Run and Debug)"]
+    AST --> CLI["Standalone CLI (@carlos-camara/gherkin-pt via vscode-mock)"]
+    AntiPattern --> CLI
+```
+
 ## Workspace Event Bus
 
 To maintain high performance and decouple domain services from VS Code's extension lifecycle and file system watchers, Gherkin PowerTools uses a centralized **Workspace Event Bus** (`WorkspaceEventBus`).

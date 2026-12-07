@@ -2,6 +2,18 @@
 
 Gherkin PowerTools features two sophisticated engines to ensure your Behavior-Driven Development suites are robust, maintainable, and syntactically correct: the **Real-Time AST Linter** and the **BDD Anti-Pattern Detection Engine**.
 
+```mermaid
+flowchart LR
+    Edit["Edit .feature or steps/*.py"] --> Linter["Real-Time AST Linter (250ms debounce)"]
+    Edit --> Anti["BDD Anti-Pattern Engine (500ms debounce)"]
+    Linter --> Reg["diagnosticRegistry (RuleDiagnostic + version check)"]
+    Reg --> Problems["VS Code Problems View"]
+    Reg --> Fixes["Quick Fixes (Ctrl+.) and Fix All Safe"]
+    Anti --> Sup["Filter via .gherkin-pt-suppressions.json"]
+    Sup --> Problems
+    Sup --> Dash["Gherkin Health Dashboard & Standalone CLI"]
+```
+
 ---
 
 ## 1. Real-Time AST Linter
@@ -16,6 +28,8 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
 - **Invalid Keyword (`invalid-keyword`)**: The keyword used is not valid for the current Gherkin dialect (short words require an exact match to prevent false positives).
 - **Table Inconsistency (`table-inconsistency`)**: Rows in a Data Table or Examples block have an inconsistent number of cells.
 - **Scenario with Examples (`scenario-with-examples`)**: A "Scenario" keyword is used instead of "Scenario Outline" when Examples are present.
+- **Missing Examples Column (`missing-example-column`)**: A `<placeholder>` used in a `Scenario Outline` title, step, or step DataTable has no matching column in one or more `Examples:` tables.
+- **Unused Examples Column (`unused-example-column`)**: An `Examples:` table column is never referenced anywhere in the `Scenario Outline` (including its title, steps, DataTables, and DocStrings), rendered with `DiagnosticTag.Unnecessary`.
 
 ### Quick Fixes (Code Actions)
 When the linter detects issues, a lightbulb icon (💡) appears, offering instantaneous Quick Fixes (accessible via <kbd>Ctrl+.</kbd> or <kbd>Cmd+.</kbd>):
@@ -24,6 +38,8 @@ When the linter detects issues, a lightbulb icon (💡) appears, offering instan
 - **Convert to Scenario Outline**: Automatically changes a `Scenario` to a `Scenario Outline` if a Data Table uses `<var>` template parameters.
 - **Generate Python Step / Change Step Keyword**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters. When the step already exists under another keyword (e.g., `@given`), also offers a dialect-aware **Change keyword to '...'** Quick Fix so you can switch keywords instead of creating a duplicate step.
 - **Fix Table Inconsistency**: Adds empty cells or removes overflowing cells to align the table width.
+- **Add Missing Examples Column (`Add '<param>' column to Examples`)**: Appends the missing `<param>` column to the header and empty cells to every data row of each `Examples:` table lacking it.
+- **Remove Unused Examples Column (`Remove unused column '<col>'`)**: Cleanly deletes an unreferenced column from the `Examples:` header and body rows (preserving escaped `\|` pipes; disabled if it is the sole column).
 
 #### Batch Quick Fixes
 Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes across the entire active document without breaking undo history. Alternatively, run **Gherkin PowerTools: Fix All Auto** to apply all safe formatting and fixes.

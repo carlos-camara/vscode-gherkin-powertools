@@ -70,6 +70,73 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 action.diagnostics = [diagnostic];
                 action.isPreferred = true;
                 actions.push(action);
+            } else if (diagnostic.ruleId === 'missing-example-column') {
+                const colName = diagnostic.actionPayload?.columnName;
+                const tables = diagnostic.actionPayload?.exampleTables || [];
+                if (colName && tables.length > 0) {
+                    const action = new vscode.CodeAction(`Add '<${colName}>' column to Examples`, vscode.CodeActionKind.QuickFix);
+                    action.edit = new vscode.WorkspaceEdit();
+                    const editedLines = new Set<number>();
+
+                    for (const table of tables) {
+                        if (table.headerLine >= 0 && table.headerLine < document.lineCount && !editedLines.has(table.headerLine)) {
+                            const headerText = document.lineAt(table.headerLine).text;
+                            const lastPipe = headerText.lastIndexOf('|');
+                            if (lastPipe !== -1) {
+                                action.edit.insert(document.uri, new vscode.Position(table.headerLine, lastPipe + 1), ` ${colName} |`);
+                                editedLines.add(table.headerLine);
+                            }
+                        }
+
+                        for (const bodyLine of table.bodyLines) {
+                            if (bodyLine >= 0 && bodyLine < document.lineCount && !editedLines.has(bodyLine)) {
+                                const rowText = document.lineAt(bodyLine).text;
+                                const lastPipe = rowText.lastIndexOf('|');
+                                if (lastPipe !== -1) {
+                                    action.edit.insert(document.uri, new vscode.Position(bodyLine, lastPipe + 1), '  |');
+                                    editedLines.add(bodyLine);
+                                }
+                            }
+                        }
+                    }
+
+                    if (editedLines.size > 0) {
+                        action.diagnostics = [diagnostic];
+                        action.isPreferred = true;
+                        actions.push(action);
+                    }
+                }
+            } else if (diagnostic.ruleId === 'unused-example-column') {
+                const colName = diagnostic.actionPayload?.columnName;
+                const colIndex = diagnostic.actionPayload?.columnIndex;
+                const totalColumns = diagnostic.actionPayload?.totalColumns || 0;
+                const tables = diagnostic.actionPayload?.exampleTables || [];
+                if (colName && colIndex !== undefined && totalColumns > 1 && tables.length > 0) {
+                    const action = new vscode.CodeAction(`Remove unused column '${colName}'`, vscode.CodeActionKind.QuickFix);
+                    action.edit = new vscode.WorkspaceEdit();
+                    let editCount = 0;
+
+                    for (const table of tables) {
+                        const rowLines = [table.headerLine, ...table.bodyLines];
+                        for (const rowLine of rowLines) {
+                            if (rowLine < 0 || rowLine >= document.lineCount) {
+                                continue;
+                            }
+                            const rowText = document.lineAt(rowLine).text;
+                            const pipes = findUnescapedPipes(rowText);
+                            if (colIndex + 1 < pipes.length) {
+                                const deleteRange = new vscode.Range(rowLine, pipes[colIndex], rowLine, pipes[colIndex + 1]);
+                                action.edit.delete(document.uri, deleteRange);
+                                editCount++;
+                            }
+                        }
+                    }
+
+                    if (editCount > 0) {
+                        action.diagnostics = [diagnostic];
+                        actions.push(action);
+                    }
+                }
             } else if (diagnostic.ruleId === 'table-inconsistency') {
                 const lineIndex = diagnostic.range.start.line;
                 const line = document.lineAt(lineIndex);
@@ -734,4 +801,24 @@ export async function batchCreateStepDefinitions(steps: {text: string, keyword: 
     }
     return undefined;
 }
+
+/**
+ * Returns character indices of all unescaped `|` pipe delimiters in a Gherkin table row.
+ */
+function findUnescapedPipes(lineText: string): number[] {
+    const indices: number[] = [];
+    for (let i = 0; i < lineText.length; i++) {
+        if (lineText[i] === '|') {
+            let backslashes = 0;
+            for (let j = i - 1; j >= 0 && lineText[j] === '\\'; j--) {
+                backslashes++;
+            }
+            if (backslashes % 2 === 0) {
+                indices.push(i);
+            }
+        }
+    }
+    return indices;
+}
+
 
