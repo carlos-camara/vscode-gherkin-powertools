@@ -217,6 +217,7 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 - **Identifier**: `gherkinPowerTools.debugScenario`
 - **Result**: Launches the Python debugger for a single Scenario or Scenario Outline.
 
-### Edit Feature... / Edit Scenario...
+### Edit Feature / Edit Scenario
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
+- **Titles**: `Edit Feature...` / `Edit Scenario...`
 - **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.

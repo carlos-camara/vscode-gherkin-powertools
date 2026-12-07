@@ -123,7 +123,7 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
 | `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`🐢`). |
 | `gherkinPowerTools.inlayHints.enabled` | `true` | Display inline Python parameter name inlay hints next to matched step arguments. |
-| `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `|` / `Enter` table alignment. |
+| `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `\|` / `Enter` table alignment. |
 
 *Visit the **[Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html)** for all available settings.*
 

@@ -917,7 +917,6 @@ export class GherkinLinter {
             };
         });
 
-        const placeholderRegex = /<([^\s<>][^<>]*?[^\s<>]|[^\s<>])>/g;
         const placeholderUsages: Array<{ name: string; range: vscode.Range }> = [];
         const usedColumnNames = new Set<string>();
 
@@ -926,18 +925,14 @@ export class GherkinLinter {
                 return;
             }
             const fullLine = document.lineAt(lineIndex).text;
-            let m: RegExpExecArray | null;
-            placeholderRegex.lastIndex = 0;
             let cursor = Math.max(0, searchFromCol);
-            while ((m = placeholderRegex.exec(text)) !== null) {
-                const token = m[0];
-                const name = m[1];
-                usedColumnNames.add(name);
-                const foundCol = fullLine.indexOf(token, cursor);
-                const startCol = foundCol !== -1 ? foundCol : Math.max(0, searchFromCol + m.index);
-                const endCol = Math.min(fullLine.length, startCol + token.length);
+            for (const match of this.extractOutlinePlaceholders(text)) {
+                usedColumnNames.add(match.name);
+                const foundCol = fullLine.indexOf(match.token, cursor);
+                const startCol = foundCol !== -1 ? foundCol : Math.max(0, searchFromCol + match.index);
+                const endCol = Math.min(fullLine.length, startCol + match.token.length);
                 placeholderUsages.push({
-                    name,
+                    name: match.name,
                     range: new vscode.Range(lineIndex, startCol, lineIndex, Math.max(startCol + 1, endCol))
                 });
                 cursor = endCol;
@@ -1054,6 +1049,36 @@ export class GherkinLinter {
                 diagnostics.push(diagnostic);
             }
         }
+    }
+
+    /**
+     * Extracts Gherkin Scenario Outline `<placeholder>` tokens in O(N) time without
+     * using angle-bracket regular expressions (avoiding ReDoS and CodeQL HTML-filter false positives).
+     */
+    private extractOutlinePlaceholders(text: string): Array<{ token: string; name: string; index: number }> {
+        const results: Array<{ token: string; name: string; index: number }> = [];
+        for (let i = 0; i < text.length; i++) {
+            if (text[i] !== '<') {
+                continue;
+            }
+            let j = i + 1;
+            while (j < text.length && text[j] !== '<' && text[j] !== '>') {
+                j++;
+            }
+            if (j >= text.length) {
+                break;
+            }
+            if (text[j] === '<') {
+                i = j - 1;
+                continue;
+            }
+            const inner = text.slice(i + 1, j);
+            if (inner.length > 0 && !/\s/.test(inner[0]) && !/\s/.test(inner[inner.length - 1])) {
+                results.push({ token: text.slice(i, j + 1), name: inner, index: i });
+            }
+            i = j;
+        }
+        return results;
     }
 
     private async checkSteps(

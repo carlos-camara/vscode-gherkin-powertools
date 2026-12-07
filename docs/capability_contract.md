@@ -20,7 +20,7 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 | **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine`. |
 | **Project Statistics** | 🟢 Shared Engine | `stats` CLI command and Gherkin Health Dashboard calculate identical metrics. |
 | **Syntax Linting** | 🟡 VS Code UX | Real-time `missing-colon`, syntax squiggles, `Scenario Outline` `Examples:` column validation (`missing-example-column` / `unused-example-column`), and cross-keyword undefined step Quick Fixes (`Change keyword to '...'`) as you type. |
-| **Native Editor, Grammar & Folding** | 🟡 VS Code UX | Built-in TextMate grammar (with embedded JSON/XML DocStrings), on-type table auto-alignment (`|` / `Enter`), `#` line comments (`Ctrl+/`), auto-closing/surrounding pairs, smart auto-indentation, and AST semantic folding across 70+ dialects. |
+| **Native Editor, Grammar & Folding** | 🟡 VS Code UX | Built-in TextMate grammar (with embedded JSON/XML DocStrings), on-type table auto-alignment (`\|` / `Enter`), `#` line comments (`Ctrl+/`), auto-closing/surrounding pairs, smart auto-indentation, and AST semantic folding across 70+ dialects. |
 | **IntelliSense & Inlay Hints** | 🟡 VS Code UX | Context-aware step completion, `@tag` / `@fixture.*` autocompletion (`@`), `<placeholder>` completion, and inline Python parameter name inlay hints. |
 | **Navigation (Hover / Def)** | 🟡 VS Code UX | Step tooltips, Scenario Outline row previews, and `F12` Go to Definition for Python steps and `environment.py` hooks/fixtures. |
 | **Refactoring** | 🟡 VS Code UX | Rename Step (`F2`) and Extract Step Code Actions. |
