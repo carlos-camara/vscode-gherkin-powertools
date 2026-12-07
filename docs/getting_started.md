@@ -25,7 +25,8 @@ Once installed, open any `.feature` file in your workspace. The extension activa
 
 You immediately get:
 - **Semantic Highlighting** for keywords, tags, and parameters.
-- **Document Outline** in the explorer sidebar to navigate features and scenarios.
+- **Document Outline & AST Semantic Folding** to navigate and collapse Features, Rules, Scenarios, Examples, Data Tables, DocStrings, and `#` comment blocks.
+- **Native Editor Ergonomics** including `#` line comments (`Toggle Line Comment`), auto-closing pairs (`"..."`, `<...>`, `"""`), and smart auto-indentation after block headers.
 
 ---
 
@@ -76,7 +77,8 @@ Gherkin PowerTools strictly adheres to VS Code's **Workspace Trust** model to ke
 
 | Capability | Status in Restricted Mode | Rationale |
 |---|---|---|
-| **Syntax Highlighting** | ✅ Available | Completely safe, relies only on static grammar files. |
+| **Syntax Highlighting** | ✅ Available | Completely safe, uses static editor decorations without executing workspace code. |
+| **Semantic Folding & Native Editing** | ✅ Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
 | **Document Formatting** | ✅ Available | Completely safe, relies on static AST rules without executing workspace code. |
 | **Gherkin Linter & Diagnostics** | ✅ Available | Safe static parsing to detect structural typos and missing colons. |
 | **Behave Step Discovery** | ✅ Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
@@ -161,7 +163,7 @@ You can always dismiss these suggestions or click "Don't show again" to permanen
 ## Next Steps
 
 Explore the full capabilities:
-- [Gherkin Editing](gherkin_editing.md) (Formatting)
+- [Gherkin Editing](gherkin_editing.md) (Formatting, Semantic Folding & Navigation)
 - [Diagnostics & Quick Fixes](diagnostics_and_fixes.md) (Linter & Anti-Patterns)
 - [Python Behave](python_behave.md) (Navigation & Generation)
 - [Run and Debug](run_and_debug.md) (Test Explorer)

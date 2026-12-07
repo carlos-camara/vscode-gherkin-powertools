@@ -75,10 +75,11 @@ The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 ### Semantic Folding & Native Editing Ergonomics
 
 Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
-- **Line Comments (<kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>):** Comment and uncomment individual steps or entire selections with `#`.
+- **Line Comments (`Toggle Line Comment` — <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
 - **Auto-Closing & Surrounding Pairs:** Typing `"` or `<` automatically closes the pair, and selecting text before typing `"`, `'`, `<`, or `|` wraps the selection cleanly; `"""` and ```` ``` ```` DocStrings auto-close as well.
-- **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized keywords) automatically indents the next line.
+- **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized EN/ES/FR/DE/PT keywords) automatically indents the next line.
 - **AST Semantic Folding:** Collapse and expand `Feature`, `Rule`, `Background`, `Scenario`, `Scenario Outline`, `Examples`, Data Tables, multi-line DocStrings (even with internal blank lines), and `#` comment blocks across all 70+ Gherkin dialects.
+  Works seamlessly with native VS Code folding shortcuts such as **Fold All Block Comments** (<kbd>Ctrl+K Ctrl+/</kbd>), **Fold Level 2** (<kbd>Ctrl+K Ctrl+2</kbd>), **Fold All** (<kbd>Ctrl+K Ctrl+0</kbd>), and **Unfold All** (<kbd>Ctrl+K Ctrl+J</kbd>).
 
 ### Find All References
 When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) will instantly resolve all other usages of that step across your entire workspace. It will also link back to the Python `@step` decorator that implements it.

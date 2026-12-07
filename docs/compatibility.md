@@ -7,7 +7,7 @@ Gherkin PowerTools is built to run everywhere VS Code runs.
 ## Framework Compatibility
 
 ### Generic Gherkin (Supported & Tested)
-The core editing features (Formatting, Structural Linting, Quick Fixes, Outline, Analytics, Highlighting) are completely framework-independent. They will work flawlessly with standard `.feature` files used by:
+The core editing features (Formatting, Semantic Folding, Native Editing Ergonomics, Structural Linting, Quick Fixes, Outline, Analytics, Highlighting) are completely framework-independent. They will work flawlessly with standard `.feature` files used by:
 - Cucumber (Java, Ruby, JS, etc.)
 - SpecFlow (.NET)
 - Karate

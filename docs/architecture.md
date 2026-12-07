@@ -53,7 +53,9 @@ To mitigate command injection vulnerabilities and protect users from malicious w
 - **Garbage Collection**: Deletes stale `StepDefinition` instances from memory when their parent file is deleted or when the workspace changes.
 
 ### Live Step Tracking
-As the custom formatter receives step events, it emits a `step_start` payload precisely before a Python step function runs. The Test Controller listens to this and dynamically creates a transient text decoration in the active `vscode.TextEditor`. This achieves the real-time "animation" of tests moving down the Gherkin feature file.
+As the custom formatter receives step events, it emits a `step_start` payload precisely before a Python step function runs.
+During Test Explorer **Run** sessions, these frames stream over stdout (`##VSCODE_BEHAVE_EVENT:`); during **Debug** sessions (`debugpy`), they write to an isolated `0o600` temporary NDJSON file (`VSCODE_BEHAVE_EVENTS_FILE`) so the Debug Console stays clean and editor focus never jumps away from Python breakpoints.
+The Test Controller listens to these events and dynamically creates a transient text decoration in the active `vscode.TextEditor`, achieving real-time line-by-line tracking down the Gherkin feature file.
 
 ### Context-Aware Completion Ranking
 To provide intelligent Behave step autocomplete locally and deterministically, the extension implements a local `CompletionRankingService` backed by the `WorkspaceGraph`.
@@ -126,7 +128,8 @@ As a result, parsing remains on the main Extension Host thread. Massive, patholo
 ### Architecture Validation
 To ensure long-term stability and prevent regressions in these core architectural patterns, Gherkin PowerTools employs an **Architecture Validation Test Suite**. This suite runs in CI and automatically validates that:
 - Every command declared in `package.json` is successfully registered in the extension context.
-- Every registered provider (CodeLens, Hover, Definition, CodeAction, Completion) is properly pushed to the context subscriptions for disposal.
+- Every registered provider (CodeLens, Hover, Definition, CodeAction, Completion, Folding, InlayHints, Rename, References) is properly pushed to the context subscriptions for disposal.
+- The `feature` language contribution declares a valid, parseable `language-configuration.json`.
 - All file watchers and the Event Bus are correctly disposed during deactivation.
 - All core modules and services initialize successfully without exceptions during bootstrap.
 - No duplicate command registrations exist.
@@ -291,13 +294,16 @@ Furthermore, Code Actions enforce a strict `document.version` validation check b
 ### VS Code Integrations
 Gherkin PowerTools strictly implements standard VS Code Language Server Protocol interfaces rather than reinventing custom wheels:
 
-- `GherkinDocumentSymbolProvider` (`DocumentSymbolProvider`): Generates Outline View nodes.
-- `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST nodes to target locations.
-- `GherkinHoverProvider` (`HoverProvider`): Provides rich markdown documentation for step definitions.
-- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for autocomplete.
-- `GherkinDocumentLinkProvider` (`DocumentLinkProvider`): Links step parameter values (in RegEx groups) directly to the step definition line.
+- `GherkinDocumentSymbolProvider` (`DocumentSymbolProvider`): Generates Outline View and Breadcrumb nodes.
+- `GherkinFoldingRangeProvider` (`FoldingRangeProvider`): Computes AST-backed semantic folding ranges (Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings) and consecutive `#` comment blocks across 70+ dialects.
+- `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST step and `@tag`/`@fixture.*` nodes to Python step definitions and `environment.py` hooks/fixtures.
+- `GherkinHoverProvider` (`HoverProvider`): Provides rich Markdown tooltips for step definitions, Scenario Outline row previews, and `environment.py` tag blast radius.
+- `GherkinInlayHintsProvider` (`InlayHintsProvider`): Displays inline Python parameter names next to matched step arguments.
+- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step and `<placeholder>` autocomplete.
+- `GherkinRenameProvider` (`RenameProvider`): Native workspace-wide step rename (`F2`) with Refactor Preview for high-impact edits.
 - `GherkinReferenceProvider` (`ReferenceProvider`): Maps a Gherkin step or a Python decorator to all its native usages across the entire workspace by querying `WorkspaceGraph.currentGeneration.getUsages()`.
-- **CodeActions & Diagnostics**: Resolves Quick Fixes (e.g. creating steps or fixing anti-patterns) via the Anti-Pattern Engine.
+- `ImpactCodeLensProvider` (`CodeLensProvider`): Displays Blast Radius and ambiguity CodeLenses directly above Python step definitions.
+- **CodeActions & Diagnostics**: Resolves Quick Fixes (creating steps, switching mismatched keywords, fixing structural typos, or suppressing anti-patterns) via `GherkinCodeActionProvider`.
 
 ## Code Generation & I/O Hardening
 

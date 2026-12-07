@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audited and updated all 39 Markdown files (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, `assets/walkthrough/*.md`, `.github/*.md`), fixing MkDocs `.html` links, broken GIF paths, MkDocs admonitions, command/setting drift, and security/architecture documentation.
 
 ### 📦 Dependencies
-- Updated GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS) and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
+- Updated runtime (`commander` to `15.1.0`), GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS), and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
 
 ## [1.8.7] - 2026-10-11
 
