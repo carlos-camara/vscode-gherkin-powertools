@@ -12,10 +12,10 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 |---|---|---|
 | **Parsing** | 🟢 Shared Engine | Both interfaces use the exact same AST parser (`src/parser.ts`) to build the document tree. |
 | **Formatting** | 🟢 Shared Engine | Both interfaces use the exact same formatting rules and logic (`src/formatter.ts`). |
-| **Configuration** | 🟢 Shared Engine | Both interfaces read `.gherkin-powertoolsrc.json` and apply the same precedence logic. |
+| **Configuration** | 🟢 Shared Engine | Both interfaces read `.gherkin-powertoolsrc.json` and profiles through the same core configuration service (VS Code additionally layers Workspace/User settings on top of profiles). |
 | **Native Behave Config** | 🟢 Shared Engine | Both interfaces discover `behave.ini`, `.behaverc`, `setup.cfg`, and `pyproject.toml` (`[tool.behave]`) paths. |
 | **Suppression Ledger** | 🟢 Shared Engine | Both interfaces respect `.gherkin-pt-suppressions.json` (CLI can override via `--no-suppressions`). |
-| **Globs** | 🟢 Shared Engine | Both interfaces resolve identical `behave.stepGlobs` patterns using the same `fast-glob` abstraction. |
+| **Globs** | 🟢 Shared Engine | Both interfaces evaluate the same `behave.stepGlobs` patterns (the VS Code extension resolves via `vscode.workspace.findFiles`; the standalone CLI resolves via `fast-glob`). |
 | **Dialects** | 🟢 Shared Engine | Both interfaces support 70+ localized Gherkin dialects exactly the same way. |
 | **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine`. |
 | **Project Statistics** | 🟢 Shared Engine | `stats` CLI command and Gherkin Health Dashboard calculate identical metrics. |

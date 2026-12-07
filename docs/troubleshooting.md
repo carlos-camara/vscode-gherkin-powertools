@@ -73,20 +73,20 @@ Virtual environments (`.venv`, `env`, `node_modules`, etc.) are automatically ex
 **Diagnostic Steps:** Check if `"gherkinPowerTools.antiPatterns.enabled": true` is set. The Anti-pattern Diagnostics Manager is designed to automatically filter out `undefined-step`, `ambiguous-step`, and `syntax-error` from visual editor diagnostics to prevent conflicts with the real-time linter (which provides the highly-granular Quick Fixes).
 **Resolution:** This should be handled automatically by the extension (as of version 1.8.7). If you still see it, try reloading the VS Code window, or temporarily set the conflicting rule to `"off"` in `gherkinPowerTools.rules`.
 
-## Diagnostic suppression (Ignore this error) doesn't seem to work
-**Symptom:** You clicked "Ignore this error" on a diagnostic (like `oversized-scenario`), but the warning still appears.
+## Diagnostic suppression (`Suppress '<rule-id>'`) doesn't seem to work
+**Symptom:** You clicked `Suppress '<rule-id>'` on a diagnostic (like `oversized-scenario`), but the warning still appears.
 **Likely Causes:** In older versions, suppressions were strictly case-sensitive and didn't support multi-root workspaces correctly.
 **Resolution:** Upgrade to version 1.8.6+. Suppressions are now safely canonicalized across macOS and Windows, and properly scoped to the active workspace folder. Check your `.gherkin-pt-suppressions.json` in the root of the specific workspace folder.
 
-## Rule Configuration (like maxSteps) is ignored
+## Rule Configuration (like `maxSteps`) is ignored
 **Symptom:** You configured a rule like `oversized-scenario` to use a custom threshold (e.g. `maxSteps: 20`), but the engine still uses the default threshold.
-**Likely Causes:** You might have used the legacy string-based format or incorrectly nested the object.
-**Resolution:** Ensure you are using the Object-based configuration correctly in `gherkinPowerTools.rules`. It must look like this:
+**Likely Causes:** You placed `maxSteps` at the top level of the rule object instead of nesting it under `params`, or placed an object-form rule inside `.gherkin-powertoolsrc.json` (which currently only accepts string severities).
+**Resolution:** Configure custom rule parameters inside VS Code settings using a nested `params` object:
 ```json
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "maxSteps": 20
+        "params": { "maxSteps": 20 }
     }
 }
 ```
@@ -124,7 +124,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 **Resolution:** Fix any critical syntax errors in your Gherkin.
 
 ## Test Execution is Blocked (Untrusted Workspace or External File)
-**Symptom:** You attempt to run a test from the Test Explorer or CodeLens, but VS Code blocks the execution or throws a "Cannot run Behave against a file outside of a workspace folder" error.
+**Symptom:** You attempt to run a test from the Test Explorer or editor gutter, but VS Code blocks the execution or throws a "Cannot run Behave against a file outside of a workspace folder" error.
 **Likely Causes:**
 
 1. The extension uses VS Code's Workspace Trust API. If your workspace is marked as "Untrusted" (Restricted Mode), test execution is disabled.
@@ -224,8 +224,8 @@ If you need to point to a specific local Python virtual environment via an absol
 **Likely Causes:** The selection may not span multiple step lines, or no Python step files were found in the workspace.
 **Diagnostic Steps:**
 1. Ensure you have selected at least two step lines (the selection must include both start and end lines).
-2. Confirm that at least one Python step file exists within your `stepGlobs`.
-**Resolution:** If no Python files appear in the file picker, add the correct glob to `gherkinPowerTools.behave.stepGlobs`.
+2. Confirm that at least one Python step file exists under a `steps/` directory (`**/steps/*.py`).
+**Resolution:** Ensure your workspace has at least one `**/steps/*.py` file so it appears in the target file picker.
 
 ## VS Code Freezes or Stutters on Massive Feature Files
 
@@ -251,10 +251,10 @@ If you need to point to a specific local Python virtual environment via an absol
 ## Standalone CLI fails to resolve dependencies
 **Symptom:** Running `npx @carlos-camara/gherkin-pt analyze` fails with a "Cannot find module '@cucumber/gherkin'" error.
 **Likely Causes:** The CLI was installed globally or npm cached an outdated, non-scoped version of the CLI package.
-**Resolution:** Ensure you are using the explicitly scoped package (`@carlos-camara/gherkin-pt`) and force a cache clear by running `npx --yes --clear-cache @carlos-camara/gherkin-pt`.
+**Resolution:** Ensure you are using the explicitly scoped package at the latest version by running `npx --yes @carlos-camara/gherkin-pt@latest` (or run `npm cache clean --force` if npm cached a broken version).
 
 ## Formatter or Parser fails to load entirely
-**Symptom:** Formatting, diagnostics, and step generation suddenly stop working, and the VS Code Output Channel (Gherkin PowerTools) displays "Failed to load Cucumber modules after 3 retries".
+**Symptom:** Formatting, diagnostics, and step generation suddenly stop working, and the VS Code Output Channel (`Gherkin PowerTools`) displays `[Parser] Exhausted all retries for loading Cucumber modules. Parsing will fail.`.
 **Likely Causes:** Extremely slow Extension Host initialization or temporary filesystem locks preventing the loading of `@cucumber/gherkin` and `@cucumber/messages` modules.
 **Resolution:** The parser attempts to heal itself by retrying up to 3 times. If all retries are exhausted, you can manually force a reload of the VS Code window (`Developer: Reload Window`). This is exceedingly rare in production builds (VSIX) but can happen during local development.
 

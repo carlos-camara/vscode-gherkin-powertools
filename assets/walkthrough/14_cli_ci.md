@@ -14,7 +14,12 @@ Check your project for formatting violations:
 npx @carlos-camara/gherkin-pt format --check
 ```
 
-The CLI automatically reads your `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` to apply the exact same formatting rules, diagnostic severities, and suppressions you use locally. You can also export SARIF 2.1.0 (`--format sarif`) for GitHub Code Scanning or Markdown (`--format markdown`) for `$GITHUB_STEP_SUMMARY`.
+Export workspace BDD metrics (`stats` / `report`):
+```bash
+npx @carlos-camara/gherkin-pt stats --json > bdd_metrics.json
+```
+
+The CLI automatically reads your `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` (bypassable with `--no-suppressions`) to apply the exact same formatting rules, diagnostic severities, and suppressions you use locally. You can also export SARIF 2.1.0 (`--format sarif`) for GitHub Code Scanning or Markdown (`--format markdown`) for `$GITHUB_STEP_SUMMARY`.
 
 ## Example GitHub Action
 

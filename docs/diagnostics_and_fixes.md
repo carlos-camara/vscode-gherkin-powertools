@@ -35,14 +35,14 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
 When the linter detects issues, a lightbulb icon (💡) appears, offering instantaneous Quick Fixes (accessible via <kbd>Ctrl+.</kbd> or <kbd>Cmd+.</kbd>):
 - **Add Missing Colon**: Fixes structural mistakes like missing colons on `Feature` or `Scenario`.
 - **Change Keyword**: Corrects misspelled keywords to a valid one for your dialect. It safely detects structural misuses of `Examples` or `Scenarios` aliases and strictly converts them back to valid `Scenario` keywords to enforce BDD best practices.
-- **Convert to Scenario Outline**: Automatically changes a `Scenario` to a `Scenario Outline` if a Data Table uses `<var>` template parameters.
-- **Generate Python Step / Change Step Keyword**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters. When the step already exists under another keyword (e.g., `@given`), also offers a dialect-aware **Change keyword to '...'** Quick Fix so you can switch keywords instead of creating a duplicate step.
-- **Fix Table Inconsistency**: Adds empty cells or removes overflowing cells to align the table width.
+- **Convert to Scenario Outline**: Automatically changes a `Scenario` to a `Scenario Outline` when an `Examples:` block is present (`scenario-with-examples`).
+- **Create Empty Step Definition / Change Step Keyword**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters (`Create empty step definition`). When the step already exists under another keyword (e.g., `@given`), also offers a dialect-aware **Change keyword to '...'** Quick Fix so you can switch keywords instead of creating a duplicate step.
+- **Fix Table Inconsistency**: Adds missing cells (`Add missing cells`) or removes overflowing cells (`Remove extra cells`) to align the table width.
 - **Add Missing Examples Column (`Add '<param>' column to Examples`)**: Appends the missing `<param>` column to the header and empty cells to every data row of each `Examples:` table lacking it.
 - **Remove Unused Examples Column (`Remove unused column '<col>'`)**: Cleanly deletes an unreferenced column from the `Examples:` header and body rows (preserving escaped `\|` pipes; disabled if it is the sole column).
 
 #### Batch Quick Fixes
-Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes across the entire active document without breaking undo history. Alternatively, run **Gherkin PowerTools: Fix All Auto** to apply all safe formatting and fixes.
+Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
 
 ---
 
@@ -54,13 +54,13 @@ The Anti-Pattern Engine runs on a 500ms debounce to conserve system resources. I
 
 These rules evaluate the design of your test suite. Their severity and thresholds are fully configurable in `gherkinPowerTools.rules`.
 
-- **Oversized Scenario (`oversized-scenario`)**: The Scenario has too many steps, suggesting it is testing too much.
-- **Oversized Feature (`oversized-feature`)**: The Feature file has too many Scenarios, making it hard to maintain.
+- **Oversized Scenario (`oversized-scenario`)**: The Scenario exceeds the step threshold (default: `15` steps), suggesting it is testing too much.
+- **Oversized Feature (`oversized-feature`)**: The Feature file exceeds the total step threshold (default: `50` steps), making it hard to maintain.
 - **Ambiguous Step Definition (`ambiguous-step-definition`)**: A Python step definition pattern overlaps with other definitions, causing ambiguity during execution.
-- **Duplicated Steps (`duplicated-steps`)**: The exact same steps are repeated multiple times.
+- **Duplicated Steps (`duplicated-steps`)**: Duplicate Python step definitions share the same matcher type, semantic keyword, and pattern across your step library.
 - **Unused Steps (`unused-steps`)**: Python step definitions exist but are not used anywhere. The engine uses a robust `uri:line` deterministic identity within the WorkspaceGraph to guarantee 100% accuracy in blast-radius analysis, preventing false "Unused" positives for steps with identical regex patterns.
-- **Excessive Tags (`excessive-tags`)**: Too many tags are applied to a single element.
-- **Inconsistent Formatting (`inconsistent-formatting`)**: The Gherkin document contains inconsistent formatting.
+- **Excessive Tags (`excessive-tags`)**: Too many tags are applied to a single Feature or Scenario (default: `5` tags).
+- **Inconsistent Formatting (`inconsistent-formatting`)**: Detects trailing whitespace on Gherkin step lines.
 
 ---
 
@@ -68,17 +68,25 @@ These rules evaluate the design of your test suite. Their severity and threshold
 
 You can customize the severity of every rule (except `syntax-error`, which is always an error) across both the Linter and the Anti-Pattern Engine.
 
-Configure `gherkinPowerTools.rules` in your workspace settings or your `.gherkin-powertoolsrc.json` team configuration.
+Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings:
 
 ```json
 "gherkinPowerTools.rules": {
     "undefined-step": "error",
     "ambiguous-step": "warning",
+    "oversized-scenario": "warning",
+    "unused-steps": "info"
+}
+```
+
+For custom rule thresholds in VS Code settings (supported by `AntiPatternEngine`), pass a `params` object alongside `severity`:
+
+```json
+"gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "maxSteps": 15
-    },
-    "unused-steps": "info"
+        "params": { "maxSteps": 20 }
+    }
 }
 ```
 
@@ -96,7 +104,7 @@ Configure `gherkinPowerTools.rules` in your workspace settings or your `.gherkin
 If a heuristic anti-pattern finding is deliberate or unavoidable (e.g., a massive legacy scenario you cannot break apart right now), you can suppress it.
 
 1. Place your cursor on the rule violation in your editor.
-2. Open the Quick Fix menu (<kbd>Cmd+.</kbd> or <kbd>Ctrl+.</kbd>) and select **Suppress finding**.
+2. Open the Quick Fix menu (<kbd>Cmd+.</kbd> or <kbd>Ctrl+.</kbd>) and select **Suppress 'rule-id'** (for example, `Suppress 'oversized-scenario' for this Scenario`).
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in a structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 

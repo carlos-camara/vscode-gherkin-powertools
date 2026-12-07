@@ -40,7 +40,8 @@ Exclude noise (e.g. virtual environments) to keep the cache fast:
 "gherkinPowerTools.behave.ignoreGlobs": [
     "**/node_modules/**",
     "**/.venv/**",
-    "**/venv/**"
+    "**/venv/**",
+    "**/env/**"
 ]
 ```
 

@@ -107,7 +107,7 @@ Every service that calls `eventBus.onEvent()` tracks its subscription with an `e
 To provide a zero-configuration setup experience, Gherkin PowerTools includes a dedicated `FirstRunExperience` module.
 
 ### How Onboarding Works
-1. **Lazy Loading:** The onboarding check is deferred using the `DeferredBootstrap` orchestration layer inside the extension's activation lifecycle. This ensures that the heavy work of scanning the workspace for Python Behave indicators does not block VS Code's critical startup path, adhering to strict performance best practices.
+1. **Non-Blocking Check:** During `extension.activate()`, `showOnboardingNotificationIfNeeded` and `FirstRunExperience.checkAndRun` run asynchronously without blocking critical provider registration.
 2. **State Tracking:** The extension queries `context.globalState` to determine if the user has previously completed or dismissed the onboarding.
 3. **Workspace Discovery:** If it's a first run, the `BehaveDetector` lightly scans the workspace. If it finds `.feature` files and indications of a Behave project, it triggers a welcome notification. If no Behave indicators are found, the extension remains completely silent to avoid annoying non-Behave users.
 4. **Actionable Outcomes:** The notification routes users immediately to the Walkthrough or the Gherkin Health Dashboard, driving immediate time-to-value.
@@ -150,7 +150,7 @@ As a result, parsing remains on the main Extension Host thread. Massive, patholo
 To ensure long-term stability and prevent regressions in these core architectural patterns, Gherkin PowerTools employs an **Architecture Validation Test Suite**. This suite runs in CI and automatically validates that:
 - Every command declared in `package.json` is successfully registered in the extension context.
 - Every registered provider (CodeLens, Hover, Definition, CodeAction, Completion, Folding, InlayHints, Rename, References) is properly pushed to the context subscriptions for disposal.
-- The `feature` language contribution declares a valid, parseable `language-configuration.json`.
+- The `feature` language contribution declares a valid, parseable `language-configuration.json` and built-in TextMate grammar (`syntaxes/gherkin.tmLanguage.json`), and `contributes.configurationDefaults` only permits `[feature]`-scoped entries.
 - All file watchers and the Event Bus are correctly disposed during deactivation.
 - All core modules and services initialize successfully without exceptions during bootstrap.
 - No duplicate command registrations exist.
@@ -166,7 +166,7 @@ The extension bootstrap is broken down into clean submodules under `src/activati
 1. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
 2. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
 3. **`commands.ts`**: Registers all user-facing Command Palette commands.
-4. **`walkthrough.ts`**: Manages the one-time first-run onboarding experience.
+4. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
 
 ### Lifecycle Diagram
 
@@ -180,21 +180,23 @@ sequenceDiagram
     participant Caches
 
     VSCode->>Extension: activate()
-    Extension->>DeferredBootstrap: new()
-    Extension->>DeferredBootstrap: start(2000)
+    Extension->>DeferredBootstrap: new(delayMs = 2000)
+    Extension->>DeferredBootstrap: start()
     Extension-->>VSCode: Promise<void> resolved
 
     alt Normal Execution
         Note over DeferredBootstrap: 2 seconds pass
         DeferredBootstrap->>CancellationToken: isCancellationRequested?
-        DeferredBootstrap->>Watchers: createFileSystemWatcher() (Essential, Sync)
+        DeferredBootstrap->>Watchers: setupWatchers() & eventBusListeners (Essential, Sync)
         Note over DeferredBootstrap: Watchers run immediately
 
-        par Capability: Symbol Cache
+        par Symbol Chain
             DeferredBootstrap->>Caches: runWithRetry(symbolCache)
-        and Capability: Workspace Graph
+            Caches-->>DeferredBootstrap: symbolCache ready
             DeferredBootstrap->>Caches: runWithRetry(workspaceGraph)
-        and Capability: Feature Cache
+            Caches-->>DeferredBootstrap: workspaceGraph ready
+            DeferredBootstrap->>Caches: impactCodeLens refresh
+        and Feature Cache
             DeferredBootstrap->>Caches: runWithRetry(featureCache)
         end
 
@@ -298,13 +300,13 @@ The extension implements a dedicated `AntiPatternEngine` that operates asynchron
 The `GherkinLinter` validates `.feature` files in real-time, leveraging the shared AST Repository.
 
 ### Batched Invalidation Queue
-To protect the Extension Host against catastrophic event spikes (such as a large `git checkout` mutating 500 files at once), the Linter acts as an event sink. Events (`documentOpened`, `documentChanged`, `diagnosticsConfigChanged`, `stepDefinitionsUpdated`) are deduplicated into an `invalidationQueue`.
+To protect the Extension Host against catastrophic event spikes (such as a large `git checkout` mutating 500 files at once), the Linter acts as an event sink. Event Bus events (`textDocumentOpened`, `textDocumentChanged`, `diagnosticsConfigChanged`, `stepDefinitionsUpdated`, `stepFileDeleted`, and `suppressionsChanged`) are deduplicated into an `invalidationQueue`.
 
 ### Concurrency Limiting
 A centralized `flush()` cycle executes after a short debounce window. During flushing, the Linter processes invalidated documents concurrently, but relies on a strict concurrency limiter (e.g., maximum 5 concurrent AST operations) to maintain a low Extension Host CPU profile.
 
-### Correctness Fallback
-When a global dependency changes (like `stepDefinitionsUpdated`), the Linter attempts to use the `WorkspaceGraph` to identify exclusively affected `.feature` files. If the graph is not yet initialized or the blast radius is too large, it seamlessly falls back to relinting all open Gherkin documents, guaranteeing correctness above all.
+### Correctness-First Global Re-linting
+When a global dependency changes (such as `stepDefinitionsUpdated` or `stepFileDeleted`), the Linter intentionally enqueues all currently open `.feature` documents in `vscode.workspace.textDocuments`, prioritizing diagnostic correctness above partial filtering.
 
 ### Diagnostic to Code Action Communication
 To maintain strict independence between human-readable copy and machine-readable data, Gherkin PowerTools does **not** encode data payloads (like replacement text or parsed step syntax) into the user-facing `Diagnostic.message` or `DiagnosticRelatedInformation`.
@@ -321,7 +323,7 @@ Gherkin PowerTools strictly implements standard VS Code Language Server Protocol
 - `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST step and `@tag`/`@fixture.*` nodes to Python step definitions and `environment.py` hooks/fixtures.
 - `GherkinHoverProvider` (`HoverProvider`): Provides rich Markdown tooltips for step definitions, Scenario Outline row previews, and `environment.py` tag blast radius.
 - `GherkinInlayHintsProvider` (`InlayHintsProvider`): Displays inline Python parameter names next to matched step arguments.
-- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step, `<placeholder>`, and `@tag` / `@fixture.*` autocomplete (triggered on `' '`, `'<'`, and `'@'`).
+- `GherkinCompletionProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step, `<placeholder>`, and `@tag` / `@fixture.*` autocomplete (triggered on `' '`, `'<'`, and `'@'`).
 - `GherkinRenameProvider` (`RenameProvider`): Native workspace-wide step rename (`F2`) with Refactor Preview for high-impact edits.
 - `GherkinReferenceProvider` (`ReferenceProvider`): Maps a Gherkin step or a Python decorator to all its native usages across the entire workspace by querying `WorkspaceGraph.currentGeneration.getUsages()`.
 - `ImpactCodeLensProvider` (`CodeLensProvider`): Displays Blast Radius and ambiguity CodeLenses directly above Python step definitions.
@@ -350,10 +352,10 @@ Leveraging the `WorkspaceGraph`, the extension provides a real-time Impact Analy
 To help users naturally discover advanced capabilities (like formatting, step generation, or the dashboard) without intrusive onboarding popups, the extension implements the **ContextualFeatureDiscoveryService**.
 
 ### How Discovery Works
-1. **Event-Driven Heuristics:** The service subscribes to the `WorkspaceEventBus` (e.g., `featureFileChanged`, `textDocumentOpened`). It applies lightweight heuristic rules to user actions to detect when a specific feature would be highly valuable.
-2. **Rules Engine:** Features are modeled as individual "Rules" (e.g., `FormatterRule`, `GenerateStepRule`). Each rule defines an `evaluate()` condition. For instance, the formatter rule fires if the user saves a `.feature` file that contains unaligned tables, while the generate step rule fires when the user pauses on an undefined step.
+1. **Event-Driven Heuristics:** The service subscribes directly to `vscode.workspace.onDidSaveTextDocument` and `vscode.window.onDidChangeActiveTextEditor` to apply lightweight heuristic checks when a feature would be genuinely helpful.
+2. **Heuristic Checks:** Built-in checks (`checkFormatterRule`, `checkGenerateStepRule`, `checkDashboardRule`, `checkCommandCenterRule`) evaluate workspace state — for example, firing on save when `>= 3` spacing/indentation diagnostics or `>= 2` undefined-step diagnostics exist.
 3. **State Tracking (Dismissals):** To ensure a non-intrusive experience, the service persists the state of recommendations in VS Code's `ExtensionContext.globalState`. If a user dismisses a recommendation or clicks "Don't show again", that specific rule is permanently silenced.
-4. **Notification Debouncing:** The service queues recommendations and prevents rapid consecutive popups, ensuring users are not overwhelmed during fast editing sessions.
+4. **Notification Throttling:** The service prevents repeated prompts once dismissed or triggered, ensuring users are not overwhelmed during fast editing sessions.
 
 ## Dynamic UI Contexts
 
@@ -361,7 +363,7 @@ To reduce UI clutter and ensure contextual relevance, Gherkin PowerTools dynamic
 
 ### How Dynamic Context Works
 1. **Selection Listening:** The extension subscribes to `vscode.window.onDidChangeTextEditorSelection`.
-2. **Debounced Evaluation:** When the cursor moves, a lightweight evaluation checks if the active line matches a valid Gherkin step pattern.
+2. **Lightweight Evaluation:** On selection changes, `updateCursorContext()` checks synchronously whether the active line matches a valid Gherkin step pattern.
 3. **Context Injection:** The result is injected into VS Code's context using `executeCommand('setContext', ...)`. This drives the `when` clauses in `package.json` to dynamically show or hide commands like **Rename Step** only when applicable, maintaining a clean editor context menu.
 
 ## Command Line Interface (CLI) Build Architecture
@@ -370,8 +372,9 @@ To bring the Workspace Intelligence Engine into CI/CD environments without dupli
 
 ### How the CLI Reuses the Extension Core
 1. **Shared Domain Logic:** The CLI directly imports and runs the core services (e.g. `WorkspaceGraph`, `AstRepository`, `Linter`, `Formatter`) that the extension uses.
-2. **Build-Time Mocking:** Because the domain logic relies on `vscode` APIs (like `vscode.Uri`, `vscode.Range`, `vscode.Diagnostic`), the CLI cannot run in standard Node.js without a reference to `vscode`. Instead of refactoring the entire codebase to abstract away the `vscode` namespace, the build system (esbuild) utilizes an alias plugin (`vscode-mock.ts`).
-3. **The VS Code Shim:** During the `esbuild` compilation step for the CLI (orchestrated by `scripts/build-npm-cli.js`), any `import * as vscode from 'vscode'` is intercepted and redirected to `src/cli/vscode-mock.ts`. This file provides a lightweight, pure-Node.js shim containing functional implementations of `Uri`, `Position`, `Range`, and diagnostic severities.
+2. **Build-Time Mocking:** Because the domain logic relies on `vscode` APIs (like `vscode.Uri`, `vscode.Range`, `vscode.Diagnostic`), the CLI cannot run in standard Node.js without a reference to `vscode`. Instead of refactoring the entire codebase to abstract away the `vscode` namespace, the build system (`esbuild.js`) configures an alias to `src/cli/vscode-mock.ts`.
+3. **The VS Code Shim & Package Assembly:** During `npm run esbuild` (`esbuild.js`), any `import * as vscode from 'vscode'` in the CLI bundle (`dist/cli.js`) is redirected to `src/cli/vscode-mock.ts`, providing a lightweight pure-Node.js shim for `Uri`, `Position`, `Range`, and diagnostic severities.
+   Then `npm run build:cli` (`scripts/build-npm-cli.js`) copies `dist/cli.js` and generates the publishable npm package in `dist-cli/`.
 4. **Unified Configuration Layer (`defaults.ts`)**: To guarantee 100% feature parity between the CLI and the VS Code Extension, all default configuration values, schema validations, and precedence hierarchies are strictly centralized in a pure-TypeScript module (`defaults.ts`). This ensures both environments resolve profiles and settings identically without code duplication.
 5. **Output Generation & CI Parity:** The CLI loads `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` identically to VS Code, translating diagnostics into human-readable tables, raw JSON, **SARIF 2.1.0** (`--format sarif`), or **Markdown** (`--format markdown`), with configurable severity gates (`--fail-on error|warning|info|hint|none`).
 

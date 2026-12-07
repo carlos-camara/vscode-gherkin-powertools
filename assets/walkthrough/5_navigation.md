@@ -32,6 +32,8 @@ Hover over any `Examples:` data row to preview the fully interpolated scenario, 
 
 After typing `Given`, `When`, `Then`, `And`, or `But` plus a space, the extension suggests matching step definitions from your Python cache.
 
+Type `@` on a tag line to autocomplete `@fixture.*` definitions and `before_tag`/`after_tag` hooks from `environment.py` alongside workspace tags ranked by scenario frequency.
+
 Inside a `Scenario Outline`, type `<` to trigger **parameter autocompletion** — the extension reads your `Examples:` table headers and inserts the correct `<column>` placeholder.
 
 ---
@@ -43,10 +45,11 @@ Open the VS Code **Outline** sidebar (`View → Open View → Outline`) to see a
 ```text
 Feature: User Authentication
   ├─ Scenario: Successful login
+  │    ├─ Given the user is on the login page
+  │    └─ Then the dashboard is displayed
   ├─ Scenario: Failed login — wrong password
   └─ Scenario Outline: Login with multiple roles
-       ├─ Examples Row: admin
-       └─ Examples Row: editor
+       └─ Given the user logs in as "<role>"
 ```
 
 ---

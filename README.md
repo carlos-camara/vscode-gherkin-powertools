@@ -46,7 +46,7 @@
 A premium testing environment that eliminates the friction between plain-text `.feature` files and your Python backend logic:
 
 - **Visual Testing Integration:** Run, debug, and trace Python Behave scenarios visually directly from the VS Code sidebar.
-- **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Cmd+Click</kbd> navigation with O(1) in-memory indexing.
+- **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation with O(1) in-memory indexing.
 - **Impact-Aware Safe Refactoring:** Natively rename steps across your entire workspace (<kbd>F2</kbd>) and receive automatic alerts when the blast radius is large before committing the change.
 - **Catch Errors Before CI:** Dialect-aware real-time AST linting catches malformed syntax as you type.
 
@@ -56,8 +56,8 @@ A premium testing environment that eliminates the friction between plain-text `.
 
 > **[See all features in the Full Documentation →](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
 
-### 1. Missing Python Step Generation
-Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a valid Python stub—complete with extracted regex parameters—from any undefined Gherkin step.
+### 1. Missing Python Step Generation & Cross-Keyword Quick Fixes
+Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a valid Python stub—complete with extracted regex parameters—from any undefined Gherkin step, or switch a mismatched keyword (e.g., `Then` → `Given` when already defined under `@given`) in one keypress.
 - **Workspace-Aware:** Intelligently infers the optimal destination based on your `stepGlobs` configuration, resolving ambiguity safely via QuickPick.
 
 <div align="center">
@@ -90,7 +90,6 @@ Gherkin PowerTools acts in two tiers depending on your project:
 - **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (enabled by default for `.feature` files), and automatically format embedded JSON DocStrings.
 - **Native Editor Experience, TextMate Grammar & Semantic Folding:** Built-in theme-adaptive TextMate syntax highlighting (comments, strings, `<placeholders>`, numbers, tables, `@tags`, and embedded JSON/XML DocStrings), `#` line comments (<kbd>Ctrl+/</kbd>), auto-closing/surrounding pairs, smart auto-indentation, AST-backed folding across 70+ dialects, and workspace `@tag` autocomplete on `@`.
 - **Structural Linting:** Catch malformed scenarios, missing/unused `Scenario Outline` `Examples:` columns (with 1-click Quick Fixes to add missing or remove unused columns), and syntax typos across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
-- **Find All References:** Instantly locate all usages of a Gherkin step across your entire workspace (<kbd>Shift+F12</kbd> or Context Menu).
 - **Document Outline:** Navigate complex `.feature` structures from the VS Code sidebar.
 - **Gherkin Health Dashboard:** Interactive modern webview to analyze oversized features, tag usage, and architectural anti-patterns with built-in DOM node limits for massive workspaces.
 
@@ -99,7 +98,7 @@ Gherkin PowerTools acts in two tiers depending on your project:
   Includes `use_step_matcher("re" | "cfparse" | "parse")` & typed specifier precision, inline Python parameter inlay hints, and **AST-based Scenario Outline parameter completion & row hover previews**.
 - **`environment.py` Hooks & Fixtures Intelligence:** Type `@` on a tag line to autocomplete `@fixture.*` definitions, `before_tag`/`after_tag` hook tags, and workspace `@tags` with docstrings and scenario counts; hover over any `@tag` or `@fixture.*` to inspect matching hooks/fixtures, and press <kbd>F12</kbd> to jump directly to `environment.py`.
 - **Native `behave.ini` / `pyproject.toml` Auto-Discovery:** Automatically reads Behave's native configuration files (`behave.ini`, `.behaverc`, `setup.cfg`, `pyproject.toml`) to enrich step discovery with zero extra configuration.
-- **Find All References:** Natively find all feature files using a specific Python `@step` decorator directly from your Python code (<kbd>Shift+F12</kbd> or Context Menu).
+- **Find All References:** Natively find all usages of a step across `.feature` files and jump between a Gherkin step and its Python `@step` decorator (<kbd>Shift+F12</kbd> or Context Menu).
 - **Step Refactoring:** Safely extract steps or natively rename them across your entire workspace (<kbd>F2</kbd> or Context Menu), featuring progressive disclosure that triggers VS Code's Refactor Preview pane for high-impact renames.
 - **Test Explorer Integration:** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `○ skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
   Features an automated **Focus Mode** that illuminates the active scenario in the editor and lets you re-run failed scenarios directly from their exception trace nodes.
@@ -117,12 +116,14 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | Setting | Default | Description |
 | --- | --- | --- |
 | `gherkinPowerTools.profile` | `"custom"` | Formatting baseline: `strict`, `team`, `minimal`, `legacy`, or `custom`. |
-| `gherkinPowerTools.rules` | `{...}` | Diagnostic rule overrides. Accepts string severities (`"error"`) or configuration objects (`{ "severity": "warning", "maxSteps": 20 }`). |
+| `gherkinPowerTools.rules` | `{...}` | Diagnostic rule severity overrides (e.g., `"error"`, `"warning"`, `"info"`, `"hint"`, or `"off"`). |
 | `gherkinPowerTools.behave.stepGlobs` | `["**/steps/**/*.py", ...]` | Paths to Python step definitions. |
 | `gherkinPowerTools.behave.execution` | `{"executable": "behave", "arguments": []}` | Secure Test Explorer execution command (e.g., `{"executable": "poetry", "arguments": ["run", "behave"]}`). |
 | `gherkinPowerTools.behave.localExecutable` | *None* | Machine-specific override for the Behave executable absolute path. |
 | `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
+| `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`🐢`). |
 | `gherkinPowerTools.inlayHints.enabled` | `true` | Display inline Python parameter name inlay hints next to matched step arguments. |
+| `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `|` / `Enter` table alignment. |
 
 *Visit the **[Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html)** for all available settings.*
 
