@@ -315,6 +315,7 @@ Furthermore, Code Actions enforce a strict `document.version` validation check b
 ### VS Code Integrations
 Gherkin PowerTools strictly implements standard VS Code Language Server Protocol interfaces rather than reinventing custom wheels:
 
+- `GherkinFormattingEditProvider` (`DocumentFormattingEditProvider`, `DocumentRangeFormattingEditProvider`, `OnTypeFormattingEditProvider`): Full AST document formatting, safe-unit range formatting, and live on-type table alignment (`|` and `\n`).
 - `GherkinDocumentSymbolProvider` (`DocumentSymbolProvider`): Generates Outline View and Breadcrumb nodes.
 - `GherkinFoldingRangeProvider` (`FoldingRangeProvider`): Computes AST-backed semantic folding ranges (Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings) and consecutive `#` comment blocks across 70+ dialects.
 - `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST step and `@tag`/`@fixture.*` nodes to Python step definitions and `environment.py` hooks/fixtures.

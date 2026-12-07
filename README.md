@@ -87,7 +87,7 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 Gherkin PowerTools acts in two tiers depending on your project:
 
 ### Generic BDD Frameworks (Cucumber, SpecFlow, Playwright)
-- **AST-Powered Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), including automatic formatting for embedded JSON DocStrings.
+- **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (`editor.formatOnType`), and automatically format embedded JSON DocStrings.
 - **Native Editor Experience, TextMate Grammar & Semantic Folding:** Built-in theme-adaptive TextMate syntax highlighting (comments, strings, `<placeholders>`, numbers, tables, `@tags`, and embedded JSON/XML DocStrings), `#` line comments (<kbd>Ctrl+/</kbd>), auto-closing/surrounding pairs, smart auto-indentation, AST-backed folding across 70+ dialects, and workspace `@tag` autocomplete on `@`.
 - **Structural Linting:** Catch malformed scenarios, missing/unused `Scenario Outline` `Examples:` columns (with 1-click Quick Fixes to add missing or remove unused columns), and syntax typos across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
 - **Find All References:** Instantly locate all usages of a Gherkin step across your entire workspace (<kbd>Shift+F12</kbd> or Context Menu).

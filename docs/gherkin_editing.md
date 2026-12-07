@@ -10,9 +10,18 @@ The built-in formatter is powered by the official `@cucumber/gherkin` AST, ensur
 
 ### Triggering the Formatter
 
-You can format the entire document or just a selection:
+You can format the entire document, just a selection, or align tables automatically as you type:
 - **Format Document:** <kbd>Shift+Alt+F</kbd> (<kbd>Shift+Option+F</kbd> on macOS)
 - **Format Selection:** <kbd>Ctrl+K Ctrl+F</kbd> (<kbd>Cmd+K Cmd+F</kbd> on macOS)
+- **Format On Type (`|` and `Enter`):** Automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row (works locally even while the current row or other scenarios are incomplete, respects escaped `\|` pipes, and ignores tables inside DocStrings).
+
+To enable live on-type table alignment specifically for `.feature` files in VS Code, add to your settings:
+
+```json
+"[feature]": {
+  "editor.formatOnType": true
+}
+```
 
 ### Formatter Behavior
 

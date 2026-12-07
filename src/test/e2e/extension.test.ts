@@ -1071,4 +1071,37 @@ def step_impl(context):
         assert.ok(document.getText().includes('| user  | extra | discount |'), 'Header row should include new discount column');
         assert.ok(document.getText().includes('| alice | 1     |  |'), 'Body row should include empty cell for new column');
     });
+
+    test('Simulate On-Type Table Auto-Alignment (| and Enter)', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: OnType E2E',
+                '  Scenario Outline: Table alignment',
+                '    Given tier <tier> with rate <rate>',
+                '    Examples:',
+                '      | tier | rate |',
+                '      | platinum | 30|'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 400));
+
+        const edits = await vscode.commands.executeCommand<vscode.TextEdit[]>(
+            'vscode.executeFormatOnTypeProvider',
+            document.uri,
+            new vscode.Position(5, 22),
+            '|',
+            { tabSize: 2, insertSpaces: true }
+        );
+
+        assert.ok(edits && edits.length > 0, 'OnType formatting provider returned no edits for |');
+        const wsEdit = new vscode.WorkspaceEdit();
+        wsEdit.set(document.uri, edits);
+        const applied = await vscode.workspace.applyEdit(wsEdit);
+        assert.ok(applied, 'Failed to apply on-type table edits');
+
+        assert.strictEqual(document.lineAt(4).text, '      | tier     | rate |');
+        assert.strictEqual(document.lineAt(5).text, '      | platinum | 30   |');
+    });
 });
