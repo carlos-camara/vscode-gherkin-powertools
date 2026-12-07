@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
-## [1.8.8] - 2026-12-06
+## [1.8.8] - 2026-12-07
 
 ### 🚀 Added
 - **Standalone CLI Feature Parity (`@carlos-camara/gherkin-pt`)**:
@@ -52,7 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **VSIX Package Hygiene**: Excluded `__pycache__`, `*.pyc`, `.markdownlint.json`, and documentation-only images (`assets/cli_sarif_export.jpg`) in `.vscodeignore`, shrinking VSIX bundle size by ~40%.
 
 ### 📚 Documentation
-- Audited and updated all 39 Markdown files (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, `assets/walkthrough/*.md`, `.github/*.md`), fixing MkDocs `.html` links, broken GIF paths, MkDocs admonitions, command/setting drift, and security/architecture documentation.
+- Audited and synchronized all 39 Markdown files (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, `assets/walkthrough/*.md`, `.github/*.md`) against the live `1.8.8` codebase, fixing MkDocs `.html` links, broken GIF paths, MkDocs admonitions, command/setting drift, and security/architecture docs.
+- Added and updated native Mermaid architecture/workflow diagrams across `docs/` (`architecture.md`, `gherkin_editing.md`, `diagnostics_and_fixes.md`, `gherkin_health.md`, `configuration.md`, `python_behave.md`, `run_and_debug.md`, `cli.md`) and updated `scripts/build-npm-cli.js` to package `docs/cli.md` as the npm CLI `README.md`.
 
 ### 📦 Dependencies
 - Updated runtime (`commander` to `15.1.0`), GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS), and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
