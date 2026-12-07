@@ -2,6 +2,18 @@
 
 Gherkin PowerTools features two sophisticated engines to ensure your Behavior-Driven Development suites are robust, maintainable, and syntactically correct: the **Real-Time AST Linter** and the **BDD Anti-Pattern Detection Engine**.
 
+```mermaid
+flowchart LR
+    Edit["Edit .feature or steps/*.py"] --> Linter["Real-Time AST Linter (250ms debounce)"]
+    Edit --> Anti["BDD Anti-Pattern Engine (500ms debounce)"]
+    Linter --> Reg["diagnosticRegistry (RuleDiagnostic + version check)"]
+    Reg --> Problems["VS Code Problems View"]
+    Reg --> Fixes["Quick Fixes (Ctrl+.) and Fix All Safe"]
+    Anti --> Sup["Filter via .gherkin-pt-suppressions.json"]
+    Sup --> Problems
+    Sup --> Dash["Gherkin Health Dashboard & Standalone CLI"]
+```
+
 ---
 
 ## 1. Real-Time AST Linter

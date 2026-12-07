@@ -2,6 +2,19 @@
 
 Gherkin PowerTools works out of the box with zero configuration. Every setting below is optional.
 
+## Configuration Precedence
+
+When multiple configuration sources are present, settings merge from highest priority (top) to lowest priority (bottom):
+
+```mermaid
+flowchart TD
+    Local["1. Machine Override: gherkinPowerTools.behave.localExecutable (User Settings)"] --> Workspace["2. VS Code Workspace / Folder Settings (.vscode/settings.json)"]
+    Workspace --> ProjectRC["3. Team Config File (.gherkin-powertoolsrc.json)"]
+    ProjectRC --> Profile["4. Formatting Profile Preset (strict / team / minimal / legacy)"]
+    Profile --> Defaults["5. Built-in Defaults (src/defaults.ts)"]
+    Native["Native Behave Discovery (behave.ini, .behaverc, setup.cfg, pyproject.toml)"] -.->|"Augments step paths"| Workspace
+```
+
 ---
 
 ## Configuration Profiles

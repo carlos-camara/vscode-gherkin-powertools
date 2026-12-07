@@ -44,7 +44,20 @@ Changes take effect immediately—no window reload required! See [Configuration]
 
 ## Step Autocomplete (IntelliSense)
 
-As you type in a `.feature` file, the extension offers context-aware autocompletion from your indexed Python steps.
+As you type in a `.feature` file, the extension offers context-aware autocompletion from your indexed Python steps, `Scenario Outline` tables, workspace tags, and `environment.py` hooks/fixtures.
+
+```mermaid
+flowchart LR
+    Cursor["Cursor in .feature"] --> At["'@' on tag line"]
+    Cursor --> Angle["'<' in Scenario Outline"]
+    Cursor --> Step["Step keyword (Given / When / Then / And)"]
+    At --> TagSrc["EnvironmentIndexService (@fixture.*, hooks) + FeatureCache (tags by frequency)"]
+    Angle --> OutlineSrc["AstRepository Examples headers (with regex fallback)"]
+    Step --> Rank["5-Tier Lexicographical Ranking (Text -> Semantic -> Specificity -> Context -> History)"]
+    TagSrc --> UI["VS Code IntelliSense + Docs"]
+    OutlineSrc --> UI
+    Rank --> UI
+```
 
 It natively understands the state of your scenario. A `@when` step will only be suggested if you type `When` or a continuation keyword (`And`, `But`) that resolves semantically to a `When`.
 
