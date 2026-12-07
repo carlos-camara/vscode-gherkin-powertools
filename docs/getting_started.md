@@ -77,7 +77,7 @@ Gherkin PowerTools strictly adheres to VS Code's **Workspace Trust** model to ke
 
 | Capability | Status in Restricted Mode | Rationale |
 |---|---|---|
-| **Syntax Highlighting** | ✅ Available | Completely safe, uses static editor decorations without executing workspace code. |
+| **Syntax Highlighting** | ✅ Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
 | **Semantic Folding & Native Editing** | ✅ Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
 | **Document Formatting** | ✅ Available | Completely safe, relies on static AST rules without executing workspace code. |
 | **Gherkin Linter & Diagnostics** | ✅ Available | Safe static parsing to detect structural typos and missing colons. |

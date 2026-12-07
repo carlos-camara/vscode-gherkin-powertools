@@ -260,4 +260,15 @@ suite('Architecture Validation Test Suite', () => {
         assert.ok(fs.existsSync(configPath), 'language-configuration.json must exist on disk');
         assert.doesNotThrow(() => JSON.parse(fs.readFileSync(configPath, 'utf8')));
     });
+
+    test('Extension manifest declares a valid TextMate grammar for feature language', () => {
+        const featureGrammar = packageJson.contributes?.grammars?.find((g: any) => g.language === 'feature');
+        assert.ok(featureGrammar, 'package.json must contribute a TextMate grammar for feature');
+        assert.strictEqual(featureGrammar.scopeName, 'text.gherkin.feature');
+        assert.strictEqual(featureGrammar.path, './syntaxes/gherkin.tmLanguage.json');
+
+        const grammarPath = path.resolve(__dirname, '../../../syntaxes/gherkin.tmLanguage.json');
+        assert.ok(fs.existsSync(grammarPath), 'syntaxes/gherkin.tmLanguage.json must exist on disk');
+        assert.doesNotThrow(() => JSON.parse(fs.readFileSync(grammarPath, 'utf8')));
+    });
 });

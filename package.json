@@ -9,7 +9,8 @@
   "categories": [
     "Testing",
     "Formatters",
-    "Linters"
+    "Linters",
+    "Programming Languages"
   ],
   "keywords": [
     "gherkin",
@@ -56,6 +57,13 @@
           "gherkin"
         ],
         "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "feature",
+        "scopeName": "text.gherkin.feature",
+        "path": "./syntaxes/gherkin.tmLanguage.json"
       }
     ],
     "configuration": {

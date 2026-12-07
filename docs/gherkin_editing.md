@@ -60,7 +60,10 @@ Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to au
 ## Navigation and UI
 
 ### Syntax Highlighting
-Gherkin PowerTools provides curated semantic syntax coloring that works cleanly on any VS Code theme (Dark or Light), highlighting keywords, tags, parameters, and table cells appropriately.
+Gherkin PowerTools ships a built-in, theme-adaptive TextMate grammar (`syntaxes/gherkin.tmLanguage.json`) combined with a 70+ dialect semantic highlighter, giving instant highlighting on any Dark or Light VS Code theme with no extra Gherkin extension required:
+- **Comments & Directives:** `#` comments and `# language:` headers use native TextMate comment scopes (also enabling `notIn: ["comment"]` auto-closing protection).
+- **Embedded DocStrings:** `"""json` / ```` ```json ```` and `"""xml` / ```` ```xml ```` DocStrings highlight with VS Code's native JSON and XML grammars.
+- **Steps, Data & Tags:** Highlights `@tags` / `@fixture.*`, keywords, quoted strings, `<placeholders>`, numeric values, and Data Table pipes (`|` and `\|` escapes).
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/highlighting.gif" alt="Semantic syntax highlighting" width="600" height="340" />
