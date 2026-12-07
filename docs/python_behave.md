@@ -144,6 +144,7 @@ Hovering over any data row inside a `Scenario Outline`'s `Examples:` table rende
 
 ### `environment.py` Hooks & Fixtures Intelligence
 Gherkin PowerTools indexes Behave `environment.py` files to extract lifecycle hooks (`before_all`, `after_all`, `before_feature`, `before_scenario`, `before_tag`, `after_tag`, etc.) and `@fixture` definitions:
+- **Tag & Fixture Autocompletion (`@`):** Typing `@` on a tag line suggests `@fixture.*` definitions and `before_tag`/`after_tag` hook tags alongside workspace tags ranked by scenario frequency, complete with Python docstrings and `environment.py` locations.
 - **Tag Hover:** Hovering over a tag such as `@fixture.browser_chrome` or `@db_reset` in a `.feature` file displays the matching `@fixture` and `before_tag`/`after_tag` hooks from `environment.py` along with their first docstring line and clickable source links.
 - **Go to Definition on Tags (`F12`):** Pressing `F12` (or `Ctrl+Click` / `Cmd+Click`) on a tag jumps directly to the matching hook or `@fixture` implementation in `environment.py`.
 

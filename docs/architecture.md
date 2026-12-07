@@ -299,7 +299,7 @@ Gherkin PowerTools strictly implements standard VS Code Language Server Protocol
 - `GherkinDefinitionProvider` (`DefinitionProvider`): Maps AST step and `@tag`/`@fixture.*` nodes to Python step definitions and `environment.py` hooks/fixtures.
 - `GherkinHoverProvider` (`HoverProvider`): Provides rich Markdown tooltips for step definitions, Scenario Outline row previews, and `environment.py` tag blast radius.
 - `GherkinInlayHintsProvider` (`InlayHintsProvider`): Displays inline Python parameter names next to matched step arguments.
-- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step and `<placeholder>` autocomplete.
+- `GherkinCompletionItemProvider` (`CompletionItemProvider`): The hot-path execution engine for context-aware step, `<placeholder>`, and `@tag` / `@fixture.*` autocomplete (triggered on `' '`, `'<'`, and `'@'`).
 - `GherkinRenameProvider` (`RenameProvider`): Native workspace-wide step rename (`F2`) with Refactor Preview for high-impact edits.
 - `GherkinReferenceProvider` (`ReferenceProvider`): Maps a Gherkin step or a Python decorator to all its native usages across the entire workspace by querying `WorkspaceGraph.currentGeneration.getUsages()`.
 - `ImpactCodeLensProvider` (`CodeLensProvider`): Displays Blast Radius and ambiguity CodeLenses directly above Python step definitions.
@@ -355,7 +355,7 @@ To bring the Workspace Intelligence Engine into CI/CD environments without dupli
 
 ## `environment.py` Indexing & Native Behave Config
 
-1. **Environment Index (`src/environmentIndex.ts`):** Lazily discovers and watches `**/environment.py` files, parsing Behave lifecycle hooks (`before_tag`, `after_tag`, `before_scenario`, etc.) and `@fixture` decorators. Powers Tag Hover and `F12` Go to Definition from `.feature` tags straight into `environment.py`.
+1. **Environment Index (`src/environmentIndex.ts`):** Lazily discovers and watches `**/environment.py` files, parsing Behave lifecycle hooks (`before_tag`, `after_tag`, `before_scenario`, etc.) and `@fixture` decorators. Powers `@tag` / `@fixture.*` autocompletion, Tag Hover, and `F12` Go to Definition from `.feature` tags straight into `environment.py`.
 2. **Native Behave Config Loader (`src/behaveConfig.ts`):** Reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) following Behave's precedence to automatically augment step discovery paths and enrich the `Diagnose Workspace` report.
 
 ## Configuration Loader Architecture
