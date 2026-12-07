@@ -8,6 +8,7 @@ const CONFIG = {
     maxUncompressedSizeBytes: 15 * 1024 * 1024, // 15 MB
     requiredFiles: [
         'extension/package.json',
+        'extension/language-configuration.json',
         'extension/dist/extension.js',
         'extension/readme.md',
         'extension/assets/logo-transparent.png',

@@ -72,6 +72,14 @@ The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 - You can navigate large `.feature` files easily by clicking on scenarios or rules in the sidebar.
 - Outline nodes update in real-time as you type, and include the tags associated with each block for easier visual filtering.
 
+### Semantic Folding & Native Editing Ergonomics
+
+Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
+- **Line Comments (<kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>):** Comment and uncomment individual steps or entire selections with `#`.
+- **Auto-Closing & Surrounding Pairs:** Typing `"` or `<` automatically closes the pair, and selecting text before typing `"`, `'`, `<`, or `|` wraps the selection cleanly; `"""` and ```` ``` ```` DocStrings auto-close as well.
+- **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized keywords) automatically indents the next line.
+- **AST Semantic Folding:** Collapse and expand `Feature`, `Rule`, `Background`, `Scenario`, `Scenario Outline`, `Examples`, Data Tables, multi-line DocStrings (even with internal blank lines), and `#` comment blocks across all 70+ Gherkin dialects.
+
 ### Find All References
 When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) will instantly resolve all other usages of that step across your entire workspace. It will also link back to the Python `@step` decorator that implements it.
 

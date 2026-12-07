@@ -54,7 +54,8 @@
         "aliases": [
           "Feature",
           "gherkin"
-        ]
+        ],
+        "configuration": "./language-configuration.json"
       }
     ],
     "configuration": {

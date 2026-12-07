@@ -18,6 +18,7 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`linter.ts`**: Uses the official `@cucumber/gherkin` AST parser to perform real-time syntax checking. Generates `vscode.Diagnostic` warnings to underline mistakes in the editor.
 - **`definition.ts`**: The Go-To-Definition provider. Accesses `cache.ts` for instant lookups.
 - **`outline.ts`**: Constructs the hierarchical tree of `Feature > Rule > Scenario` for the VS Code Outline panel.
+- **`folding.ts`**: AST-backed `GherkinFoldingRangeProvider` for folding Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings, and comment blocks.
 - **`statistics.ts`**: Generates the interactive HTML Webview dashboard by parsing workspace files to count BDD metrics.
 - **`codeAction.ts`**: Generates quick fixes (💡) for undefined steps or syntax typos.
 - **`completion.ts`**: Smart IntelliSense autocompletion parsing regex into Snippets.

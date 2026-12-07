@@ -3,6 +3,7 @@ import * as os from 'os';
 import { WorkspaceEventBus } from './eventBus';
 import { GherkinFormattingEditProvider } from './formatter';
 import { GherkinDocumentSymbolProvider } from './outline';
+import { GherkinFoldingRangeProvider } from './folding';
 import { GherkinLinter } from './linter';
 import { GherkinHighlighter } from './highlighter';
 import { showProjectHealthDashboard } from './statistics';
@@ -285,12 +286,14 @@ export async function activate(context: vscode.ExtensionContext) {
     );
 
     const inlayHintsProvider = new GherkinInlayHintsProvider(symbolCache);
+    const foldingRangeProvider = new GherkinFoldingRangeProvider();
 
     GHERKIN_LANGUAGES.forEach(language => {
         context.subscriptions.push(
             vscode.languages.registerDocumentFormattingEditProvider({ language }, formatter),
             vscode.languages.registerDocumentRangeFormattingEditProvider({ language }, formatter),
             vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
+            vscode.languages.registerFoldingRangeProvider({ language }, foldingRangeProvider),
             vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
             vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache), ' ', '<'),
             vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
