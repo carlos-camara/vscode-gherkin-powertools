@@ -188,6 +188,8 @@
         "invalid-keyword": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "scenario-with-examples": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "table-inconsistency": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "missing-example-column": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "unused-example-column": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "undefined-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "ambiguous-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "ambiguous-step-definition": { "$ref": "#/properties/rules/definitions/ruleConfig" },

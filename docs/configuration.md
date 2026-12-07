@@ -120,6 +120,8 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `invalid-keyword` (error)
   - `scenario-with-examples` (warning)
   - `table-inconsistency` (error)
+  - `missing-example-column` (error)
+  - `unused-example-column` (warning)
   - `undefined-step` (error)
   - `ambiguous-step` (error)
   - `ambiguous-step-definition` (error)
