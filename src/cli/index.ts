@@ -2,85 +2,141 @@
 import { Command } from 'commander';
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as fs from 'fs';
 
-// Our core engines
-import { SymbolCache } from '../cache';
-import { FeatureCache } from '../cache';
+// Core engines shared with the VS Code extension
+import { SymbolCache, FeatureCache } from '../cache';
+import { discoveryService } from '../discovery';
 import { featureDiscoveryService } from '../featureDiscovery';
 import { WorkspaceGraph } from '../graph';
 import { AntiPatternEngine } from '../antiPatternEngine';
 import { calculateHealthMetrics } from '../statistics';
 import { GherkinFormattingEditProvider } from '../formatter';
-import { ConfigurationService, DEFAULT_RULE_CONFIG, ConfigurationLoader, ProjectConfiguration } from '../configuration';
-import * as fs from 'fs';
+import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from '../configuration';
+import { SuppressionEngine } from '../suppressions';
+import {
+    applySuppressionsToAntiPatterns,
+    formatAntiPatternsAsMarkdown,
+    formatAntiPatternsAsSarif,
+    shouldFailForSeverity,
+    CliFailLevel
+} from './sarif';
+import pkg from '../../package.json';
 
 class NodeConfigurationLoader implements ConfigurationLoader {
     async load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null> {
         if (!workspaceFolder) return null;
-        
+
         try {
             const configPath = path.join(workspaceFolder.uri.fsPath, '.gherkin-powertoolsrc.json');
             if (!fs.existsSync(configPath)) {
                 return null;
             }
-            
+
             const content = await fs.promises.readFile(configPath, 'utf8');
             let parsed = null;
             try {
                 parsed = JSON.parse(content);
-            } catch (e) {
+            } catch {
                 // Return content anyway for diagnostics
             }
-            
+
             return {
                 content,
                 parsed,
                 uri: vscode.Uri.file(configPath)
             };
-        } catch (e) {
+        } catch {
             return null;
         }
     }
 }
 
+const CLI_VERSION: string = (pkg as { version?: string }).version || '1.8.7';
+
 const program = new Command();
 
 program
     .name('gherkin-pt')
-    .description('Gherkin PowerTools CLI')
-    .version('1.8.1');
+    .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
+    .version(CLI_VERSION);
 
-async function initializeEngines(isJson: boolean = false) {
-    if (!isJson) {
+async function initializeEngines(silent: boolean = false) {
+    if (!silent) {
         console.error('[Info] Initializing Workspace Engine...');
     }
+    const diagCollection = vscode.languages.createDiagnosticCollection('gherkin-pt');
+    const configLoader = new NodeConfigurationLoader();
+    const configService = new ConfigurationService(diagCollection, configLoader);
+    await configService.initialize();
+
+    discoveryService.configService = configService;
+    featureDiscoveryService.configService = configService;
+
     const symbolCache = new SymbolCache();
     const tagCache = new FeatureCache();
     const graph = new WorkspaceGraph(symbolCache);
-    
+
     await graph.initialize();
-    return { graph, symbolCache, tagCache };
+    return { graph, symbolCache, tagCache, configService };
 }
 
 program.command('analyze')
     .alias('health')
-    .description('Analyze the workspace and provide actionable anti-patterns')
-    .option('--json', 'Output results in JSON format')
+    .description('Analyze the workspace and report actionable BDD anti-patterns')
+    .option('--json', 'Shortcut for --format json')
+    .option('-f, --format <format>', 'Output format: text, json, sarif, markdown', 'text')
+    .option('--fail-on <severity>', 'Minimum severity that causes exit code 1: error, warning, info, hint, none', 'error')
+    .option('--no-suppressions', 'Ignore .gherkin-pt-suppressions.json and report all findings')
     .action(async (options) => {
         try {
-            const { graph, symbolCache } = await initializeEngines(options.json);
-            
+            const format = options.json ? 'json' : String(options.format || 'text').toLowerCase();
+            const failOn = String(options.failOn || 'error').toLowerCase() as CliFailLevel;
+
+            const validFormats = ['text', 'json', 'sarif', 'markdown'];
+            if (!validFormats.includes(format)) {
+                console.error(`[Error] Invalid --format "${format}". Allowed values: ${validFormats.join(', ')}.`);
+                process.exit(2);
+            }
+
+            const validFailLevels: CliFailLevel[] = ['error', 'warning', 'info', 'hint', 'none'];
+            if (!validFailLevels.includes(failOn)) {
+                console.error(`[Error] Invalid --fail-on "${failOn}". Allowed values: ${validFailLevels.join(', ')}.`);
+                process.exit(2);
+            }
+
+            const silent = format === 'json' || format === 'sarif';
+
+            const { graph, symbolCache, configService } = await initializeEngines(silent);
+            const workspaceRoot = process.cwd();
+            const config = configService.getConfiguration(vscode.Uri.file(workspaceRoot));
+
             const metrics = await calculateHealthMetrics(graph, symbolCache);
             const engine = new AntiPatternEngine();
-            const antiPatterns = engine.generateAntiPatterns(graph, metrics, { rules: DEFAULT_RULE_CONFIG });
+            let antiPatterns = engine.generateAntiPatterns(graph, metrics, { rules: config.rules });
 
-            if (options.json) {
+            if (options.suppressions !== false) {
+                const suppressionEngine = new SuppressionEngine(workspaceRoot);
+                antiPatterns = applySuppressionsToAntiPatterns(antiPatterns, suppressionEngine);
+            }
+
+            const shouldFail = shouldFailForSeverity(antiPatterns, failOn);
+
+            if (format === 'json') {
                 console.log(JSON.stringify(antiPatterns, null, 2));
-                process.exit(antiPatterns.length > 0 ? 1 : 0);
+                process.exit(shouldFail ? 1 : 0);
+            } else if (format === 'sarif') {
+                const sarif = formatAntiPatternsAsSarif(antiPatterns, CLI_VERSION, workspaceRoot);
+                console.log(JSON.stringify(sarif, null, 2));
+                process.exit(shouldFail ? 1 : 0);
+            } else if (format === 'markdown') {
+                console.log(formatAntiPatternsAsMarkdown(antiPatterns, metrics, workspaceRoot));
+                process.exit(shouldFail ? 1 : 0);
             } else {
                 console.log(`\nFound ${antiPatterns.length} anti-pattern(s):\n`);
                 antiPatterns.forEach(r => {
                     console.log(`[${r.severity.toUpperCase()}] ${r.title} (${r.category})`);
+                    console.log(`  Rule: ${r.id}`);
                     console.log(`  What: ${r.explanation}`);
                     console.log(`  Why:  ${r.rationale}`);
                     console.log(`  Fix:  ${r.suggestedFix}`);
@@ -93,7 +149,7 @@ program.command('analyze')
                     }
                     console.log('');
                 });
-                process.exit(antiPatterns.length > 0 ? 1 : 0);
+                process.exit(shouldFail ? 1 : 0);
             }
         } catch (e: any) {
             console.error('[Error] Analysis failed:', e.message || e);
@@ -107,7 +163,7 @@ program.command('stats')
     .option('--json', 'Output results in JSON format')
     .action(async (options) => {
         try {
-            const { graph, symbolCache } = await initializeEngines(options.json);
+            const { graph, symbolCache } = await initializeEngines(Boolean(options.json));
             const metrics = await calculateHealthMetrics(graph, symbolCache);
 
             if (options.json) {
@@ -143,9 +199,9 @@ program.command('format')
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
             const formatter = new GherkinFormattingEditProvider(configService);
-            
+
             let targetFiles: vscode.Uri[] = [];
-            
+
             if (files.length > 0) {
                 targetFiles = files.map(f => vscode.Uri.file(path.resolve(f)));
             } else {
@@ -155,14 +211,14 @@ program.command('format')
             }
 
             console.log(`[Info] Formatting ${targetFiles.length} file(s)...`);
-            
+
             let unformattedCount = 0;
             const tokenSource = new vscode.CancellationTokenSource();
 
             for (const uri of targetFiles) {
                 const doc = await vscode.workspace.openTextDocument(uri);
                 const edits = await formatter.provideDocumentFormattingEdits(doc as any, {} as any, tokenSource.token);
-                
+
                 if (edits && edits.length > 0) {
                     if (options.check) {
                         console.log(`[Check] ${uri.fsPath} needs formatting.`);
@@ -185,7 +241,6 @@ program.command('format')
             } else {
                 console.log('\n[Ok] Formatting complete.');
             }
-            
         } catch (e: any) {
             console.error('[Error] Format failed:', e.message || e);
             process.exit(1);

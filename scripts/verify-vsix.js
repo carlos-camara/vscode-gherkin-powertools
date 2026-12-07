@@ -12,6 +12,7 @@ const CONFIG = {
         'extension/readme.md',
         'extension/assets/logo-transparent.png',
         'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',
         'extension/assets/walkthrough/1_open.md',
         'extension/assets/walkthrough/2_format.md',

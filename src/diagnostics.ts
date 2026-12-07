@@ -7,6 +7,8 @@ import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { ConfigurationService } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
+import { loadBehaveProjectConfig } from './behaveConfig';
+import pkg from '../package.json';
 
 interface DiagnosticReport {
     extensionVersion: string;
@@ -23,6 +25,7 @@ interface DiagnosticReport {
     behaveExecution: string;
     behaveExecutableStatus: string;
     projectConfigStatus: string;
+    nativeBehaveConfigStatus?: string;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
     recommendations: string[];
@@ -62,7 +65,7 @@ export class DiagnosticEngine {
         bootstrap?: DeferredBootstrap
     ): Promise<DiagnosticReport> {
         const ext = vscode.extensions.getExtension('carloscamara.vscode-gherkin-powertools');
-        const extensionVersion = ext?.packageJSON?.version || '1.7.6';
+        const extensionVersion = ext?.packageJSON?.version || (pkg as { version?: string }).version || 'unknown';
         const vscodeVersion = vscode.version;
         const operatingSystem = `${process.platform} (${process.arch}) ${os.release()}`;
 
@@ -184,6 +187,16 @@ export class DiagnosticEngine {
 
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
+        let nativeBehaveConfigStatus = 'None detected';
+        if (workspaceFolders.length > 0) {
+            const nativeCfg = loadBehaveProjectConfig(workspaceFolders[0].uri.fsPath);
+            if (nativeCfg) {
+                const baseName = path.basename(nativeCfg.sourceFile);
+                const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
+                nativeBehaveConfigStatus = `${baseName}${pathsSummary}`;
+            }
+        }
+
         return {
             extensionVersion,
             vscodeVersion,
@@ -199,6 +212,7 @@ export class DiagnosticEngine {
             behaveExecution,
             behaveExecutableStatus,
             projectConfigStatus,
+            nativeBehaveConfigStatus,
             bootstrapCapabilities,
             warnings,
             recommendations,
@@ -233,6 +247,9 @@ export class DiagnosticEngine {
         lines.push(`Behave Execution        : ${report.behaveExecution}`);
         lines.push(`Behave Executable       : ${report.behaveExecutableStatus}`);
         lines.push(`Project Config (.json)  : ${report.projectConfigStatus}`);
+        if (report.nativeBehaveConfigStatus) {
+            lines.push(`Native Behave Config    : ${report.nativeBehaveConfigStatus}`);
+        }
         lines.push('');
 
         if (report.bootstrapCapabilities.length > 0) {

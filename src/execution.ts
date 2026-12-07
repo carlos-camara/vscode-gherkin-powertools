@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
+import * as crypto from 'crypto';
+import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
@@ -244,7 +246,12 @@ export function parseArgsStringToVector(argsString: string): string[] {
     return args;
 }
 
-export async function debugBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
+export async function debugBehave(
+    uri: vscode.Uri,
+    line: number | undefined,
+    configService: ConfigurationService,
+    onEvent?: (event: any) => void
+) {
     const signature = getExecutionSignature(uri, line);
     if (activeExecutions.has(signature)) {
         vscode.window.showWarningMessage('This test is already running.');
@@ -285,31 +292,121 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
         pathArg = `${pathArg}:${line}`;
     }
     
+    if (!workspaceFolder) {
+        vscode.window.showErrorMessage('Open a workspace to start debugging.');
+        return;
+    }
+
+    const debugArgs: string[] = [...additionalArgs];
+    const debugEnv: Record<string, string> = { FORCE_COLOR: '1', BEHAVE_COLOR: 'always' };
+    let eventsFilePath: string | undefined;
+
+    if (onEvent) {
+        const assetsPath = path.join(__dirname, '..', 'assets');
+        eventsFilePath = path.join(
+            os.tmpdir(),
+            `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
+        );
+        try {
+            fs.writeFileSync(eventsFilePath, '', { mode: 0o600 });
+            if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
+                debugArgs.push('-f', 'pretty');
+            }
+            if (
+                line !== undefined &&
+                !debugArgs.includes('--no-skipped') &&
+                !debugArgs.includes('--show-skipped') &&
+                !debugArgs.includes('-k')
+            ) {
+                debugArgs.push('--no-skipped');
+            }
+            debugArgs.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
+            debugEnv.PYTHONPATH = process.env.PYTHONPATH
+                ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
+                : assetsPath;
+            debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsFilePath;
+        } catch {
+            eventsFilePath = undefined;
+        }
+    }
+    debugArgs.push(pathArg);
+
     const debugConfig: vscode.DebugConfiguration = {
         name: "Debug Behave (PowerTools)",
         type: "python",
         request: "launch",
         module: "behave",
-        args: [...additionalArgs, pathArg],
+        args: debugArgs,
         console: "internalConsole",
         justMyCode: true,
-        env: { FORCE_COLOR: '1', BEHAVE_COLOR: 'always' }
+        env: debugEnv
     };
-    
-    if (!workspaceFolder) {
-        vscode.window.showErrorMessage('Open a workspace to start debugging.');
-        return;
-    }
+
     return new Promise<void>(async (resolve) => {
         let activeSession: vscode.DebugSession | undefined;
         let isResolved = false;
+        let startTimeout: ReturnType<typeof setTimeout> | undefined;
+        let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
+        let pollInterval: ReturnType<typeof setInterval> | undefined;
+        let lastByteOffset = 0;
+        let lineBuffer = '';
 
-        const safeResolve = () => {
+        const drainEvents = () => {
+            if (!eventsFilePath || !onEvent) { return; }
+            try {
+                const stat = fs.statSync(eventsFilePath);
+                if (stat.size <= lastByteOffset) { return; }
+                const bytesToRead = stat.size - lastByteOffset;
+                const buf = Buffer.alloc(bytesToRead);
+                const fd = fs.openSync(eventsFilePath, 'r');
+                try {
+                    const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, lastByteOffset);
+                    lastByteOffset += bytesRead;
+                    lineBuffer += buf.toString('utf8', 0, bytesRead);
+                } finally {
+                    fs.closeSync(fd);
+                }
+
+                const lines = lineBuffer.split(/\r?\n/);
+                lineBuffer = lines.pop() ?? '';
+                for (const rawLine of lines) {
+                    const trimmed = rawLine.trim();
+                    if (!trimmed) { continue; }
+                    try {
+                        onEvent(JSON.parse(trimmed));
+                    } catch {
+                        // Ignore partial or malformed lines
+                    }
+                }
+            } catch {
+                // Temp file may not exist yet or was cleaned up
+            }
+        };
+
+        const cleanupAndResolve = () => {
+            if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
+            drainEvents();
+            if (eventsFilePath) {
+                try {
+                    fs.rmSync(eventsFilePath, { force: true });
+                } catch {
+                    // Best-effort temp file cleanup
+                }
+                eventsFilePath = undefined;
+            }
+            if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
+            if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
+            startDisposable.dispose();
+            terminateDisposable.dispose();
             if (!isResolved) {
                 isResolved = true;
                 resolve();
             }
         };
+
+        if (eventsFilePath && onEvent) {
+            pollInterval = setInterval(drainEvents, 100);
+        }
 
         const startDisposable = vscode.debug.onDidStartDebugSession(session => {
             // Match the session by name or if it's a python session running behave with our pathArg
@@ -319,31 +416,31 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
             ) {
                 activeSession = session;
                 activeExecutions.set(signature, session);
+                if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
                 startDisposable.dispose();
             }
         });
         
         // Safety timeout for the start listener
-        setTimeout(() => startDisposable.dispose(), 5000);
+        startTimeout = setTimeout(() => {
+            startTimeout = undefined;
+            startDisposable.dispose();
+        }, 5000);
 
         const terminateDisposable = vscode.debug.onDidTerminateDebugSession(session => {
             if (activeSession && session === activeSession) {
-                terminateDisposable.dispose();
-                safeResolve();
+                cleanupAndResolve();
             } else if (
                 !activeSession && 
                 (session.name === debugConfig.name || (session.configuration.type === 'python' && session.configuration.module === 'behave' && session.configuration.args?.includes(pathArg)))
             ) {
-                terminateDisposable.dispose();
-                safeResolve();
+                cleanupAndResolve();
             }
         });
 
         const started = await vscode.debug.startDebugging(workspaceFolder, debugConfig);
         if (!started) {
-            startDisposable.dispose();
-            terminateDisposable.dispose();
-            safeResolve();
+            cleanupAndResolve();
             return;
         }
 
@@ -351,10 +448,8 @@ export async function debugBehave(uri: vscode.Uri, line: number | undefined, con
         vscode.commands.executeCommand('workbench.panel.repl.view.focus');
 
         // 10 minute absolute fallback timeout to prevent infinite hanging
-        setTimeout(() => {
-            startDisposable.dispose();
-            terminateDisposable.dispose();
-            safeResolve();
+        fallbackTimeout = setTimeout(() => {
+            cleanupAndResolve();
         }, 10 * 60 * 1000);
     });
 }
@@ -407,6 +502,17 @@ export async function runBehaveForTestRun(
         details.args.push('--no-capture-stderr');
     }
 
+    // When targeting a single scenario or example row, hide unrelated skipped scenarios from
+    // Test Results output unless the user explicitly requested --show-skipped / -k.
+    if (
+        line !== undefined &&
+        !details.args.includes('--no-skipped') &&
+        !details.args.includes('--show-skipped') &&
+        !details.args.includes('-k')
+    ) {
+        details.args.push('--no-skipped');
+    }
+
     details.args.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
     if (pathArg) {
         details.args.push(pathArg);
@@ -426,60 +532,87 @@ export async function runBehaveForTestRun(
             env
         });
 
-        let lineBuffer = '';
-        const handleData = (data: Buffer) => {
-            const text = data.toString('utf8');
-            lineBuffer += text;
-            let newlineIndex;
-            while ((newlineIndex = lineBuffer.indexOf('\n')) !== -1) {
-                const line = lineBuffer.substring(0, newlineIndex + 1);
-                lineBuffer = lineBuffer.substring(newlineIndex + 1);
-                
-                if (line.startsWith('##VSCODE_BEHAVE_EVENT:')) {
-                    if (onEvent) {
-                        try {
-                            const eventJson = line.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
-                            const event = JSON.parse(eventJson);
-                            onEvent(event);
-                        } catch (e) {
-                            // ignore parse errors
-                        }
+        // Isolate stdout and stderr buffers so stderr output can never interleave mid-line
+        // with chunked `##VSCODE_BEHAVE_EVENT:` JSON events emitted on stdout.
+        let stdoutBuffer = '';
+        let stderrBuffer = '';
+        let settled = false;
+
+        const processLine = (line: string, parseEvents: boolean) => {
+            if (parseEvents && line.startsWith('##VSCODE_BEHAVE_EVENT:')) {
+                if (onEvent) {
+                    try {
+                        const eventJson = line.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
+                        const event = JSON.parse(eventJson);
+                        onEvent(event);
+                    } catch {
+                        // ignore malformed event frames
                     }
-                } else {
-                    // Send to VS Code terminal replacing newlines with \r\n
-                    onOutput(line.replace(/(?<!\r)\n/g, '\r\n'));
                 }
+            } else {
+                // Send to VS Code terminal replacing newlines with \r\n
+                onOutput(line.replace(/(?<!\r)\n/g, '\r\n'));
             }
         };
 
-        child.stdout?.on('data', handleData);
-        child.stderr?.on('data', handleData);
+        const handleStdout = (data: Buffer) => {
+            stdoutBuffer += data.toString('utf8');
+            let newlineIndex: number;
+            while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
+                const line = stdoutBuffer.substring(0, newlineIndex + 1);
+                stdoutBuffer = stdoutBuffer.substring(newlineIndex + 1);
+                processLine(line, true);
+            }
+        };
 
-        // Respect cancellation: kill the child process
+        const handleStderr = (data: Buffer) => {
+            stderrBuffer += data.toString('utf8');
+            let newlineIndex: number;
+            while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
+                const line = stderrBuffer.substring(0, newlineIndex + 1);
+                stderrBuffer = stderrBuffer.substring(newlineIndex + 1);
+                processLine(line, false);
+            }
+        };
+
+        child.stdout?.on('data', handleStdout);
+        child.stderr?.on('data', handleStderr);
+
+        const settle = (code: number | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            cancelDisposable.dispose();
+            resolve(code);
+        };
+
+        // Respect cancellation: kill the child process and clear pending timeout
         const cancelDisposable = token.onCancellationRequested(() => {
             child.kill('SIGKILL');
-            cancelDisposable.dispose();
-            resolve(null);
+            settle(null);
         });
 
         // Safety timeout: 5 minutes
         const timeout = setTimeout(() => {
             child.kill('SIGKILL');
-            cancelDisposable.dispose();
-            resolve(null);
+            settle(null);
         }, 5 * 60 * 1000);
 
         child.on('close', (code) => {
-            clearTimeout(timeout);
-            cancelDisposable.dispose();
-            resolve(code ?? null);
+            if (stdoutBuffer.length > 0) {
+                processLine(stdoutBuffer, true);
+                stdoutBuffer = '';
+            }
+            if (stderrBuffer.length > 0) {
+                processLine(stderrBuffer, false);
+                stderrBuffer = '';
+            }
+            settle(code ?? null);
         });
 
         child.on('error', (err) => {
-            clearTimeout(timeout);
-            cancelDisposable.dispose();
             onOutput(`[Gherkin PowerTools] Failed to start Behave: ${err.message}\r\n`);
-            resolve(null);
+            settle(null);
         });
     });
 }

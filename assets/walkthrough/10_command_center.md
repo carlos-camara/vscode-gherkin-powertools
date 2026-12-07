@@ -37,7 +37,7 @@ Everything Gherkin PowerTools can do, from a single searchable menu.
 
 | Action | What it does |
 |--------|-------------|
-| **Show Statistics** | Open the interactive BDD statistics dashboard |
+| **Show Gherkin Health** | Open the interactive Gherkin Health & Anti-pattern dashboard |
 | **Diagnose Workspace** | Run a full diagnostic report: step cache status, glob coverage, parsing errors |
 
 ---

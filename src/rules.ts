@@ -182,6 +182,7 @@ interface CodeActionPayload {
     replacementText?: string;
     stepText?: string;
     stepKeyword?: string;
+    suggestedStepTypes?: Array<'given' | 'when' | 'then'>;
     scopeType?: string;
     scopeValue?: string;
 }

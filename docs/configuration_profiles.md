@@ -5,7 +5,7 @@ Gherkin PowerTools supports **Configuration Profiles** via the `.gherkin-powerto
 ## Purpose
 - **Consistency**: Share formatting rules (e.g., indentation, table alignment) across all developers.
 - **Portability**: Ensure the standalone CLI (`@carlos-camara/gherkin-pt`) uses the exact same rules as the VS Code extension.
-- **Overrides**: Users can still override specific settings in their local `.vscode/settings.json`, but the repository provides the baseline.
+- **Enforced Team Standards**: Repository settings in `.gherkin-powertoolsrc.json` take precedence over local `.vscode/settings.json` and User Settings, while machine-specific paths (such as `gherkinPowerTools.behave.localExecutable`) remain locally overridable in User Settings.
 
 ## File Format and Storage Location
 
