@@ -6,13 +6,13 @@ Messy Gherkin is hard to read and review. Gherkin PowerTools uses a **full Cucum
 
 - **Format Document:** `Shift+Alt+F` (Windows/Linux) or `Shift+Option+F` (macOS)
 - **Format Selection:** Select a range and press the same shortcut — only that block is reformatted
-- **Via Command Palette:** `Gherkin PowerTools: Format Document`
+- **Via Command Palette:** `Gherkin PowerTools: Format Gherkin Document`
 
 **What gets formatted automatically:**
 
 - **Indentation** — Keywords, steps, and table cells aligned to configurable indent levels
 - **Data Tables & Examples** — Columns aligned to the widest value in each column
-- **Tags** — Wrapped to a configurable column width (default: 80 chars) and alphabetically consistent
+- **Tags** — Wrapped cleanly at 80 characters (or kept on a single line) with optional alphabetical sorting
 - **Blank Lines** — Normalized between blocks for readability
 
 **Example — before and after:**
@@ -40,4 +40,4 @@ Feature: Login
       | admin    | secret   |
 ```
 
-> **Configuration:** Choose a base formatting profile (`strict`, `team`, `minimal`) or customize indent sizes, tag wrap columns, and table alignment in `Settings → Extensions → Gherkin PowerTools → Formatting`.
+> **Configuration:** Choose a base formatting profile (`strict`, `team`, `minimal`, `legacy`) or customize indent sizes, tag formatting/sorting, and table alignment in `Settings → Extensions → Gherkin PowerTools`.

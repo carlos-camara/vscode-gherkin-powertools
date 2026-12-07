@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
-import { SymbolCache } from './cache';
+import { SymbolCache, interpolateOutlineStepText } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { logger } from './logger';
 import { DialectService } from './dialect';
@@ -22,7 +22,7 @@ export interface FeatureNode extends GraphNode { readonly type: 'Feature'; child
 interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface ScenarioNode extends GraphNode { readonly type: 'Scenario'; steps: string[]; examples: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface BackgroundNode extends GraphNode { readonly type: 'Background'; steps: string[]; readonly parent: string; }
-export interface StepNode extends GraphNode { readonly type: 'Step'; readonly text: string; readonly definitionId?: string; readonly ambiguousCandidates?: string[]; readonly parent: string; readonly keyword: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; }
+export interface StepNode extends GraphNode { readonly type: 'Step'; readonly text: string; readonly resolvedText?: string; readonly definitionId?: string; readonly ambiguousCandidates?: string[]; readonly parent: string; readonly keyword: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; }
 interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
 export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly pythonFile: string; usages: string[]; }
@@ -404,7 +404,7 @@ export class WorkspaceGraph {
                 const dialectService = new DialectService();
                 const dialect = dialectService.detectDialect(content);
 
-                const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string): Promise<string[]> => {
+                const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
                     let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
                     if (!steps) return [];
                     const stepIds: string[] = [];
@@ -412,10 +412,13 @@ export class WorkspaceGraph {
                         const stepId = `${uriStr}:${step.location.line}`;
                         const kw = step.keyword ? step.keyword.trim() : '';
                         currentSemanticType = dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+                        const resolved = interpolateOutlineStepText(step.text, scenario);
 
                         const stepNode: StepNode = {
                             id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
-                            text: step.text, parent: parentId, keyword: step.keyword,
+                            text: step.text,
+                            resolvedText: resolved !== step.text ? resolved : undefined,
+                            parent: parentId, keyword: step.keyword,
                             semanticType: currentSemanticType
                         };
                         tx.setNode(stepNode);
@@ -442,7 +445,7 @@ export class WorkspaceGraph {
                             const scTags = processTags(sc.tags);
                             const scNode: ScenarioNode = {
                                 id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                steps: await traverseSteps(sc.steps, scId), examples: [], tags: scTags, parent: featureId, name: sc.name
+                                steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
                             };
 
                             if (sc.examples) {
@@ -490,7 +493,7 @@ export class WorkspaceGraph {
                                         const scTags = processTags(sc.tags);
                                         const scNode: ScenarioNode = {
                                             id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                            steps: await traverseSteps(sc.steps, scId), examples: [], tags: scTags, parent: rId, name: sc.name
+                                            steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
                                         };
                                         if (sc.examples) {
                                             for (const ex of sc.examples) {
@@ -661,7 +664,7 @@ export class WorkspaceGraph {
 
     private async resolveStepDefinitionTx(tx: GraphTransaction, stepNode: StepNode) {
         if (!stepNode.text) return;
-        const defs = await this.symbolCache.getStepDefinitions(stepNode.text, stepNode.semanticType);
+        const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType);
         
         if (defs.length === 1) {
             const def = defs[0];

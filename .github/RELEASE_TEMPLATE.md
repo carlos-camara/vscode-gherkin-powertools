@@ -86,14 +86,14 @@ If breaking changes exist, use this table:
 
 <!-- Link every doc page that changed in this release. -->
 
-- [`docs/getting_started.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/getting_started/) — Getting Started
-- [`docs/gherkin_editing.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_editing/) — Gherkin Editing
-- [`docs/python_behave.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/python_behave/) — Python Behave Integration
-- [`docs/run_and_debug.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug/) — Run and Debug (Test Explorer)
-- [`docs/analytics.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/analytics/) — Workspace Analytics
-- [`docs/configuration.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration/) — Configuration Reference
-- [`docs/compatibility.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility/) — Framework Compatibility
-- [`docs/troubleshooting.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting/) — Troubleshooting
+- [`docs/getting_started.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/getting_started.html) — Getting Started
+- [`docs/gherkin_editing.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_editing.html) — Gherkin Editing
+- [`docs/python_behave.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/python_behave.html) — Python Behave Integration
+- [`docs/run_and_debug.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html) — Run and Debug (Test Explorer)
+- [`docs/gherkin_health.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/gherkin_health.html) — Gherkin Health & Analytics
+- [`docs/configuration.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html) — Configuration Reference
+- [`docs/compatibility.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html) — Framework Compatibility
+- [`docs/troubleshooting.md`](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting.html) — Troubleshooting
 - [`CHANGELOG.md`](../CHANGELOG.md) — Full change history
 
 ---

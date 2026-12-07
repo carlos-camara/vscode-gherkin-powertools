@@ -29,7 +29,7 @@ fs.copyFileSync(sourceCli, targetCli);
 fs.chmodSync(targetCli, '755');
 
 // Copy docs
-const filesToCopy = ['README.md', 'LICENSE.txt'];
+const filesToCopy = ['README.md', 'LICENSE', 'LICENSE.txt'];
 for (const file of filesToCopy) {
     const sourcePath = path.join(rootDir, file);
     if (fs.existsSync(sourcePath)) {

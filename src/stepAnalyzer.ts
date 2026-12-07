@@ -73,7 +73,7 @@ export class StepAnalyzer {
         const ambiguousSteps: AmbiguousStep[] = [];
         for (const step of steps) {
             if (step.text) {
-                const matches = await this.symbolCache.getStepDefinitions(step.text, step.semanticType);
+                const matches = await this.symbolCache.getStepDefinitions(step.resolvedText || step.text, step.semanticType);
                 if (matches.length > 1) {
                     const matchingDefs = matches.map(m => stepDefs.find(n => ResourceIdentity.getCanonicalUriString(n.uri) === ResourceIdentity.getCanonicalUriString(m.uri.toString()) && n.line === m.decoratorRange.start.line)).filter(n => !!n) as StepDefNode[];
                     if (matchingDefs.length > 1) {

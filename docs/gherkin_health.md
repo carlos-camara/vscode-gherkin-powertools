@@ -74,7 +74,7 @@ If a heuristic anti-pattern finding (such as an oversized scenario or a specific
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in an external structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 
-The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header will display a shield badge indicating the number of active suppressions. Core parse errors (e.g., `syntax-errors`) cannot be suppressed.
+The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header will display a shield badge indicating the number of active suppressions. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
 
 ---
 
@@ -106,7 +106,7 @@ Each time you generate the dashboard, a lightweight snapshot is recorded. The da
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="600" height="340" />
 </div>
 
-> **Privacy First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. No analytics are sent to any external server.
+> **Privacy & Offline First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
 
 This feature is enabled by default and retains the last 30 snapshots (configurable).
 
@@ -114,7 +114,7 @@ This feature is enabled by default and retains the last 30 snapshots (configurab
 
 The metrics history is designed to be highly reliable:
 - **Versioned Schema**: Data is stored using a versioned schema (`HistorySchemaV1`), ensuring that future updates will not corrupt your history.
-- **Branch Isolation**: To prevent mixing metrics from different streams of work, historical snapshots are isolated per Git branch. Changing branches will automatically load the history specific to that branch.
+- **Branch Isolation**: To prevent mixing metrics from different streams of work, historical snapshots are isolated per Git branch by reading `.git/HEAD` directly from the filesystem (supporting standard repos, detached HEAD, and linked Git worktrees without spawning shell subprocesses). Changing branches automatically loads the history specific to that branch.
 - **Deduplication**: Equivalent consecutive snapshots are automatically deduplicated to save space.
 
 ### Managing History
@@ -142,6 +142,6 @@ This helps you understand the "blast radius" of executing a specific tag before 
 ## Performance
 
 - The dashboard relies on the internal `WorkspaceGraph` and `SymbolCache`, which parse all `.feature` and Python step files upon workspace load.
-- Thanks to the graph architecture, the dashboard generation is completely $O(1)$ after initial indexing and loads instantaneously, even on enterprise repositories.
+- Thanks to the graph architecture, dashboard generation is `O(1)` after initial indexing and loads instantaneously, even on enterprise repositories.
 - Excluded folders (like `node_modules` or `.venv`) are appropriately ignored during the initial index to maintain performance.
 - To guarantee UI responsiveness in massive workspaces, the Webview employs strict DOM node limits. Rendering of affected items in technical debt lists is capped (e.g., maximum 30 files, 50 items per file). When limits are hit, the dashboard safely displays a "Show more" interactive button or an ellipsis, protecting the VS Code Extension Host from memory exhaustion.
