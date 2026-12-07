@@ -88,7 +88,7 @@ Gherkin PowerTools acts in two tiers depending on your project:
 
 ### Generic BDD Frameworks (Cucumber, SpecFlow, Playwright)
 - **AST-Powered Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), including automatic formatting for embedded JSON DocStrings.
-- **Native Editor Experience & Semantic Folding:** Toggle `#` line comments (<kbd>Ctrl+/</kbd>), auto-close/surround `"..."`, `<...>`, and `"""` DocStrings, auto-indent after `Feature:`/`Scenario:`/`Examples:`, and fold Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings, and comment blocks accurately via the Gherkin AST.
+- **Native Editor Experience & Semantic Folding:** Toggle `#` line comments (<kbd>Ctrl+/</kbd>), auto-close/surround `"..."`, `<...>`, and `"""` DocStrings, auto-indent after `Feature:`/`Scenario:`/`Examples:`, fold Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings, and comment blocks via the Gherkin AST, and autocomplete workspace `@tags` by frequency when typing `@`.
 - **Structural Linting:** Catch malformed scenarios across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
 - **Find All References:** Instantly locate all usages of a Gherkin step across your entire workspace (<kbd>Shift+F12</kbd> or Context Menu).
 - **Document Outline:** Navigate complex `.feature` structures from the VS Code sidebar.
@@ -97,7 +97,7 @@ Gherkin PowerTools acts in two tiers depending on your project:
 ### Exclusive to Python Behave
 - **Context-Aware IntelliSense & Parameter Inlay Hints:** Autocomplete powered by a transactional snapshot model, deterministic Step Definition Identity, recent-usage ranking, tag affinity, and clean ambiguity grouping.
   Includes `use_step_matcher("re" | "cfparse" | "parse")` & typed specifier precision, inline Python parameter inlay hints, and **AST-based Scenario Outline parameter completion & row hover previews**.
-- **`environment.py` Hooks & Fixtures Intelligence:** Hover over any `@tag` or `@fixture.*` in a `.feature` file to see matching Behave hooks and `@fixture` definitions from `environment.py`, and press <kbd>F12</kbd> to jump directly to them.
+- **`environment.py` Hooks & Fixtures Intelligence:** Type `@` on a tag line to autocomplete `@fixture.*` definitions, `before_tag`/`after_tag` hook tags, and workspace `@tags` with docstrings and scenario counts; hover over any `@tag` or `@fixture.*` to inspect matching hooks/fixtures, and press <kbd>F12</kbd> to jump directly to `environment.py`.
 - **Native `behave.ini` / `pyproject.toml` Auto-Discovery:** Automatically reads Behave's native configuration files (`behave.ini`, `.behaverc`, `setup.cfg`, `pyproject.toml`) to enrich step discovery with zero extra configuration.
 - **Find All References:** Natively find all feature files using a specific Python `@step` decorator directly from your Python code (<kbd>Shift+F12</kbd> or Context Menu).
 - **Step Refactoring:** Safely extract steps or natively rename them across your entire workspace (<kbd>F2</kbd> or Context Menu), featuring progressive disclosure that triggers VS Code's Refactor Preview pane for high-impact renames.

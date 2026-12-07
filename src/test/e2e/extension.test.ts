@@ -970,4 +970,61 @@ def step_impl(context):
             'Expected second commentLine toggle to uncomment the step cleanly'
         );
     });
+
+    test('Simulate @tag and @fixture.* Autocompletion', async () => {
+        if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+            assert.fail('No workspace folder open for E2E tag completion test');
+        }
+
+        const workspaceUri = vscode.workspace.workspaceFolders[0].uri;
+        const envUri = vscode.Uri.joinPath(workspaceUri, 'src', 'test', 'fixtures', 'behave', 'features', 'environment.py');
+        const envContent = Buffer.from([
+            'from behave import fixture',
+            '',
+            '@fixture',
+            'def e2e_browser(context):',
+            '    """Temp E2E browser fixture."""',
+            '    yield',
+            '',
+            'def before_tag(context, tag):',
+            '    if tag == "e2e_reset":',
+            '        pass'
+        ].join('\n'), 'utf8');
+
+        await vscode.workspace.fs.writeFile(envUri, envContent);
+
+        try {
+            // Open environment.py so EnvironmentIndexService indexes it immediately via EventBus
+            const envDoc = await vscode.workspace.openTextDocument(envUri);
+            await vscode.window.showTextDocument(envDoc);
+            await new Promise(resolve => setTimeout(resolve, 400));
+
+            const featDoc = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: '@local_e2e_tag\nFeature: E2E Tag Completion\n  @\n  Scenario: Demo\n    Given a step\n'
+            });
+            await vscode.window.showTextDocument(featDoc);
+            await new Promise(resolve => setTimeout(resolve, 400));
+
+            const position = new vscode.Position(2, 3); // Right after '  @'
+            const completions = await vscode.commands.executeCommand<vscode.CompletionList>(
+                'vscode.executeCompletionItemProvider',
+                featDoc.uri,
+                position,
+                '@'
+            );
+
+            assert.ok(completions && completions.items.length > 0, 'Tag completion provider returned no items');
+            const labels = completions.items.map(i => typeof i.label === 'string' ? i.label : i.label.label);
+            assert.ok(labels.includes('@fixture.e2e_browser'), `Expected @fixture.e2e_browser in [${labels.join(', ')}]`);
+            assert.ok(labels.includes('@e2e_reset'), `Expected @e2e_reset in [${labels.join(', ')}]`);
+            assert.ok(labels.includes('@local_e2e_tag'), `Expected @local_e2e_tag in [${labels.join(', ')}]`);
+        } finally {
+            try {
+                await vscode.workspace.fs.delete(envUri);
+            } catch {
+                // ignore cleanup errors
+            }
+        }
+    });
 });
