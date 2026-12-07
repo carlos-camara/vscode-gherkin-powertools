@@ -246,4 +246,18 @@ suite('Architecture Validation Test Suite', () => {
         // Activation should be very fast, generally under 300ms since heavy IO is deferred.
         assert.ok(duration < 300, `Activation took too long: ${duration}ms`);
     });
+
+    test('Extension manifest declares a valid language-configuration.json for feature language', () => {
+        const featureLang = packageJson.contributes?.languages?.find((l: any) => l.id === 'feature');
+        assert.ok(featureLang, 'package.json must contribute the feature language');
+        assert.strictEqual(
+            featureLang.configuration,
+            './language-configuration.json',
+            'feature language must point to ./language-configuration.json'
+        );
+
+        const configPath = path.resolve(__dirname, '../../../language-configuration.json');
+        assert.ok(fs.existsSync(configPath), 'language-configuration.json must exist on disk');
+        assert.doesNotThrow(() => JSON.parse(fs.readFileSync(configPath, 'utf8')));
+    });
 });
