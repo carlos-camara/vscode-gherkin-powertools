@@ -166,7 +166,6 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
-
 ## Edit Behave args & Run
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
 - **Where it appears**: Testing Sidebar (Title Menu).
@@ -196,11 +195,11 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Result**: Renames the step text and updates all usages across `.feature` files and the Python decorator.
 - **Default shortcut**: VS Code Native Rename (<kbd>F2</kbd> by default).
 
+---
 
+## Test Execution Commands (Test Explorer / Gutter)
 
-## Test Execution Commands (CodeLens / Tree Nodes)
-
-These commands typically appear as CodeLens buttons above Scenarios/Features, or are invoked internally by the Test Explorer.
+These commands are invoked from the Test Explorer tree, editor gutter play/debug buttons, or the Command Palette.
 
 ### Run Feature
 - **Identifier**: `gherkinPowerTools.runFeature`

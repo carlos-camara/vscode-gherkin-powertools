@@ -895,4 +895,79 @@ def step_impl(context):
 
         assert.strictEqual(errorThrown, false, 'debugScenario command threw an error');
     });
+
+    test('Simulate Semantic FoldingRangeProvider (AST + Comments)', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                '# Comment line 1',
+                '# Comment line 2',
+                'Feature: E2E Folding',
+                '  Background:',
+                '    Given setup step 1',
+                '    And setup step 2',
+                '',
+                '  Rule: Checkout',
+                '    Scenario Outline: Payload',
+                '      Given JSON payload:',
+                '        """json',
+                '        {',
+                '',
+                '          "ok": true',
+                '        }',
+                '        """',
+                '      When table rows:',
+                '        | k | v |',
+                '        | a | 1 |',
+                '      Examples:',
+                '        | x |',
+                '        | 1 |'
+            ].join('\n')
+        });
+        await vscode.window.showTextDocument(document);
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        const ranges = await vscode.commands.executeCommand<vscode.FoldingRange[]>(
+            'vscode.executeFoldingRangeProvider',
+            document.uri
+        );
+
+        assert.ok(ranges && ranges.length > 0, 'FoldingRangeProvider returned no folding ranges');
+        assert.ok(
+            ranges.some(r => r.start === 0 && r.end === 1 && r.kind === vscode.FoldingRangeKind.Comment),
+            'Should fold consecutive # comment block'
+        );
+        assert.ok(ranges.some(r => r.start === 2 && r.end === 21), 'Should fold Feature');
+        assert.ok(ranges.some(r => r.start === 3 && r.end === 5), 'Should fold Background');
+        assert.ok(ranges.some(r => r.start === 7 && r.end === 21), 'Should fold Rule');
+        assert.ok(ranges.some(r => r.start === 8 && r.end === 21), 'Should fold Scenario Outline');
+        assert.ok(ranges.some(r => r.start === 10 && r.end === 15), 'Should fold DocString with internal blank line');
+        assert.ok(ranges.some(r => r.start === 17 && r.end === 18), 'Should fold DataTable');
+        assert.ok(ranges.some(r => r.start === 19 && r.end === 21), 'Should fold Examples');
+    });
+
+    test('Simulate Native Line Comment Toggle via language-configuration.json', async () => {
+        const document = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: 'Feature: Comments\n  Scenario: Toggle\n    Given a step to comment\n'
+        });
+        const editor = await vscode.window.showTextDocument(document);
+        editor.selection = new vscode.Selection(new vscode.Position(2, 4), new vscode.Position(2, 4));
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        // Comment the step line with native VS Code Ctrl+/ command
+        await vscode.commands.executeCommand('editor.action.commentLine');
+        assert.ok(
+            document.lineAt(2).text.trim().startsWith('#'),
+            `Expected line to be commented with '#', got: "${document.lineAt(2).text}"`
+        );
+
+        // Toggle comment off again
+        await vscode.commands.executeCommand('editor.action.commentLine');
+        assert.strictEqual(
+            document.lineAt(2).text.trim(),
+            'Given a step to comment',
+            'Expected second commentLine toggle to uncomment the step cleanly'
+        );
+    });
 });

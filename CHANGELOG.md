@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Live Step Tracking in Debug Mode**: While stepping through Python breakpoints under `debugpy`, the active step line inside the `.feature` file updates in real time via an isolated NDJSON event file (keeping the Debug Console clean and never stealing focus from your Python debugger).
 - **Cross-Keyword Undefined Step Quick Fix**: When a step is undefined under its current keyword (e.g., `Then`) but matches an existing Python definition under another keyword (e.g., `@given`), the diagnostic now highlights `defined as @given` and offers a dialect-aware **Change keyword to 'Given'** (`Dado`, `Soit`, etc.) Quick Fix alongside **Create empty step definition**.
 - **Explicit Angle-Bracket Completion Placeholders (`${1:<param>}`)**: Parameterized step completions (`parse`, `cfparse`, and safe `re` snippets) now insert `<param>` tabstops matching the autocomplete label, making placeholders unmistakable and directly reusable in `Scenario Outline` steps.
+- **Native Language Configuration & AST Semantic Folding (`language-configuration.json`, `src/folding.ts`)**: Added a native VS Code language configuration for `.feature` files enabling `#` line commenting (`Ctrl+/`), auto-closing and surrounding pairs (`"..."`, `'...'`, `<...>`, `"""` DocStrings), and smart auto-indentation after Gherkin block headers (`Feature:`, `Rule:`, `Background:`, `Scenario:`, `Examples:`), alongside an AST-backed `GherkinFoldingRangeProvider` for folding Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings (including blank lines), and comment blocks across 70+ dialects.
 - **Behave Matcher Precision & Native Config Discovery**:
   - Added file-scoped `use_step_matcher("parse" | "cfparse" | "re")` tracking, `@behave.given/when/then/step` module-qualified decorator support, and comment/docstring skipping in `tokenizer.ts`.
   - Upgraded pattern compilation to honor typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`), cutting false-positive ambiguous step warnings.
@@ -50,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audited and updated all 39 Markdown files (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, `assets/walkthrough/*.md`, `.github/*.md`), fixing MkDocs `.html` links, broken GIF paths, MkDocs admonitions, command/setting drift, and security/architecture documentation.
 
 ### 📦 Dependencies
-- Updated GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS) and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
+- Updated runtime (`commander` to `15.1.0`), GitHub Actions (`actions/setup-python` to `v7.1.0`, `EnricoMi/publish-unit-test-result-action` to `v2.26.0` across Linux, Windows, and macOS), and dev type definitions (`@types/node` to `26.6.6`, `@types/sinon` to `22.0.2`).
 
 ## [1.8.7] - 2026-10-11
 

@@ -18,6 +18,12 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`linter.ts`**: Uses the official `@cucumber/gherkin` AST parser to perform real-time syntax checking. Generates `vscode.Diagnostic` warnings to underline mistakes in the editor.
 - **`definition.ts`**: The Go-To-Definition provider. Accesses `cache.ts` for instant lookups.
 - **`outline.ts`**: Constructs the hierarchical tree of `Feature > Rule > Scenario` for the VS Code Outline panel.
+- **`folding.ts`**: AST-backed `GherkinFoldingRangeProvider` for folding Features, Rules, Backgrounds, Scenarios, Examples, Data Tables, DocStrings, and comment blocks.
+- **`inlayHints.ts`**: Displays inline Python parameter name hints next to matched step arguments.
+- **`renameProvider.ts`** & **`references.ts`**: Workspace-wide step rename (`F2`) with Refactor Preview and bidirectional Find All References (`Shift+F12`).
+- **`impactCodeLens.ts`** & **`antiPatternEngine.ts`**: Real-time Blast Radius CodeLenses on Python step definitions and heuristic BDD anti-pattern analysis.
+- **`environmentIndex.ts`** & **`behaveConfig.ts`**: Indexes Behave `environment.py` hooks/fixtures and auto-discovers `behave.ini` / `pyproject.toml` step paths.
+- **`testController.ts`** & **`execution.ts`**: Native VS Code Test Explorer controller, live step tracking (Run & Debug), duration badges, and secure process execution.
 - **`statistics.ts`**: Generates the interactive HTML Webview dashboard by parsing workspace files to count BDD metrics.
 - **`codeAction.ts`**: Generates quick fixes (💡) for undefined steps or syntax typos.
 - **`completion.ts`**: Smart IntelliSense autocompletion parsing regex into Snippets.
@@ -153,7 +159,7 @@ npm run verify:vsix
 To create a local `.vsix` file for distribution or local testing:
 
 ```bash
-npx vsce package
+npx vsce package --no-dependencies
 ```
 
 This will generate a `vscode-gherkin-powertools-x.x.x.vsix` file in the root directory.

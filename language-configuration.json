@@ -1,0 +1,35 @@
+{
+  "comments": {
+    "lineComment": "#"
+  },
+  "brackets": [
+    ["<", ">"],
+    ["(", ")"],
+    ["[", "]"],
+    ["{", "}"]
+  ],
+  "autoClosingPairs": [
+    { "open": "\"\"\"", "close": "\"\"\"", "notIn": ["comment"] },
+    { "open": "```", "close": "```", "notIn": ["comment"] },
+    { "open": "\"", "close": "\"", "notIn": ["comment"] },
+    { "open": "'", "close": "'", "notIn": ["comment"] },
+    { "open": "<", "close": ">", "notIn": ["comment"] },
+    { "open": "(", "close": ")" },
+    { "open": "[", "close": "]" },
+    { "open": "{", "close": "}" }
+  ],
+  "surroundingPairs": [
+    ["\"", "\""],
+    ["'", "'"],
+    ["<", ">"],
+    ["(", ")"],
+    ["[", "]"],
+    ["{", "}"],
+    ["|", "|"]
+  ],
+  "indentationRules": {
+    "increaseIndentPattern": "^\\s*(?:Feature|Rule|Background|Scenario|Scenario Outline|Scenario Template|Example|Examples|Scenarios|Característica|Regla|Antecedentes|Escenario|Esquema del escenario|Ejemplos|Fonctionnalité|Règle|Contexte|Scénario|Plan du scénario|Exemples|Funktionalität|Regel|Grundlage|Szenario|Szenariogrundriss|Beispiele|Funcionalidade|Regra|Contexto|Cenário|Esquema do Cenário|Exemplos)\\s*:",
+    "decreaseIndentPattern": "^\\s*(?:Rule|Background|Scenario|Scenario Outline|Scenario Template|Example|Examples|Scenarios|Regla|Antecedentes|Escenario|Esquema del escenario|Ejemplos|Règle|Contexte|Scénario|Plan du scénario|Exemples|Regel|Grundlage|Szenario|Szenariogrundriss|Beispiele|Regra|Contexto|Cenário|Esquema do Cenário|Exemplos)\\s*:"
+  },
+  "wordPattern": "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)"
+}
