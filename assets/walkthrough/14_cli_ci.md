@@ -14,7 +14,7 @@ Check your project for formatting violations:
 npx @carlos-camara/gherkin-pt format --check
 ```
 
-The CLI automatically reads your `.gherkin-powertoolsrc.json` (or `.vscode/settings.json`) to apply the exact same formatting rules and allowed linters you use locally.
+The CLI automatically reads your `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` to apply the exact same formatting rules, diagnostic severities, and suppressions you use locally. You can also export SARIF 2.1.0 (`--format sarif`) for GitHub Code Scanning or Markdown (`--format markdown`) for `$GITHUB_STEP_SUMMARY`.
 
 ## Example GitHub Action
 
@@ -26,13 +26,13 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Setup Node
-        uses: actions/setup-node@v3
+      - uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: '22'
       - name: Gherkin PowerTools Check
         run: |
           npx @carlos-camara/gherkin-pt format --check
-          npx @carlos-camara/gherkin-pt analyze
+          npx @carlos-camara/gherkin-pt analyze --fail-on error
 ```

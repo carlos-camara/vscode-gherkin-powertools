@@ -179,6 +179,39 @@ suite('Code Action Provider Test Suite', () => {
         // Should not provide actions because it is stale
         assert.strictEqual(actions.length, 0);
     });
+
+    test('Offers localized Change keyword Quick Fix when undefined step exists under another keyword', () => {
+        const doc = createMockDocument(
+            '# language: es\nCaracterística: Prueba\n  Escenario: Keyword incorrecto\n    Entonces el pedido está listo',
+            'file:///wrong-keyword-es.feature'
+        );
+        (doc as any).version = 1;
+
+        const diagnostic = new RuleDiagnostic(
+            new vscode.Range(3, 13, 3, 33),
+            "Undefined 'Entonces' step (defined as @given)",
+            vscode.DiagnosticSeverity.Warning,
+            'undefined-step',
+            1,
+            { stepText: 'el pedido está listo', stepKeyword: 'Entonces', suggestedStepTypes: ['given'] }
+        );
+        diagnosticRegistry.set(doc.uri.toString(), [diagnostic]);
+
+        const actions = provider.provideCodeActions(doc, new vscode.Range(3, 13, 3, 20), { diagnostics: [] } as any, {} as any);
+        const changeAction = actions.find(a => a.title === "Change keyword to 'Dado'");
+        const createAction = actions.find(a => a.title === 'Create empty step definition');
+
+        assert.ok(changeAction, 'Should offer localized Change keyword Quick Fix');
+        assert.strictEqual(changeAction!.isPreferred, true);
+        const edits = changeAction!.edit?.entries();
+        assert.strictEqual(edits?.length, 1);
+        assert.strictEqual(edits![0][1][0].newText, 'Dado');
+        assert.strictEqual(edits![0][1][0].range.start.character, 4);
+        assert.strictEqual(edits![0][1][0].range.end.character, 12);
+
+        assert.ok(createAction, 'Should still offer Create empty step definition as fallback');
+        assert.ok(!createAction!.isPreferred);
+    });
 });
 
 suite('Safe Batch Fix All Test Suite', () => {

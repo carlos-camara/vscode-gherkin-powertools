@@ -91,16 +91,19 @@ node dist/cli.js --help
 
 The official `@vscode/test-electron` framework coupled with Mocha is used to run tests. Tests are split into two categories to maximize efficiency and reliability:
 
-### Configuration Drift Check
-To verify that all configuration settings in `package.json`, `gherkin-powertools.schema.json`, `src/configuration.ts`, `README.md`, and documentation are 100% synchronized:
+### Type Checking, Static Lint & Configuration Drift Check
+To verify strict TypeScript types, static security/quality rules, and 100% synchronization across `package.json`, `gherkin-powertools.schema.json`, `src/configuration.ts`, `README.md`, and documentation:
 ```bash
+npm run typecheck
+npm run lint
 npm run check:config
 ```
 
-### CLI Tests
-To run the integration tests specifically for the Command Line Interface:
+### CLI Build & Conformance Tests
+To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
-npm run test:cli
+npm run build:cli
+node dist/cli.js --version
 ```
 
 ### Unit and Architecture Tests

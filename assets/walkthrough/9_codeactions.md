@@ -12,8 +12,8 @@ Gherkin PowerTools monitors your `.feature` files **as you type** using the offi
 | **Misspelled keyword** | Error | `Givn I login` → did you mean `Given`? |
 | **Semantic structure error** | Error | `Examples:` inside a plain `Scenario` (not `Scenario Outline`) |
 | **Malformed data table** | Error | Row missing closing `\|` pipe |
-| **Undefined step** | Warning | Step has no matching Python `@given`/`@when`/`@then` decorator \* |
-| **Ambiguous step** | Warning | Step matches more than one Python regex — Behave would fail at runtime \* |
+| **Undefined step** | Error (configurable) | Step has no matching Python `@given`/`@when`/`@then` decorator \* |
+| **Ambiguous step** | Error (configurable) | Step matches more than one Python regex — Behave would fail at runtime \* |
 
 \* *Requires the Symbol Cache to be ready — typically 2–5 seconds after VS Code opens. Syntax and structural diagnostics are always available immediately.*
 
@@ -40,6 +40,7 @@ When a diagnostic appears, click the lightbulb or press `Cmd+.` (macOS) / `Ctrl+
 - **Replace with `Given` / `When` / `Then`** — Levenshtein-distance typo correction for misspelled keywords
 - **Convert to `Scenario Outline`** — converts a `Scenario` that accidentally contains an `Examples:` block
 - **Close table row** — appends the missing `|` to the exact unclosed row (scanned across the entire table)
+- **Change keyword to `'Given'` / `'When'` / `'Then'`** — when an `undefined-step` already exists under a different Behave decorator (e.g., `@given`), switches the step keyword (dialect-aware) instead of duplicating the step
 - **Create step definition** — generates a Python stub (`@given(...)`) in your `steps/` folder; handles emoji, quotes, and `And`/`But` keyword inheritance automatically; guarantees collision-free function names
 
 ---

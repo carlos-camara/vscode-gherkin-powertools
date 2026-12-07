@@ -139,6 +139,44 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     }
                 }
             } else if (diagnostic.ruleId === 'undefined-step') {
+                const suggestedTypes: Array<'given' | 'when' | 'then'> = Array.isArray(diagnostic.actionPayload?.suggestedStepTypes)
+                    ? diagnostic.actionPayload.suggestedStepTypes
+                    : [];
+                const rawStepKeyword: string = diagnostic.actionPayload?.stepKeyword || '';
+
+                if (suggestedTypes.length > 0) {
+                    const dialect = dialectService.getDialect(document);
+                    const lineIndex = diagnostic.range.start.line;
+                    const line = document.lineAt(lineIndex);
+                    const firstNonWs = line.text.search(/\S/);
+                    let kwRange: vscode.Range | undefined;
+                    if (firstNonWs !== -1 && rawStepKeyword && line.text.startsWith(rawStepKeyword, firstNonWs)) {
+                        kwRange = new vscode.Range(lineIndex, firstNonWs, lineIndex, firstNonWs + rawStepKeyword.length);
+                    } else if (firstNonWs !== -1) {
+                        const kwMatch = line.text.slice(firstNonWs).match(/^(\S+)/);
+                        if (kwMatch) {
+                            kwRange = new vscode.Range(lineIndex, firstNonWs, lineIndex, firstNonWs + kwMatch[1].length);
+                        }
+                    }
+
+                    if (kwRange) {
+                        suggestedTypes.forEach((targetType, idx) => {
+                            const targetKeyword = dialectService.getPrimaryKeyword(dialect, targetType);
+                            const changeAction = new vscode.CodeAction(
+                                `Change keyword to '${targetKeyword}'`,
+                                vscode.CodeActionKind.QuickFix
+                            );
+                            changeAction.edit = new vscode.WorkspaceEdit();
+                            changeAction.edit.replace(document.uri, kwRange!, targetKeyword);
+                            changeAction.diagnostics = [diagnostic];
+                            if (idx === 0) {
+                                changeAction.isPreferred = true;
+                            }
+                            actions.push(changeAction);
+                        });
+                    }
+                }
+
                 const action = new vscode.CodeAction('Create empty step definition', vscode.CodeActionKind.QuickFix);
 
 
@@ -156,7 +194,9 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     action.disabled = { reason: 'Workspace Trust is required to modify Python code' };
                 }
                 action.diagnostics = [diagnostic];
-                action.isPreferred = true;
+                if (suggestedTypes.length === 0) {
+                    action.isPreferred = true;
+                }
                 actions.push(action);
             }
         }

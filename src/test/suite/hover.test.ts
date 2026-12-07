@@ -213,4 +213,68 @@ suite('Hover Provider Test Suite', () => {
 
         assert.strictEqual(requestedSemanticType, 'step', 'Hover should request definition with "step" context, not inherit "then"');
     });
+
+    test('Tag Hover includes environment.py fixtures and lifecycle hooks', async () => {
+        const mockEnvIndex = {
+            getSymbolsForTag: async (tag: string) => {
+                if (tag === '@fixture.browser_chrome') {
+                    return [
+                        {
+                            name: 'browser_chrome',
+                            kind: 'fixture',
+                            uri: vscode.Uri.file('/workspace/features/environment.py'),
+                            line: 3,
+                            documentation: 'Launches headless Chrome.',
+                            matchedTags: ['fixture.browser_chrome'],
+                            matchedTagPrefixes: []
+                        },
+                        {
+                            name: 'before_tag',
+                            kind: 'hook',
+                            uri: vscode.Uri.file('/workspace/features/environment.py'),
+                            line: 10,
+                            documentation: 'Applies browser fixture.',
+                            matchedTags: [],
+                            matchedTagPrefixes: ['fixture.browser']
+                        }
+                    ];
+                }
+                return [];
+            }
+        } as any;
+
+        const provider = new GherkinHoverProvider(mockSymbolCache, mockFeatureCache, mockEnvIndex);
+        const doc = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: '@fixture.browser_chrome\nFeature: Browser Test\n  Scenario: Open\n    Given I open'
+        });
+
+        const hover = await provider.provideHover(doc, new vscode.Position(0, 5), new vscode.CancellationTokenSource().token) as vscode.Hover;
+        assert.ok(hover, 'Tag hover should render');
+        const md = (hover.contents[0] as vscode.MarkdownString).value;
+        assert.ok(md.includes('browser_chrome'), 'Should display matched fixture name');
+        assert.ok(md.includes('Launches headless Chrome.'), 'Should display fixture docstring');
+        assert.ok(md.includes('before_tag'), 'Should display matched hook name');
+    });
+
+    test('Examples row Hover renders interpolated Scenario Outline preview', async () => {
+        const provider = new GherkinHoverProvider(mockSymbolCache, mockFeatureCache);
+        const doc = await vscode.workspace.openTextDocument({
+            language: 'feature',
+            content: [
+                'Feature: Cart',
+                '  Scenario Outline: Add <item>',
+                '    Given cart has <qty> of <item>',
+                '    Examples:',
+                '      | item | qty |',
+                '      | Book | 2   |'
+            ].join('\n')
+        });
+
+        const hover = await provider.provideHover(doc, new vscode.Position(5, 10), new vscode.CancellationTokenSource().token) as vscode.Hover;
+        assert.ok(hover, 'Outline row hover should render');
+        const md = (hover.contents[0] as vscode.MarkdownString).value;
+        assert.ok(md.includes('Scenario: Add Book'));
+        assert.ok(md.includes('Given cart has 2 of Book'));
+    });
 });

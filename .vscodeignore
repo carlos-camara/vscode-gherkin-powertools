@@ -33,3 +33,7 @@ venv/**
 vsix-validation-report.md
 dist-cli/**
 scripts/**
+**/__pycache__/**
+**/*.pyc
+.markdownlint.json
+assets/cli_sarif_export.jpg

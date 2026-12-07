@@ -1,12 +1,15 @@
 import * as vscode from 'vscode';
 import { SymbolCache } from './cache';
 import { dialectService } from './dialect';
+import { EnvironmentIndexService } from './environmentIndex';
 
 export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
     private cache: SymbolCache;
+    private environmentIndex?: EnvironmentIndexService;
 
-    constructor(cache: SymbolCache) {
+    constructor(cache: SymbolCache, environmentIndex?: EnvironmentIndexService) {
         this.cache = cache;
+        this.environmentIndex = environmentIndex;
     }
 
     public async provideDefinition(
@@ -14,6 +17,18 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Location | vscode.Location[] | null> {
+
+        // Support Go to Definition on `@tag` -> Behave `environment.py` hooks / `@fixture`
+        if (this.environmentIndex) {
+            const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
+            if (tagRange) {
+                const tagName = document.getText(tagRange);
+                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName);
+                if (!token.isCancellationRequested && envSymbols.length > 0) {
+                    return envSymbols.map(sym => new vscode.Location(sym.uri, new vscode.Position(sym.line, 0)));
+                }
+            }
+        }
 
         const lineText = document.lineAt(position.line).text.trim();
         const dialect = dialectService.getDialect(document);

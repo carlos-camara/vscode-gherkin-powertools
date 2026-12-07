@@ -29,6 +29,15 @@ jobs:
       - name: ⚙️ Setup and Build
         uses: ./.github/actions/setup-build
 
+      - name: 🔍 TypeScript Typecheck
+        run: npm run typecheck
+
+      - name: 🧹 TypeScript Static Lint
+        run: npm run lint
+
+      - name: 🔒 Production Dependency Audit
+        run: npm audit --omit=dev --audit-level=high
+
       - name: 📋 Check Configuration Sync
         run: npm run check:config
 

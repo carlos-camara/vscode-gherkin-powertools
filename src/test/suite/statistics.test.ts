@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -17,7 +17,37 @@ suite('Statistics Security (XSS & Escaping) Test Suite', () => {
         const expected = '&lt;svg onload=&quot;alert(1)&quot;&gt;&lt;/svg&gt;';
         assert.strictEqual(escapeHtml(input), expected);
     });
+
+    test('safeJsonForInlineScript: Prevents </script> breakout and HTML injection', () => {
+        const payload = { tag: '@</script><img src=x onerror=alert(1)>', sep: 'a\u2028b\u2029c' };
+        const serialized = safeJsonForInlineScript(payload);
+        assert.ok(!serialized.includes('</script>'), 'Must escape closing script tags');
+        assert.ok(!serialized.includes('<img'), 'Must escape < characters');
+        assert.ok(!serialized.includes('\u2028') && !serialized.includes('\u2029'), 'Must escape JS line separators');
+        assert.deepStrictEqual(JSON.parse(serialized), payload);
+    });
+
+    test('isAllowedOpenFileUri: Enforces strict safe scheme allowlist', () => {
+        assert.ok(isAllowedOpenFileUri('file:///workspace/features/login.feature'), 'file: URIs must be allowed');
+        assert.ok(isAllowedOpenFileUri('untitled:Untitled-1'), 'untitled: URIs must be allowed');
+        assert.ok(isAllowedOpenFileUri('vscode-remote://wsl+ubuntu/workspace/a.feature'), 'vscode-remote: URIs must be allowed');
+        assert.strictEqual(isAllowedOpenFileUri('javascript:alert(1)'), undefined, 'javascript: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('vbscript:msgbox(1)'), undefined, 'vbscript: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('data:text/html,<script>alert(1)</script>'), undefined, 'data: URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri('https://example.com/evil'), undefined, 'http/https URIs must be blocked');
+        assert.strictEqual(isAllowedOpenFileUri(''), undefined, 'empty URIs must be blocked');
+    });
 });
+
+function extractScriptSrcs(html: string): string[] {
+    const srcs: string[] = [];
+    const re = /<script\b[^>]*\bsrc="([^"]+)"/gi;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(html)) !== null) {
+        srcs.push(match[1]);
+    }
+    return srcs;
+}
 
 suite('Project Health Dashboard Test Suite', () => {
     let symbolCache: SymbolCache;
@@ -63,12 +93,51 @@ suite('Project Health Dashboard Test Suite', () => {
             { timestamp: new Date().toISOString(), health: 88, maintainability: 95, complexity: 20, techDebtTotal: 0, metricsAlgorithmVersion: '1.0.0' }
         ];
 
-        const html = getDashboardHtml(dummyMetrics, [], '1.8.0', dummySnapshots);
+        const html = getDashboardHtml(dummyMetrics, [], '1.8.0', dummySnapshots, 0, {
+            chartJsSrc: 'vscode-resource://test/assets/vendor/chart.umd.min.js',
+            cspSource: 'https://*.vscode-cdn.net'
+        });
 
         assert.ok(html.includes('Very long scenario with &lt;script&gt;'));
         assert.ok(html.includes('@smoke'));
         assert.ok(html.includes('88')); // health score
         assert.ok(html.includes('Chart.defaults.color')); // verify script block was included
+
+        // Strict CSP & Offline Chart.js guarantees
+        const scriptSrcs = extractScriptSrcs(html);
+        assert.deepStrictEqual(
+            scriptSrcs,
+            ['vscode-resource://test/assets/vendor/chart.umd.min.js'],
+            'Dashboard must only load the vendored local Chart.js script'
+        );
+        assert.ok(!/script-src[^;]*'unsafe-inline'/.test(html), 'CSP script-src must not allow unsafe-inline');
+        assert.ok(!/script-src[^;]*https?:/i.test(html), 'CSP script-src must not allow external HTTP/HTTPS origins');
+        assert.ok(/script-src 'nonce-[A-Za-z0-9+/=]+'/.test(html), 'CSP script-src must enforce a cryptographic nonce');
+        assert.ok(!/\son(click|change|input)=/i.test(html), 'Dashboard HTML must not contain inline event handler attributes');
+        assert.ok(!html.includes('javascript:void'), 'Dashboard HTML must not contain javascript: links');
+    });
+
+    test('getDashboardHtml: Generates unique cryptographic nonce per render', () => {
+        const emptyMetrics = {
+            totalFiles: 0, totalFeatures: 0, totalScenarios: 0, totalBackgrounds: 0, totalSteps: 0, totalTags: 0,
+            averageScenarioLength: 0, averageBackgroundLength: 0,
+            largestFeatures: [], largestScenarios: [], undefinedSteps: [], tagFrequencies: [],
+            stepAnalysis: { totalStepDefs: 0, unusedSteps: [], duplicatedSteps: [], ambiguousSteps: [] },
+            parseErrors: [],
+            scores: {
+                complexity: 0, maintainability: 100, health: 100,
+                maintainabilityPenalties: { unused: 0, duplicate: 0, undefined: 0 },
+                complexityPenalties: { scenarioLength: 0, largestScenario: 0, backgroundLength: 0, largestFeature: 0 }
+            }
+        } as ProjectHealthMetrics;
+
+        const html1 = getDashboardHtml(emptyMetrics, [], '1.8.7');
+        const html2 = getDashboardHtml(emptyMetrics, [], '1.8.7');
+        const nonce1 = html1.match(/script-src 'nonce-([^']+)'/)?.[1];
+        const nonce2 = html2.match(/script-src 'nonce-([^']+)'/)?.[1];
+        assert.ok(nonce1 && nonce1.length >= 16, 'First render should contain a strong nonce');
+        assert.ok(nonce2 && nonce2.length >= 16, 'Second render should contain a strong nonce');
+        assert.notStrictEqual(nonce1, nonce2, 'Each render must generate a fresh nonce');
     });
 
     test('calculateHealthMetrics: Handles empty graph gracefully', async () => {
@@ -83,6 +152,7 @@ suite('Project Health Dashboard Test Suite', () => {
     test('showProjectHealthDashboard: creates webview and calculates stats', async () => {
         let webviewHtml = '';
         let webviewOptions: any;
+        let onDisposeCb: (() => void) | undefined;
 
         let store: any = {};
         const mockContext = {
@@ -105,8 +175,8 @@ suite('Project Health Dashboard Test Suite', () => {
                     set html(value: string) { webviewHtml = value; },
                     onDidReceiveMessage: () => {}
                 },
-                onDidDispose: () => {},
-                dispose: () => {}
+                onDidDispose: (cb: () => void) => { onDisposeCb = cb; },
+                dispose: () => { if (onDisposeCb) { onDisposeCb(); } }
             } as any;
         };
 
@@ -114,14 +184,85 @@ suite('Project Health Dashboard Test Suite', () => {
             return task({ report: () => {} } as any, { isCancellationRequested: false } as any);
         };
 
-        await showProjectHealthDashboard(mockContext, graph, symbolCache);
+        try {
+            await showProjectHealthDashboard(mockContext, graph, symbolCache);
 
-        assert.ok(webviewHtml.includes('Gherkin Health'), 'Dashboard HTML should be set');
-        assert.ok(webviewOptions, 'Webview options should be passed');
-        assert.deepStrictEqual(webviewOptions.localResourceRoots, [], 'localResourceRoots should be empty for strict sandboxing');
+            assert.ok(webviewHtml.includes('Gherkin Health'), 'Dashboard HTML should be set');
+            assert.ok(webviewOptions, 'Webview options should be passed');
+            assert.deepStrictEqual(webviewOptions.localResourceRoots, [], 'localResourceRoots should be empty when extensionUri is absent');
+        } finally {
+            if (onDisposeCb) { onDisposeCb(); }
+            vscode.window.createWebviewPanel = originalCreateWebviewPanel;
+            vscode.window.withProgress = originalWithProgress;
+        }
+    });
 
-        vscode.window.createWebviewPanel = originalCreateWebviewPanel;
-        vscode.window.withProgress = originalWithProgress;
+    test('showProjectHealthDashboard: scopes localResourceRoots strictly to assets/vendor and embeds local Chart.js', async () => {
+        let webviewHtml = '';
+        let webviewOptions: any;
+        let onDisposeCb: (() => void) | undefined;
+
+        let store: any = {};
+        const extensionUri = vscode.Uri.file('/mock/extension');
+        const mockContext = {
+            extensionUri,
+            extension: {
+                packageJSON: { version: '2.0.0' }
+            },
+            workspaceState: {
+                get: (key: string, def: any) => store[key] !== undefined ? store[key] : def,
+                update: (key: string, val: any) => { store[key] = val; return Promise.resolve(); }
+            }
+        } as any;
+
+        const originalCreateWebviewPanel = vscode.window.createWebviewPanel;
+        const originalWithProgress = vscode.window.withProgress;
+
+        vscode.window.createWebviewPanel = (_viewType, _title, _showOptions, options) => {
+            webviewOptions = options;
+            return {
+                webview: {
+                    cspSource: 'https://*.vscode-cdn.net',
+                    asWebviewUri: (uri: vscode.Uri) => vscode.Uri.parse(`https://file+.vscode-resource.vscode-cdn.net${uri.path}`),
+                    set html(value: string) { webviewHtml = value; },
+                    onDidReceiveMessage: () => {}
+                },
+                onDidDispose: (cb: () => void) => { onDisposeCb = cb; },
+                dispose: () => { if (onDisposeCb) { onDisposeCb(); } }
+            } as any;
+        };
+
+        vscode.window.withProgress = async (_options: any, task: any) => {
+            return task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+        };
+
+        try {
+            await showProjectHealthDashboard(mockContext, graph, symbolCache);
+
+            const expectedVendorUri = vscode.Uri.joinPath(extensionUri, 'assets', 'vendor');
+            assert.strictEqual(webviewOptions.localResourceRoots.length, 1, 'Should expose exactly one localResourceRoot');
+            assert.strictEqual(
+                webviewOptions.localResourceRoots[0].toString(),
+                expectedVendorUri.toString(),
+                'localResourceRoots must be strictly restricted to assets/vendor'
+            );
+            const scriptSrcs = extractScriptSrcs(webviewHtml);
+            assert.strictEqual(scriptSrcs.length, 1, 'Rendered HTML should contain exactly one external script tag');
+            const parsedSrc = new URL(scriptSrcs[0]);
+            assert.strictEqual(
+                parsedSrc.hostname,
+                'file+.vscode-resource.vscode-cdn.net',
+                'Script must be served exclusively from the VS Code webview resource origin'
+            );
+            assert.ok(
+                parsedSrc.pathname.endsWith('/assets/vendor/chart.umd.min.js'),
+                'Rendered HTML should reference the vendored chart.umd.min.js script'
+            );
+        } finally {
+            if (onDisposeCb) { onDisposeCb(); }
+            vscode.window.createWebviewPanel = originalCreateWebviewPanel;
+            vscode.window.withProgress = originalWithProgress;
+        }
     });
 
     test('calculateHealthMetrics: Calculates scores correctly for a populated graph', async () => {

@@ -51,6 +51,24 @@
         }
       }
     },
+    "docStrings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "DocString formatting settings.",
+      "properties": {
+        "alignToKeyword": {
+          "type": "boolean",
+          "default": true,
+          "description": "When true, DocStrings are dynamically padded to align with the text start of the preceding step keyword. Set to false for simpler fixed-column alignment."
+        },
+        "formatJson": {
+          "type": "string",
+          "enum": ["tagged", "auto", "off"],
+          "default": "auto",
+          "description": "Controls JSON formatting inside DocStrings. 'tagged' requires \"\"\"json, 'auto' heuristically detects JSON, and 'off' disables it."
+        }
+      }
+    },
     "emptyLines": {
       "type": "object",
       "additionalProperties": false,
@@ -143,21 +161,43 @@
     "rules": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Configure severities for specific rules across the AST Linter and Anti-Pattern engine. Values can be `error`, `warning`, `info`, `hint`, or `off`.",
+      "description": "Configure severities and thresholds for specific rules across the AST Linter and Anti-Pattern engine. Values can be a severity string (`error`, `warning`, `info`, `hint`, `off`) or an object (`{ \"severity\": \"warning\", \"maxSteps\": 20 }`).",
+      "definitions": {
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning", "info", "hint", "off"]
+        },
+        "ruleConfig": {
+          "anyOf": [
+            { "$ref": "#/properties/rules/definitions/severity" },
+            {
+              "type": "object",
+              "required": ["severity"],
+              "properties": {
+                "severity": { "$ref": "#/properties/rules/definitions/severity" },
+                "maxSteps": { "type": "integer", "minimum": 1 },
+                "maxTags": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": true
+            }
+          ]
+        }
+      },
       "properties": {
-        "missing-colon": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "invalid-keyword": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "scenario-with-examples": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "table-inconsistency": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "undefined-step": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "ambiguous-step": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "oversized-scenario": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "oversized-feature": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "duplicated-steps": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "unused-steps": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "excessive-tags": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "inconsistent-formatting": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] },
-        "poor-maintainability": { "type": "string", "enum": ["error", "warning", "info", "hint", "off"] }
+        "missing-colon": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "invalid-keyword": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "scenario-with-examples": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "table-inconsistency": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "undefined-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "ambiguous-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "ambiguous-step-definition": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "oversized-scenario": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "oversized-feature": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "duplicated-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "unused-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "excessive-tags": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "inconsistent-formatting": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "poor-maintainability": { "$ref": "#/properties/rules/definitions/ruleConfig" }
       }
     }
   }

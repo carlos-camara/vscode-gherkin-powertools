@@ -202,6 +202,24 @@ Core syntax errors cannot be suppressed.
 - **Type:** `array` of strings
 - **Default:** `[]`
 
+### `gherkinPowerTools.execution.showStepDurations`
+- **Purpose:** Display inline execution duration badges (e.g., `✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`) at the end of executed Gherkin step lines after running tests from the Test Explorer.
+- **Type:** `boolean`
+- **Default:** `true`
+
+### `gherkinPowerTools.execution.slowStepThresholdMs`
+- **Purpose:** Threshold in milliseconds above which an inline step duration badge is highlighted as slow (`🐢`).
+- **Type:** `number` (50–60000)
+- **Default:** `1000`
+
+### `gherkinPowerTools.inlayHints.enabled`
+- **Purpose:** Show inline Python parameter name inlay hints next to matched step arguments in `.feature` files (automatically skips `<placeholder>` tokens in Scenario Outlines).
+- **Type:** `boolean`
+- **Default:** `true`
+
+### Native Behave Config Auto-Discovery (`behave.ini` / `pyproject.toml`)
+Gherkin PowerTools automatically reads native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, or `pyproject.toml` `[tool.behave]`) in your workspace root. Any custom feature `paths` declared there automatically enrich Python step discovery (`<path>/steps/**/*.py`) and appear in the **Diagnose Workspace** report.
+
 ---
 
 ## Analytics

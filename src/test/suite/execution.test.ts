@@ -254,6 +254,37 @@ suite('Execution Test Suite', () => {
         assert.strictEqual(config.console, 'internalConsole');
     });
 
+    test('debugBehave with onEvent streams step events via temp file and cleans it up', async () => {
+        const fs = require('fs');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+        const eventsReceived: any[] = [];
+        let capturedEventsFile = '';
+
+        (vscode.debug as any).startDebugging = async (folder: any, config: any) => {
+            startDebuggingCalledWith = { folder, config };
+            capturedEventsFile = config.env?.VSCODE_BEHAVE_EVENTS_FILE || '';
+            if (capturedEventsFile) {
+                fs.appendFileSync(
+                    capturedEventsFile,
+                    JSON.stringify({ event: 'step_start', data: { name: 'a step', line: 13 } }) + '\n',
+                    'utf8'
+                );
+            }
+            return false;
+        };
+
+        await debugBehave(uri, 11, mockConfigService, (event) => eventsReceived.push(event));
+
+        const config = startDebuggingCalledWith.config;
+        assert.ok(config.args.includes('--no-skipped'), 'Single-scenario debug should pass --no-skipped');
+        assert.ok(config.args.includes('vscode_behave_formatter:VSCodeFormatter'), 'Debug with onEvent should inject VSCodeFormatter');
+        assert.ok(capturedEventsFile.length > 0, 'VSCODE_BEHAVE_EVENTS_FILE should be configured');
+        assert.strictEqual(fs.existsSync(capturedEventsFile), false, 'Temp events file must be deleted on cleanup');
+        assert.strictEqual(eventsReceived.length, 1);
+        assert.strictEqual(eventsReceived[0].event, 'step_start');
+        assert.strictEqual(eventsReceived[0].data.line, 13);
+    });
+
     test('debugBehave prompts for missing Python extension and handles install action', async () => {
         getExtensionMock = () => undefined; 
         
@@ -323,6 +354,51 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(eventsReceived.length, 1);
             assert.strictEqual(eventsReceived[0].event, 'step_start');
             assert.strictEqual(eventsReceived[0].data.line, 4);
+        } finally {
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('runBehaveForTestRun adds --no-skipped for single-scenario runs unless overridden', async () => {
+        const { runBehaveForTestRun } = require('../../execution');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const spawnedArgs: string[][] = [];
+
+        cp.spawn = (_exe: string, args: string[]) => {
+            spawnedArgs.push([...args]);
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => child.emit('close', 0), 5);
+            return child;
+        };
+
+        const tokenSource = new vscode.CancellationTokenSource();
+        const showSkippedConfig = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: 'behave', arguments: [] },
+                    additionalArguments: ['--show-skipped']
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        try {
+            // Single scenario (line provided) -> injects --no-skipped
+            await runBehaveForTestRun(uri, 25, mockConfigService, () => {}, tokenSource.token);
+            // Whole feature (line undefined) -> does NOT inject --no-skipped
+            await runBehaveForTestRun(uri, undefined, mockConfigService, () => {}, tokenSource.token);
+            // Explicit --show-skipped -> respects user preference
+            await runBehaveForTestRun(uri, 25, showSkippedConfig, () => {}, tokenSource.token);
+
+            assert.ok(spawnedArgs[0].includes('--no-skipped'), 'Single-scenario run should pass --no-skipped');
+            assert.ok(!spawnedArgs[1].includes('--no-skipped'), 'Whole-feature run should not force --no-skipped');
+            assert.ok(!spawnedArgs[2].includes('--no-skipped'), 'Explicit --show-skipped should not be overridden');
         } finally {
             cp.spawn = originalSpawn;
         }
@@ -454,6 +530,53 @@ suite('Execution Test Suite', () => {
         } finally {
             cp.spawn = originalSpawn;
             global.setTimeout = originalSetTimeout;
+        }
+    });
+
+    test('runBehaveForTestRun isolates stdout event frames from interleaved stderr chunks', async () => {
+        const { runBehaveForTestRun } = require('../../execution');
+        const uri = vscode.Uri.file('/workspace/features/test.feature');
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const receivedEvents: any[] = [];
+        const outputs: string[] = [];
+
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+
+            setTimeout(() => {
+                // Split a single JSON event across two stdout chunks with an interleaved stderr warning in between
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step",'));
+                child.stderr.emit('data', Buffer.from('DeprecationWarning: sample stderr noise\n'));
+                child.stdout.emit('data', Buffer.from('"data":{"line":4,"status":"passed","duration":0.05}}\n'));
+                child.emit('close', 0);
+            }, 10);
+
+            return child;
+        };
+
+        const tokenSource = new vscode.CancellationTokenSource();
+        try {
+            const exitCode = await runBehaveForTestRun(
+                uri,
+                undefined,
+                mockConfigService,
+                (text: string) => outputs.push(text),
+                tokenSource.token,
+                (ev: any) => receivedEvents.push(ev)
+            );
+            assert.strictEqual(exitCode, 0);
+            assert.strictEqual(receivedEvents.length, 1, 'Split stdout JSON event must survive interleaved stderr');
+            assert.strictEqual(receivedEvents[0].event, 'step');
+            assert.strictEqual(receivedEvents[0].data.line, 4);
+            assert.ok(outputs.some(o => o.includes('DeprecationWarning')));
+        } finally {
+            cp.spawn = originalSpawn;
         }
     });
 });

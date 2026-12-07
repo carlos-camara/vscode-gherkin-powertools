@@ -20,6 +20,14 @@ By default, the extension searches for Python steps in:
 - `**/steps/**/*.py`
 - `**/features/steps/**/*.py`
 
+### Native Behave Config Auto-Discovery (`behave.ini` & `pyproject.toml`)
+Gherkin PowerTools automatically discovers native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, and `pyproject.toml` `[tool.behave]`). Any feature `paths` configured there automatically enrich step discovery (`<path>/steps/**/*.py`), giving projects with custom layouts zero-config support out of the box.
+
+### Accurate Behave Matcher Precision
+The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings.
+Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
+Inside `Scenario Outline` blocks, `<placeholder>` tokens are accepted statically and interpolated against `Examples:` rows during linting and graph analysis so typed steps resolve cleanly without false undefined or ambiguous warnings.
+
 ### Custom Step Paths
 If your project uses a custom directory structure (e.g., a monorepo with `shared_steps/`), you can easily add those paths in your configuration:
 
@@ -91,7 +99,7 @@ Source file paths inside Hover, Autocomplete documentation, Impact Analysis Quic
 If you are inside a `Scenario Outline` table, typing `<` inside a step will automatically prompt you with the column headers from your `Examples:` table.
 
 This feature natively parses the Gherkin Abstract Syntax Tree (AST), which guarantees 100% accuracy for escaped pipes
-(`\\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks
+(`\|`), localized Gherkin dialects, and correctly merges deduplicated headers across multiple `Examples:` blocks
 within the same scenario. If your document is temporarily malformed while typing, it automatically falls back to an
 instantaneous text scanner to keep suggestions perfectly fluid.
 
@@ -110,13 +118,13 @@ You can jump from any Gherkin step directly to its implementing Python decorator
 - Or place your cursor on the step and press **`F12`**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/go-to-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/goto-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="600" height="340" />
 </div>
 
 ### Find All References
 Just like Go to Definition connects you *to* the Python code, **Find All References** works in reverse. Pressing <kbd>Shift+F12</kbd> (or right-clicking and selecting *Find All References*) on any Python `@step` decorator will instantly locate every usage of that step across all of your `.feature` files natively using VS Code's references API.
 
-Because the extension relies on its internal `WorkspaceGraph`, searching for usages happens in $O(1)$ time (<5ms). You do not need to wait for a workspace-wide grep or regex search.
+Because the extension relies on its internal `WorkspaceGraph`, searching for usages happens in `O(1)` time (`< 5ms`). You do not need to wait for a workspace-wide grep or regex search.
 
 ---
 
@@ -130,6 +138,17 @@ Hovering over any valid step in your `.feature` file reveals its Python implemen
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-step.gif" alt="Hover on a step - shows the Python function signature and docstring" width="600" height="340" />
 </div>
+
+### Scenario Outline Row Preview
+Hovering over any data row inside a `Scenario Outline`'s `Examples:` table renders an interpolated preview of the full scenario with every `<placeholder>` replaced by that row's values.
+
+### `environment.py` Hooks & Fixtures Intelligence
+Gherkin PowerTools indexes Behave `environment.py` files to extract lifecycle hooks (`before_all`, `after_all`, `before_feature`, `before_scenario`, `before_tag`, `after_tag`, etc.) and `@fixture` definitions:
+- **Tag Hover:** Hovering over a tag such as `@fixture.browser_chrome` or `@db_reset` in a `.feature` file displays the matching `@fixture` and `before_tag`/`after_tag` hooks from `environment.py` along with their first docstring line and clickable source links.
+- **Go to Definition on Tags (`F12`):** Pressing `F12` (or `Ctrl+Click` / `Cmd+Click`) on a tag jumps directly to the matching hook or `@fixture` implementation in `environment.py`.
+
+### Parameter Inlay Hints
+For unambiguously resolved Python steps with named parameters (`{amount:d}`, `(?P<user>...)`), subtle inline parameter hints (`amount (d):`) appear next to each argument value in `.feature` files. Scenario Outline `<placeholder>` tokens are automatically skipped because they are already self-descriptive. Toggle via `gherkinPowerTools.inlayHints.enabled`.
 
 ---
 
@@ -155,7 +174,7 @@ Clicking the CodeLens opens an interactive menu listing every specific scenario 
 
 ## Diagnostics: Undefined & Ambiguous Steps
 
-The realtime Linter actively validates your steps against the Python backend:
+The real-time linter actively validates your steps against the Python backend:
 
 - **Undefined Steps:** If a step has no matching Python decorator, it is underlined with an error (configurable via `gherkinPowerTools.rules`).
 - **Ambiguous Steps:** If a step matches multiple regular expressions in your Python files (e.g., overlapping wildcards), it is flagged so you can tighten your patterns.
@@ -200,7 +219,7 @@ The native VS Code `Rename Symbol` action (default <kbd>F2</kbd>) on a Gherkin s
 1. Place your cursor on a step in a `.feature` file, or the string inside `@step(...)` in Python.
 2. Press <kbd>F2</kbd> or right-click and select **Rename Symbol**.
 3. Enter the new step name.
-4. The extension updates the Python decorator **and** all matching Gherkin steps in the workspace.
+4. The extension updates the Python decorator (including multiline decorators with safe string quoting) **and** all matching Gherkin steps in the workspace, preserving concrete argument values for parameterized `parse` and `cfparse` steps. Complex `re` matchers or incompatible parameter renames abort safely instead of corrupting `.feature` files.
 
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or >3 scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
@@ -243,4 +262,4 @@ If you write a step in your `.feature` file that doesn't exist yet, Gherkin Powe
 ## Known Limitations
 
 - **Dynamic Python Expressions:** The extension's parser evaluates string literals in decorators (`@given("I login")`). It cannot statically evaluate dynamic Python variables or function calls at runtime (`@given(MY_CONSTANT)`). These dynamic steps will not appear in autocomplete or Go to Definition.
-- **Parse Types:** Behave's custom `parse` types (e.g., `@given(u'I log in as {user:User}')`) are indexed, but autocomplete strictly uses the raw pattern.
+- **Custom Parse Types:** Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled accurately, while custom user-registered `parse` types (e.g., `@given(u'I log in as {user:User}')`) fall back to generic pattern matching.

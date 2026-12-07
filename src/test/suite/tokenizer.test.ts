@@ -102,10 +102,9 @@ with valid credentials""")`;
         const res = parsePythonDecorators(content);
         // Depending on parser implementation, if we are purely regex based it might find them.
         // The current tokenizer implementation DOES NOT strip comments and string literals first!
-        // This is a known limitation.
-        assert.strictEqual(res.length, 4, 'Currently parses decorators inside comments/strings too (known limitation)');
-        // The real decorator is the last one
-        assert.strictEqual(res[3].argumentText, 'I am real');
+        // Decorators inside comments and string literals/docstrings are ignored
+        assert.strictEqual(res.length, 1, 'Should ignore decorators inside comments and strings');
+        assert.strictEqual(res[0].argumentText, 'I am real');
     });
 
     test('Inline comments on the same line as the decorator', () => {

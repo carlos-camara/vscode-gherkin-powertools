@@ -68,7 +68,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Show Gherkin Health
 - **Identifier**: `gherkinPowerTools.showGherkinHealth`
 - **Where it appears**: Command Palette, Editor Context Menu (Gherkin PowerTools submenu).
-- **Required context**: An active `.feature` file.
+- **Required context**: An open workspace (the Editor Context Menu and keyboard shortcut require an active `.feature` file).
 - **Input**: None.
 - **Result**: Parses all discovered feature files in the workspace and displays an interactive HTML dashboard containing project health, maintainability, tag impact, and complexity distribution.
 - **Default shortcut**: <kbd>Alt+Shift+H</kbd> (<kbd>Option+Shift+H</kbd> on macOS).
@@ -136,7 +136,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
-## Reset Contextual Recommendations
+## Reset Feature Recommendations
 - **Identifier**: `gherkinPowerTools.resetContextualRecommendations`
 - **Where it appears**: Command Palette.
 - **Required context**: None.
@@ -161,7 +161,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: VS Code Walkthrough.
 - **Required context**: None.
 - **Input**: None.
-- **Result**: Opens a sample feature file to demonstrate the Go To Definition feature.
+- **Result**: Opens a sample feature file to demonstrate the Go to Definition feature.
 - **Default shortcut**: None.
 
 ---

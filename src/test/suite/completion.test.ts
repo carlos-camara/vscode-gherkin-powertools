@@ -126,7 +126,7 @@ Feature: Test
 
         const item1 = completions.find(c => c.filterText === 'I have <count> apples');
         assert.ok(item1?.insertText instanceof vscode.SnippetString);
-        assert.strictEqual(item1.insertText.value, 'I have ${1:count} apples');
+        assert.strictEqual(item1.insertText.value, 'I have ${1:<count>} apples');
     });
 
     test('Provides When completions and resolves regex placeholders', async () => {
@@ -146,7 +146,7 @@ Feature: Test
 
         const item = completions.find(c => (typeof c.label === 'string' ? c.label : c.label.label) === 'I eat <fruit> apples');
         assert.ok(item, 'Completion item not found');
-        assert.strictEqual((item.insertText as vscode.SnippetString).value, 'I eat ${1:fruit} apples');
+        assert.strictEqual((item.insertText as vscode.SnippetString).value, 'I eat ${1:<fruit>} apples');
     });
 
     test('Resolves And context from previous step', async () => {
