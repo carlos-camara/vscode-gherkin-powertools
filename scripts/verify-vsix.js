@@ -9,6 +9,7 @@ const CONFIG = {
     requiredFiles: [
         'extension/package.json',
         'extension/language-configuration.json',
+        'extension/syntaxes/gherkin.tmLanguage.json',
         'extension/dist/extension.js',
         'extension/readme.md',
         'extension/assets/logo-transparent.png',
