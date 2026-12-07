@@ -295,7 +295,7 @@ export async function activate(context: vscode.ExtensionContext) {
             vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
             vscode.languages.registerFoldingRangeProvider({ language }, foldingRangeProvider),
             vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
-            vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache), ' ', '<'),
+            vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex), ' ', '<', '@'),
             vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
             vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
             vscode.languages.registerRenameProvider({ language }, renameProvider),

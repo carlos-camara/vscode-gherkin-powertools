@@ -92,6 +92,12 @@ Gherkin PowerTools features **progressive disclosure**: if the blast radius of y
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your Data Tables. This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
 During mid-flight typing where the syntax tree is temporarily broken, it uses an instantaneous, constrained regex fallback to guarantee fluid keystroke responses.
 
+### Tag & `@fixture.*` Autocompletion (`@`)
+Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:
+- **Behave `@fixture.*` & Hooks (`environment.py`):** Surfaces `@fixture.<name>` definitions and tags handled by `before_tag`/`after_tag` hooks right at the top with their Python docstrings and source file locations.
+- **Workspace Tags by Frequency:** Suggests existing project tags (e.g., `@smoke`, `@regression`) ordered by scenario usage count so teams avoid silent tag typos.
+- **Context-Aware Guardrails:** Automatically excludes tags already placed on the same line and never triggers inside step prose (such as emails), `#` comments, Data Tables, or `"""` / ```` ``` ```` DocStrings.
+
 ### Breadcrumbs
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
 

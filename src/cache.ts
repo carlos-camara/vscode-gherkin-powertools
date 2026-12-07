@@ -829,6 +829,20 @@ export class FeatureCache {
         return this.globalTagCount.get(tag) || 0;
     }
 
+    /**
+     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count).
+     */
+    public async getAllTagCounts(): Promise<Map<string, number>> {
+        await this.ensureInitialized();
+        const result = new Map<string, number>();
+        for (const [tag, count] of this.globalTagCount.entries()) {
+            if (count > 0) {
+                result.set(tag, count);
+            }
+        }
+        return result;
+    }
+
     public getFileState(uri: vscode.Uri): FileState | undefined {
         return this.fileTagCounts.get(this.getCanonicalUri(uri));
     }
