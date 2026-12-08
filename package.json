@@ -804,6 +804,8 @@
     "test": "vscode-test --label unitTests",
     "test:e2e": "vscode-test --label e2eTests",
     "check:config": "node scripts/check-config-sync.js",
+    "check:security": "node scripts/check-security-version.js",
+    "check:workflows": "node scripts/test-workflow-policy.js",
     "verify:vsix": "node scripts/verify-vsix.js",
     "coverage": "vscode-test --label unitTests --coverage --coverage-reporter=lcov --coverage-reporter=text --coverage-reporter=html --coverage-reporter=json-summary",
     "postcoverage": "node scripts/filter-lcov.js"
@@ -845,7 +847,10 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
-    "serialize-javascript": "^7.0.5",
+    "serialize-javascript": "^7.1.3",
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8",
+    "diff": "^8.0.3",
     "brace-expansion": "^5.0.12",
     "js-yaml": "^4.3.2"
   },

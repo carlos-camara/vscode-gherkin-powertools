@@ -6,7 +6,7 @@ This document serves as the official security and privacy contract for the Gherk
 
 ## 1. Supported Versions
 
-Currently, the following versions of the extension receive security updates (`scripts/check-security-version.js` can be run locally to verify this support matrix tracks the active `package.json` version).
+Currently, the following versions of the extension receive security updates (`npm run check:security` / `scripts/check-security-version.js` runs automatically in CI via `.github/workflows/lint.yml` to verify this support matrix tracks the active `package.json` version).
 
 | Version | Supported          |
 | ------- | ------------------ |
