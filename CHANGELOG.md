@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [Unreleased]
+
+### ⚡ Performance
+- **VSIX & Marketplace Logo Optimization (`assets/logo-transparent.png`)**: Resized the extension icon from `1024×1024` (`506.55 KB`) to a HiDPI-ready `256×256` RGBA PNG (`28.50 KB`, **94.4% smaller**) using lossless adaptive-filter zlib compression, cutting total `.vsix` package size by **53%** (`852.78 KB` → `399.30 KB`) and speeding up README and Marketplace icon loading with zero visual quality loss.
+
 ## [1.8.8] - 2026-12-07
 
 ### 🚀 Added
