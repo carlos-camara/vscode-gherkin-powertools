@@ -216,4 +216,101 @@ suite('Anti-Pattern Engine Test Suite', () => {
         assert.strictEqual(apError.length, 1);
         assert.strictEqual(apError[0].severity, 'error');
     });
+
+    test('Flat object thresholds (maxSteps) apply cleanly to oversized-scenario and oversized-feature', () => {
+        const metrics = {
+            ...baseMetrics,
+            largestScenarios: [{ uri: 'file:///scen.feature', line: 3, name: 'Medium Scenario', size: 18 }],
+            largestFeatures: [{ uri: 'file:///feat.feature', name: 'Large Feature', size: 65 }]
+        };
+
+        // Raising thresholds above current sizes suppresses both findings
+        const relaxed = engine.generateAntiPatterns(mockGraph, metrics, {
+            rules: {
+                'oversized-scenario': { severity: 'warning', maxSteps: 20 },
+                'oversized-feature': { severity: 'info', maxSteps: 80 }
+            }
+        });
+        assert.strictEqual(relaxed.length, 0);
+
+        // Lowering thresholds flags both with custom severities and threshold text
+        const strict = engine.generateAntiPatterns(mockGraph, metrics, {
+            rules: {
+                'oversized-scenario': { severity: 'error', maxSteps: 10 },
+                'oversized-feature': { maxSteps: 60 }
+            }
+        });
+        const scenFinding = strict.find(r => r.id === 'oversized-scenario');
+        const featFinding = strict.find(r => r.id === 'oversized-feature');
+        assert.ok(scenFinding);
+        assert.strictEqual(scenFinding.severity, 'error');
+        assert.ok(scenFinding.explanation.includes('more than 10 steps'));
+        assert.ok(featFinding);
+        assert.strictEqual(featFinding.severity, 'info'); // preserves default severity when omitted
+        assert.ok(featFinding.explanation.includes('more than 60 steps'));
+    });
+
+    test('Legacy nested params thresholds remain backwards-compatible and flat keys take precedence', () => {
+        const metrics = {
+            ...baseMetrics,
+            largestScenarios: [{ uri: 'file:///scen.feature', line: 3, name: 'Medium Scenario', size: 18 }]
+        };
+
+        const legacyNested = engine.generateAntiPatterns(mockGraph, metrics, {
+            rules: {
+                'oversized-scenario': { severity: 'error', params: { maxSteps: 20 } }
+            }
+        });
+        assert.strictEqual(legacyNested.length, 0);
+
+        const flatOverridesNested = engine.generateAntiPatterns(mockGraph, metrics, {
+            rules: {
+                'oversized-scenario': { severity: 'error', maxSteps: 12, params: { maxSteps: 25 } }
+            }
+        });
+        assert.strictEqual(flatOverridesNested.length, 1);
+        assert.ok(flatOverridesNested[0].explanation.includes('more than 12 steps'));
+    });
+
+    test('ExcessiveTagsRule supports maxTags shorthand and specific maxFeatureTags/maxScenarioTags overrides', () => {
+        mockGraph.setNodeForTest({
+            id: 'feat1', type: 'Feature', uri: 'file:///tags.feature', line: 1,
+            tags: ['@f1', '@f2', '@f3', '@f4', '@f5', '@f6'], name: 'Tagged Feature'
+        } as any);
+        mockGraph.setNodeForTest({
+            id: 'scen1', type: 'Scenario', uri: 'file:///tags.feature', line: 5,
+            tags: ['@s1', '@s2', '@s3', '@s4', '@s5', '@s6'], name: 'Tagged Scenario'
+        } as any);
+
+        try {
+            // maxTags: 7 silences both (6 <= 7)
+            const raised = engine.generateAntiPatterns(mockGraph, baseMetrics, {
+                rules: { 'excessive-tags': { severity: 'warning', maxTags: 7 } }
+            });
+            assert.strictEqual(raised.filter(r => r.id === 'excessive-tags').length, 0);
+
+            // maxTags: 7 with maxFeatureTags: 4 flags only the feature
+            const split = engine.generateAntiPatterns(mockGraph, baseMetrics, {
+                rules: { 'excessive-tags': { severity: 'warning', maxTags: 7, maxFeatureTags: 4 } }
+            });
+            const tagFindings = split.filter(r => r.id === 'excessive-tags');
+            assert.strictEqual(tagFindings.length, 1);
+            assert.strictEqual(tagFindings[0].title, 'Excessive Tags on Feature');
+            assert.strictEqual(tagFindings[0].severity, 'warning');
+        } finally {
+            mockGraph.deleteNodeForTest('feat1');
+            mockGraph.deleteNodeForTest('scen1');
+        }
+    });
+
+    test('Canonical rule ID undefined-step maps to UndefinedStepsRule', () => {
+        const metrics = {
+            ...baseMetrics,
+            undefinedSteps: [{ keyword: 'Given', text: 'unmapped', uri: 'file:///test.feature', line: 1 } as any]
+        };
+        const apOff = engine.generateAntiPatterns(mockGraph, metrics, {
+            rules: { 'undefined-step': 'off' }
+        });
+        assert.strictEqual(apOff.length, 0);
+    });
 });

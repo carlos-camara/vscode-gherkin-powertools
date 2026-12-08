@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, resolveDashboardRules, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -368,6 +368,99 @@ suite('Project Health Dashboard Test Suite', () => {
             assert.strictEqual(metrics.scores.maintainability, 0, `Maintainability should hit 0, but was ${metrics.scores.maintainability}. Penalties: ${JSON.stringify(metrics.scores.maintainabilityPenalties)}`);
         } finally {
             require('../../stepAnalyzer').StepAnalyzer = originalAnalyzer;
+        }
+    });
+
+    test('showProjectHealthDashboard: honors unified configService maxSteps thresholds', async () => {
+        let webviewHtml = '';
+        let onDisposeCb: (() => void) | undefined;
+
+        const store: Record<string, unknown> = {};
+        const mockContext = {
+            extension: { packageJSON: { version: '2.0.0' } },
+            workspaceState: {
+                get: (key: string, def: any) => store[key] !== undefined ? store[key] : def,
+                update: (key: string, val: any) => { store[key] = val; return Promise.resolve(); }
+            }
+        } as any;
+
+        const steps = Array.from({ length: 18 }, (_, i) => ({
+            id: `step-${i}`,
+            type: 'Step',
+            uri: 'file:///oversized.feature',
+            line: i + 3,
+            keyword: 'Given',
+            text: `step ${i}`,
+            definitionId: 'def-1'
+        }));
+        const fakeGraph = {
+            initialize: async () => {},
+            currentGeneration: {
+                getAllNodes: () => [
+                    { id: 'f1', type: 'Feature', uri: 'file:///oversized.feature', line: 1, name: 'F1', tags: [] },
+                    { id: 's1', type: 'Scenario', uri: 'file:///oversized.feature', line: 2, name: 'Long Flow', tags: [], steps },
+                    ...steps
+                ],
+                getAllStepDefNodes: () => [],
+                getAllStepNodes: () => steps,
+                parseErrors: new Map()
+            }
+        } as unknown as WorkspaceGraph;
+
+        const fakeConfigService = {
+            getConfiguration: () => ({
+                rules: {
+                    'oversized-scenario': { severity: 'warning', maxSteps: 20 },
+                    'oversized-feature': { severity: 'info', maxSteps: 50 }
+                }
+            })
+        } as any;
+
+        const originalCreateWebviewPanel = vscode.window.createWebviewPanel;
+        const originalWithProgress = vscode.window.withProgress;
+
+        vscode.window.createWebviewPanel = () => ({
+            webview: {
+                set html(value: string) { webviewHtml = value; },
+                onDidReceiveMessage: () => {}
+            },
+            onDidDispose: (cb: () => void) => { onDisposeCb = cb; },
+            dispose: () => { if (onDisposeCb) { onDisposeCb(); } }
+        } as any);
+
+        vscode.window.withProgress = async (_options: any, task: any) => task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+
+        try {
+            await showProjectHealthDashboard(mockContext, fakeGraph, symbolCache, fakeConfigService);
+            assert.ok(!webviewHtml.includes('Oversized Scenario'), '18-step scenario should not be flagged when maxSteps is 20');
+        } finally {
+            if (onDisposeCb) { onDisposeCb(); }
+            vscode.window.createWebviewPanel = originalCreateWebviewPanel;
+            vscode.window.withProgress = originalWithProgress;
+        }
+    });
+
+    test('resolveDashboardRules: prefers gherkinPowerTools.rules over legacy antiPatterns.rules', () => {
+        const originalGetConfig = vscode.workspace.getConfiguration;
+        vscode.workspace.getConfiguration = ((section?: string) => ({
+            inspect: (key: string) => {
+                if (section === 'gherkinPowerTools.antiPatterns' && key === 'rules') {
+                    return { workspaceValue: { 'oversized-scenario': 'off', 'unused-steps': 'warning' } };
+                }
+                if (section === 'gherkinPowerTools' && key === 'rules') {
+                    return { workspaceValue: { 'oversized-scenario': { severity: 'error', maxSteps: 20 } } };
+                }
+                return undefined;
+            },
+            get: () => undefined
+        })) as any;
+
+        try {
+            const rules = resolveDashboardRules(undefined, undefined);
+            assert.deepStrictEqual(rules['oversized-scenario'], { severity: 'error', maxSteps: 20 });
+            assert.strictEqual(rules['unused-steps'], 'warning');
+        } finally {
+            vscode.workspace.getConfiguration = originalGetConfig;
         }
     });
 });

@@ -1,7 +1,25 @@
 import * as vscode from 'vscode';
 
-type RuleSeverity = 'error' | 'warning' | 'info' | 'hint' | 'off';
+export type RuleSeverity = 'error' | 'warning' | 'info' | 'hint' | 'off';
 type RuleCategory = 'AST' | 'Semantic' | 'Behave' | 'Anti-Pattern';
+
+export interface RuleParams {
+    maxSteps?: number;
+    maxTags?: number;
+    maxFeatureTags?: number;
+    maxScenarioTags?: number;
+    [key: string]: unknown;
+}
+
+export interface RuleConfigObject extends RuleParams {
+    severity?: RuleSeverity;
+    params?: RuleParams;
+}
+
+export type RuleConfigValue = RuleSeverity | RuleConfigObject;
+
+const VALID_RULE_SEVERITIES: readonly RuleSeverity[] = ['error', 'warning', 'info', 'hint', 'off'];
+const POSITIVE_INT_THRESHOLD_KEYS = new Set(['maxSteps', 'maxTags', 'maxFeatureTags', 'maxScenarioTags']);
 
 interface RuleDefinition {
     id: string;
@@ -119,6 +137,17 @@ export const RULES_REGISTRY: Record<string, RuleDefinition> = {
         aliases: ['AMBIGUOUS_STEP', 'ambiguous-steps'],
         documentationAnchor: 'ambiguous-step'
     },
+    'ambiguous-step-definition': {
+        id: 'ambiguous-step-definition',
+        title: 'Ambiguous Step Definition',
+        description: 'This Python step definition overlaps with another definition over one or more steps.',
+        category: 'Anti-Pattern',
+        defaultSeverity: 'error',
+        enabledByDefault: true,
+        supportsQuickFix: false,
+        aliases: [],
+        documentationAnchor: 'ambiguous-step-definition'
+    },
     'oversized-scenario': {
         id: 'oversized-scenario',
         title: 'Oversized Scenario',
@@ -197,7 +226,185 @@ export function isValidRule(id: string): id is RuleId {
 }
 
 export function isValidSeverity(severity: string): severity is RuleSeverity {
-    return ['error', 'warning', 'info', 'hint', 'off'].includes(severity);
+    return (VALID_RULE_SEVERITIES as readonly string[]).includes(severity);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validates and normalizes a rule configuration entry (either a severity string
+ * or an object with flat thresholds like `{ severity: 'warning', maxSteps: 20 }`
+ * or legacy nested `{ severity: 'warning', params: { maxSteps: 20 } }`).
+ */
+export function validateRuleConfigValue(
+    ruleId: string,
+    value: unknown
+): { valid: boolean; normalized?: RuleConfigValue; error?: string } {
+    if (typeof value === 'string') {
+        if (isValidSeverity(value)) {
+            return { valid: true, normalized: value };
+        }
+        return {
+            valid: false,
+            error: `"rules.${ruleId}" must be one of: error, warning, info, hint, off, or a rule configuration object.`
+        };
+    }
+
+    if (!isPlainObject(value)) {
+        return {
+            valid: false,
+            error: `"rules.${ruleId}" must be one of: error, warning, info, hint, off, or a rule configuration object.`
+        };
+    }
+
+    let severity: RuleSeverity | undefined;
+    if (value.severity !== undefined) {
+        if (typeof value.severity !== 'string' || !isValidSeverity(value.severity)) {
+            return {
+                valid: false,
+                error: `"rules.${ruleId}.severity" must be one of: error, warning, info, hint, off.`
+            };
+        }
+        severity = value.severity;
+    }
+
+    const mergedParams: RuleParams = {};
+
+    if (value.params !== undefined) {
+        if (!isPlainObject(value.params)) {
+            return {
+                valid: false,
+                error: `"rules.${ruleId}.params" must be an object.`
+            };
+        }
+        for (const [paramKey, paramVal] of Object.entries(value.params)) {
+            if (POSITIVE_INT_THRESHOLD_KEYS.has(paramKey)) {
+                if (typeof paramVal !== 'number' || !Number.isInteger(paramVal) || paramVal < 1) {
+                    return {
+                        valid: false,
+                        error: `"rules.${ruleId}.${paramKey}" must be a positive integer (>= 1).`
+                    };
+                }
+            }
+            mergedParams[paramKey] = paramVal;
+        }
+    }
+
+    for (const [propKey, propVal] of Object.entries(value)) {
+        if (propKey === 'severity' || propKey === 'params') {
+            continue;
+        }
+        if (POSITIVE_INT_THRESHOLD_KEYS.has(propKey)) {
+            if (typeof propVal !== 'number' || !Number.isInteger(propVal) || propVal < 1) {
+                return {
+                    valid: false,
+                    error: `"rules.${ruleId}.${propKey}" must be a positive integer (>= 1).`
+                };
+            }
+        }
+        mergedParams[propKey] = propVal;
+    }
+
+    if (severity === undefined && Object.keys(mergedParams).length === 0) {
+        return {
+            valid: false,
+            error: `"rules.${ruleId}" object must specify "severity" or at least one threshold parameter (e.g., "maxSteps").`
+        };
+    }
+
+    const normalized: RuleConfigObject = {};
+    if (severity !== undefined) {
+        normalized.severity = severity;
+    }
+    for (const [paramKey, paramVal] of Object.entries(mergedParams)) {
+        normalized[paramKey] = paramVal;
+    }
+
+    return { valid: true, normalized };
+}
+
+/**
+ * Extracts the effective severity string from either a string or object-form rule value.
+ */
+export function getRuleSeverity(
+    value: RuleConfigValue | undefined,
+    fallback?: RuleSeverity
+): RuleSeverity | undefined {
+    if (typeof value === 'string' && isValidSeverity(value)) {
+        return value;
+    }
+    if (isPlainObject(value) && typeof value.severity === 'string' && isValidSeverity(value.severity)) {
+        return value.severity;
+    }
+    return fallback;
+}
+
+/**
+ * Extracts rule threshold parameters from an object-form rule value, supporting
+ * both flat properties (`{ severity: 'warning', maxSteps: 20 }`) and legacy
+ * nested `params` (`{ severity: 'warning', params: { maxSteps: 20 } }`).
+ * Flat properties take precedence over nested `params` if both are present.
+ */
+export function getRuleParams<T extends Record<string, unknown> = RuleParams>(
+    value: RuleConfigValue | undefined
+): Partial<T> {
+    if (!isPlainObject(value)) {
+        return {};
+    }
+
+    const merged: Record<string, unknown> = {};
+    if (isPlainObject(value.params)) {
+        Object.assign(merged, value.params);
+    }
+    for (const [key, propVal] of Object.entries(value)) {
+        if (key === 'severity' || key === 'params') {
+            continue;
+        }
+        merged[key] = propVal;
+    }
+    return merged as Partial<T>;
+}
+
+/**
+ * Looks up a rule override by exact ID first, then falls back to canonical IDs
+ * and known aliases in RULES_REGISTRY (e.g., `undefined-step` <-> `undefined-steps`).
+ */
+export function resolveRuleOverride(
+    rulesConfig: Record<string, RuleConfigValue> | undefined,
+    ruleId: string
+): RuleConfigValue | undefined {
+    if (!rulesConfig) {
+        return undefined;
+    }
+    if (rulesConfig[ruleId] !== undefined) {
+        return rulesConfig[ruleId];
+    }
+
+    const directDef = RULES_REGISTRY[ruleId];
+    if (directDef) {
+        for (const alias of directDef.aliases) {
+            if (rulesConfig[alias] !== undefined) {
+                return rulesConfig[alias];
+            }
+        }
+    }
+
+    for (const [canonicalId, def] of Object.entries(RULES_REGISTRY)) {
+        if (def.aliases.includes(ruleId)) {
+            if (rulesConfig[canonicalId] !== undefined) {
+                return rulesConfig[canonicalId];
+            }
+            for (const alias of def.aliases) {
+                if (alias !== ruleId && rulesConfig[alias] !== undefined) {
+                    return rulesConfig[alias];
+                }
+            }
+        }
+    }
+
+    return undefined;
 }
 
 export interface ExampleTableEditTarget {

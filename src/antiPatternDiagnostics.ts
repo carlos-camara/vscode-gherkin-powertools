@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { SymbolCache } from './cache';
-import { calculateHealthMetrics } from './statistics';
+import { calculateHealthMetrics, resolveDashboardRules } from './statistics';
 import { AntiPatternEngine, AntiPattern } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
 import { SuppressionEngine } from './suppressions';
 import { RuleDiagnostic, RuleId, antiPatternRegistry } from './rules';
 import { logger } from './logger';
@@ -17,7 +18,8 @@ export class AntiPatternDiagnosticsManager {
     constructor(
         private graph: WorkspaceGraph,
         private symbolCache: SymbolCache,
-        private eventBus: WorkspaceEventBus
+        private eventBus: WorkspaceEventBus,
+        private configService?: ConfigurationService
     ) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin-antipatterns');
         this.engine = new AntiPatternEngine();
@@ -66,11 +68,8 @@ export class AntiPatternDiagnosticsManager {
                 return;
             }
 
-            let ruleConfig = config.get<Record<string, any>>('rules', {});
-            // Fallback for deprecated config
-            if (!ruleConfig || Object.keys(ruleConfig).length === 0) {
-                ruleConfig = antiPatternsConfig.get<Record<string, any>>('rules', {});
-            }
+            const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+            const ruleConfig = resolveDashboardRules(this.configService, workspaceUri);
             const metrics = await calculateHealthMetrics(this.graph, this.symbolCache);
             const profile = config.get<string>('profile', 'default');
             let antiPatterns = this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig });

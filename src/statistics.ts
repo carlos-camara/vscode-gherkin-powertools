@@ -5,6 +5,8 @@ import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { StepAnalyzer, StepAnalysisResult } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
+import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
@@ -75,7 +77,56 @@ export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
     return uri;
 }
 
-export async function showProjectHealthDashboard(context: vscode.ExtensionContext, graph: WorkspaceGraph, symbolCache: SymbolCache) {
+export function resolveDashboardRules(
+    configService?: ConfigurationService,
+    uri?: vscode.Uri
+): Record<string, RuleConfigValue> {
+    if (configService) {
+        return configService.getConfiguration(uri).rules;
+    }
+
+    const merged: Record<string, RuleConfigValue> = {};
+    const applyRules = (raw: Record<string, unknown> | undefined) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return;
+        }
+        for (const [key, value] of Object.entries(raw)) {
+            if (RULES_REGISTRY[key]) {
+                const validation = validateRuleConfigValue(key, value);
+                if (validation.valid && validation.normalized !== undefined) {
+                    merged[key] = validation.normalized;
+                }
+            }
+        }
+    };
+
+    const legacyConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', uri);
+    const legacyInspect = typeof legacyConfig.inspect === 'function'
+        ? legacyConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const legacyRaw = legacyInspect
+        ? (legacyInspect.workspaceFolderValue ?? legacyInspect.workspaceValue ?? legacyInspect.globalValue)
+        : legacyConfig.get<Record<string, unknown>>('rules');
+    applyRules(legacyRaw);
+
+    const unifiedConfig = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
+    const unifiedInspect = typeof unifiedConfig.inspect === 'function'
+        ? unifiedConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const unifiedRaw = unifiedInspect
+        ? (unifiedInspect.workspaceFolderValue ?? unifiedInspect.workspaceValue ?? unifiedInspect.globalValue)
+        : unifiedConfig.get<Record<string, unknown>>('rules');
+    applyRules(unifiedRaw);
+
+    return merged;
+}
+
+export async function showProjectHealthDashboard(
+    context: vscode.ExtensionContext,
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    configService?: ConfigurationService
+) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
     if (currentPanel) {
         currentPanel.reveal(vscode.ViewColumn.One);
@@ -107,13 +158,14 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
         }, async () => {
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache);
-            const engine = new AntiPatternEngine();
-            const rawConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns').get('rules') || {};
-            const ruleConfig = rawConfig as Record<string, string>;
-            const recommendations = engine.generateAntiPatterns(graph, metrics, ruleConfig);
-
             const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
+            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
+            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
+
+            const engine = new AntiPatternEngine();
+            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
+            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+
             const suppressionEngine = new SuppressionEngine(workspaceRoot);
             const suppressedCount = suppressionEngine.getSuppressedCount();
 

@@ -143,7 +143,7 @@ export async function activate(context: vscode.ExtensionContext) {
     const rankingService = new CompletionRankingService(workspaceGraph, context.workspaceState);
     const completionContextCache = new CompletionContextCache();
 
-    const antiPatternDiagnostics = new AntiPatternDiagnosticsManager(workspaceGraph, symbolCache, eventBus);
+    const antiPatternDiagnostics = new AntiPatternDiagnosticsManager(workspaceGraph, symbolCache, eventBus, configService);
     context.subscriptions.push(antiPatternDiagnostics);
 
     const contextualDiscoveryService = new ContextualFeatureDiscoveryService(context, workspaceGraph);
@@ -184,7 +184,7 @@ export async function activate(context: vscode.ExtensionContext) {
             vscode.window.showInformationMessage("Feature recommendations reset.");
         }),
         vscode.commands.registerCommand('gherkinPowerTools.internal.recordCompletion', (ids: string | string[]) => { rankingService.recordCompletion(ids); }),
-        vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => { showProjectHealthDashboard(context, workspaceGraph, symbolCache); }),
+        vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => { showProjectHealthDashboard(context, workspaceGraph, symbolCache, configService); }),
         vscode.commands.registerCommand('gherkinPowerTools.analytics.exportHistory', async () => {
             const history = new MetricsHistory(context);
             const data = history.exportHistory();
