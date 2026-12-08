@@ -6,7 +6,7 @@ import type { Step } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
-import { RuleDiagnostic, diagnosticRegistry } from './rules';
+import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -467,7 +467,7 @@ export class GherkinLinter {
                 continue;
             }
 
-            const severityStr = config.rules[ruleCode];
+            const severityStr = getRuleSeverity(config.rules[ruleCode]);
             if (severityStr === 'off') {
                 continue;
             }

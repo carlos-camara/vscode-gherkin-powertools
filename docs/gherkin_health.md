@@ -52,18 +52,22 @@ The Anti-pattern Detection Engine's behavior can be customized in your workspace
 
 ### Rule Severity & Threshold Configuration
 
-You can configure rule severities in your VS Code settings or `.gherkin-powertoolsrc.json` using severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`), or pass custom thresholds via a `params` object in VS Code settings:
+You can configure rule severities and thresholds identically in your VS Code settings or `.gherkin-powertoolsrc.json` using either severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`) or threshold objects (`maxSteps`, `maxTags`, `maxFeatureTags`, `maxScenarioTags`). These rules apply uniformly across the Editor, Health Dashboard, and standalone CLI:
 
 ```json
 "gherkinPowerTools.antiPatterns.enabled": true,
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "params": { "maxSteps": 20 }
+        "maxSteps": 20
     },
     "oversized-feature": {
         "severity": "info",
-        "params": { "maxSteps": 100 }
+        "maxSteps": 100
+    },
+    "excessive-tags": {
+        "severity": "info",
+        "maxTags": 8
     },
     "duplicated-steps": "error",
     "ambiguous-step": "error"

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 🐛 Fixed
+- **Unified Rule Threshold Configuration Across Editor, Dashboard & CLI (`gherkinPowerTools.rules`)**:
+  - Unified object-form rule validation and normalization in `src/rules.ts`, `src/configuration.ts`, and `src/antiPatternEngine.ts` so flat threshold objects (`{ "severity": "warning", "maxSteps": 20 }`, `{ "maxSteps": 80 }`, `{ "severity": "info", "maxTags": 8 }`) and legacy nested `params` objects both work identically in VS Code settings and `.gherkin-powertoolsrc.json`.
+  - Updated Health Dashboard (`src/statistics.ts`) and Editor anti-pattern diagnostics (`src/antiPatternDiagnostics.ts`) to resolve rules through `ConfigurationService` instead of reading legacy `gherkinPowerTools.antiPatterns.rules` directly, fixing the Dashboard `generateAntiPatterns` argument shape bug and bringing full `.gherkin-powertoolsrc.json` parity across Editor, Dashboard, and CLI.
+  - Updated `src/linter.ts` to extract `severity` from object-form rules, added `ambiguous-step-definition` to `RULES_REGISTRY`, resolved canonical/alias rule IDs (`undefined-step` ↔ `undefined-steps`) in `AntiPatternEngine`, and synchronized threshold schemas across `package.json`, `gherkin-powertools.schema.json`, and `scripts/check-config-sync.js`.
+
 ### 📚 Documentation
 - **README Trust Badges & Capability Comparison (`README.md`)**: Added `CI Tests`, `CodeQL`, standalone CLI (`@carlos-camara/gherkin-pt`), and `MIT License` header badges alongside a concise 6-row comparison table contrasting Gherkin PowerTools against legacy Gherkin extensions.
 
