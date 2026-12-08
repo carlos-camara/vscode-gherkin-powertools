@@ -68,27 +68,25 @@ These rules evaluate the design of your test suite. Their severity and threshold
 
 You can customize the severity of every rule (except `syntax-error`, which is always an error) across both the Linter and the Anti-Pattern Engine.
 
-Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings:
+Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings or threshold objects—both formats work identically across the Editor, Health Dashboard, and CLI:
 
 ```json
 "gherkinPowerTools.rules": {
     "undefined-step": "error",
     "ambiguous-step": "warning",
-    "oversized-scenario": "warning",
+    "oversized-scenario": {
+        "severity": "warning",
+        "maxSteps": 20
+    },
+    "excessive-tags": {
+        "severity": "info",
+        "maxTags": 8
+    },
     "unused-steps": "info"
 }
 ```
 
-For custom rule thresholds in VS Code settings (supported by `AntiPatternEngine`), pass a `params` object alongside `severity`:
-
-```json
-"gherkinPowerTools.rules": {
-    "oversized-scenario": {
-        "severity": "warning",
-        "params": { "maxSteps": 20 }
-    }
-}
-```
+*(Omitting `"severity"` in a rule object keeps the rule's default severity. Legacy nested `"params": { "maxSteps": 20 }` syntax also remains supported.)*
 
 **Allowed Severities:**
 - `"error"`: Red squiggle (fails CLI checks).

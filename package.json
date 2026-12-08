@@ -366,6 +366,48 @@
                       "hint",
                       "off"
                     ]
+                  },
+                  "maxSteps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum allowed steps for oversized-scenario or oversized-feature."
+                  },
+                  "maxTags": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum allowed tags on both features and scenarios for excessive-tags."
+                  },
+                  "maxFeatureTags": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum allowed feature-level tags for excessive-tags (overrides maxTags)."
+                  },
+                  "maxScenarioTags": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum allowed scenario-level tags for excessive-tags (overrides maxTags)."
+                  },
+                  "params": {
+                    "type": "object",
+                    "description": "Legacy nested rule threshold parameters (flat properties like maxSteps are preferred).",
+                    "properties": {
+                      "maxSteps": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "maxTags": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "maxFeatureTags": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "maxScenarioTags": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
                   }
                 }
               }

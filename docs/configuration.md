@@ -150,21 +150,26 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `excessive-tags` (info)
   - `inconsistent-formatting` (info)
 
-- **Example (VS Code settings with custom `params` thresholds; `.gherkin-powertoolsrc.json` uses severity strings):**
+- **Example (identical across VS Code settings, `.gherkin-powertoolsrc.json`, Editor, Health Dashboard, and CLI):**
   ```json
   {
       "syntax-error": "error",
       "ambiguous-step": "error",
       "oversized-scenario": {
           "severity": "warning",
-          "params": { "maxSteps": 20 }
+          "maxSteps": 20
       },
       "oversized-feature": {
           "severity": "info",
-          "params": { "maxSteps": 100 }
+          "maxSteps": 100
+      },
+      "excessive-tags": {
+          "severity": "info",
+          "maxTags": 8
       }
   }
   ```
+  *(Threshold parameters supported: `maxSteps` for `oversized-scenario` / `oversized-feature`, and `maxTags`, `maxFeatureTags`, `maxScenarioTags` for `excessive-tags`. Omitting `"severity"` preserves the rule's default severity. Legacy nested `"params": { ... }` objects remain supported for backwards compatibility.)*
 
 ---
 
