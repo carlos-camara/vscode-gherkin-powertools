@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 🔒 Security & CI
+- **Dependabot Security Alerts Resolved (`package.json`, `package-lock.json`)**: Updated dev-only overrides for `glob` (`^14.0.6` → `14.0.9`), `minimatch` (`^11.0.8` → `11.0.12`), `serialize-javascript` (`^7.1.3` → `7.1.5`), and `diff` (`^8.0.3` → `8.0.3`)—combined with earlier `release/1.8.9` bumps for `@azure/msal-node`, `cross-spawn`, and `qs`, bringing `npm audit` to **0 vulnerabilities** and closing all open Dependabot alerts once merged into `main`.
+- **Automated CI Security & Supply-Chain Policy Gates (`.github/workflows/lint.yml`, `package.json`)**: Exposed `npm run check:security` (`scripts/check-security-version.js`) and `npm run check:workflows` (`scripts/test-workflow-policy.js`), wired both checks into `.github/workflows/lint.yml`, and extended `lint.yml` pull-request checks to `release/*` branches.
+
 ### 🐛 Fixed
 - **Unified Rule Threshold Configuration Across Editor, Dashboard & CLI (`gherkinPowerTools.rules`)**:
   - Unified object-form rule validation and normalization in `src/rules.ts`, `src/configuration.ts`, and `src/antiPatternEngine.ts` so flat threshold objects (`{ "severity": "warning", "maxSteps": 20 }`, `{ "maxSteps": 80 }`, `{ "severity": "info", "maxTags": 8 }`) and legacy nested `params` objects both work identically in VS Code settings and `.gherkin-powertoolsrc.json`.
