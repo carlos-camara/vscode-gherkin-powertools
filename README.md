@@ -15,6 +15,11 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/badge/VS%20Code%20Marketplace-Install%20Now-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="Install from Marketplace" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://vsmarketplacebadges.dev/version-short/carloscamara.vscode-gherkin-powertools.svg?style=flat-square&color=007ACC" alt="Version" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://vsmarketplacebadges.dev/downloads-short/carloscamara.vscode-gherkin-powertools.svg?style=flat-square&color=007ACC" alt="Downloads" /></a>
+  <a href="https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html"><img src="https://img.shields.io/badge/CLI-%40carlos--camara%2Fgherkin--pt-CB3837?style=flat-square&logo=npm&logoColor=white" alt="Standalone CLI (@carlos-camara/gherkin-pt)" /></a>
+  <br />
+  <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/carlos-camara/vscode-gherkin-powertools/test.yml?branch=main&style=flat-square&label=CI%20Tests&logo=githubactions&logoColor=white" alt="CI Tests" /></a>
+  <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/actions/workflows/github-code-scanning/codeql"><img src="https://img.shields.io/github/actions/workflow/status/carlos-camara/vscode-gherkin-powertools/github-code-scanning%2Fcodeql?branch=main&style=flat-square&label=CodeQL&logo=github&logoColor=white" alt="CodeQL" /></a>
+  <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/LICENSE"><img src="https://img.shields.io/github/license/carlos-camara/vscode-gherkin-powertools?style=flat-square&color=007ACC" alt="License: MIT" /></a>
 </div>
 
 <div align="center">
@@ -49,6 +54,17 @@ A premium testing environment that eliminates the friction between plain-text `.
 - **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation with O(1) in-memory indexing.
 - **Impact-Aware Safe Refactoring:** Natively rename steps across your entire workspace (<kbd>F2</kbd>) and receive automatic alerts when the blast radius is large before committing the change.
 - **Catch Errors Before CI:** Dialect-aware real-time AST linting catches malformed syntax as you type.
+
+### How It Compares to Legacy Gherkin Extensions
+
+| Capability | Legacy Gherkin Extensions | Gherkin PowerTools |
+| --- | --- | --- |
+| **Syntax & Folding** | Basic regex highlighting; often requires a separate extension | Built-in TextMate grammar (70+ dialects, JSON/XML DocStrings) & AST semantic folding |
+| **Table Formatting** | Manual format command or broken table indentation | AST formatter + live on-type table alignment as you type `\|` or `Enter` |
+| **Behave IntelliSense & Inlay Hints** | Regex-only matching or no Python Behave support | `parse`/`cfparse`/`re` matching, inline Python parameter inlay hints, `environment.py` hooks & `@fixture.*` autocomplete, <kbd>F2</kbd> safe rename |
+| **Test Explorer & Live Debug** | External terminal commands only | Native Test Explorer with live step tracking in Run & `debugpy` Debug modes, inline duration badges & smart `Examples:` grouping |
+| **Project Health Dashboard** | Not available | Offline-first interactive Dashboard (vendored Chart.js, strict nonce CSP) with Anti-Pattern Engine & branch-isolated history |
+| **CI & Code Scanning CLI** | IDE-only | Standalone `@carlos-camara/gherkin-pt` CLI with `.gherkin-powertoolsrc.json` parity, `--fail-on` gates, Markdown summaries & SARIF 2.1.0 |
 
 ---
 

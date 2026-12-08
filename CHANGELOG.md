@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [Unreleased]
+
+### 📚 Documentation
+- **README Trust Badges & Capability Comparison (`README.md`)**: Added `CI Tests`, `CodeQL`, standalone CLI (`@carlos-camara/gherkin-pt`), and `MIT License` header badges alongside a concise 6-row comparison table contrasting Gherkin PowerTools against legacy Gherkin extensions.
+
 ## [1.8.8] - 2026-12-07
 
 ### 🚀 Added
