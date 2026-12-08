@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, resolveDashboardRules, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, resolveDashboardRules, formatRelativeTime, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -101,6 +101,8 @@ suite('Project Health Dashboard Test Suite', () => {
         assert.ok(html.includes('Very long scenario with &lt;script&gt;'));
         assert.ok(html.includes('@smoke'));
         assert.ok(html.includes('88')); // health score
+        assert.ok(html.includes('since a moment ago'), 'Delta label should render in English');
+        assert.ok(!html.includes('Sin cambios') && !html.includes('desde hace'), 'Dashboard HTML must not contain residual Spanish strings');
         assert.ok(html.includes('Chart.defaults.color')); // verify script block was included
 
         // Strict CSP & Offline Chart.js guarantees
@@ -462,5 +464,57 @@ suite('Project Health Dashboard Test Suite', () => {
         } finally {
             vscode.workspace.getConfiguration = originalGetConfig;
         }
+    });
+
+    test('formatRelativeTime: formats all relative time intervals in English', () => {
+        const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+        const isoOffset = (ms: number) => new Date(now - ms).toISOString();
+        const MINUTE = 60 * 1000;
+        const HOUR = 60 * MINUTE;
+        const DAY = 24 * HOUR;
+
+        assert.strictEqual(formatRelativeTime(isoOffset(30 * 1000), now), 'a moment ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(5 * MINUTE), now), '5 min ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(3 * HOUR), now), '3h ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(1 * DAY), now), 'yesterday');
+        assert.strictEqual(formatRelativeTime(isoOffset(4 * DAY), now), '4 days ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(10 * DAY), now), 'last week');
+        assert.strictEqual(formatRelativeTime(isoOffset(18 * DAY), now), '2 weeks ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(35 * DAY), now), 'last month');
+        assert.strictEqual(formatRelativeTime(isoOffset(90 * DAY), now), '3 months ago');
+        assert.strictEqual(formatRelativeTime('not-a-date', now), 'last analysis');
+    });
+
+    test('getDashboardHtml: renders English "= No change" when score deltas are zero', () => {
+        const unchangedMetrics: ProjectHealthMetrics = {
+            totalFiles: 1,
+            totalFeatures: 1,
+            totalScenarios: 1,
+            totalBackgrounds: 0,
+            totalSteps: 3,
+            totalTags: 0,
+            averageScenarioLength: 3,
+            averageBackgroundLength: 0,
+            largestFeatures: [],
+            largestScenarios: [],
+            undefinedSteps: [],
+            tagFrequencies: [],
+            stepAnalysis: { totalStepDefs: 1, unusedSteps: [], duplicatedSteps: [], ambiguousSteps: [] },
+            parseErrors: [],
+            scores: {
+                complexity: 10,
+                maintainability: 90,
+                health: 85,
+                maintainabilityPenalties: { unused: 0, duplicate: 0, undefined: 0 },
+                complexityPenalties: { scenarioLength: 0, largestScenario: 0, backgroundLength: 0, largestFeature: 0 }
+            }
+        };
+        const snapshots = [
+            { timestamp: new Date(Date.now() - 3600_000).toISOString(), health: 85, maintainability: 90, complexity: 10, techDebtTotal: 0, metricsAlgorithmVersion: '1.0.0' },
+            { timestamp: new Date().toISOString(), health: 85, maintainability: 90, complexity: 10, techDebtTotal: 0, metricsAlgorithmVersion: '1.0.0' }
+        ];
+        const html = getDashboardHtml(unchangedMetrics, [], '1.8.9', snapshots, 0);
+        assert.ok(html.includes('= No change'), 'Zero delta should render "= No change"');
+        assert.ok(!html.includes('Sin cambios'), 'Dashboard HTML must not render Spanish "Sin cambios"');
     });
 });
