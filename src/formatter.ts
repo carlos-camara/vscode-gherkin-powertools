@@ -321,7 +321,7 @@ export class GherkinFormattingEditProvider
                 } else if (trimmed.startsWith('```')) {
                     openDelimiter = '```';
                 }
-            } else if (trimmed.startsWith(openDelimiter)) {
+            } else if (trimmed === openDelimiter) {
                 openDelimiter = null;
             }
         }
