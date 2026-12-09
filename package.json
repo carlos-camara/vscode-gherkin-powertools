@@ -636,6 +636,17 @@
             ]
           },
           {
+            "id": "healthDashboard",
+            "title": "Inspect Gherkin Health Dashboard",
+            "description": "Review project health scores, tag usage, and anti-patterns in an offline interactive dashboard. [Show Gherkin Health](command:gherkinPowerTools.showGherkinHealth)",
+            "media": {
+              "markdown": "assets/walkthrough/6_statistics.md"
+            },
+            "completionEvents": [
+              "onCommand:gherkinPowerTools.showGherkinHealth"
+            ]
+          },
+          {
             "id": "documentation",
             "title": "Find Documentation & Support",
             "description": "Read the full documentation or ask questions on our GitHub Discussions. [Open Repository](https://github.com/carlos-camara/vscode-gherkin-powertools)",
