@@ -16,16 +16,7 @@ const CONFIG = {
         'extension/assets/vscode_behave_formatter.py',
         'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',
-        'extension/assets/walkthrough/1_open.md',
-        'extension/assets/walkthrough/2_format.md',
-        'extension/assets/walkthrough/3_formatOnSave.md',
-        'extension/assets/walkthrough/4_discovery.md',
-        'extension/assets/walkthrough/5_navigation.md',
-        'extension/assets/walkthrough/6_statistics.md',
-        'extension/assets/walkthrough/7_support.md',
-        'extension/assets/walkthrough/8_execution.md',
-        'extension/assets/walkthrough/9_codeactions.md',
-        'extension/assets/walkthrough/10_command_center.md'
+        'extension/schemas/suppressions.schema.json'
     ],
     forbiddenPatterns: [
         { pattern: /\.ts$/, description: 'TypeScript source files' },
@@ -44,6 +35,38 @@ const CONFIG = {
         { pattern: /package-lock\.json$/i, description: 'NPM package lock file' }
     ]
 };
+
+function getManifestWalkthroughFiles(pkg) {
+    const files = new Set();
+    const walkthroughs = pkg?.contributes?.walkthroughs;
+    if (!Array.isArray(walkthroughs)) {
+        return [];
+    }
+    for (const walkthrough of walkthroughs) {
+        if (!Array.isArray(walkthrough.steps)) {
+            continue;
+        }
+        for (const step of walkthrough.steps) {
+            const media = step.media;
+            if (!media || typeof media !== 'object') {
+                continue;
+            }
+            for (const field of ['markdown', 'image', 'svg']) {
+                const value = media[field];
+                if (typeof value === 'string' && value.trim()) {
+                    files.add(`extension/${value.replace(/\\/g, '/').replace(/^\.\//, '')}`);
+                } else if (value && typeof value === 'object') {
+                    for (const variant of Object.values(value)) {
+                        if (typeof variant === 'string' && variant.trim()) {
+                            files.add(`extension/${variant.replace(/\\/g, '/').replace(/^\.\//, '')}`);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Array.from(files).sort();
+}
 
 function getAllFiles(dirPath, arrayOfFiles = []) {
     const files = fs.readdirSync(dirPath);
@@ -200,6 +223,34 @@ function verifyVsix(vsixPath, reportOutputPath = null) {
                     });
                     validation.checksPassed = false;
                 }
+
+                // Dynamically validate every walkthrough media asset declared in package.json
+                const manifestWalkthroughFiles = getManifestWalkthroughFiles(pkg);
+                const manifestWalkthroughSet = new Set(manifestWalkthroughFiles);
+                manifestWalkthroughFiles.forEach((wtFile) => {
+                    const exists = fs.existsSync(path.join(tempDir, wtFile));
+                    validation.requiredAssetsCheck.push({ file: wtFile, exists });
+                    if (!exists) {
+                        validation.violations.push({
+                            type: 'Missing Walkthrough Asset',
+                            file: wtFile,
+                            description: 'Walkthrough media file declared in package.json contributes.walkthroughs is missing from VSIX'
+                        });
+                        validation.checksPassed = false;
+                    }
+                });
+
+                // Detect orphaned walkthrough markdown files packaged in VSIX but not linked in package.json
+                validation.fileList.forEach(({ path: relPath }) => {
+                    if (/^extension\/assets\/walkthrough\/.*\.md$/i.test(relPath) && !manifestWalkthroughSet.has(relPath)) {
+                        validation.violations.push({
+                            type: 'Orphaned Walkthrough Asset',
+                            file: relPath,
+                            description: 'Walkthrough markdown file is packaged in VSIX but not referenced in package.json contributes.walkthroughs'
+                        });
+                        validation.checksPassed = false;
+                    }
+                });
             } catch (err) {
                 validation.violations.push({
                     type: 'Corrupt Extension Manifest',
@@ -318,6 +369,7 @@ if (require.main === module) {
 
 module.exports = {
     verifyVsix,
+    getManifestWalkthroughFiles,
     CONFIG,
     formatBytes
 };

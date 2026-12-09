@@ -5,6 +5,8 @@ import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { StepAnalyzer, StepAnalysisResult } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
+import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
@@ -64,6 +66,30 @@ let currentPanel: vscode.WebviewPanel | undefined;
 
 const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
 
+export function formatRelativeTime(dateStr: string, now: number = Date.now()): string {
+    const parsed = new Date(dateStr).getTime();
+    if (Number.isNaN(parsed)) {
+        return 'last analysis';
+    }
+    const diff = Math.max(0, now - parsed);
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+    if (days === 0) {
+        const hours = Math.floor(diff / (1000 * 60 * 60));
+        if (hours === 0) {
+            const mins = Math.floor(diff / (1000 * 60));
+            return mins <= 1 ? 'a moment ago' : `${mins} min ago`;
+        }
+        return `${hours}h ago`;
+    }
+    if (days === 1) return 'yesterday';
+    if (days < 7) return `${days} days ago`;
+    if (days < 14) return 'last week';
+    const weeks = Math.floor(days / 7);
+    if (weeks < 4) return `${weeks} weeks ago`;
+    const months = Math.floor(days / 30);
+    return months <= 1 ? 'last month' : `${months} months ago`;
+}
+
 export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
     if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
         return undefined;
@@ -75,7 +101,56 @@ export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
     return uri;
 }
 
-export async function showProjectHealthDashboard(context: vscode.ExtensionContext, graph: WorkspaceGraph, symbolCache: SymbolCache) {
+export function resolveDashboardRules(
+    configService?: ConfigurationService,
+    uri?: vscode.Uri
+): Record<string, RuleConfigValue> {
+    if (configService) {
+        return configService.getConfiguration(uri).rules;
+    }
+
+    const merged: Record<string, RuleConfigValue> = {};
+    const applyRules = (raw: Record<string, unknown> | undefined) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return;
+        }
+        for (const [key, value] of Object.entries(raw)) {
+            if (RULES_REGISTRY[key]) {
+                const validation = validateRuleConfigValue(key, value);
+                if (validation.valid && validation.normalized !== undefined) {
+                    merged[key] = validation.normalized;
+                }
+            }
+        }
+    };
+
+    const legacyConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', uri);
+    const legacyInspect = typeof legacyConfig.inspect === 'function'
+        ? legacyConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const legacyRaw = legacyInspect
+        ? (legacyInspect.workspaceFolderValue ?? legacyInspect.workspaceValue ?? legacyInspect.globalValue)
+        : legacyConfig.get<Record<string, unknown>>('rules');
+    applyRules(legacyRaw);
+
+    const unifiedConfig = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
+    const unifiedInspect = typeof unifiedConfig.inspect === 'function'
+        ? unifiedConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const unifiedRaw = unifiedInspect
+        ? (unifiedInspect.workspaceFolderValue ?? unifiedInspect.workspaceValue ?? unifiedInspect.globalValue)
+        : unifiedConfig.get<Record<string, unknown>>('rules');
+    applyRules(unifiedRaw);
+
+    return merged;
+}
+
+export async function showProjectHealthDashboard(
+    context: vscode.ExtensionContext,
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    configService?: ConfigurationService
+) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
     if (currentPanel) {
         currentPanel.reveal(vscode.ViewColumn.One);
@@ -107,13 +182,14 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
         }, async () => {
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache);
-            const engine = new AntiPatternEngine();
-            const rawConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns').get('rules') || {};
-            const ruleConfig = rawConfig as Record<string, string>;
-            const recommendations = engine.generateAntiPatterns(graph, metrics, ruleConfig);
-
             const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
+            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
+            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
+
+            const engine = new AntiPatternEngine();
+            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
+            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+
             const suppressionEngine = new SuppressionEngine(workspaceRoot);
             const suppressedCount = suppressionEngine.getSuppressedCount();
 
@@ -330,38 +406,19 @@ export function getDashboardHtml(
 
     const prevSnapshot = snapshots.length > 1 ? snapshots[snapshots.length - 2] : undefined;
 
-    const timeAgo = (dateStr: string) => {
-        const diff = Date.now() - new Date(dateStr).getTime();
-        const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-        if (days === 0) {
-            const hours = Math.floor(diff / (1000 * 60 * 60));
-            if (hours === 0) {
-                const mins = Math.floor(diff / (1000 * 60));
-                return mins <= 1 ? 'hace un momento' : `hace ${mins} min`;
-            }
-            return `hace ${hours}h`;
-        }
-        if (days === 1) return 'ayer';
-        if (days < 7) return `hace ${days} días`;
-        if (days < 14) return 'la semana pasada';
-        const weeks = Math.floor(days / 7);
-        if (weeks < 4) return `hace ${weeks} semanas`;
-        return `el mes pasado`;
-    };
-
     const renderDelta = (current: number, previous: number | undefined, timestamp?: string, inverse = false) => {
         if (previous === undefined) return '';
         const diff = current - previous;
-        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= Sin cambios</div>';
+        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= No change</div>';
 
-        let isGood = inverse ? diff < 0 : diff > 0;
+        const isGood = inverse ? diff < 0 : diff > 0;
         const color = isGood ? '#10b981' : '#ef4444';
         const arrow = diff > 0 ? '↑' : '↓';
-        const agoText = timestamp ? timeAgo(timestamp) : 'el último análisis';
+        const agoText = timestamp ? formatRelativeTime(timestamp) : 'last analysis';
 
         return `<div style="font-size: 14px; margin-top: 4px; font-weight: 500; letter-spacing: normal; display: flex; align-items: center; justify-content: center; gap: 6px;">
             <span style="color: ${color}; background: ${color}15; padding: 2px 8px; border-radius: 12px; font-weight: 700; border: 1px solid ${color}30;">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
-            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">desde ${agoText}</span>
+            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">since ${agoText}</span>
         </div>`;
     };
 

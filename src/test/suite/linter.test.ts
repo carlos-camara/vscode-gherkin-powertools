@@ -664,4 +664,36 @@ Feature: Semantic Boundary
             }
         }
     });
+
+    test('Fallback scanner skips backtick DocStrings and enforces strict closing delimiters', async () => {
+        // Intentional missing colon on Feature forces AST syntax error so fallback scanners run
+        const text = [
+            'Feature Missing Colon',
+            '  Scenario: Embedded backtick markdown',
+            '    Given a markdown payload:',
+            '      ```markdown',
+            '      Givn lookalike inside backtick docstring',
+            '      Examples: should not trigger scenario-with-examples',
+            '      ```ts',
+            '      Scenrio after nested fence inside docstring',
+            '      ```',
+            '    And a triple-quote payload:',
+            '      """',
+            '      """not-a-closing-fence',
+            '      Givn after non-closing triple-quote line',
+            '      """'
+        ].join('\n');
+
+        const doc = createMockDocument(text, 'file:///fallback-backtick-docstring.feature');
+        await linter.lint(doc);
+
+        const diagnostics = vscode.languages.getDiagnostics(doc.uri);
+        const insideBacktickDiags = diagnostics.filter(d => d.range.start.line >= 3 && d.range.start.line <= 8);
+        const insideQuoteDiags = diagnostics.filter(d => d.range.start.line >= 10 && d.range.start.line <= 13);
+        const scenarioExamplesDiags = diagnostics.filter(d => d.code === 'scenario-with-examples');
+
+        assert.strictEqual(insideBacktickDiags.length, 0, `Unexpected diagnostics inside \`\`\` DocString: ${insideBacktickDiags.map(d => `${d.range.start.line}:${d.message}`).join('; ')}`);
+        assert.strictEqual(insideQuoteDiags.length, 0, `Unexpected diagnostics inside """ DocString: ${insideQuoteDiags.map(d => `${d.range.start.line}:${d.message}`).join('; ')}`);
+        assert.strictEqual(scenarioExamplesDiags.length, 0, 'Examples: inside a DocString must not trigger scenario-with-examples');
+    });
 });

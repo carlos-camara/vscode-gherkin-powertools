@@ -409,4 +409,51 @@ suite('ConfigurationService Test Suite', () => {
         // There should be a diagnostic for 'unknown-rule'
         assert.ok(diagnostics.length > 0);
     });
+
+    test('17. Accepts flat and legacy nested object rule thresholds in .gherkin-powertoolsrc.json', async () => {
+        const configPath = path.join(workspacePath, '.gherkin-powertoolsrc.json');
+
+        fs.writeFileSync(configPath, JSON.stringify({
+            rules: {
+                'oversized-scenario': { severity: 'warning', maxSteps: 20 },
+                'oversized-feature': { maxSteps: 80 },
+                'excessive-tags': { severity: 'info', params: { maxTags: 8 } },
+                'ambiguous-step-definition': 'off'
+            }
+        }));
+
+        let diagnostics: vscode.Diagnostic[] = [];
+        mockDiagnostics.set = ((_uri: any, diags: vscode.Diagnostic[]) => { diagnostics = diags; }) as any;
+
+        await configService.loadConfiguration(vscode.workspace.workspaceFolders?.[0].uri);
+        const config = configService.getConfiguration(vscode.workspace.workspaceFolders?.[0].uri);
+
+        assert.strictEqual(diagnostics.length, 0, `Unexpected diagnostics: ${diagnostics.map(d => d.message).join('; ')}`);
+        assert.deepStrictEqual(config.rules['oversized-scenario'], { severity: 'warning', maxSteps: 20 });
+        assert.deepStrictEqual(config.rules['oversized-feature'], { maxSteps: 80 });
+        assert.deepStrictEqual(config.rules['excessive-tags'], { severity: 'info', maxTags: 8 });
+        assert.strictEqual(config.rules['ambiguous-step-definition'], 'off');
+    });
+
+    test('18. Reports diagnostics for invalid object rule thresholds in .gherkin-powertoolsrc.json', async () => {
+        const configPath = path.join(workspacePath, '.gherkin-powertoolsrc.json');
+
+        fs.writeFileSync(configPath, JSON.stringify({
+            rules: {
+                'oversized-scenario': { severity: 'warning', maxSteps: 0 },
+                'oversized-feature': { severity: 'critical', maxSteps: 50 },
+                'excessive-tags': {},
+                'duplicated-steps': 'warning'
+            }
+        }));
+
+        let diagnostics: vscode.Diagnostic[] = [];
+        mockDiagnostics.set = ((_uri: any, diags: vscode.Diagnostic[]) => { diagnostics = diags; }) as any;
+
+        await configService.loadConfiguration(vscode.workspace.workspaceFolders?.[0].uri);
+        const config = configService.getConfiguration(vscode.workspace.workspaceFolders?.[0].uri);
+
+        assert.strictEqual(diagnostics.length, 3, 'Should emit one diagnostic per invalid rule entry');
+        assert.strictEqual(config.rules['duplicated-steps'], 'warning', 'Valid rules should still apply');
+    });
 });

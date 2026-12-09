@@ -198,4 +198,50 @@ suite('On-Type Table Formatting Test Suite', () => {
             []
         );
     });
+
+    test('enforces strict DocString closing delimiters (trimmed === openDelimiter)', () => {
+        const provider = createProvider(true);
+
+        // Nested ```ts line inside a ```markdown DocString must NOT prematurely close the DocString
+        const nestedBacktick = [
+            'Feature: Strict closing',
+            '  Scenario: Markdown snippet',
+            '    Given docs:',
+            '      ```markdown',
+            '      ```ts',
+            '      | col | val |',
+            '      | longer | 1|',
+            '      ```',
+            '    Then a real table:',
+            '      | a | b |',
+            '      | longer | 1|'
+        ].join('\n');
+
+        assert.deepStrictEqual(
+            provider.provideOnTypeFormattingEdits(createMockDocument(nestedBacktick), new vscode.Position(6, 19), '|', fmtOptions, token),
+            [],
+            'Line after nested ```ts inside ``` DocString must remain protected'
+        );
+
+        const afterCloseEdits = provider.provideOnTypeFormattingEdits(createMockDocument(nestedBacktick), new vscode.Position(10, 19), '|', fmtOptions, token);
+        assert.ok(afterCloseEdits.length > 0, 'Table after the real closing ``` delimiter should format normally');
+
+        // Trailing text after """ inside a """ DocString must NOT prematurely close the DocString
+        const nonClosingQuotes = [
+            'Feature: Strict closing quotes',
+            '  Scenario: Quote snippet',
+            '    Given docs:',
+            '      """',
+            '      """extra-text',
+            '      | col | val |',
+            '      | longer | 1|',
+            '      """'
+        ].join('\n');
+
+        assert.deepStrictEqual(
+            provider.provideOnTypeFormattingEdits(createMockDocument(nonClosingQuotes), new vscode.Position(6, 19), '|', fmtOptions, token),
+            [],
+            'Line after """extra-text inside """ DocString must remain protected'
+        );
+    });
 });

@@ -6,6 +6,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [1.8.9] - 2026-12-09
+
+### ⚡ Performance
+- **VSIX & Marketplace Logo Optimization (`assets/logo-transparent.png`)**: Resized the extension icon from `1024×1024` (`506.55 KB`) to a HiDPI-ready `256×256` RGBA PNG (`28.50 KB`, **94.4% smaller**) using lossless adaptive-filter zlib compression, cutting total `.vsix` package size by **53%** (`852.78 KB` → `399.30 KB`) and speeding up README and Marketplace icon loading with zero visual quality loss.
+
+### 🔒 Security & CI
+- **Dependabot Security Alerts Resolved (`package.json`, `package-lock.json`)**: Updated dev-only overrides for `glob` (`^14.0.6` → `14.0.9`), `minimatch` (`^11.0.8` → `11.0.12`), `serialize-javascript` (`^7.1.3` → `7.1.5`), and `diff` (`^8.0.3` → `8.0.4`)—combined with earlier `release/1.8.9` bumps for `@azure/msal-node`, `cross-spawn`, and `qs`, bringing `npm audit` to **0 vulnerabilities** and closing all open Dependabot alerts once merged into `main`.
+- **Automated CI Security & Supply-Chain Policy Gates (`.github/workflows/lint.yml`, `package.json`)**: Exposed `npm run check:security` (`scripts/check-security-version.js`) and `npm run check:workflows` (`scripts/test-workflow-policy.js`), wired both checks into `.github/workflows/lint.yml`, and extended `lint.yml` pull-request checks to `release/*` branches.
+
+### 🐛 Fixed
+- **Walkthrough & VSIX Asset Verification Parity (`package.json`, `scripts/verify-vsix.js`)**: Linked `assets/walkthrough/6_statistics.md` as the **Inspect Gherkin Health Dashboard** step in the Generic Gherkin walkthrough, refactored `scripts/verify-vsix.js` to dynamically verify every walkthrough media asset declared in `package.json` `contributes.walkthroughs` (covering `1_open.md`–`14_cli_ci.md` and flagging any orphaned walkthrough files in the `.vsix`), and added bidirectional manifest parity tests in `src/test/suite/walkthrough.test.ts`.
+- **DocString Fence Hardening in Linter Fallback & Formatter (`src/linter.ts`, `src/formatter.ts`, `src/completion.ts`, `src/folding.ts`)**: Added backtick (```` ``` ````) DocString support to `src/linter.ts` fallback scanners (`fallbackCheckMisspelledKeywords`, `fallbackCheckScenarioExamples`, and cascading error suppression) and enforced strict closing delimiter matching (`trimmed === openDelimiter`) across the linter, formatter, completion provider, and folding range provider so lines with trailing text (e.g., nested ```` ```ts ```` or `"""note`) cannot prematurely close a DocString.
+- **Health Dashboard English Localization (`src/statistics.ts`)**: Replaced residual Spanish historical delta and relative time labels (`= Sin cambios`, `desde hace ...`, `ayer`, `la semana pasada`, `el último análisis`) with consistent English copy (`= No change`, `since ...`, `yesterday`, `last week`, `last analysis`) and extracted a unit-tested `formatRelativeTime` helper.
+- **Unified Rule Threshold Configuration Across Editor, Dashboard & CLI (`gherkinPowerTools.rules`)**:
+  - Unified object-form rule validation and normalization in `src/rules.ts`, `src/configuration.ts`, and `src/antiPatternEngine.ts` so flat threshold objects (`{ "severity": "warning", "maxSteps": 20 }`, `{ "maxSteps": 80 }`, `{ "severity": "info", "maxTags": 8 }`) and legacy nested `params` objects both work identically in VS Code settings and `.gherkin-powertoolsrc.json`.
+  - Updated Health Dashboard (`src/statistics.ts`) and Editor anti-pattern diagnostics (`src/antiPatternDiagnostics.ts`) to resolve rules through `ConfigurationService` instead of reading legacy `gherkinPowerTools.antiPatterns.rules` directly, fixing the Dashboard `generateAntiPatterns` argument shape bug and bringing full `.gherkin-powertoolsrc.json` parity across Editor, Dashboard, and CLI.
+  - Updated `src/linter.ts` to extract `severity` from object-form rules, added `ambiguous-step-definition` to `RULES_REGISTRY`, resolved canonical/alias rule IDs (`undefined-step` ↔ `undefined-steps`) in `AntiPatternEngine`, and synchronized threshold schemas across `package.json`, `gherkin-powertools.schema.json`, and `scripts/check-config-sync.js`.
+
+### 📚 Documentation
+- **README Trust Badges & Capability Comparison (`README.md`)**: Added `CI Tests`, `CodeQL`, standalone CLI (`@carlos-camara/gherkin-pt`), and `MIT License` header badges alongside a concise 6-row comparison table contrasting Gherkin PowerTools against legacy Gherkin extensions.
+
 ## [1.8.8] - 2026-12-07
 
 ### 🚀 Added
