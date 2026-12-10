@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.8.9] - 2026-12-09
 
 ### ⚡ Performance
+- **Exclude Standalone CLI Bundle from VSIX (`.vscodeignore`, `scripts/verify-vsix.js`)**: Excluded `dist/cli.js` (`434.96 KB` uncompressed, used only by `dist-cli/` npm builds and CLI tests) from `.vsix` packages and added an explicit `forbiddenPatterns` guard in `scripts/verify-vsix.js`, further reducing `.vsix` size from `404.14 KB` to `295.87 KB` compressed (`1.35 MB` → `947.39 KB` uncompressed, **65.3% smaller** overall since v1.8.8).
 - **VSIX & Marketplace Logo Optimization (`assets/logo-transparent.png`)**: Resized the extension icon from `1024×1024` (`506.55 KB`) to a HiDPI-ready `256×256` RGBA PNG (`28.50 KB`, **94.4% smaller**) using lossless adaptive-filter zlib compression, cutting total `.vsix` package size by **53%** (`852.78 KB` → `399.30 KB`) and speeding up README and Marketplace icon loading with zero visual quality loss.
 
 ### 🔒 Security & CI

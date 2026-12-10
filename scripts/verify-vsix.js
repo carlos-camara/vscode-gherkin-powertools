@@ -32,7 +32,8 @@ const CONFIG = {
         { pattern: /^extension\/(?!node_modules\/)(?!(readme|changelog|security|license|assets\/walkthrough\/)).*\.md$/i, description: 'Unapproved markdown document' },
         { pattern: /tsconfig\.json$/i, description: 'TypeScript configuration file' },
         { pattern: /esbuild\.js$/i, description: 'Build script file' },
-        { pattern: /package-lock\.json$/i, description: 'NPM package lock file' }
+        { pattern: /package-lock\.json$/i, description: 'NPM package lock file' },
+        { pattern: /^extension\/dist\/cli\.js$/i, description: 'Standalone CLI bundle (distributed via npm, not VSIX)' }
     ]
 };
 
