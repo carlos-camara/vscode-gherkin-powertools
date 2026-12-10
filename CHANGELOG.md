@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.8.9] - 2026-12-09
 
+### 🚀 Added
+- **Gherkin Execution Inspector (*Execution Intelligence*)**:
+  - Added a dedicated **Gherkin Execution** Activity Bar icon (`assets/execution-inspector.svg`) and three native sidebar views (**Current Execution**, **Execution Analysis**, and **Recent Executions**) with live throttled progress updates, failure counts, onboarding welcome view, and toolbar actions.
+  - Added a shared, theme-native **Gherkin Execution Inspector** Webview editor (`src/executionInspector/inspectorPanel.ts`) with strict nonce CSP, zero inline handlers, full keyboard accessibility, scroll-position preservation across in-page interactions, and three synchronized tabs:
+    - **Overview:** Pass-rate ring, in-session run comparison deltas (regressions, fixes, duration deltas), P50/P95 latency & wall-clock overhead insights, adaptive paginated **Execution Map** (`List | Grid | Features`) with search, non-zero status chips, and toggleable `@tag` filters, paginated **Failed Scenarios** cards with concise exception headlines, semantic step-count badges, and inline **Source** / **Rerun** / **Debug** actions, paginated **Feature Breakdown**, **Performance & Bottlenecks** (`Total Cost | Scenarios | Steps`) with direct jumps to Python step implementations and Gherkin scenarios, and one-click Markdown summary copy.
+    - **Timeline:** Searchable scenario/example selector, Scenario Outline sibling switcher, horizontal step-execution waterfall with quarter gridlines and slowest-step highlighting, and **Step Inspector** with Gherkin and step-implementation navigation.
+    - **Failures:** Root-cause failure clustering (`N×` groups), regression filtering, interactive step trail, structured Expected vs Actual comparison when reported, collapsible stack traces with clickable source links, batch **Rerun All Failed**, and individual **Rerun** / **Debug** actions.
+    - **Execution Output Drawer:** Collapsible, searchable, ANSI-safe output viewer with Run and Scenario scopes.
+  - Introduced framework-independent normalized execution models (`src/executionInspector/models.ts`), a shared bounded in-memory `ExecutionResultStore` (`src/executionInspector/store.ts`, retaining active runs + latest 5 completed runs with multi-root isolation), and a `BehaveEventNormalizer` (`src/executionInspector/behaveAdapter.ts`) wired directly into `GherkinTestController` with zero duplicate execution engines or processes. Extended `assets/vscode_behave_formatter.py` to emit absolute feature paths, Python step implementation locations (`impl_file`/`impl_line`), exception types, and formatted tracebacks.
+  - Added `gherkinPowerTools.execution.autoOpenInspector` (default `false`), 9 Execution Inspector commands, Testing toolbar/context menu integration, and Command Center entry.
+
 ### ⚡ Performance
 - **VSIX & Marketplace Logo Optimization (`assets/logo-transparent.png`)**: Resized the extension icon from `1024×1024` (`506.55 KB`) to a HiDPI-ready `256×256` RGBA PNG (`28.50 KB`, **94.4% smaller**) using lossless adaptive-filter zlib compression, cutting total `.vsix` package size by **53%** (`852.78 KB` → `399.30 KB`) and speeding up README and Marketplace icon loading with zero visual quality loss.
 

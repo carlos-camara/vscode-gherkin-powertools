@@ -91,6 +91,14 @@ const expectedSettings = [
     default: 1000
   },
   {
+    key: 'gherkinPowerTools.execution.autoOpenInspector',
+    section: 'execution',
+    prop: 'autoOpenInspector',
+    type: 'boolean',
+    schemaType: null,
+    default: false
+  },
+  {
     key: 'gherkinPowerTools.inlayHints.enabled',
     section: 'inlayHints',
     prop: 'enabled',

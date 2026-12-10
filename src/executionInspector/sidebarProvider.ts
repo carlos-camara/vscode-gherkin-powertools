@@ -1,0 +1,493 @@
+import * as vscode from 'vscode';
+import {
+    ExecutionRun,
+    ExecutionRunStatus,
+    computeExecutionCounts,
+    formatDurationMs,
+    isTerminalRunStatus
+} from './models';
+import { ExecutionResultStore } from './store';
+
+export class ExecutionSidebarItem extends vscode.TreeItem {
+    constructor(
+        label: string,
+        options?: {
+            description?: string;
+            tooltip?: string | vscode.MarkdownString;
+            iconPath?: vscode.ThemeIcon;
+            command?: vscode.Command;
+            contextValue?: string;
+            id?: string;
+        }
+    ) {
+        super(label, vscode.TreeItemCollapsibleState.None);
+        if (options?.description !== undefined) {
+            this.description = options.description;
+        }
+        if (options?.tooltip !== undefined) {
+            this.tooltip = options.tooltip;
+        }
+        if (options?.iconPath !== undefined) {
+            this.iconPath = options.iconPath;
+        }
+        if (options?.command !== undefined) {
+            this.command = options.command;
+        }
+        if (options?.contextValue !== undefined) {
+            this.contextValue = options.contextValue;
+        }
+        if (options?.id !== undefined) {
+            this.id = options.id;
+        }
+    }
+}
+
+function getRunStatusIcon(status: ExecutionRunStatus): vscode.ThemeIcon {
+    switch (status) {
+        case 'starting':
+        case 'running':
+            return new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('testing.iconQueued'));
+        case 'passed':
+            return new vscode.ThemeIcon('pass-filled', new vscode.ThemeColor('testing.iconPassed'));
+        case 'failed':
+        case 'errored':
+            return new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'));
+        case 'cancelled':
+            return new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('testing.iconSkipped'));
+    }
+}
+
+function getRunStatusSymbol(status: ExecutionRunStatus): string {
+    switch (status) {
+        case 'starting':
+        case 'running':
+            return '●';
+        case 'passed':
+            return '✓';
+        case 'failed':
+        case 'errored':
+            return '✗';
+        case 'cancelled':
+            return '⊘';
+    }
+}
+
+function formatRunStatusLabel(status: ExecutionRunStatus): string {
+    switch (status) {
+        case 'starting':
+            return 'Starting';
+        case 'running':
+            return 'Running';
+        case 'passed':
+            return 'Passed';
+        case 'failed':
+            return 'Failed';
+        case 'errored':
+            return 'Errored';
+        case 'cancelled':
+            return 'Cancelled';
+    }
+}
+
+/**
+ * Native VS Code TreeDataProvider for the "Current Execution" sidebar section.
+ */
+export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<ExecutionSidebarItem>, vscode.Disposable {
+    private readonly _onDidChangeTreeData = new vscode.EventEmitter<ExecutionSidebarItem | undefined | void>();
+    public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+
+    constructor(private readonly store: ExecutionResultStore) {}
+
+    public refresh(): void {
+        this._onDidChangeTreeData.fire();
+    }
+
+    public getTreeItem(element: ExecutionSidebarItem): vscode.TreeItem {
+        return element;
+    }
+
+    public getChildren(element?: ExecutionSidebarItem): ExecutionSidebarItem[] {
+        if (element) {
+            return [];
+        }
+        const run = this.store.getSelectedRun();
+        if (!run) {
+            return []; // Triggers native viewsWelcome onboarding message
+        }
+
+        const counts = computeExecutionCounts(run);
+        const failedTotal = counts.failed + counts.errored;
+        const elapsedMs = isTerminalRunStatus(run.status)
+            ? run.durationMs
+            : Math.max(0, Date.now() - run.startTime);
+
+        const items: ExecutionSidebarItem[] = [
+            new ExecutionSidebarItem(run.name, {
+                description: formatRunStatusLabel(run.status),
+                tooltip: `${run.name} — Run #${run.sequenceNumber} (${run.framework}, ${run.mode})`,
+                iconPath: getRunStatusIcon(run.status),
+                command: {
+                    command: 'gherkinPowerTools.execution.openInspector',
+                    title: 'Open Execution Inspector'
+                },
+                contextValue: 'currentRunHeader'
+            }),
+            new ExecutionSidebarItem('Framework', {
+                description: run.mode === 'debug' ? `${run.framework} (Debug)` : run.framework,
+                iconPath: new vscode.ThemeIcon('beaker')
+            })
+        ];
+
+        if (run.workspaceName) {
+            items.push(
+                new ExecutionSidebarItem('Workspace', {
+                    description: run.workspaceName,
+                    iconPath: new vscode.ThemeIcon('folder')
+                })
+            );
+        }
+
+        items.push(
+            new ExecutionSidebarItem('Progress', {
+                description: counts.totalSelected > 0
+                    ? `${counts.completed} / ${counts.totalSelected} (${counts.progressPercent}%)`
+                    : '—',
+                iconPath: new vscode.ThemeIcon('pulse')
+            }),
+            new ExecutionSidebarItem('Passed', {
+                description: String(counts.passed),
+                iconPath: new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))
+            })
+        );
+
+        if (failedTotal > 0 || isTerminalRunStatus(run.status)) {
+            items.push(
+                new ExecutionSidebarItem('Failed', {
+                    description: String(failedTotal),
+                    iconPath: failedTotal > 0
+                        ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
+                        : new vscode.ThemeIcon('error'),
+                    command: failedTotal > 0
+                        ? { command: 'gherkinPowerTools.execution.showFailures', title: 'Show Execution Failures' }
+                        : undefined
+                })
+            );
+        }
+
+        if (counts.running > 0) {
+            items.push(
+                new ExecutionSidebarItem('Running', {
+                    description: String(counts.running),
+                    iconPath: new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('testing.iconQueued'))
+                })
+            );
+        }
+
+        if (counts.pending > 0) {
+            items.push(
+                new ExecutionSidebarItem('Pending', {
+                    description: String(counts.pending),
+                    iconPath: new vscode.ThemeIcon('clock')
+                })
+            );
+        }
+
+        if (counts.skipped > 0) {
+            items.push(
+                new ExecutionSidebarItem('Skipped', {
+                    description: String(counts.skipped),
+                    iconPath: new vscode.ThemeIcon('debug-step-over', new vscode.ThemeColor('testing.iconSkipped'))
+                })
+            );
+        }
+
+        if (counts.cancelled > 0) {
+            items.push(
+                new ExecutionSidebarItem('Cancelled', {
+                    description: String(counts.cancelled),
+                    iconPath: new vscode.ThemeIcon('circle-slash')
+                })
+            );
+        }
+
+        items.push(
+            new ExecutionSidebarItem('Duration', {
+                description: formatDurationMs(elapsedMs),
+                iconPath: new vscode.ThemeIcon('watch')
+            })
+        );
+
+        return items;
+    }
+
+    public dispose(): void {
+        this._onDidChangeTreeData.dispose();
+    }
+}
+
+/**
+ * Native VS Code TreeDataProvider for the "Execution Analysis" navigation section.
+ */
+export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<ExecutionSidebarItem>, vscode.Disposable {
+    private readonly _onDidChangeTreeData = new vscode.EventEmitter<ExecutionSidebarItem | undefined | void>();
+    public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+
+    constructor(private readonly store: ExecutionResultStore) {}
+
+    public refresh(): void {
+        this._onDidChangeTreeData.fire();
+    }
+
+    public getTreeItem(element: ExecutionSidebarItem): vscode.TreeItem {
+        return element;
+    }
+
+    public getChildren(element?: ExecutionSidebarItem): ExecutionSidebarItem[] {
+        if (element) {
+            return [];
+        }
+        const run = this.store.getSelectedRun();
+        const selection = this.store.getSelection();
+        const counts = run ? computeExecutionCounts(run) : undefined;
+        const failureCount = counts ? counts.failed + counts.errored : 0;
+
+        return [
+            new ExecutionSidebarItem('Overview', {
+                description: selection.tab === 'overview' && !selection.showOutput ? 'Active' : undefined,
+                tooltip: 'Live execution summary, interactive execution map, and performance overview',
+                iconPath: new vscode.ThemeIcon('dashboard'),
+                command: {
+                    command: 'gherkinPowerTools.execution.showOverview',
+                    title: 'Show Execution Overview'
+                },
+                contextValue: 'analysisOverview'
+            }),
+            new ExecutionSidebarItem('Execution Timeline', {
+                description: selection.tab === 'timeline' && !selection.showOutput ? 'Active' : undefined,
+                tooltip: 'Step-by-step scenario execution waterfall timeline and durations',
+                iconPath: new vscode.ThemeIcon('graph-line'),
+                command: {
+                    command: 'gherkinPowerTools.execution.showTimeline',
+                    title: 'Show Execution Timeline'
+                },
+                contextValue: 'analysisTimeline'
+            }),
+            new ExecutionSidebarItem(`Failures (${failureCount})`, {
+                description: selection.tab === 'failures' && !selection.showOutput ? 'Active' : undefined,
+                tooltip: 'Detailed failure inspection, stack traces, and rerun/debug actions',
+                iconPath: failureCount > 0
+                    ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
+                    : new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed')),
+                command: {
+                    command: 'gherkinPowerTools.execution.showFailures',
+                    title: 'Show Execution Failures'
+                },
+                contextValue: 'analysisFailures'
+            }),
+            new ExecutionSidebarItem('Execution Output', {
+                description: selection.showOutput ? 'Open' : undefined,
+                tooltip: 'Inspect captured execution logs in the Execution Inspector',
+                iconPath: new vscode.ThemeIcon('output'),
+                command: {
+                    command: 'gherkinPowerTools.execution.showOutput',
+                    title: 'Show Execution Output'
+                },
+                contextValue: 'analysisOutput'
+            })
+        ];
+    }
+
+    public dispose(): void {
+        this._onDidChangeTreeData.dispose();
+    }
+}
+
+/**
+ * Native VS Code TreeDataProvider for the "Recent Executions" bounded history list.
+ */
+export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<ExecutionSidebarItem>, vscode.Disposable {
+    private readonly _onDidChangeTreeData = new vscode.EventEmitter<ExecutionSidebarItem | undefined | void>();
+    public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+
+    constructor(private readonly store: ExecutionResultStore) {}
+
+    public refresh(): void {
+        this._onDidChangeTreeData.fire();
+    }
+
+    public getTreeItem(element: ExecutionSidebarItem): vscode.TreeItem {
+        return element;
+    }
+
+    public getChildren(element?: ExecutionSidebarItem): ExecutionSidebarItem[] {
+        if (element) {
+            return [];
+        }
+        const runs = this.store.getAllRuns();
+        if (runs.length === 0) {
+            return [
+                new ExecutionSidebarItem('No recent executions', {
+                    description: 'Run tests to populate',
+                    iconPath: new vscode.ThemeIcon('history')
+                })
+            ];
+        }
+
+        const selectedRunId = this.store.getSelectedRun()?.id;
+        return runs.map((run) => this.buildRunItem(run, run.id === selectedRunId));
+    }
+
+    private buildRunItem(run: ExecutionRun, isSelected: boolean): ExecutionSidebarItem {
+        const counts = computeExecutionCounts(run);
+        const failedTotal = counts.failed + counts.errored;
+        const durationText = isTerminalRunStatus(run.status)
+            ? formatDurationMs(run.durationMs)
+            : 'running…';
+        const symbol = getRunStatusSymbol(run.status);
+        const label = `${symbol} Run #${run.sequenceNumber} — ${durationText}`;
+
+        const descParts: string[] = [run.name];
+        if (run.workspaceName) {
+            descParts.push(run.workspaceName);
+        }
+        if (isSelected) {
+            descParts.push('• Inspecting');
+        }
+
+        const startedAt = new Date(run.startTime).toLocaleTimeString();
+        const tooltip = new vscode.MarkdownString();
+        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${run.name}**\n\n`);
+        tooltip.appendMarkdown(`- **Status:** ${formatRunStatusLabel(run.status)}\n`);
+        tooltip.appendMarkdown(`- **Framework:** ${run.framework} (${run.mode})\n`);
+        if (run.workspaceName) {
+            tooltip.appendMarkdown(`- **Workspace:** ${run.workspaceName}\n`);
+        }
+        tooltip.appendMarkdown(`- **Started:** ${startedAt}\n`);
+        tooltip.appendMarkdown(`- **Duration:** ${durationText}\n`);
+        tooltip.appendMarkdown(`- **Results:** ${counts.passed} passed, ${failedTotal} failed, ${counts.skipped} skipped (${counts.totalSelected} selected)`);
+
+        return new ExecutionSidebarItem(label, {
+            id: `recent-run:${run.id}`,
+            description: descParts.join(' · '),
+            tooltip,
+            iconPath: getRunStatusIcon(run.status),
+            command: {
+                command: 'gherkinPowerTools.execution.openInspector',
+                title: 'Inspect Run',
+                arguments: [{ runId: run.id }]
+            },
+            contextValue: isTerminalRunStatus(run.status) ? 'recentCompletedRun' : 'recentActiveRun'
+        });
+    }
+
+    public dispose(): void {
+        this._onDidChangeTreeData.dispose();
+    }
+}
+
+/**
+ * Coordinates all three native TreeViews inside the Gherkin Execution Activity Bar
+ * container with throttled refreshes and clean resource disposal.
+ */
+export class GherkinExecutionSidebar implements vscode.Disposable {
+    public readonly currentProvider: CurrentExecutionTreeProvider;
+    public readonly analysisProvider: ExecutionAnalysisTreeProvider;
+    public readonly recentProvider: RecentExecutionsTreeProvider;
+
+    private readonly currentView: vscode.TreeView<ExecutionSidebarItem>;
+    private readonly analysisView: vscode.TreeView<ExecutionSidebarItem>;
+    private readonly recentView: vscode.TreeView<ExecutionSidebarItem>;
+    private readonly disposables: vscode.Disposable[] = [];
+    private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+    constructor(private readonly store: ExecutionResultStore, private readonly throttleMs: number = 120) {
+        this.currentProvider = new CurrentExecutionTreeProvider(store);
+        this.analysisProvider = new ExecutionAnalysisTreeProvider(store);
+        this.recentProvider = new RecentExecutionsTreeProvider(store);
+
+        this.currentView = vscode.window.createTreeView('gherkinPowerTools.views.currentExecution', {
+            treeDataProvider: this.currentProvider,
+            showCollapseAll: false
+        });
+        this.analysisView = vscode.window.createTreeView('gherkinPowerTools.views.executionAnalysis', {
+            treeDataProvider: this.analysisProvider,
+            showCollapseAll: false
+        });
+        this.recentView = vscode.window.createTreeView('gherkinPowerTools.views.recentExecutions', {
+            treeDataProvider: this.recentProvider,
+            showCollapseAll: false
+        });
+
+        this.disposables.push(
+            this.currentProvider,
+            this.analysisProvider,
+            this.recentProvider,
+            this.currentView,
+            this.analysisView,
+            this.recentView,
+            store.onDidChange(() => this.scheduleRefresh()),
+            store.onDidChangeSelection(() => this.refreshImmediate())
+        );
+
+        this.updateBadge();
+    }
+
+    public refreshImmediate(): void {
+        if (this.refreshTimer) {
+            clearTimeout(this.refreshTimer);
+            this.refreshTimer = undefined;
+        }
+        this.currentProvider.refresh();
+        this.analysisProvider.refresh();
+        this.recentProvider.refresh();
+        this.updateBadge();
+    }
+
+    private scheduleRefresh(): void {
+        if (this.refreshTimer) {
+            return;
+        }
+        this.refreshTimer = setTimeout(() => {
+            this.refreshTimer = undefined;
+            this.refreshImmediate();
+        }, this.throttleMs);
+    }
+
+    private updateBadge(): void {
+        const run = this.store.getSelectedRun();
+        if (!run) {
+            this.currentView.badge = undefined;
+            return;
+        }
+        const counts = computeExecutionCounts(run);
+        const failures = counts.failed + counts.errored;
+        if (!isTerminalRunStatus(run.status)) {
+            this.currentView.badge = {
+                value: Math.max(1, counts.running),
+                tooltip: `Execution in progress (${counts.completed}/${counts.totalSelected})`
+            };
+        } else if (failures > 0) {
+            this.currentView.badge = {
+                value: failures,
+                tooltip: `${failures} failed test case${failures === 1 ? '' : 's'}`
+            };
+        } else {
+            this.currentView.badge = undefined;
+        }
+    }
+
+    public dispose(): void {
+        if (this.refreshTimer) {
+            clearTimeout(this.refreshTimer);
+            this.refreshTimer = undefined;
+        }
+        while (this.disposables.length > 0) {
+            const d = this.disposables.pop();
+            try {
+                d?.dispose();
+            } catch {
+                // Ignore disposal errors
+            }
+        }
+    }
+}

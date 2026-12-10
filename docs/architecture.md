@@ -19,6 +19,10 @@ flowchart TD
     EnvIdx --> Providers
     Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
     AST --> TestCtrl["GherkinTestController (Run and Debug)"]
+    TestCtrl --> Adapter["BehaveEventNormalizer"]
+    Adapter --> ExecStore["ExecutionResultStore (Shared In-Memory State)"]
+    ExecStore --> ExecSidebar["Gherkin Execution Activity Bar Sidebar"]
+    ExecStore --> ExecInspector["Execution Inspector Webview (Overview, Timeline, Failures)"]
     AST --> CLI["Standalone CLI (@carlos-camara/gherkin-pt via vscode-mock)"]
     AntiPattern --> CLI
 ```
@@ -392,3 +396,22 @@ To support seamless configuration across local VS Code, remote development envir
 2. **VS Code Environment:** When running inside VS Code (`src/extension.ts`), it is injected with `VsCodeConfigurationLoader`. This loader utilizes `vscode.workspace.fs.readFile`, guaranteeing that configurations can be read over the network in remote workspaces without throwing `ENOENT` errors on the extension host.
 3. **CLI Environment:** When running via the CLI (`src/cli/index.ts`), it is injected with `NodeConfigurationLoader`. This loader utilizes native `fs.promises` to read configuration files locally from disk.
 4. **Resiliency:** Both loaders safely catch missing files or syntax errors in `.gherkin-powertoolsrc.json` and return a fallback state. The service translates these fallback states into non-blocking diagnostics in the problems view instead of crashing the bootstrap sequence.
+
+## Gherkin Execution Inspector Architecture
+
+To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events directly from the existing `GherkinTestController`.
+
+```mermaid
+flowchart TD
+    TC["GherkinTestController\n(Single TestController)"] -->|"Raw Behave NDJSON"| BN["BehaveEventNormalizer\n(src/executionInspector/behaveAdapter.ts)"]
+    BN -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
+    ES -->|"Throttled updates"| SB["GherkinExecutionSidebar\n(3 Native TreeDataProviders)"]
+    ES -->|"Throttled snapshot"| IP["ExecutionInspectorController\n(Shared WebviewPanel)"]
+    SC["SymbolCache"] -.->|"Fallback step lookup"| IP
+    IP -.->|"Validated messages\n(Rerun / Debug / Open Source)"| TC
+```
+
+### Core Design Principles
+1. **Framework-Independent Presentation (`src/executionInspector/models.ts`):** All UI components and analytics helpers (`computeExecutionCounts`, `computePerformanceSummary`, `computeCumulativeStepCosts`, `computeFeatureBreakdown`, `computeTagBreakdown`, `computeFailureClusters`, `computeRunComparisonDelta`, `extractErrorHeadline`) operate exclusively on normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` structures—keeping Behave-specific parsing isolated inside `behaveAdapter.ts` and `assets/vscode_behave_formatter.py`.
+2. **Bounded In-Memory State (`src/executionInspector/store.ts`):** Retains active runs and the latest 5 completed runs per session with multi-root workspace isolation, capped output buffers, and deterministic resource disposal on deactivation—never persisting logs to disk or transmitting data off-machine.
+3. **Strict Webview Security (`src/executionInspector/inspectorPanel.ts`):** Enforces a nonce-locked `script-src` Content Security Policy, zero inline event handlers (`data-action` delegation checked by `scripts/lint-ts.js`), HTML escaping for all untrusted test output, allowlisted URI schemes (`isAllowedOpenFileUri`), Workspace Trust enforcement for rerun/debug actions, and strict incoming message validation (`validateInspectorMessage`).

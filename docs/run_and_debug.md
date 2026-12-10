@@ -183,3 +183,60 @@ No additional configuration is required, just ensure Behave is installed in the 
 
 - **Tests run but show no output:** Test Explorer runs automatically inject `--no-capture` and `--no-capture-stderr`. If you are using Command Palette Task runs or Debug sessions and need to see `print()` statements, add `--no-capture` to `gherkinPowerTools.behave.additionalArguments`, and verify no conflicting flag suppresses output.
 - **Breakpoints not hitting:** Ensure you are clicking the "Debug" icon (bug), not the "Run" icon (play). Confirm your Python extension is active.
+
+---
+
+## Gherkin Execution Inspector
+
+> *Execution Intelligence — Don't just run your tests. Understand them.*
+
+Gherkin Execution Inspector complements the native VS Code **Testing** view and the **Gherkin Health Dashboard** with a dedicated real-time execution analytics workspace directly inside Visual Studio Code. It never launches duplicate test processes: every run and debug session started from the native Test Explorer streams normalized events into a single shared in-memory `ExecutionResultStore`.
+
+```mermaid
+flowchart LR
+    TE["Native VS Code Testing View\n(GherkinTestController)"] -->|"Behave Run / Debug"| AD["BehaveEventNormalizer\n(assets/vscode_behave_formatter.py)"]
+    AD -->|"NormalizedExecutionEvent"| ST["ExecutionResultStore\n(Active + latest 5 runs)"]
+    ST --> SB["Gherkin Execution Sidebar\n(3 Native TreeViews)"]
+    ST --> WV["Gherkin Execution Inspector\n(Overview · Timeline · Failures)"]
+    SC["SymbolCache"] -.->|"Fallback step lookup"| WV
+    WV -.->|"Rerun / Debug"| TE
+```
+
+### Separation of Responsibilities
+
+| Area | Primary Responsibility |
+| --- | --- |
+| **Native Testing** | Test discovery, selection, running, debugging (`debugpy`), cancellation, and native gutter/tree result badges. |
+| **Gherkin Health Dashboard** | Static source analysis: maintainability, complexity, step reuse, anti-patterns, and branch-isolated history. |
+| **Gherkin Execution Inspector** | Live execution monitoring, pass rates, execution maps, step waterfalls, bottleneck profiling, failure clustering, and output inspection. |
+
+### Activity Bar & Native Sidebar (`Gherkin Execution`)
+
+Click the **Gherkin Execution** pulse icon in the VS Code Activity Bar to open three native collapsible views:
+
+1. **Current Execution:** Live run status, framework, workspace, progress (`completed / totalSelected`), passed/failed/running/pending/skipped counts, and elapsed or final duration. When no run has executed yet, an onboarding welcome view links directly to the native Testing view.
+2. **Execution Analysis:** Direct synchronized navigation to **Overview**, **Execution Timeline**, **Failures (N)** (with live failure count), and **Execution Output**.
+3. **Recent Executions:** Bounded in-memory history of active and recent completed runs (retaining up to 5 completed runs by default). Selecting any run inspects its captured state without interrupting active executions.
+
+### Shared Execution Inspector Editor
+
+Selecting any sidebar analysis entry or running **Gherkin PowerTools: Open Execution Inspector** opens a single reusable **Gherkin Execution Inspector** editor tab that you can dock beside `.feature` or `.py` files, close without cancelling tests, and reopen without losing retained state. All in-page interactions preserve your scroll position automatically.
+
+- **Overview Tab:**
+  - **Run Summary & Key Insights:** Dual-arc pass-rate gauge, live progress bar, in-session comparison deltas vs any earlier completed run in the same workspace (regressions, newly fixed scenarios, pass-rate and duration deltas), interactive **Results** breakdown, **Wall-Clock** throughput and runner overhead, **Latency** (`P50` / `P95` with dispersion bar), **Top Bottleneck** jump tile, one-click **Rerun Failed**, and **Copy Summary** (Markdown).
+  - **Execution Map:** Adaptive **List | Grid | Features** views (automatically choosing readable scenario cards for compact sets and dense squircle cells for large suites of 1,000+ test cases), full pagination with per-view page-size selectors (`20/40/80/160` in List, `100/200/500` in Grid, `5/10/20` features in Features), non-zero status filter chips, instant search (`/`), hover details popover, and toggleable `@tag` filter chips.
+  - **Failed Scenarios:** Paginated summary cards showing semantic step-count badges (`passed ✓`, `failed ✗`, `skipped`), the Gherkin failing step, the real extracted exception headline, and inline **Source**, **Rerun**, and **Debug** buttons.
+  - **Feature Breakdown:** Paginated per-feature health rows with status indicators, pass-rate bars, durations, toggleable map filtering (when multiple features exist), and one-click `.feature` source navigation.
+  - **Performance & Bottlenecks:** Three-way switcher (**Total Cost**, **Scenarios**, **Steps**) with ranked horizontal bars (color-coded by status: red for failures, amber for dominant bottlenecks, blue for normal steps, neutral for `<1ms`), Python step-implementation file/line labels with one-click **`</>`** source navigation in **Total Cost** and **Steps**, and `.feature` scenario source navigation in **Scenarios**.
+- **Timeline Tab:** Searchable scenario/example selector with Prev/Next navigation, **Scenario Outline Sibling Matrix** strip to switch between example rows in one click, horizontal **Step Execution Waterfall** with quarter gridlines (positioned by recorded timestamps or clearly labelled sequential duration view without fabricating timestamps), Gherkin keyword highlighting, per-step time share %, slowest step badge, keyboard `↑`/`↓` step navigation, and **Step Inspector** with one-click **Gherkin**, **Step Code**, **Copy**, and **Copy Error** actions.
+- **Failures Tab:** Automatic **Root-Cause Failure Clustering** (`N×` identical error groups) + **Regressions** filter, searchable failure list, interactive vertical **Step Trail** (clicking any step jumps straight to it in Timeline), side-by-side **Expected vs Actual** view when structured assertions are present, collapsible **Stack Trace** with clickable file links, batch **Rerun All Failed**, and **Rerun** / **Debug** wired directly to the existing `GherkinTestController`.
+- **Execution Output Drawer:** Collapsible, searchable, ANSI-stripped output viewer supporting Complete Run and Selected Scenario scopes (only when output is reliably associated with the scenario), plus a shortcut to VS Code's native Test Results panel.
+
+### Framework Compatibility, Privacy & Known Limitations
+
+- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
+- **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables. Output buffers are size-bounded in memory and never persisted to disk.
+- **Known Limitations (v1.8.9):**
+  - Execution history is retained in memory for the current VS Code session (latest 5 completed runs plus any active runs).
+  - Behave hook durations (`before_scenario`, `after_step`, etc.) and step-scoped stdout capture are not emitted by the default Behave formatter and are omitted rather than fabricated.
+  - Structured Expected vs Actual panels appear only when an unambiguous assertion format is reported; otherwise the original error message is displayed verbatim.

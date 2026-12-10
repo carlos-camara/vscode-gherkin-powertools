@@ -1,0 +1,363 @@
+import * as vscode from 'vscode';
+import * as path from 'path';
+import {
+    ExecutionCapabilities,
+    ExecutionError,
+    NormalizedExecutionEvent,
+    SourceLocationRef,
+    createDefaultCapabilities,
+    extractExceptionType,
+    extractStructuredAssertionDiff,
+    isFailureStatus,
+    normalizeStatus
+} from './models';
+
+export const BEHAVE_FRAMEWORK_ID = 'Behave';
+
+export const BEHAVE_CAPABILITIES: ExecutionCapabilities = createDefaultCapabilities({
+    scenarioStatus: true,
+    stepStatus: true,
+    stepDurations: true,
+    stepTimestamps: true,
+    hookDurations: false,
+    structuredAssertionDiff: false,
+    executionLogs: true,
+    stepOutput: false,
+    sourceNavigation: true,
+    debugging: true,
+    outlineExampleGranularity: true
+});
+
+export interface BehaveRawEvent {
+    event: string;
+    data?: Record<string, any>;
+}
+
+export interface BehaveScenarioDescriptor {
+    id: string;
+    testItemId?: string;
+    featureId: string;
+    featureName: string;
+    featureUri?: string;
+    scenarioId: string;
+    scenarioName: string;
+    exampleId?: string;
+    exampleLabel?: string;
+    isOutlineExample: boolean;
+    tags?: string[];
+    line?: number;
+}
+
+/**
+ * Stateful, per-run translator that converts raw `VSCodeFormatter` (Behave) NDJSON events
+ * into framework-independent `NormalizedExecutionEvent` instances.
+ */
+export class BehaveEventNormalizer {
+    private currentScenarioId: string | undefined;
+    private currentFeatureUri: string | undefined;
+    private currentFeatureName: string | undefined;
+    private stepCounter = 0;
+    private activeStepId: string | undefined;
+    private activeStepStartTime: number | undefined;
+    private activeStepText: string | undefined;
+    private activeStepKeyword: string | undefined;
+    private activeStepLine: number | undefined;
+    private scenarioStartTime: number | undefined;
+
+    constructor(
+        private readonly runId: string,
+        private readonly workspaceRootFsPath?: string
+    ) {}
+
+    public getActiveScenarioId(): string | undefined {
+        return this.currentScenarioId;
+    }
+
+    public normalize(
+        raw: BehaveRawEvent,
+        resolveScenario: (line: number | undefined, name: string | undefined) => BehaveScenarioDescriptor | undefined,
+        now: number = Date.now()
+    ): NormalizedExecutionEvent[] {
+        if (!raw || typeof raw.event !== 'string') {
+            return [];
+        }
+        const data = raw.data || {};
+        const events: NormalizedExecutionEvent[] = [];
+
+        if (raw.event === 'feature') {
+            this.currentFeatureName = typeof data.name === 'string' ? data.name : this.currentFeatureName;
+            if (typeof data.filename === 'string' && data.filename.trim()) {
+                const resolvedUri = this.toFileUriString(data.filename);
+                if (resolvedUri) {
+                    this.currentFeatureUri = resolvedUri;
+                }
+            }
+            return events;
+        }
+
+        if (raw.event === 'scenario') {
+            const line = typeof data.line === 'number' ? data.line : undefined;
+            const name = typeof data.name === 'string' ? data.name : undefined;
+            const resolved = resolveScenario(line, name);
+
+            this.stepCounter = 0;
+            this.activeStepId = undefined;
+            this.activeStepStartTime = undefined;
+            this.activeStepText = undefined;
+            this.activeStepKeyword = undefined;
+            this.activeStepLine = undefined;
+            this.scenarioStartTime = now;
+
+            const featureUri = resolved?.featureUri
+                || (typeof data.filename === 'string' ? this.toFileUriString(data.filename) : undefined)
+                || this.currentFeatureUri;
+            if (featureUri) {
+                this.currentFeatureUri = featureUri;
+            }
+            const scenarioId = resolved?.id || `${featureUri || 'feature'}#scenario:${line ?? name ?? 'unknown'}`;
+            this.currentScenarioId = scenarioId;
+
+            events.push({
+                type: 'scenario_started',
+                runId: this.runId,
+                scenarioId,
+                testItemId: resolved?.testItemId,
+                featureId: resolved?.featureId || featureUri || 'feature',
+                featureName: resolved?.featureName || this.currentFeatureName || 'Feature',
+                featureUri,
+                scenarioName: resolved?.scenarioName || name || 'Unnamed Scenario',
+                exampleId: resolved?.exampleId,
+                exampleLabel: resolved?.exampleLabel,
+                isOutlineExample: Boolean(resolved?.isOutlineExample),
+                tags: resolved?.tags,
+                line: resolved?.line ?? line,
+                timestamp: now
+            });
+            return events;
+        }
+
+        if (raw.event === 'step_start') {
+            if (!this.currentScenarioId) {
+                return events;
+            }
+            const stepIndex = this.stepCounter;
+            const stepLine = typeof data.line === 'number' ? data.line : undefined;
+            const stepText = typeof data.name === 'string' ? data.name : '';
+            const keyword = typeof data.keyword === 'string' && data.keyword.trim() ? data.keyword.trim() : undefined;
+            const stepId = `${this.currentScenarioId}#step:${stepIndex}:${stepLine ?? 'na'}`;
+
+            this.activeStepId = stepId;
+            this.activeStepStartTime = now;
+            this.activeStepText = stepText;
+            this.activeStepKeyword = keyword;
+            this.activeStepLine = stepLine;
+
+            events.push({
+                type: 'step_started',
+                runId: this.runId,
+                scenarioId: this.currentScenarioId,
+                stepId,
+                index: stepIndex,
+                keyword,
+                text: stepText,
+                location: this.buildStepLocation(this.currentFeatureUri, stepLine),
+                timestamp: now
+            });
+            return events;
+        }
+
+        if (raw.event === 'step') {
+            if (!this.currentScenarioId) {
+                return events;
+            }
+            const stepLine = typeof data.line === 'number' ? data.line : this.activeStepLine;
+            const stepText = typeof data.name === 'string' ? data.name : (this.activeStepText || '');
+            const keyword = typeof data.keyword === 'string' && data.keyword.trim()
+                ? data.keyword.trim()
+                : this.activeStepKeyword;
+            const status = normalizeStatus(data.status);
+            const rawDurationSec = typeof data.duration === 'number' && Number.isFinite(data.duration)
+                ? Math.max(0, data.duration)
+                : undefined;
+
+            const matchesActive = this.activeStepId !== undefined &&
+                (stepLine === undefined || this.activeStepLine === undefined || stepLine === this.activeStepLine);
+
+            const stepIndex = this.stepCounter;
+            const stepId = matchesActive && this.activeStepId
+                ? this.activeStepId
+                : `${this.currentScenarioId}#step:${stepIndex}:${stepLine ?? 'na'}`;
+            const startTime = matchesActive ? this.activeStepStartTime : undefined;
+            const endTime = startTime !== undefined ? now : undefined;
+            const durationMs = rawDurationSec !== undefined
+                ? Math.round(rawDurationSec * 1000)
+                : (startTime !== undefined && endTime !== undefined ? Math.max(0, endTime - startTime) : undefined);
+
+            const error = isFailureStatus(status)
+                ? this.buildExecutionError(
+                      typeof data.error_message === 'string' ? data.error_message : undefined,
+                      typeof data.error_file === 'string' ? data.error_file : undefined,
+                      typeof data.error_line === 'number' ? data.error_line : undefined,
+                      typeof data.exception_type === 'string' ? data.exception_type : undefined,
+                      typeof data.stack_trace === 'string' ? data.stack_trace : undefined,
+                      status === 'errored'
+                  )
+                : undefined;
+
+            let implementationLocation: SourceLocationRef | undefined;
+            if (typeof data.impl_file === 'string' && data.impl_file.trim()) {
+                const implUri = this.toFileUriString(data.impl_file);
+                if (implUri) {
+                    const implLine = typeof data.impl_line === 'number' && data.impl_line > 0 ? data.impl_line : 1;
+                    implementationLocation = {
+                        uri: implUri,
+                        line: implLine,
+                        displayPath: path.basename(data.impl_file)
+                    };
+                }
+            }
+
+            events.push({
+                type: 'step_finished',
+                runId: this.runId,
+                scenarioId: this.currentScenarioId,
+                stepId,
+                index: stepIndex,
+                keyword,
+                text: stepText,
+                status,
+                durationMs: status === 'skipped' && rawDurationSec === 0 ? undefined : durationMs,
+                startTime,
+                endTime,
+                location: this.buildStepLocation(this.currentFeatureUri, stepLine),
+                implementationLocation,
+                error
+            });
+
+            this.stepCounter++;
+            this.activeStepId = undefined;
+            this.activeStepStartTime = undefined;
+            this.activeStepText = undefined;
+            this.activeStepKeyword = undefined;
+            this.activeStepLine = undefined;
+            return events;
+        }
+
+        if (raw.event === 'scenario_result') {
+            if (!this.currentScenarioId) {
+                return events;
+            }
+            const status = normalizeStatus(data.status);
+            const error = isFailureStatus(status) && typeof data.error_message === 'string' && data.error_message.trim()
+                ? this.buildExecutionError(
+                      data.error_message,
+                      typeof data.error_file === 'string' ? data.error_file : undefined,
+                      typeof data.error_line === 'number' ? data.error_line : undefined,
+                      typeof data.exception_type === 'string' ? data.exception_type : undefined,
+                      typeof data.stack_trace === 'string' ? data.stack_trace : undefined,
+                      data.status === 'hook_error' || data.status === 'error'
+                  )
+                : undefined;
+
+            const durationMs = this.scenarioStartTime !== undefined
+                ? Math.max(0, now - this.scenarioStartTime)
+                : undefined;
+
+            events.push({
+                type: 'scenario_finished',
+                runId: this.runId,
+                scenarioId: this.currentScenarioId,
+                status,
+                durationMs,
+                endTime: now,
+                error
+            });
+
+            this.currentScenarioId = undefined;
+            this.scenarioStartTime = undefined;
+            return events;
+        }
+
+        return events;
+    }
+
+    private buildStepLocation(featureUri: string | undefined, line: number | undefined): SourceLocationRef | undefined {
+        if (!featureUri || line === undefined || line <= 0) {
+            return undefined;
+        }
+        return {
+            uri: featureUri,
+            line,
+            displayPath: path.basename(vscode.Uri.parse(featureUri).fsPath)
+        };
+    }
+
+    private buildExecutionError(
+        rawMessage: string | undefined,
+        errorFile: string | undefined,
+        errorLine: number | undefined,
+        rawExceptionType: string | undefined,
+        rawStackTrace: string | undefined,
+        isHookOrProcessError: boolean
+    ): ExecutionError | undefined {
+        const trimmedMsg = rawMessage?.trim() || '';
+        const trimmedStack = rawStackTrace?.trim();
+        if (!trimmedMsg && !trimmedStack) {
+            return undefined;
+        }
+
+        // Split stack trace when Behave embeds "Traceback (most recent call last):" inside error_message
+        let message = trimmedMsg;
+        let stackTrace = trimmedStack;
+        if (!stackTrace && trimmedMsg.includes('Traceback (most recent call last):')) {
+            const tbIdx = trimmedMsg.indexOf('Traceback (most recent call last):');
+            stackTrace = trimmedMsg.slice(tbIdx).trim();
+            const prefix = trimmedMsg.slice(0, tbIdx).trim();
+            const tbLines = stackTrace.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const summaryLine = tbLines.length > 0 ? tbLines[tbLines.length - 1] : trimmedMsg;
+            message = prefix ? `${prefix}\n${summaryLine}` : summaryLine;
+        }
+
+        const exceptionType = rawExceptionType || extractExceptionType(trimmedMsg) || (stackTrace ? extractExceptionType(stackTrace) : undefined);
+        const diff = extractStructuredAssertionDiff(trimmedMsg) || (stackTrace ? extractStructuredAssertionDiff(stackTrace) : undefined);
+
+        let location: SourceLocationRef | undefined;
+        if (errorFile && errorLine !== undefined && errorLine > 0) {
+            const resolvedErrUri = this.toFileUriString(errorFile);
+            if (resolvedErrUri) {
+                location = {
+                    uri: resolvedErrUri,
+                    line: errorLine,
+                    displayPath: path.basename(errorFile)
+                };
+            }
+        }
+
+        return {
+            message: message || 'Execution failed',
+            exceptionType,
+            stackTrace,
+            expected: diff?.expected,
+            actual: diff?.actual,
+            location,
+            isHookOrProcessError
+        };
+    }
+
+    private toFileUriString(filePath: string): string | undefined {
+        const trimmed = filePath.trim();
+        if (!trimmed) {
+            return undefined;
+        }
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+            return trimmed;
+        }
+        if (path.isAbsolute(trimmed)) {
+            return vscode.Uri.file(trimmed).toString();
+        }
+        if (this.workspaceRootFsPath) {
+            return vscode.Uri.file(path.resolve(this.workspaceRootFsPath, trimmed)).toString();
+        }
+        return undefined;
+    }
+}

@@ -62,7 +62,7 @@ A premium testing environment that eliminates the friction between plain-text `.
 | **Syntax & Folding** | Basic regex highlighting; often requires a separate extension | Built-in TextMate grammar (70+ dialects, JSON/XML DocStrings) & AST semantic folding |
 | **Table Formatting** | Manual format command or broken table indentation | AST formatter + live on-type table alignment as you type `\|` or `Enter` |
 | **Behave IntelliSense & Inlay Hints** | Regex-only matching or no Python Behave support | `parse`/`cfparse`/`re` matching, inline Python parameter inlay hints, `environment.py` hooks & `@fixture.*` autocomplete, <kbd>F2</kbd> safe rename |
-| **Test Explorer & Live Debug** | External terminal commands only | Native Test Explorer with live step tracking in Run & `debugpy` Debug modes, inline duration badges & smart `Examples:` grouping |
+| **Test Explorer & Live Debug** | External terminal commands only | Native Test Explorer with live step tracking in Run & `debugpy` Debug modes, inline duration badges, smart `Examples:` grouping & **Gherkin Execution Inspector** |
 | **Project Health Dashboard** | Not available | Offline-first interactive Dashboard (vendored Chart.js, strict nonce CSP) with Anti-Pattern Engine & branch-isolated history |
 | **CI & Code Scanning CLI** | IDE-only | Standalone `@carlos-camara/gherkin-pt` CLI with `.gherkin-powertoolsrc.json` parity, `--fail-on` gates, Markdown summaries & SARIF 2.1.0 |
 
@@ -95,6 +95,12 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
 </div>
+
+### 4. Gherkin Execution Inspector (*Execution Intelligence*)
+*Don't just run your tests. Understand them.* Click the dedicated **Gherkin Execution** icon in the VS Code Activity Bar to monitor live runs and recent session history alongside a shared **Gherkin Execution Inspector** editor tab:
+- **Overview & Interactive Execution Map:** Live pass-rate gauge, in-session comparison deltas (regressions, fixes, and duration changes), P50/P95 latencies, adaptive **List / Grid / Features** execution map with pagination and toggleable `@tag` filters (scaling smoothly to 1,000+ test cases), per-feature health breakdown, and **Performance & Bottlenecks** charts with one-click jumps to Python step code and `.feature` scenarios.
+- **Step-by-Step Timeline:** Interactive horizontal step waterfall with slowest-step highlighting, Scenario Outline sibling switcher, and one-click navigation to Gherkin steps and Python step implementations.
+- **Failure Inspector & Execution Output:** Automatic root-cause failure clustering, concise exception headlines, highlighted step trails, collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, ANSI-safe output drawer, Markdown summary export, and one-click **Rerun** / **Debug** powered by the single native `TestController`.
 
 ---
 
@@ -138,6 +144,7 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | `gherkinPowerTools.behave.localExecutable` | *None* | Machine-specific override for the Behave executable absolute path. |
 | `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
 | `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`🐢`). |
+| `gherkinPowerTools.execution.autoOpenInspector` | `false` | Automatically open the Gherkin Execution Inspector tab when a test run starts. |
 | `gherkinPowerTools.inlayHints.enabled` | `true` | Display inline Python parameter name inlay hints next to matched step arguments. |
 | `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `\|` / `Enter` table alignment. |
 

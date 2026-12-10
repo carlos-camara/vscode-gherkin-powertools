@@ -28,6 +28,10 @@ import { showDiagnosticsReport } from './diagnostics';
 import { showOnboardingNotificationIfNeeded, FirstRunExperience } from './onboarding';
 import { showCommandCenter } from './commandCenter';
 import { GherkinTestController } from './testController';
+import { ExecutionResultStore } from './executionInspector/store';
+import { GherkinExecutionSidebar } from './executionInspector/sidebarProvider';
+import { ExecutionInspectorController } from './executionInspector/inspectorPanel';
+import { isFailureStatus } from './executionInspector/models';
 import { StepRefactoringService } from './refactoring';
 import { GherkinRenameProvider } from './renameProvider';
 import { GherkinReferenceProvider } from './references';
@@ -115,7 +119,10 @@ export async function activate(context: vscode.ExtensionContext) {
     featureDiscoveryService.configService = configService;
     featureDiscoveryService.eventBus = eventBus;
 
-    const testController = new GherkinTestController(context, configService);
+    const executionStore = new ExecutionResultStore();
+    context.subscriptions.push(executionStore);
+
+    const testController = new GherkinTestController(context, configService, undefined, executionStore);
     testController.setEventBus(eventBus);
     context.subscriptions.push(testController);
 
@@ -123,6 +130,12 @@ export async function activate(context: vscode.ExtensionContext) {
     const symbolCache = new SymbolCache();
     symbolCache.setEventBus(eventBus);
     context.subscriptions.push(symbolCache);
+
+    const executionSidebar = new GherkinExecutionSidebar(executionStore);
+    context.subscriptions.push(executionSidebar);
+
+    const executionInspector = new ExecutionInspectorController(executionStore, symbolCache, testController);
+    context.subscriptions.push(executionInspector);
 
     const featureCache = new FeatureCache();
     featureCache.setEventBus(eventBus);
@@ -202,6 +215,52 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand('gherkinPowerTools.diagnoseWorkspace', () => {
             return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap);
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.openInspector', (arg?: { runId?: string; tab?: 'overview' | 'timeline' | 'failures'; scenarioId?: string; showOutput?: boolean }) => {
+            executionInspector.open(arg);
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.inspectLatest', () => {
+            const latest = executionStore.getLatestRun();
+            executionInspector.open({ runId: latest?.id, tab: 'overview', showOutput: false });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.inspectTestItem', (testItem?: vscode.TestItem) => {
+            if (testItem && typeof testItem.id === 'string') {
+                const match = executionStore.findScenarioByTestItemId(testItem.id);
+                if (match) {
+                    const targetTab = isFailureStatus(match.scenario.status) ? 'failures' : 'timeline';
+                    executionInspector.open({
+                        runId: match.run.id,
+                        scenarioId: match.scenario.id,
+                        tab: targetTab,
+                        showOutput: false
+                    });
+                    return;
+                }
+            }
+            executionInspector.open({ tab: 'overview', showOutput: false });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.showOverview', () => {
+            executionInspector.open({ tab: 'overview', showOutput: false });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.showTimeline', () => {
+            executionInspector.open({ tab: 'timeline', showOutput: false });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.showFailures', () => {
+            executionInspector.open({ tab: 'failures', showOutput: false });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.showOutput', () => {
+            executionInspector.open({ showOutput: true });
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.clearHistory', () => {
+            const removed = executionStore.clearCompletedHistory();
+            if (removed > 0) {
+                vscode.window.showInformationMessage(`Cleared ${removed} completed execution${removed === 1 ? '' : 's'} from recent history.`);
+            } else {
+                vscode.window.showInformationMessage('No completed executions to clear.');
+            }
+        }),
+        vscode.commands.registerCommand('gherkinPowerTools.execution.refreshSidebar', () => {
+            executionSidebar.refreshImmediate();
         })
     );
 

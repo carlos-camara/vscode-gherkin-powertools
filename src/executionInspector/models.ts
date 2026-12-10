@@ -1,0 +1,1199 @@
+/**
+ * Framework-independent execution domain models and pure helper utilities
+ * for Gherkin Execution Inspector.
+ *
+ * Designed so the presentation layer (sidebar & webview) never depends on
+ * Behave-specific output formats, Python stack frames, or runner commands.
+ */
+
+export type ExecutionStatus =
+    | 'pending'
+    | 'running'
+    | 'passed'
+    | 'failed'
+    | 'errored'
+    | 'skipped'
+    | 'cancelled'
+    | 'undefined'
+    | 'ambiguous';
+
+export type ExecutionRunStatus =
+    | 'starting'
+    | 'running'
+    | 'passed'
+    | 'failed'
+    | 'cancelled'
+    | 'errored';
+
+export type InspectorTab = 'overview' | 'timeline' | 'failures';
+
+export interface ExecutionCapabilities {
+    scenarioStatus: boolean;
+    stepStatus: boolean;
+    stepDurations: boolean;
+    stepTimestamps: boolean;
+    hookDurations: boolean;
+    structuredAssertionDiff: boolean;
+    executionLogs: boolean;
+    stepOutput: boolean;
+    sourceNavigation: boolean;
+    debugging: boolean;
+    outlineExampleGranularity: boolean;
+}
+
+export interface SourceLocationRef {
+    uri: string;
+    line: number; // 1-based line number
+    column?: number; // 1-based column number when available
+    displayPath?: string;
+}
+
+export interface ExecutionError {
+    message: string;
+    exceptionType?: string;
+    stackTrace?: string;
+    expected?: string;
+    actual?: string;
+    location?: SourceLocationRef;
+    isHookOrProcessError?: boolean;
+}
+
+export interface StepExecution {
+    id: string;
+    index: number;
+    keyword?: string;
+    text: string;
+    status: ExecutionStatus;
+    startTime?: number;
+    endTime?: number;
+    durationMs?: number;
+    location?: SourceLocationRef;
+    implementationLocation?: SourceLocationRef;
+    error?: ExecutionError;
+    output?: string;
+    isHook?: boolean;
+    hookKind?: string;
+}
+
+export interface ScenarioExecution {
+    id: string;
+    testItemId?: string;
+    workspaceId: string;
+    workspaceName?: string;
+    framework: string;
+    featureId: string;
+    featureName: string;
+    featureUri?: string;
+    scenarioId: string;
+    scenarioName: string;
+    exampleId?: string;
+    exampleLabel?: string;
+    isOutlineExample: boolean;
+    tags?: string[];
+    line?: number;
+    status: ExecutionStatus;
+    startTime?: number;
+    endTime?: number;
+    durationMs?: number;
+    steps: StepExecution[];
+    error?: ExecutionError;
+    output: string;
+    outputTruncated?: boolean;
+    timingComplete: boolean;
+}
+
+export interface ExecutionRun {
+    id: string;
+    sequenceNumber: number;
+    name: string;
+    framework: string;
+    mode: 'run' | 'debug';
+    workspaceId: string;
+    workspaceName?: string;
+    projectName?: string;
+    status: ExecutionRunStatus;
+    capabilities: ExecutionCapabilities;
+    startTime: number;
+    endTime?: number;
+    durationMs?: number;
+    totalSelected: number;
+    scenarios: ScenarioExecution[];
+    output: string;
+    outputTruncated?: boolean;
+    processError?: ExecutionError;
+}
+
+export interface ExecutionCounts {
+    totalSelected: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    running: number;
+    pending: number;
+    skipped: number;
+    cancelled: number;
+    completed: number;
+    progressPercent: number;
+}
+
+export interface PerformanceSummary {
+    hasTimingData: boolean;
+    timingIncomplete: boolean;
+    wallClockDurationMs?: number;
+    averageScenarioDurationMs?: number;
+    medianScenarioDurationMs?: number;
+    p95ScenarioDurationMs?: number;
+    minScenarioDurationMs?: number;
+    maxScenarioDurationMs?: number;
+    throughputScenariosPerSec?: number;
+    slowestStepSharePercent?: number;
+    totalMeasuredStepDurationMs?: number;
+    measuredScenarios: number;
+    totalScenarios: number;
+    measuredSteps: number;
+    totalSteps: number;
+    slowestScenarios: Array<{
+        scenarioId: string;
+        scenarioName: string;
+        featureName: string;
+        featureUri?: string;
+        line?: number;
+        exampleLabel?: string;
+        status: ExecutionStatus;
+        durationMs: number;
+    }>;
+    slowestSteps: Array<{
+        scenarioId: string;
+        scenarioName: string;
+        featureName: string;
+        stepId: string;
+        stepText: string;
+        status: ExecutionStatus;
+        durationMs: number;
+        location?: SourceLocationRef;
+        implementationLocation?: SourceLocationRef;
+    }>;
+}
+
+export interface CumulativeStepCost {
+    stepText: string;
+    callCount: number;
+    failedCount: number;
+    totalDurationMs: number;
+    averageDurationMs: number;
+    sharePercent: number;
+    sampleScenarioId: string;
+    sampleStepId: string;
+    location?: SourceLocationRef;
+    implementationLocation?: SourceLocationRef;
+}
+
+export interface TagBreakdownEntry {
+    tag: string;
+    total: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    passRatePercent?: number;
+    totalDurationMs?: number;
+}
+
+export interface FeatureBreakdownEntry {
+    featureId: string;
+    featureName: string;
+    featureUri?: string;
+    total: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    skipped: number;
+    running: number;
+    pending: number;
+    cancelled: number;
+    passRatePercent?: number;
+    totalDurationMs?: number;
+    firstFailedScenarioId?: string;
+    firstScenarioId?: string;
+}
+
+export interface FailureCluster {
+    id: string;
+    signature: string;
+    exceptionType?: string;
+    sampleMessage: string;
+    count: number;
+    scenarioIds: string[];
+}
+
+export interface RunComparisonDelta {
+    previousRunId: string;
+    previousSequenceNumber: number;
+    previousRunName: string;
+    passRateDelta?: number;
+    durationDeltaMs?: number;
+    regressionScenarioIds: string[];
+    fixedScenarioIds: string[];
+    stillFailingScenarioIds: string[];
+}
+
+export interface ExecutionSelectionState {
+    runId?: string;
+    tab: InspectorTab;
+    scenarioId?: string;
+    showOutput: boolean;
+}
+
+export type NormalizedExecutionEvent =
+    | {
+          type: 'run_started';
+          runId: string;
+          name: string;
+          framework: string;
+          mode: 'run' | 'debug';
+          workspaceId: string;
+          workspaceName?: string;
+          projectName?: string;
+          capabilities: ExecutionCapabilities;
+          totalSelected: number;
+          timestamp: number;
+      }
+    | {
+          type: 'scenario_enqueued';
+          runId: string;
+          scenario: {
+              id: string;
+              testItemId?: string;
+              featureId: string;
+              featureName: string;
+              featureUri?: string;
+              scenarioId: string;
+              scenarioName: string;
+              exampleId?: string;
+              exampleLabel?: string;
+              isOutlineExample: boolean;
+              tags?: string[];
+              line?: number;
+          };
+      }
+    | {
+          type: 'scenario_started';
+          runId: string;
+          scenarioId: string;
+          testItemId?: string;
+          featureId?: string;
+          featureName?: string;
+          featureUri?: string;
+          scenarioName?: string;
+          exampleId?: string;
+          exampleLabel?: string;
+          isOutlineExample?: boolean;
+          tags?: string[];
+          line?: number;
+          timestamp?: number;
+      }
+    | {
+          type: 'step_started';
+          runId: string;
+          scenarioId: string;
+          stepId: string;
+          index?: number;
+          keyword?: string;
+          text: string;
+          location?: SourceLocationRef;
+          timestamp?: number;
+          isHook?: boolean;
+          hookKind?: string;
+      }
+    | {
+          type: 'step_finished';
+          runId: string;
+          scenarioId: string;
+          stepId: string;
+          index?: number;
+          keyword?: string;
+          text: string;
+          status: ExecutionStatus;
+          durationMs?: number;
+          startTime?: number;
+          endTime?: number;
+          location?: SourceLocationRef;
+          implementationLocation?: SourceLocationRef;
+          error?: ExecutionError;
+          output?: string;
+          isHook?: boolean;
+          hookKind?: string;
+      }
+    | {
+          type: 'scenario_finished';
+          runId: string;
+          scenarioId: string;
+          status: ExecutionStatus;
+          durationMs?: number;
+          endTime?: number;
+          error?: ExecutionError;
+          timingComplete?: boolean;
+      }
+    | {
+          type: 'output_appended';
+          runId: string;
+          scenarioId?: string;
+          text: string;
+      }
+    | {
+          type: 'run_cancelled';
+          runId: string;
+          timestamp: number;
+      }
+    | {
+          type: 'run_errored';
+          runId: string;
+          error: ExecutionError;
+          timestamp: number;
+      }
+    | {
+          type: 'run_finished';
+          runId: string;
+          status?: ExecutionRunStatus;
+          timestamp: number;
+      };
+
+export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilities>): ExecutionCapabilities {
+    return {
+        scenarioStatus: true,
+        stepStatus: false,
+        stepDurations: false,
+        stepTimestamps: false,
+        hookDurations: false,
+        structuredAssertionDiff: false,
+        executionLogs: false,
+        stepOutput: false,
+        sourceNavigation: false,
+        debugging: false,
+        outlineExampleGranularity: false,
+        ...overrides
+    };
+}
+
+export function normalizeStatus(rawStatus: string | undefined | null): ExecutionStatus {
+    const normalized = String(rawStatus ?? '').trim().toLowerCase();
+    switch (normalized) {
+        case 'passed':
+        case 'pass':
+        case 'ok':
+            return 'passed';
+        case 'failed':
+        case 'fail':
+        case 'failure':
+            return 'failed';
+        case 'error':
+        case 'errored':
+        case 'hook_error':
+            return 'errored';
+        case 'skipped':
+        case 'skip':
+        case 'untested':
+            return 'skipped';
+        case 'cancelled':
+        case 'canceled':
+        case 'aborted':
+            return 'cancelled';
+        case 'undefined':
+            return 'undefined';
+        case 'ambiguous':
+            return 'ambiguous';
+        case 'running':
+        case 'executing':
+        case 'in_progress':
+            return 'running';
+        case 'pending':
+        case 'queued':
+        case 'enqueued':
+        default:
+            return 'pending';
+    }
+}
+
+export function isFailureStatus(status: ExecutionStatus): boolean {
+    return status === 'failed' || status === 'errored' || status === 'undefined' || status === 'ambiguous';
+}
+
+export function isTerminalScenarioStatus(status: ExecutionStatus): boolean {
+    return status !== 'pending' && status !== 'running';
+}
+
+export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
+    return status !== 'starting' && status !== 'running';
+}
+
+/**
+ * Computes internally consistent execution counters for a run.
+ * Distinguishes selected executable cases from dynamically reported cases,
+ * ensuring `completed <= totalSelected` and `progressPercent` stays in `[0, 100]`.
+ */
+export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
+    let passed = 0;
+    let failed = 0;
+    let errored = 0;
+    let running = 0;
+    let pending = 0;
+    let skipped = 0;
+    let cancelled = 0;
+
+    for (const scenario of run.scenarios) {
+        switch (scenario.status) {
+            case 'passed':
+                passed++;
+                break;
+            case 'failed':
+            case 'undefined':
+            case 'ambiguous':
+                failed++;
+                break;
+            case 'errored':
+                errored++;
+                break;
+            case 'running':
+                running++;
+                break;
+            case 'skipped':
+                skipped++;
+                break;
+            case 'cancelled':
+                cancelled++;
+                break;
+            case 'pending':
+            default:
+                pending++;
+                break;
+        }
+    }
+
+    const totalSelected = Math.max(run.totalSelected, run.scenarios.length);
+    const accounted = passed + failed + errored + running + pending + skipped + cancelled;
+    if (accounted < totalSelected) {
+        if (run.status === 'cancelled') {
+            cancelled += totalSelected - accounted;
+        } else if (isTerminalRunStatus(run.status)) {
+            skipped += totalSelected - accounted;
+        } else {
+            pending += totalSelected - accounted;
+        }
+    }
+
+    const completed = passed + failed + errored + skipped + cancelled;
+    const progressPercent = totalSelected > 0
+        ? Math.min(100, Math.round((completed / totalSelected) * 1000) / 10)
+        : 0;
+
+    return {
+        totalSelected,
+        passed,
+        failed,
+        errored,
+        running,
+        pending,
+        skipped,
+        cancelled,
+        completed,
+        progressPercent
+    };
+}
+
+/**
+ * Computes slowest scenarios, slowest steps, and average scenario duration
+ * without conflating wall-clock run duration with summed scenario durations.
+ */
+export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): PerformanceSummary {
+    const measuredScenarioList: PerformanceSummary['slowestScenarios'] = [];
+    const measuredStepList: PerformanceSummary['slowestSteps'] = [];
+    let totalSteps = 0;
+    let totalScenarioDurationMs = 0;
+    let timingIncomplete = false;
+
+    for (const scenario of run.scenarios) {
+        if (typeof scenario.durationMs === 'number' && Number.isFinite(scenario.durationMs) && scenario.durationMs >= 0) {
+            totalScenarioDurationMs += scenario.durationMs;
+            measuredScenarioList.push({
+                scenarioId: scenario.id,
+                scenarioName: scenario.scenarioName,
+                featureName: scenario.featureName,
+                featureUri: scenario.featureUri,
+                line: scenario.line,
+                exampleLabel: scenario.exampleLabel,
+                status: scenario.status,
+                durationMs: scenario.durationMs
+            });
+        } else if (isTerminalScenarioStatus(scenario.status) && scenario.status !== 'skipped' && scenario.status !== 'cancelled') {
+            timingIncomplete = true;
+        }
+
+        if (!scenario.timingComplete && isTerminalScenarioStatus(scenario.status) && scenario.status !== 'skipped' && scenario.status !== 'cancelled') {
+            timingIncomplete = true;
+        }
+
+        for (const step of scenario.steps) {
+            totalSteps++;
+            if (typeof step.durationMs === 'number' && Number.isFinite(step.durationMs) && step.durationMs >= 0) {
+                measuredStepList.push({
+                    scenarioId: scenario.id,
+                    scenarioName: scenario.scenarioName,
+                    featureName: scenario.featureName,
+                    stepId: step.id,
+                    stepText: step.keyword ? `${step.keyword.trim()} ${step.text}` : step.text,
+                    status: step.status,
+                    durationMs: step.durationMs,
+                    location: step.location,
+                    implementationLocation: step.implementationLocation
+                });
+            } else if (isTerminalScenarioStatus(step.status) && step.status !== 'skipped') {
+                timingIncomplete = true;
+            }
+        }
+    }
+
+    measuredScenarioList.sort((a, b) => b.durationMs - a.durationMs);
+    measuredStepList.sort((a, b) => b.durationMs - a.durationMs);
+
+    const measuredScenarios = measuredScenarioList.length;
+    const measuredSteps = measuredStepList.length;
+    const wallClockDurationMs = typeof run.durationMs === 'number' && Number.isFinite(run.durationMs)
+        ? run.durationMs
+        : undefined;
+
+    const hasTimingData = measuredScenarios > 0 || measuredSteps > 0 || wallClockDurationMs !== undefined;
+
+    // Percentile computation from sorted ascending scenario durations
+    const ascDurations = measuredScenarioList.map(s => s.durationMs).sort((a, b) => a - b);
+    const percentile = (arr: number[], p: number): number | undefined => {
+        if (arr.length === 0) {
+            return undefined;
+        }
+        const idx = Math.min(arr.length - 1, Math.max(0, Math.ceil((p / 100) * arr.length) - 1));
+        return Math.round(arr[idx]);
+    };
+
+    const totalMeasuredStepMs = measuredStepList.reduce((acc, s) => acc + s.durationMs, 0);
+    const slowestStepSharePercent =
+        measuredStepList.length > 0 && totalMeasuredStepMs > 0
+            ? Math.round((measuredStepList[0].durationMs / totalMeasuredStepMs) * 1000) / 10
+            : undefined;
+
+    const completedCount = run.scenarios.filter(s => isTerminalScenarioStatus(s.status)).length;
+    const throughputScenariosPerSec =
+        wallClockDurationMs !== undefined && wallClockDurationMs >= 100 && completedCount > 0
+            ? Math.round((completedCount / (wallClockDurationMs / 1000)) * 10) / 10
+            : undefined;
+
+    return {
+        hasTimingData,
+        timingIncomplete: hasTimingData && (timingIncomplete || (run.scenarios.length > 0 && measuredScenarios < run.scenarios.length)),
+        wallClockDurationMs,
+        averageScenarioDurationMs: measuredScenarios > 0 ? Math.round(totalScenarioDurationMs / measuredScenarios) : undefined,
+        medianScenarioDurationMs: percentile(ascDurations, 50),
+        p95ScenarioDurationMs: percentile(ascDurations, 95),
+        minScenarioDurationMs: ascDurations.length > 0 ? Math.round(ascDurations[0]) : undefined,
+        maxScenarioDurationMs: ascDurations.length > 0 ? Math.round(ascDurations[ascDurations.length - 1]) : undefined,
+        throughputScenariosPerSec,
+        slowestStepSharePercent,
+        totalMeasuredStepDurationMs: measuredSteps > 0 ? Math.round(totalMeasuredStepMs) : undefined,
+        measuredScenarios,
+        totalScenarios: run.scenarios.length,
+        measuredSteps,
+        totalSteps,
+        slowestScenarios: measuredScenarioList.slice(0, topN),
+        slowestSteps: measuredStepList.slice(0, topN)
+    };
+}
+
+/**
+ * Aggregates real scenario results by Feature so developers can immediately spot
+ * which feature files concentrate failures or execution time.
+ */
+export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntry[] {
+    const byFeature = new Map<string, FeatureBreakdownEntry & { measuredDurationSum: number; hasDuration: boolean }>();
+
+    for (const sc of run.scenarios) {
+        const key = sc.featureId || sc.featureName || 'Feature';
+        let entry = byFeature.get(key);
+        if (!entry) {
+            entry = {
+                featureId: key,
+                featureName: sc.featureName || 'Feature',
+                featureUri: sc.featureUri,
+                total: 0,
+                passed: 0,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+                running: 0,
+                pending: 0,
+                cancelled: 0,
+                firstScenarioId: sc.id,
+                measuredDurationSum: 0,
+                hasDuration: false
+            };
+            byFeature.set(key, entry);
+        }
+
+        entry.total++;
+        switch (sc.status) {
+            case 'passed':
+                entry.passed++;
+                break;
+            case 'failed':
+            case 'undefined':
+            case 'ambiguous':
+                entry.failed++;
+                if (!entry.firstFailedScenarioId) {
+                    entry.firstFailedScenarioId = sc.id;
+                }
+                break;
+            case 'errored':
+                entry.errored++;
+                if (!entry.firstFailedScenarioId) {
+                    entry.firstFailedScenarioId = sc.id;
+                }
+                break;
+            case 'skipped':
+                entry.skipped++;
+                break;
+            case 'running':
+                entry.running++;
+                break;
+            case 'cancelled':
+                entry.cancelled++;
+                break;
+            default:
+                entry.pending++;
+                break;
+        }
+
+        if (typeof sc.durationMs === 'number' && Number.isFinite(sc.durationMs) && sc.durationMs >= 0) {
+            entry.measuredDurationSum += sc.durationMs;
+            entry.hasDuration = true;
+        }
+    }
+
+    const entries: FeatureBreakdownEntry[] = [];
+    for (const entry of byFeature.values()) {
+        const executed = entry.passed + entry.failed + entry.errored;
+        entries.push({
+            featureId: entry.featureId,
+            featureName: entry.featureName,
+            featureUri: entry.featureUri,
+            total: entry.total,
+            passed: entry.passed,
+            failed: entry.failed,
+            errored: entry.errored,
+            skipped: entry.skipped,
+            running: entry.running,
+            pending: entry.pending,
+            cancelled: entry.cancelled,
+            passRatePercent: executed > 0 ? Math.round((entry.passed / executed) * 1000) / 10 : undefined,
+            totalDurationMs: entry.hasDuration ? Math.round(entry.measuredDurationSum) : undefined,
+            firstFailedScenarioId: entry.firstFailedScenarioId,
+            firstScenarioId: entry.firstScenarioId
+        });
+    }
+
+    // Sort: failing features first, then slowest, then alphabetically
+    entries.sort((a, b) => {
+        const failDiff = (b.failed + b.errored) - (a.failed + a.errored);
+        if (failDiff !== 0) {
+            return failDiff;
+        }
+        const durDiff = (b.totalDurationMs ?? -1) - (a.totalDurationMs ?? -1);
+        if (durDiff !== 0) {
+            return durDiff;
+        }
+        return a.featureName.localeCompare(b.featureName);
+    });
+
+    return entries;
+}
+
+/**
+ * Aggregates cumulative execution cost for identical steps repeated across a run
+ * (e.g., shared Background/login steps that consume significant total wall time).
+ */
+export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6): CumulativeStepCost[] {
+    const byStep = new Map<
+        string,
+        {
+            stepText: string;
+            callCount: number;
+            failedCount: number;
+            totalDurationMs: number;
+            maxSingleMs: number;
+            sampleScenarioId: string;
+            sampleStepId: string;
+            location?: SourceLocationRef;
+            implementationLocation?: SourceLocationRef;
+        }
+    >();
+    let grandTotalMs = 0;
+
+    for (const sc of run.scenarios) {
+        for (const st of sc.steps) {
+            if (typeof st.durationMs !== 'number' || !Number.isFinite(st.durationMs) || st.durationMs < 0) {
+                continue;
+            }
+            const stepText = st.keyword ? `${st.keyword.trim()} ${st.text}`.trim() : st.text.trim();
+            if (!stepText) {
+                continue;
+            }
+            grandTotalMs += st.durationMs;
+            let agg = byStep.get(stepText);
+            if (!agg) {
+                agg = {
+                    stepText,
+                    callCount: 0,
+                    failedCount: 0,
+                    totalDurationMs: 0,
+                    maxSingleMs: -1,
+                    sampleScenarioId: sc.id,
+                    sampleStepId: st.id,
+                    location: st.location,
+                    implementationLocation: st.implementationLocation
+                };
+                byStep.set(stepText, agg);
+            }
+            agg.callCount++;
+            if (isFailureStatus(st.status)) {
+                agg.failedCount++;
+            }
+            if (!agg.implementationLocation && st.implementationLocation) {
+                agg.implementationLocation = st.implementationLocation;
+            }
+            if (!agg.location && st.location) {
+                agg.location = st.location;
+            }
+            agg.totalDurationMs += st.durationMs;
+            if (st.durationMs > agg.maxSingleMs) {
+                agg.maxSingleMs = st.durationMs;
+                agg.sampleScenarioId = sc.id;
+                agg.sampleStepId = st.id;
+                if (st.implementationLocation) {
+                    agg.implementationLocation = st.implementationLocation;
+                }
+                if (st.location) {
+                    agg.location = st.location;
+                }
+            }
+        }
+    }
+
+    return Array.from(byStep.values())
+        .sort((a, b) => b.totalDurationMs - a.totalDurationMs)
+        .slice(0, topN)
+        .map(agg => ({
+            stepText: agg.stepText,
+            callCount: agg.callCount,
+            failedCount: agg.failedCount,
+            totalDurationMs: Math.round(agg.totalDurationMs),
+            averageDurationMs: Math.round(agg.totalDurationMs / Math.max(1, agg.callCount)),
+            sharePercent: grandTotalMs > 0 ? Math.round((agg.totalDurationMs / grandTotalMs) * 1000) / 10 : 0,
+            sampleScenarioId: agg.sampleScenarioId,
+            sampleStepId: agg.sampleStepId,
+            location: agg.location,
+            implementationLocation: agg.implementationLocation
+        }));
+}
+
+/**
+ * Aggregates real scenario outcomes by Gherkin `@tag` (when tags are supplied by the runner/controller).
+ */
+export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
+    const map = new Map<string, TagBreakdownEntry & { durSum: number; hasDur: boolean }>();
+
+    for (const sc of run.scenarios) {
+        if (!sc.tags || sc.tags.length === 0) {
+            continue;
+        }
+        const uniqueTags = new Set(sc.tags.map(t => t.trim()).filter(Boolean));
+        for (const tag of uniqueTags) {
+            let entry = map.get(tag);
+            if (!entry) {
+                entry = {
+                    tag,
+                    total: 0,
+                    passed: 0,
+                    failed: 0,
+                    skipped: 0,
+                    durSum: 0,
+                    hasDur: false
+                };
+                map.set(tag, entry);
+            }
+            entry.total++;
+            if (sc.status === 'passed') {
+                entry.passed++;
+            } else if (isFailureStatus(sc.status)) {
+                entry.failed++;
+            } else if (sc.status === 'skipped' || sc.status === 'cancelled') {
+                entry.skipped++;
+            }
+            if (typeof sc.durationMs === 'number' && Number.isFinite(sc.durationMs) && sc.durationMs >= 0) {
+                entry.durSum += sc.durationMs;
+                entry.hasDur = true;
+            }
+        }
+    }
+
+    return Array.from(map.values())
+        .map(e => {
+            const executed = e.passed + e.failed;
+            return {
+                tag: e.tag,
+                total: e.total,
+                passed: e.passed,
+                failed: e.failed,
+                skipped: e.skipped,
+                passRatePercent: executed > 0 ? Math.round((e.passed / executed) * 1000) / 10 : undefined,
+                totalDurationMs: e.hasDur ? Math.round(e.durSum) : undefined
+            };
+        })
+        .sort((a, b) => b.failed - a.failed || b.total - a.total || a.tag.localeCompare(b.tag));
+}
+
+/**
+ * Extracts the concise, real error headline from an ExecutionError, skipping
+ * runner boilerplate prefixes (`Step: ...`, Python `Traceback (most recent call last):`,
+ * and `File "..."` stack frames) so summaries and clusters show the actual exception.
+ */
+export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'Execution failed'): string {
+    if (!err) {
+        return fallback;
+    }
+    const rawMsg = stripAnsi(err.message || '').trim();
+    const rawStack = stripAnsi(err.stackTrace || '').trim();
+    const pickFromText = (text: string): string | undefined => {
+        if (!text) {
+            return undefined;
+        }
+        const lines = text
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .filter(Boolean)
+            .filter(l => !/^Step:\s*/i.test(l));
+        if (lines.length === 0) {
+            return undefined;
+        }
+        const hasTraceback = lines.some(l => /^Traceback \(most recent call last\):/i.test(l));
+        if (hasTraceback) {
+            for (let i = lines.length - 1; i >= 0; i--) {
+                const line = lines[i];
+                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^\^+$/.test(line)) {
+                    return line;
+                }
+            }
+        }
+        const nonFrame = lines.find(l => !/^File\s+"/.test(l) && !/^at\s+/.test(l) && !/^Traceback\b/i.test(l));
+        return nonFrame || lines[0];
+    };
+
+    const headline = pickFromText(rawMsg) || pickFromText(rawStack);
+    if (!headline) {
+        return err.exceptionType || fallback;
+    }
+    if (err.exceptionType && !headline.startsWith(err.exceptionType) && !/^ASSERT FAILED:/i.test(headline)) {
+        return `${err.exceptionType}: ${headline}`;
+    }
+    return headline;
+}
+
+/**
+ * Normalizes an error message into a conservative root-cause cluster signature
+ * so repeated failures sharing the same underlying assertion or exception group together.
+ */
+export function buildFailureSignature(scenario: ScenarioExecution): { signature: string; exceptionType?: string; sampleMessage: string } {
+    const failedStep = scenario.steps.find(st => isFailureStatus(st.status));
+    const err = failedStep?.error || scenario.error;
+    const rawMsg = stripAnsi(err?.message || '').trim();
+    const meaningfulLine = extractErrorHeadline(err, `${scenario.status} (no error message)`);
+    const exceptionType = err?.exceptionType || extractExceptionType(rawMsg);
+
+    const normalized = meaningfulLine
+        .replace(/0x[0-9a-f]+/gi, '<hex>')
+        .replace(/\bline\s+\d+\b/gi, 'line <n>')
+        .replace(/\s+/g, ' ')
+        .slice(0, 140);
+
+    const signature = exceptionType && !normalized.startsWith(exceptionType)
+        ? `${exceptionType}: ${normalized}`
+        : normalized;
+
+    return {
+        signature,
+        exceptionType,
+        sampleMessage: meaningfulLine.slice(0, 180)
+    };
+}
+
+/**
+ * Clusters failed/errored scenarios by normalized error signature.
+ */
+export function computeFailureClusters(run: ExecutionRun): FailureCluster[] {
+    const map = new Map<string, FailureCluster>();
+    let idx = 0;
+
+    for (const sc of run.scenarios) {
+        if (!isFailureStatus(sc.status)) {
+            continue;
+        }
+        const { signature, exceptionType, sampleMessage } = buildFailureSignature(sc);
+        let cluster = map.get(signature);
+        if (!cluster) {
+            idx++;
+            cluster = {
+                id: `cluster-${idx}`,
+                signature,
+                exceptionType,
+                sampleMessage,
+                count: 0,
+                scenarioIds: []
+            };
+            map.set(signature, cluster);
+        }
+        cluster.count++;
+        cluster.scenarioIds.push(sc.id);
+    }
+
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.signature.localeCompare(b.signature));
+}
+
+function getScenarioComparisonKey(sc: ScenarioExecution): string {
+    return `${sc.featureName}::${sc.scenarioName}::${sc.exampleLabel || ''}`;
+}
+
+/**
+ * Computes real in-session regressions, newly fixed cases, pass-rate delta, and duration delta
+ * against the immediately preceding completed run in the same workspace (retained in memory).
+ */
+export function computeRunComparisonDelta(current: ExecutionRun, previous: ExecutionRun | undefined): RunComparisonDelta | undefined {
+    if (!previous || previous.id === current.id || previous.workspaceId !== current.workspaceId) {
+        return undefined;
+    }
+
+    const prevMap = new Map<string, ScenarioExecution>();
+    for (const sc of previous.scenarios) {
+        prevMap.set(getScenarioComparisonKey(sc), sc);
+    }
+
+    const regressionScenarioIds: string[] = [];
+    const fixedScenarioIds: string[] = [];
+    const stillFailingScenarioIds: string[] = [];
+
+    for (const sc of current.scenarios) {
+        const prevSc = prevMap.get(getScenarioComparisonKey(sc));
+        if (!prevSc) {
+            continue;
+        }
+        const curFailed = isFailureStatus(sc.status);
+        const prevFailed = isFailureStatus(prevSc.status);
+        if (prevSc.status === 'passed' && curFailed) {
+            regressionScenarioIds.push(sc.id);
+        } else if (prevFailed && sc.status === 'passed') {
+            fixedScenarioIds.push(sc.id);
+        } else if (prevFailed && curFailed) {
+            stillFailingScenarioIds.push(sc.id);
+        }
+    }
+
+    const curCounts = computeExecutionCounts(current);
+    const prevCounts = computeExecutionCounts(previous);
+    const curExec = curCounts.passed + curCounts.failed + curCounts.errored;
+    const prevExec = prevCounts.passed + prevCounts.failed + prevCounts.errored;
+    const passRateDelta =
+        curExec > 0 && prevExec > 0
+            ? Math.round(((curCounts.passed / curExec) * 100 - (prevCounts.passed / prevExec) * 100) * 10) / 10
+            : undefined;
+
+    const durationDeltaMs =
+        typeof current.durationMs === 'number' && typeof previous.durationMs === 'number'
+            ? Math.round(current.durationMs - previous.durationMs)
+            : undefined;
+
+    return {
+        previousRunId: previous.id,
+        previousSequenceNumber: previous.sequenceNumber,
+        previousRunName: previous.name,
+        passRateDelta,
+        durationDeltaMs,
+        regressionScenarioIds,
+        fixedScenarioIds,
+        stillFailingScenarioIds
+    };
+}
+
+/**
+ * Formats a clean Markdown execution summary suitable for PR comments or team chat,
+ * using strictly real recorded execution metrics.
+ */
+export function formatExecutionSummaryMarkdown(
+    run: ExecutionRun,
+    delta?: RunComparisonDelta
+): string {
+    const counts = computeExecutionCounts(run);
+    const perf = computePerformanceSummary(run, 5);
+    const clusters = computeFailureClusters(run);
+    const executed = counts.passed + counts.failed + counts.errored;
+    const passRate = executed > 0 ? `${((counts.passed / executed) * 100).toFixed(1)}%` : '—';
+    const lines: string[] = [
+        `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${run.name})`,
+        '',
+        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${run.framework} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
+        `- **Pass Rate:** ${passRate} (${counts.passed} passed, ${counts.failed + counts.errored} failed, ${counts.skipped} skipped, ${counts.totalSelected} selected)`,
+        `- **Wall-Clock Duration:** ${formatDurationMs(run.durationMs)}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
+    ];
+
+    if (delta) {
+        const deltaBits: string[] = [];
+        if (delta.regressionScenarioIds.length > 0) {
+            deltaBits.push(`${delta.regressionScenarioIds.length} new regression(s)`);
+        }
+        if (delta.fixedScenarioIds.length > 0) {
+            deltaBits.push(`${delta.fixedScenarioIds.length} fixed`);
+        }
+        if (delta.durationDeltaMs !== undefined) {
+            const sign = delta.durationDeltaMs > 0 ? '+' : '-';
+            deltaBits.push(`duration ${sign}${formatDurationMs(Math.abs(delta.durationDeltaMs))}`);
+        }
+        if (deltaBits.length > 0) {
+            lines.push(`- **vs Run #${delta.previousSequenceNumber}:** ${deltaBits.join(' · ')}`);
+        }
+    }
+
+    if (clusters.length > 0) {
+        lines.push('', `### Failures (${counts.failed + counts.errored} across ${clusters.length} group${clusters.length === 1 ? '' : 's'})`);
+        for (const c of clusters.slice(0, 10)) {
+            lines.push(`- **(${c.count}×)** \`${c.signature}\``);
+        }
+    }
+
+    if (perf.slowestSteps.length > 0) {
+        lines.push('', '### Slowest Steps');
+        for (const st of perf.slowestSteps.slice(0, 5)) {
+            lines.push(`- **${formatDurationMs(st.durationMs)}** — \`${st.stepText}\` *(${st.scenarioName})*`);
+        }
+    }
+
+    return lines.join('\n');
+}
+
+/**
+ * Strips ANSI escape sequences safely from untrusted execution output.
+ */
+export function stripAnsi(text: string): string {
+    // eslint-disable-next-line no-control-regex
+    return text.replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g, '');
+}
+
+/**
+ * Formats a duration in milliseconds for compact UI display.
+ * Returns `undefined` when timing is unavailable so UI never displays fake zeros.
+ */
+export function formatDurationMs(durationMs: number | undefined): string {
+    if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+        return '—';
+    }
+    if (durationMs < 1000) {
+        return `${Math.round(durationMs)}ms`;
+    }
+    const totalSeconds = durationMs / 1000;
+    if (totalSeconds < 60) {
+        return `${totalSeconds.toFixed(2)}s`;
+    }
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = Math.round(totalSeconds % 60);
+    if (mins < 60) {
+        return `${mins}m ${secs}s`;
+    }
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hours}h ${remMins}m`;
+}
+
+/**
+ * Conservatively extracts structured expected/actual values ONLY when an error
+ * message uses an unambiguous structured assertion pattern. Returns undefined
+ * otherwise to avoid fabricating values.
+ */
+export function extractStructuredAssertionDiff(errorText: string): { expected: string; actual: string } | undefined {
+    if (!errorText || errorText.length > 16000) {
+        return undefined;
+    }
+
+    // Pattern 1: Explicit labeled multiline / single-line Expected: ... Actual: ...
+    const explicitMatch = errorText.match(
+        /(?:^|\n)\s*Expected\s*:\s*([^\r\n]+)\r?\n\s*(?:Actual|Received|Got|But was)\s*:\s*([^\r\n]+)/i
+    );
+    if (explicitMatch) {
+        const expected = explicitMatch[1].trim();
+        const actual = explicitMatch[2].trim();
+        if (expected.length > 0 && actual.length > 0) {
+            return { expected, actual };
+        }
+    }
+
+    // Pattern 2: Python unittest / pytest style "AssertionError: <actual> != <expected>"
+    const pyNeqMatch = errorText.match(/AssertionError:\s*(.+?)\s*!=\s*(.+?)(?:\r?\n|$)/);
+    if (pyNeqMatch) {
+        const actual = pyNeqMatch[1].trim();
+        const expected = pyNeqMatch[2].trim();
+        if (expected.length > 0 && actual.length > 0 && !actual.includes('AssertionError')) {
+            return { expected, actual };
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * Extracts exception type name from common error trace formats (Python, JS, JVM, .NET)
+ * when unambiguously present.
+ */
+export function extractExceptionType(errorText: string): string | undefined {
+    if (!errorText) {
+        return undefined;
+    }
+    const lines = errorText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const match = lines[i].match(/^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|AssertionError))\b\s*:/);
+        if (match) {
+            return match[1];
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Parses file path and line references from stack traces (Python `File "...", line N`
+ * and JS/TS/JVM `at ... (path:line:col)`).
+ */
+export function extractStackTraceLocations(stackTrace: string): Array<{ filePath: string; line: number; rawLine: string }> {
+    const locations: Array<{ filePath: string; line: number; rawLine: string }> = [];
+    if (!stackTrace) {
+        return locations;
+    }
+
+    const lines = stackTrace.split(/\r?\n/);
+    for (const rawLine of lines) {
+        const pyMatch = rawLine.match(/File\s+"([^"]+)",\s*line\s+(\d+)/);
+        if (pyMatch) {
+            const lineNum = parseInt(pyMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: pyMatch[1], line: lineNum, rawLine });
+            }
+            continue;
+        }
+        const jsMatch = rawLine.match(/\(?([A-Za-z]:\\[^():\r\n]+|\/[^():\r\n]+):(\d+)(?::\d+)?\)?/);
+        if (jsMatch) {
+            const lineNum = parseInt(jsMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: jsMatch[1], line: lineNum, rawLine });
+            }
+        }
+    }
+    return locations;
+}

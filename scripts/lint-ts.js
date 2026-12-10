@@ -324,7 +324,7 @@ function lintFile(filePath) {
             );
         }
 
-        if (relPath === 'src/statistics.ts') {
+        if (relPath === 'src/statistics.ts' || relPath === 'src/executionInspector/inspectorPanel.ts') {
             const inlineHandlerMatch = /(\son(?:click|change|input)\s*=|javascript:void)/i.exec(lineText);
             if (inlineHandlerMatch) {
                 report(
