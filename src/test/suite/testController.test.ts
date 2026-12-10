@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { GherkinTestController, extractLineFromId, getCanonicalId } from '../../testController';
 import { ConfigurationService } from '../../configuration';
+import { ExecutionResultStore } from '../../executionInspector/store';
 
 suite('GherkinTestController Test Suite', () => {
     let originalGetWorkspaceFolder: any;
@@ -574,6 +575,52 @@ Feature: Debug Feature
             testControllerPrivate.controller.createTestRun = originalCreateTestRun;
         } finally {
             vscode.commands.executeCommand = originalExecuteCommand;
+        }
+    });
+
+    test('Collects only leaf executable test cases and refuses to broaden rerunTarget scope', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'inspector_leaves.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Inspector Leaves',
+            '  Scenario: Plain scenario',
+            '    Given step one',
+            '  Scenario Outline: Outline case',
+            '    Given value <x>',
+            '    Examples:',
+            '      | x |',
+            '      | a |',
+            '      | b |'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-ei-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const inspectorController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        try {
+            const priv = inspectorController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const leaves: vscode.TestItem[] = priv.collectExecutableLeafItems([fileItem]);
+            // 1 plain scenario + 2 outline example rows = 3 executable cases (containers excluded)
+            assert.strictEqual(leaves.length, 3);
+            const descriptors = leaves.map((item: vscode.TestItem) => priv.describeExecutableItem(item));
+            assert.strictEqual(descriptors[0].isOutlineExample, false);
+            assert.strictEqual(descriptors[0].scenarioName, 'Plain scenario');
+            assert.strictEqual(descriptors[1].isOutlineExample, true);
+            assert.strictEqual(descriptors[1].scenarioName, 'Outline case');
+            assert.strictEqual(descriptors[1].exampleLabel, 'x=a');
+            assert.strictEqual(descriptors[2].isOutlineExample, true);
+            assert.strictEqual(descriptors[2].exampleLabel, 'x=b');
+
+            // Refuses to broaden scope when an exact line target does not exist
+            const res = await inspectorController.rerunTarget(featureUri, 999);
+            assert.strictEqual(res.executed, false);
+            assert.ok(res.reason && res.reason.includes('999'));
+        } finally {
+            inspectorController.dispose();
+            store.dispose();
         }
     });
 });

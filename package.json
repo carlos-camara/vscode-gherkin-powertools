@@ -282,6 +282,13 @@
           "maximum": 60000,
           "markdownDescription": "Duration threshold in milliseconds above which an inline step duration badge is highlighted as slow (`🐢`)."
         },
+        "gherkinPowerTools.execution.autoOpenInspector": {
+          "type": "boolean",
+          "order": 35,
+          "scope": "resource",
+          "default": false,
+          "markdownDescription": "Automatically open the **Gherkin Execution Inspector** editor tab when a test run starts from the Test Explorer. Disabled by default so test runs stay non-intrusive."
+        },
         "gherkinPowerTools.inlayHints.enabled": {
           "type": "boolean",
           "order": 36,
@@ -539,6 +546,91 @@
         "command": "gherkinPowerTools.diagnostics.explainCompletionRanking",
         "title": "Explain Completion Ranking",
         "category": "Gherkin PowerTools"
+      },
+      {
+        "command": "gherkinPowerTools.execution.openInspector",
+        "title": "Open Execution Inspector",
+        "category": "Gherkin PowerTools",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.inspectLatest",
+        "title": "Inspect Latest Execution",
+        "category": "Gherkin PowerTools",
+        "icon": "$(history)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.inspectTestItem",
+        "title": "Inspect Test Execution",
+        "category": "Gherkin PowerTools",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.showOverview",
+        "title": "Show Execution Overview",
+        "category": "Gherkin PowerTools",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.showTimeline",
+        "title": "Show Execution Timeline",
+        "category": "Gherkin PowerTools",
+        "icon": "$(graph-line)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.showFailures",
+        "title": "Show Execution Failures",
+        "category": "Gherkin PowerTools",
+        "icon": "$(error)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.showOutput",
+        "title": "Show Execution Output",
+        "category": "Gherkin PowerTools",
+        "icon": "$(output)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.clearHistory",
+        "title": "Clear Recent Executions",
+        "category": "Gherkin PowerTools",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.refreshSidebar",
+        "title": "Refresh Execution Views",
+        "category": "Gherkin PowerTools",
+        "icon": "$(refresh)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gherkinExecution",
+          "title": "Gherkin Execution",
+          "icon": "assets/execution-inspector.svg"
+        }
+      ]
+    },
+    "views": {
+      "gherkinExecution": [
+        {
+          "id": "gherkinPowerTools.views.currentExecution",
+          "name": "Current Execution"
+        },
+        {
+          "id": "gherkinPowerTools.views.executionAnalysis",
+          "name": "Execution Analysis"
+        },
+        {
+          "id": "gherkinPowerTools.views.recentExecutions",
+          "name": "Recent Executions"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "gherkinPowerTools.views.currentExecution",
+        "contents": "No test executions recorded in this session yet.\n\nRun any feature, scenario, or example row from the native VS Code Testing view to monitor live progress, timelines, and failures here.\n[Open Testing View](command:workbench.view.testing.focus)\n[Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)"
       }
     ],
     "submenus": [
@@ -579,6 +671,43 @@
           "command": "gherkinPowerTools.testExplorerEditAndRun",
           "when": "view == workbench.view.testing",
           "group": "navigation"
+        },
+        {
+          "command": "gherkinPowerTools.execution.openInspector",
+          "when": "view == workbench.view.testing",
+          "group": "navigation@2"
+        },
+        {
+          "command": "gherkinPowerTools.execution.openInspector",
+          "when": "view == gherkinPowerTools.views.currentExecution",
+          "group": "navigation@1"
+        },
+        {
+          "command": "gherkinPowerTools.execution.inspectLatest",
+          "when": "view == gherkinPowerTools.views.currentExecution",
+          "group": "navigation@2"
+        },
+        {
+          "command": "gherkinPowerTools.execution.refreshSidebar",
+          "when": "view == gherkinPowerTools.views.currentExecution",
+          "group": "navigation@3"
+        },
+        {
+          "command": "gherkinPowerTools.execution.clearHistory",
+          "when": "view == gherkinPowerTools.views.recentExecutions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "gherkinPowerTools.execution.refreshSidebar",
+          "when": "view == gherkinPowerTools.views.recentExecutions",
+          "group": "navigation@2"
+        }
+      ],
+      "test/item/context": [
+        {
+          "command": "gherkinPowerTools.execution.inspectTestItem",
+          "when": "testId =~ /#scenario:/",
+          "group": "navigation@2"
         }
       ]
     },

@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import inspect
+import traceback
 from behave.formatter.base import Formatter
 
 class VSCodeFormatter(Formatter):
@@ -12,6 +13,7 @@ class VSCodeFormatter(Formatter):
         super(VSCodeFormatter, self).__init__(stream_opener, config)
         self._step_queue = []
         self._scenario_executed_step = False
+        self._active_step_impl = None
         self._events_fp = None
         events_file = os.environ.get("VSCODE_BEHAVE_EVENTS_FILE")
         if events_file:
@@ -32,6 +34,7 @@ class VSCodeFormatter(Formatter):
                     if status_name in ('untested', 'skipped'):
                         status_name = 'skipped'
                     self._emit("step", {
+                        "keyword": getattr(remaining_step, 'keyword', '').strip(),
                         "name": getattr(remaining_step, 'name', ''),
                         "line": getattr(remaining_step, 'line', None),
                         "status": status_name,
@@ -50,12 +53,14 @@ class VSCodeFormatter(Formatter):
             self.current_scenario = None
         self._step_queue = []
         self._scenario_executed_step = False
+        self._active_step_impl = None
 
     def feature(self, feature):
         self._finalize_current_scenario()
+        filename = getattr(feature, "filename", None)
         self._emit("feature", {
             "name": feature.name,
-            "filename": feature.filename,
+            "filename": os.path.abspath(filename) if filename else None,
             "line": feature.line
         })
 
@@ -64,20 +69,45 @@ class VSCodeFormatter(Formatter):
         self.current_scenario = scenario
         self.scenario_context = None
         self.last_context_snapshot = None
+        filename = getattr(scenario, "filename", None)
         self._emit("scenario", {
             "name": scenario.name,
-            "filename": scenario.filename,
+            "filename": os.path.abspath(filename) if filename else None,
             "line": scenario.line
         })
 
     def match(self, match):
         self._scenario_executed_step = True
+        self._active_step_impl = self._extract_match_location(match)
         if self._step_queue:
             current_step = self._step_queue[0]
-            self._emit("step_start", {
+            payload = {
+                "keyword": getattr(current_step, 'keyword', '').strip(),
                 "name": current_step.name,
                 "line": current_step.line
-            })
+            }
+            if self._active_step_impl:
+                payload["impl_file"], payload["impl_line"] = self._active_step_impl
+            self._emit("step_start", payload)
+
+    def _extract_match_location(self, match):
+        try:
+            if not match:
+                return None
+            loc = getattr(match, "location", None)
+            filename = getattr(loc, "filename", None) if loc else None
+            line = getattr(loc, "line", None) if loc else None
+            if filename and not str(filename).startswith("<"):
+                return (os.path.abspath(str(filename)), int(line) if isinstance(line, int) and line > 0 else 1)
+            func = getattr(match, "func", None)
+            if func is not None:
+                src_file = inspect.getsourcefile(func)
+                if src_file and not str(src_file).startswith("<"):
+                    _, start_line = inspect.getsourcelines(func)
+                    return (os.path.abspath(str(src_file)), int(start_line) if start_line and start_line > 0 else 1)
+        except Exception:
+            pass
+        return None
 
     def result(self, step):
         self._scenario_executed_step = True
@@ -90,19 +120,32 @@ class VSCodeFormatter(Formatter):
         self.last_context_snapshot = self._build_context_snapshot()
 
         data = {
+            "keyword": getattr(step, 'keyword', '').strip(),
             "name": step.name,
             "line": getattr(step, 'line', None),
             "status": step.status.name if hasattr(step.status, 'name') else str(step.status),
             "duration": getattr(step, 'duration', 0)
         }
+        if self._active_step_impl:
+            data["impl_file"], data["impl_line"] = self._active_step_impl
+        self._active_step_impl = None
         
         if data["status"] in ["failed", "error", "hook_error", "undefined"]:
             if getattr(step, "location", None):
-                import os
                 filename = getattr(step.location, "filename", None)
                 if filename:
                     data["error_file"] = os.path.abspath(filename)
                 data["error_line"] = getattr(step.location, "line", None)
+
+            exc = getattr(step, "exception", None)
+            if exc is not None:
+                data["exception_type"] = type(exc).__name__
+                tb = getattr(step, "exc_traceback", None)
+                if tb is not None:
+                    try:
+                        data["stack_trace"] = "".join(traceback.format_exception(type(exc), exc, tb)).strip()
+                    except Exception:
+                        pass
             
             error_msg = getattr(step, "error_message", None)
             if error_msg:

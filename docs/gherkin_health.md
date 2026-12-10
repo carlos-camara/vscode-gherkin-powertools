@@ -42,7 +42,7 @@ Note that Ambiguous Steps, Undefined Steps, and Syntax Errors are handled instan
 
 To prevent Quick Fixes from applying edits to stale code (e.g. if you continue typing before clicking the lightbulb), Gherkin PowerTools strictly guards its diagnostics using an internal `diagnosticRegistry` and document version validation. This isolates machine-readable diagnostic data from human-readable error messages.
 
-**Important:** This dashboard provides *static source analysis*. It does **not** provide runtime test execution results, code coverage, pass/fail rates, or act as an Allure replacement.
+**Important:** This dashboard provides *static source analysis* of your `.feature` and Python step files. For live runtime test execution results, pass rates, step timelines, and failure inspection, use the dedicated **Gherkin Execution Inspector** ([Run & Debug Guide](run_and_debug.md#gherkin-execution-inspector)).
 
 ---
 

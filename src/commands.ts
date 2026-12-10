@@ -119,5 +119,50 @@ export const GherkinPowerToolsCommands = {
         id: 'gherkinPowerTools.diagnostics.explainCompletionRanking',
         title: 'Explain Completion Ranking',
         category: CommandCategory
+    },
+    openExecutionInspector: {
+        id: 'gherkinPowerTools.execution.openInspector',
+        title: 'Open Execution Inspector',
+        category: CommandCategory
+    },
+    inspectLatestExecution: {
+        id: 'gherkinPowerTools.execution.inspectLatest',
+        title: 'Inspect Latest Execution',
+        category: CommandCategory
+    },
+    inspectTestExecution: {
+        id: 'gherkinPowerTools.execution.inspectTestItem',
+        title: 'Inspect Test Execution',
+        category: CommandCategory
+    },
+    showExecutionOverview: {
+        id: 'gherkinPowerTools.execution.showOverview',
+        title: 'Show Execution Overview',
+        category: CommandCategory
+    },
+    showExecutionTimeline: {
+        id: 'gherkinPowerTools.execution.showTimeline',
+        title: 'Show Execution Timeline',
+        category: CommandCategory
+    },
+    showExecutionFailures: {
+        id: 'gherkinPowerTools.execution.showFailures',
+        title: 'Show Execution Failures',
+        category: CommandCategory
+    },
+    showExecutionOutput: {
+        id: 'gherkinPowerTools.execution.showOutput',
+        title: 'Show Execution Output',
+        category: CommandCategory
+    },
+    clearRecentExecutions: {
+        id: 'gherkinPowerTools.execution.clearHistory',
+        title: 'Clear Recent Executions',
+        category: CommandCategory
+    },
+    refreshExecutionSidebar: {
+        id: 'gherkinPowerTools.execution.refreshSidebar',
+        title: 'Refresh Execution Views',
+        category: CommandCategory
     }
 } as const;
