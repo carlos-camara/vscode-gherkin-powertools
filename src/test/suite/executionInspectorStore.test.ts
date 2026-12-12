@@ -800,4 +800,41 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(counts.skipped, 1);
         assert.strictEqual(counts.pending, 0);
     });
+
+    test('Preserves runner-reported skipReason on skipped scenarios', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'skip-reason-run',
+            name: 'Skip test',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://skip',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        const normalizer = new BehaveEventNormalizer('skip-reason-run');
+        const resolve = () => ({
+            id: 'sc-skip',
+            featureId: 'f1',
+            featureName: 'Payments',
+            featureUri: 'file:///ws/payments.feature',
+            scenarioId: 'sc-skip',
+            scenarioName: 'Card gateway sandbox',
+            isOutlineExample: false,
+            line: 10
+        });
+        for (const raw of [
+            { event: 'scenario', data: { name: 'Card gateway sandbox', line: 10 } },
+            { event: 'scenario_result', data: { line: 10, status: 'skipped', skip_reason: 'Disabled in CI without sandbox token' } }
+        ]) {
+            for (const ev of normalizer.normalize(raw, resolve, 1050)) {
+                store.applyEvent(ev);
+            }
+        }
+        store.applyEvent({ type: 'run_finished', runId: 'skip-reason-run', timestamp: 1100 });
+        const sc = store.getRun('skip-reason-run')!.scenarios[0];
+        assert.strictEqual(sc.status, 'skipped');
+        assert.strictEqual(sc.skipReason, 'Disabled in CI without sandbox token');
+    });
 });

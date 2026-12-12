@@ -97,6 +97,7 @@ export interface ScenarioExecution {
     durationMs?: number;
     steps: StepExecution[];
     error?: ExecutionError;
+    skipReason?: string;
     output: string;
     outputTruncated?: boolean;
     timingComplete: boolean;
@@ -331,6 +332,7 @@ export type NormalizedExecutionEvent =
           durationMs?: number;
           endTime?: number;
           error?: ExecutionError;
+          skipReason?: string;
           timingComplete?: boolean;
       }
     | {

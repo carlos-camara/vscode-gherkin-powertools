@@ -339,6 +339,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.error) {
                     scenario.error = event.error;
                 }
+                if (event.skipReason) {
+                    scenario.skipReason = event.skipReason;
+                }
                 if (event.timingComplete !== undefined) {
                     scenario.timingComplete = event.timingComplete;
                 } else if (scenario.durationMs === undefined && nextStatus !== 'skipped' && nextStatus !== 'cancelled') {

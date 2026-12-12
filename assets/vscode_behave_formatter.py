@@ -44,10 +44,14 @@ class VSCodeFormatter(Formatter):
             error_msg = getattr(self.current_scenario, "error_message", None)
             if error_msg:
                 error_msg = error_msg.strip()
+            skip_reason = getattr(self.current_scenario, "skip_reason", None)
+            if skip_reason:
+                skip_reason = str(skip_reason).strip()
             self._emit("scenario_result", {
                 "line": self.current_scenario.line,
                 "status": self.current_scenario.status.name if hasattr(self.current_scenario.status, 'name') else str(self.current_scenario.status),
                 "error_message": error_msg,
+                "skip_reason": skip_reason,
                 "context_snapshot": getattr(self, 'last_context_snapshot', None)
             })
             self.current_scenario = None

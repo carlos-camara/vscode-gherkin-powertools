@@ -263,6 +263,10 @@ export class BehaveEventNormalizer {
                 ? Math.max(0, now - this.scenarioStartTime)
                 : undefined;
 
+            const skipReason = typeof data.skip_reason === 'string' && data.skip_reason.trim()
+                ? data.skip_reason.trim()
+                : undefined;
+
             events.push({
                 type: 'scenario_finished',
                 runId: this.runId,
@@ -270,7 +274,8 @@ export class BehaveEventNormalizer {
                 status,
                 durationMs,
                 endTime: now,
-                error
+                error,
+                skipReason
             });
 
             this.currentScenarioId = undefined;

@@ -1530,6 +1530,21 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     background: var(--ei-amber);
     border: 1.5px solid var(--ei-card);
 }
+.map-grid-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--ei-muted);
+}
+.map-legend-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 999px;
+    background: var(--ei-amber);
+    display: inline-block;
+}
 .map-cell.passed { background: var(--ei-passed); }
 .map-cell.failed, .map-cell.undefined, .map-cell.ambiguous { background: var(--ei-failed); }
 .map-cell.errored { background: var(--ei-errored); }
@@ -2261,6 +2276,49 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     background: var(--ei-bg);
 }
 
+.timeline-empty-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.timeline-empty-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--ei-hairline);
+    background: var(--ei-bg);
+}
+.timeline-empty-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 700;
+    flex-shrink: 0;
+    background: color-mix(in srgb, var(--ei-fg) 8%, transparent);
+    color: var(--ei-muted);
+}
+.timeline-empty-icon.skipped { background: color-mix(in srgb, var(--ei-skipped) 18%, transparent); color: var(--ei-muted); }
+.timeline-empty-icon.cancelled { background: color-mix(in srgb, var(--ei-warning) 18%, transparent); color: var(--ei-warning); }
+.timeline-empty-icon.errored, .timeline-empty-icon.failed { background: color-mix(in srgb, var(--ei-failed) 15%, transparent); color: var(--ei-failed); }
+.skip-reason-box {
+    margin-top: 6px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--ei-fg) 5.5%, transparent);
+    border: 1px solid var(--ei-hairline);
+    font-family: var(--ei-mono);
+    font-size: 11.5px;
+    color: var(--ei-fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
 .empty-state {
     max-width: 500px;
     margin: 64px auto;
@@ -2859,7 +2917,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             const title = sc.featureName + ' › ' + formatScenarioTitle(sc) + ' · ' + statusLabel(sc.status) + (sc.durationMs !== undefined ? ' · ' + fmtMs(sc.durationMs) : '') + (isSlowest ? ' · Slowest' : '');
             const isSel = snapshot.selection.scenarioId === sc.id;
             return '<button type="button" class="map-cell ' + esc(sc.status) + (isSel ? ' selected' : '') + (isSlowest ? ' slowest' : '') + '" ' +
-                'role="gridcell" data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '" ' +
+                'role="gridcell" data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
                 'aria-label="' + esc(title) + '">' + statusSymbol(sc.status) + '</button>';
         };
 
@@ -2868,7 +2926,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             const isSel = snapshot.selection.scenarioId === sc.id;
             const showSub = !hideFeatureSub && distinctFeatures > 1;
             return '<button type="button" class="map-list-card ' + esc(sc.status) + (isSel ? ' selected' : '') + '" ' +
-                'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '">' +
+                'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
                 '<span class="map-card-badge ' + esc(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
                     '<div class="map-card-name">' + esc(formatScenarioTitle(sc)) + '</div>' +
@@ -2937,7 +2995,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
             mapBodyHtml = isList
                 ? '<div class="map-list-grid" aria-label="Execution scenario list">' + pageScenarios.map(sc => renderListCard(sc, false)).join('') + '</div>'
-                : '<div class="exec-map-grid" role="grid" aria-label="Execution map">' + pageScenarios.map(renderCell).join('') + '</div>';
+                : '<div class="exec-map-grid" role="grid" aria-label="Execution map">' + pageScenarios.map(renderCell).join('') + '</div>' +
+                  (markSlowest && pageScenarios.some(s => s.id === slowestScId)
+                      ? '<div class="map-grid-legend"><span class="map-legend-dot" aria-hidden="true"></span><span>Slowest scenario in run</span></div>'
+                      : '');
 
             mapPaginationHtml = renderPaginationBar({
                 page: curPage,
@@ -3410,21 +3471,46 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const failedSteps = steps.filter(s => isFail(s.status)).length;
         const skippedSteps = steps.filter(s => s.status === 'skipped').length;
         const executedSteps = steps.filter(s => s.status !== 'pending' && s.status !== 'skipped').length;
+        const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
+        const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
+
+        let scFileShort = '';
+        if (selected.featureUri) {
+            try {
+                scFileShort = decodeURIComponent(selected.featureUri.split('/').pop() || '');
+            } catch {
+                scFileShort = '';
+            }
+        }
+
+        const stepCountSummary = steps.length > 0
+            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped')
+            : (selected.status === 'skipped'
+                ? 'Skipped before running steps'
+                : (selected.status === 'cancelled'
+                    ? 'Cancelled before execution'
+                    : (selected.status === 'pending' ? (run.isActive ? 'Queued in active execution' : 'Not executed in this run') : 'No steps recorded')));
 
         const summaryHtml = '<section class="section-card">' +
             '<div class="section-header" style="margin-bottom:6px;">' +
                 '<div>' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;">' + statusSymbol(selected.status) + ' ' + esc(formatScenarioTitle(selected)) + '</div>' +
-                    '<div style="font-size:12px;color:var(--ei-muted);margin-top:2px;">' + esc(selected.featureName) + (selected.exampleLabel ? ' · Example: ' + esc(selected.exampleLabel) : '') + ' · ' + executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped</div>' +
+                    '<div style="font-size:12px;color:var(--ei-muted);margin-top:2px;">' + esc(selected.featureName) + (selected.exampleLabel ? ' · Example: ' + esc(selected.exampleLabel) : '') + ' · ' + esc(stepCountSummary) + '</div>' +
                     (selected.tags && selected.tags.length > 0
                         ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
                         : '') +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
                     '<span class="meta-pill status-' + esc(selected.status) + '">' + esc(statusLabel(selected.status)) + '</span>' +
-                    '<span class="meta-pill">' + esc(fmtMs(selected.durationMs)) + '</span>' +
+                    (typeof selected.durationMs === 'number' ? '<span class="meta-pill">' + esc(fmtMs(selected.durationMs)) + '</span>' : '') +
+                    (canRunSc
+                        ? '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="Run this scenario via native TestController">' + svgIcon('play', 11) + '<span>Run</span></button>'
+                        : '') +
+                    (canDebugSc
+                        ? '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
+                        : '') +
                     (selected.featureUri && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">Open Feature</button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + svgIcon('file', 12) + '<span>Open Feature</span></button>'
                         : '') +
                     (isFail(selected.status)
                         ? '<button class="btn compact danger" type="button" data-action="open-failure-scenario" data-scenario-id="' + esc(selected.id) + '">Inspect Failure</button>'
@@ -3433,6 +3519,58 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             '</div>' +
             renderSiblingStrip(run, selected, 'timeline') +
         '</section>';
+
+        if (steps.length === 0) {
+            let emptyHeading = 'No Step Events Recorded';
+            let emptyDesc = run.capabilities.stepStatus
+                ? 'This scenario completed without emitting individual step events.'
+                : 'Step-level execution details are not provided by this framework.';
+
+            if (selected.status === 'skipped') {
+                emptyHeading = 'Scenario Skipped';
+                emptyDesc = selected.skipReason
+                    ? 'Reported skip reason from test runner:'
+                    : 'No steps were executed. Scenarios are typically skipped by a tag filter (--tags or default_tags in behave.ini), a lifecycle hook calling scenario.skip(), or an excluded feature.';
+            } else if (selected.status === 'pending') {
+                emptyHeading = run.isActive ? 'Waiting to Execute' : 'Scenario Not Executed';
+                emptyDesc = run.isActive
+                    ? 'This scenario is queued in the active run and has not started yet.'
+                    : 'This scenario was queued for execution, but the run ended before reaching it (for example, an earlier feature failed to parse or exited early).';
+            } else if (selected.status === 'cancelled') {
+                emptyHeading = 'Scenario Cancelled';
+                emptyDesc = 'The test run was cancelled before this scenario executed.';
+            } else if (selected.status === 'errored' && selected.error) {
+                emptyHeading = 'Failed Before Running Steps';
+                emptyDesc = 'The runner reported an error before any steps in this scenario executed:';
+            }
+
+            const srcDisplay = scFileShort ? (scFileShort + (selected.line ? ':' + selected.line : '')) : '';
+            const emptyCard = '<section class="section-card timeline-empty-card" aria-label="Scenario execution status">' +
+                '<div class="timeline-empty-banner">' +
+                    '<span class="timeline-empty-icon ' + esc(selected.status) + '" aria-hidden="true">' + statusSymbol(selected.status) + '</span>' +
+                    '<div style="flex:1;min-width:0;">' +
+                        '<div style="font-weight:600;font-size:13.5px;">' + esc(emptyHeading) + '</div>' +
+                        '<div style="font-size:12px;color:var(--ei-muted);margin-top:3px;line-height:1.5;">' + esc(emptyDesc) + '</div>' +
+                        (selected.skipReason ? '<div class="skip-reason-box">' + esc(selected.skipReason) + '</div>' : '') +
+                        (selected.error && selected.error.message ? '<div class="skip-reason-box" style="color:var(--ei-failed);">' + esc(extractErrorHeadline(selected)) + '</div>' : '') +
+                    '</div>' +
+                '</div>' +
+                '<div class="detail-kv" style="margin-bottom:0;">' +
+                    '<div class="detail-k">Feature</div><div>' + esc(selected.featureName) + '</div>' +
+                    '<div class="detail-k">Source</div><div>' +
+                        (selected.featureUri && run.capabilities.sourceNavigation
+                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + esc(srcDisplay || selected.featureUri) + '</button>'
+                            : '<span style="color:var(--ei-muted);">Unavailable</span>') +
+                    '</div>' +
+                    (selected.tags && selected.tags.length > 0
+                        ? '<div class="detail-k">Tags</div><div style="display:flex;flex-wrap:wrap;gap:4px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
+                        : '') +
+                    '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selected.status) + '">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span></div>' +
+                '</div>' +
+            '</section>';
+
+            return selectorBar + summaryHtml + emptyCard;
+        }
 
         const measuredSteps = steps.filter(s => typeof s.durationMs === 'number' && Number.isFinite(s.durationMs));
         const hasTimestamps = Boolean(
@@ -3901,12 +4039,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const scId = cell.getAttribute('data-hover-scenario');
         const sc = run.scenarios.find(s => s.id === scId);
         if (!sc) { return; }
+        const isSlowest = cell.getAttribute('data-slowest') === '1';
         const tagsHtml = sc.tags && sc.tags.length > 0
             ? '<div style="display:flex;flex-wrap:wrap;gap:3px;margin-top:5px;">' + sc.tags.slice(0, 5).map(t => '<span class="tag-pill" style="font-size:10px;padding:0 5px;">' + esc(t) + '</span>').join('') + '</div>'
             : '';
         pop.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">' +
-                '<span class="meta-pill status-' + esc(sc.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(sc.status) + ' ' + esc(statusLabel(sc.status)) + '</span>' +
+                '<span style="display:inline-flex;align-items:center;gap:5px;">' +
+                    '<span class="meta-pill status-' + esc(sc.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(sc.status) + ' ' + esc(statusLabel(sc.status)) + '</span>' +
+                    (isSlowest ? '<span class="slow-tag" style="margin-left:0;">Slowest</span>' : '') +
+                '</span>' +
                 '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(fmtMs(sc.durationMs)) + '</span>' +
             '</div>' +
             '<div style="font-weight:600;line-height:1.3;">' + esc(formatScenarioTitle(sc)) + '</div>' +
