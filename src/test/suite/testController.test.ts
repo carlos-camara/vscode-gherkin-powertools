@@ -6,6 +6,7 @@ import * as os from 'os';
 import { GherkinTestController, extractLineFromId, getCanonicalId } from '../../testController';
 import { ConfigurationService } from '../../configuration';
 import { ExecutionResultStore } from '../../executionInspector/store';
+import { computeExecutionCounts, isTerminalRunStatus, isTerminalScenarioStatus, isTerminalStepStatus } from '../../executionInspector/models';
 
 suite('GherkinTestController Test Suite', () => {
     let originalGetWorkspaceFolder: any;
@@ -620,6 +621,354 @@ Feature: Debug Feature
             assert.ok(res.reason && res.reason.includes('999'));
         } finally {
             inspectorController.dispose();
+            store.dispose();
+        }
+    });
+
+    test('Lifecycle integration: normal success reconciles native Testing and Execution Inspector identically', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'lifecycle_success.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Normal Success',
+            '  Scenario: First passes',
+            '    Given step one',
+            '  Scenario: Second passes',
+            '    Given step two'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-lc-ok-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const lcController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"First passes"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"step one"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"step one","status":"passed","duration":0.02}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Second passes"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":5,"keyword":"Given","name":"step two"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":5,"keyword":"Given","name":"step two","status":"passed","duration":0.03}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"passed"}}\n'));
+                child.emit('close', 0);
+            }, 10);
+            return child;
+        };
+
+        try {
+            const priv = lcController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const nativeOutcomes: Array<{ id: string; outcome: string }> = [];
+            let endCount = 0;
+            const origCreate = priv.controller.createTestRun;
+            priv.controller.createTestRun = (req: any) => {
+                const run = origCreate.call(priv.controller, req);
+                run.passed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'passed' }); };
+                run.failed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'failed' }); };
+                run.errored = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'errored' }); };
+                run.skipped = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'skipped' }); };
+                run.end = () => { endCount++; };
+                return run;
+            };
+
+            const cts = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            cts.dispose();
+
+            assert.strictEqual(endCount, 1, 'Native TestRun.end() must be called exactly once');
+            assert.strictEqual(nativeOutcomes.filter(o => o.outcome === 'passed').length, 2);
+
+            const run = store.getLatestRun()!;
+            assert.ok(run);
+            assert.strictEqual(run.status, 'passed');
+            assert.strictEqual(isTerminalRunStatus(run.status), true);
+            assert.strictEqual(run.lateDiagnostics, undefined);
+            assert.strictEqual(run.scenarios.every(s => isTerminalScenarioStatus(s.status) && s.steps.every(st => isTerminalStepStatus(st.status))), true);
+
+            const counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.passed, 2);
+            assert.strictEqual(counts.failed, 0);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.completed, 2);
+        } finally {
+            cp.spawn = originalSpawn;
+            lcController.dispose();
+            store.dispose();
+        }
+    });
+
+    test('Lifecycle integration: cancel followed by late non-zero exit preserves cancelled in both native Testing and Inspector', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'lifecycle_cancel_err.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Cancel Race',
+            '  Scenario: Running when cancelled',
+            '    Given a slow step',
+            '  Scenario: Pending when cancelled',
+            '    Given another step'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-lc-cancel-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const lcController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const cts = new vscode.CancellationTokenSource();
+
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {
+                // Simulate late error output + non-zero close event arriving right after kill
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"failed","error_message":"Killed"}}\n'));
+                child.stderr.emit('data', Buffer.from('Terminated by signal\n'));
+                child.emit('close', 1);
+            };
+            setTimeout(() => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Running when cancelled"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"a slow step"}}\n'));
+                cts.cancel();
+            }, 10);
+            return child;
+        };
+
+        try {
+            const priv = lcController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const nativeOutcomes: Array<{ id: string; outcome: string }> = [];
+            let endCount = 0;
+            const origCreate = priv.controller.createTestRun;
+            priv.controller.createTestRun = (req: any) => {
+                const run = origCreate.call(priv.controller, req);
+                run.passed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'passed' }); };
+                run.failed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'failed' }); };
+                run.errored = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'errored' }); };
+                run.skipped = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'skipped' }); };
+                run.end = () => { endCount++; };
+                return run;
+            };
+
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(
+                nativeOutcomes.some(o => o.outcome === 'failed' || o.outcome === 'errored'),
+                false,
+                'Native TestRun must never mark items failed/errored after cancellation'
+            );
+
+            const run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'cancelled', 'Inspector must preserve cancelled status against late exit code 1');
+            assert.strictEqual(run.processError, undefined);
+            assert.strictEqual(run.scenarios.every(s => s.status === 'cancelled'), true);
+            assert.strictEqual(run.scenarios[0].steps[0].status, 'cancelled');
+            assert.ok(run.lateDiagnostics && run.lateDiagnostics.length >= 1, 'Late post-cancel event must be recorded separately');
+
+            const counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.cancelled, 2);
+            assert.strictEqual(counts.completed, 2);
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+            lcController.dispose();
+            store.dispose();
+        }
+    });
+
+    test('Lifecycle integration: process dies mid-step marks active scenario/step errored and remaining scenarios not_executed', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'lifecycle_crash_midstep.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Mid-Step Crash',
+            '  Scenario: Passes first',
+            '    Given ok step',
+            '  Scenario: Crashes mid-step',
+            '    Given first ok step',
+            '    When process crashes here',
+            '  Scenario: Never reached',
+            '    Given unreached step'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-lc-crash-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const lcController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                // Scenario 1 passes
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Passes first"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"ok step","status":"passed","duration":0.01}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                // Scenario 2 starts step 1 (passes) and step 2 (in-flight), then process crashes with exit code 139
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Crashes mid-step"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":5,"keyword":"Given","name":"first ok step","status":"passed","duration":0.01}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":6,"keyword":"When","name":"process crashes here"}}\n'));
+                child.stderr.emit('data', Buffer.from('Fatal Python error: Segmentation fault\n'));
+                child.emit('close', 139);
+            }, 10);
+            return child;
+        };
+
+        try {
+            const priv = lcController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const nativeByLabel = new Map<string, string>();
+            const origCreate = priv.controller.createTestRun;
+            priv.controller.createTestRun = (req: any) => {
+                const run = origCreate.call(priv.controller, req);
+                run.passed = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'passed'); };
+                run.failed = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'failed'); };
+                run.errored = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'errored'); };
+                run.skipped = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'skipped'); };
+                run.end = () => {};
+                return run;
+            };
+
+            const cts = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            cts.dispose();
+
+            // Native Testing agreement
+            assert.strictEqual(nativeByLabel.get('Passes first'), 'passed');
+            assert.strictEqual(nativeByLabel.get('Crashes mid-step'), 'errored');
+            assert.strictEqual(nativeByLabel.get('Never reached'), 'skipped');
+
+            // Inspector agreement & zero active children
+            const run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'failed');
+            assert.strictEqual(run.scenarios[0].status, 'passed');
+            assert.strictEqual(run.scenarios[1].status, 'errored');
+            assert.strictEqual(run.scenarios[1].steps[0].status, 'passed');
+            assert.strictEqual(run.scenarios[1].steps[1].status, 'errored');
+            assert.strictEqual(run.scenarios[2].status, 'not_executed');
+
+            const counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.passed, 1);
+            assert.strictEqual(counts.errored, 1);
+            assert.strictEqual(counts.notExecuted, 1);
+            assert.strictEqual(counts.skipped, 0);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.completed, 3);
+        } finally {
+            cp.spawn = originalSpawn;
+            lcController.dispose();
+            store.dispose();
+        }
+    });
+
+    test('Lifecycle integration: pending Scenario Outline examples, duplicate finish, and out-of-order events reconcile cleanly', async () => {
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'lifecycle_outline_dup_ooo.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Outline Edge Cases',
+            '  Scenario Outline: Parameterized',
+            '    Given value <v>',
+            '    Examples:',
+            '      | v |',
+            '      | 1 |',
+            '      | 2 |',
+            '      | 3 |'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-lc-ex-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const lcController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                // Row 1 (line 6): passes, then receives a duplicate conflicting failed result + late out-of-order step
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":6,"name":"Parameterized"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"value 1","status":"passed","duration":0.01}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":6,"status":"passed"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":6,"status":"failed","error_message":"Duplicate conflict"}}\n'));
+                // Row 2 (line 7): explicitly skipped by runner
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":7,"name":"Parameterized"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":7,"status":"skipped","skip_reason":"@skip"}}\n'));
+                // Row 3 (line 8): never reached (remains pending when Behave exits 0)
+                child.emit('close', 0);
+            }, 10);
+            return child;
+        };
+
+        try {
+            const priv = lcController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const nativeCalls: Array<{ label: string; outcome: string }> = [];
+            const origCreate = priv.controller.createTestRun;
+            priv.controller.createTestRun = (req: any) => {
+                const run = origCreate.call(priv.controller, req);
+                run.passed = (it: vscode.TestItem) => { nativeCalls.push({ label: it.label, outcome: 'passed' }); };
+                run.failed = (it: vscode.TestItem) => { nativeCalls.push({ label: it.label, outcome: 'failed' }); };
+                run.errored = (it: vscode.TestItem) => { nativeCalls.push({ label: it.label, outcome: 'errored' }); };
+                run.skipped = (it: vscode.TestItem) => { nativeCalls.push({ label: it.label, outcome: 'skipped' }); };
+                run.end = () => {};
+                return run;
+            };
+
+            const cts = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            cts.dispose();
+
+            // Row 1 must only be finalized once as 'passed' in native Testing (duplicate 'failed' ignored)
+            const row1Native = nativeCalls.filter(c => c.label === 'v=1');
+            assert.deepStrictEqual(row1Native, [{ label: 'v=1', outcome: 'passed' }]);
+            assert.ok(nativeCalls.some(c => c.label === 'v=2' && c.outcome === 'skipped'));
+            assert.ok(nativeCalls.some(c => c.label === 'v=3' && c.outcome === 'skipped'));
+
+            const run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'passed');
+            assert.strictEqual(run.scenarios[0].status, 'passed');
+            assert.strictEqual(run.scenarios[1].status, 'skipped');
+            assert.strictEqual(run.scenarios[1].skipReason, '@skip');
+            assert.strictEqual(run.scenarios[2].status, 'not_executed');
+
+            const counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.passed, 1);
+            assert.strictEqual(counts.skipped, 1);
+            assert.strictEqual(counts.notExecuted, 1);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.completed, 3);
+            assert.strictEqual(counts.totalSelected, 3);
+        } finally {
+            cp.spawn = originalSpawn;
+            lcController.dispose();
             store.dispose();
         }
     });

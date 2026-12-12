@@ -1,14 +1,22 @@
 import * as vscode from 'vscode';
 import {
+    ExecutionError,
     ExecutionRun,
+    ExecutionRunStatus,
     ExecutionSelectionState,
+    ExecutionStatus,
     InspectorTab,
+    LateExecutionDiagnostic,
     NormalizedExecutionEvent,
     ScenarioExecution,
     StepExecution,
+    canTransitionRunStatus,
+    canTransitionScenarioStatus,
+    canTransitionStepStatus,
     isFailureStatus,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
+    isTerminalStepStatus,
     normalizeStatus
 } from './models';
 
@@ -29,6 +37,7 @@ export interface ExecutionStoreChangeEvent {
 const DEFAULT_MAX_COMPLETED_RUNS = 5;
 const DEFAULT_MAX_RUN_OUTPUT_CHARS = 512 * 1024;
 const DEFAULT_MAX_SCENARIO_OUTPUT_CHARS = 64 * 1024;
+const MAX_LATE_DIAGNOSTICS_PER_RUN = 50;
 
 /**
  * Shared, framework-independent in-memory store for active and recent test executions.
@@ -120,6 +129,19 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
+                if (isTerminalRunStatus(run.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: Date.now(),
+                        eventType: event.type,
+                        scope: 'scenario',
+                        targetId: event.scenario.id,
+                        currentStatus: run.status,
+                        attemptedStatus: 'pending',
+                        reason: `Ignored late scenario_enqueued after run reached terminal status '${run.status}'.`
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    return;
+                }
                 const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
                 if (scenarioMap.has(event.scenario.id)) {
                     return; // Duplicate enqueue ignored
@@ -156,7 +178,20 @@ export class ExecutionResultStore implements vscode.Disposable {
 
             case 'scenario_started': {
                 const run = this.runsById.get(event.runId);
-                if (!run || isTerminalRunStatus(run.status)) {
+                if (!run) {
+                    return;
+                }
+                if (isTerminalRunStatus(run.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.timestamp ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'scenario',
+                        targetId: event.scenarioId,
+                        currentStatus: run.status,
+                        attemptedStatus: 'running',
+                        reason: `Ignored late scenario_started after run reached terminal status '${run.status}'.`
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                     return;
                 }
                 const scenario = this.getOrCreateScenario(run, {
@@ -177,8 +212,20 @@ export class ExecutionResultStore implements vscode.Disposable {
                     scenario.tags = [...event.tags];
                 }
 
-                // Guard against late out-of-order start after terminal finish
-                if (isTerminalScenarioStatus(scenario.status)) {
+                // Guard against late out-of-order start after terminal finish or duplicate start
+                if (!canTransitionScenarioStatus(scenario.status, 'running')) {
+                    if (isTerminalScenarioStatus(scenario.status)) {
+                        this.recordLateDiagnostic(run, {
+                            timestamp: event.timestamp ?? Date.now(),
+                            eventType: event.type,
+                            scope: 'scenario',
+                            targetId: scenario.id,
+                            currentStatus: scenario.status,
+                            attemptedStatus: 'running',
+                            reason: `Ignored out-of-order scenario_started after scenario reached terminal status '${scenario.status}'.`
+                        });
+                        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    }
                     return;
                 }
                 scenario.status = 'running';
@@ -191,20 +238,72 @@ export class ExecutionResultStore implements vscode.Disposable {
 
             case 'step_started': {
                 const run = this.runsById.get(event.runId);
-                if (!run || isTerminalRunStatus(run.status)) {
+                if (!run) {
+                    return;
+                }
+                if (isTerminalRunStatus(run.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.timestamp ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: run.status,
+                        attemptedStatus: 'running',
+                        reason: `Ignored late step_started after run reached terminal status '${run.status}'.`
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                     return;
                 }
                 const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
-                if (!scenario || isTerminalScenarioStatus(scenario.status)) {
+                if (!scenario) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.timestamp ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: run.status,
+                        attemptedStatus: 'running',
+                        reason: `Ignored out-of-order step_started for unknown scenario '${event.scenarioId}'.`
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                     return;
+                }
+                if (isTerminalScenarioStatus(scenario.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.timestamp ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: scenario.status,
+                        attemptedStatus: 'running',
+                        reason: `Ignored late step_started after scenario '${scenario.id}' reached terminal status '${scenario.status}'.`
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    return;
+                }
+                if (scenario.status === 'pending' && canTransitionScenarioStatus(scenario.status, 'running')) {
+                    scenario.status = 'running';
+                    if (event.timestamp !== undefined && scenario.startTime === undefined) {
+                        scenario.startTime = event.timestamp;
+                    }
                 }
                 const existing = scenario.steps.find(s => s.id === event.stepId);
                 if (existing) {
-                    if (!isTerminalScenarioStatus(existing.status)) {
+                    if (canTransitionStepStatus(existing.status, 'running')) {
                         existing.status = 'running';
                         if (event.timestamp !== undefined && existing.startTime === undefined) {
                             existing.startTime = event.timestamp;
                         }
+                    } else if (isTerminalStepStatus(existing.status)) {
+                        this.recordLateDiagnostic(run, {
+                            timestamp: event.timestamp ?? Date.now(),
+                            eventType: event.type,
+                            scope: 'step',
+                            targetId: existing.id,
+                            currentStatus: existing.status,
+                            attemptedStatus: 'running',
+                            reason: `Ignored out-of-order step_started after step reached terminal status '${existing.status}'.`
+                        });
                     }
                 } else {
                     const step: StepExecution = {
@@ -229,15 +328,75 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
-                const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
-                if (!scenario) {
+                const normalizedStatus = normalizeStatus(event.status);
+                const status: ExecutionStatus = isTerminalStepStatus(normalizedStatus) ? normalizedStatus : 'unknown';
+
+                if (isTerminalRunStatus(run.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.endTime ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: run.status,
+                        attemptedStatus: status,
+                        reason: `Ignored late step_finished ('${status}') after run reached terminal status '${run.status}'.`,
+                        error: event.error
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                     return;
                 }
-                const status = normalizeStatus(event.status);
+                const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
+                if (!scenario) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.endTime ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: run.status,
+                        attemptedStatus: status,
+                        reason: `Ignored out-of-order step_finished for unknown scenario '${event.scenarioId}'.`,
+                        error: event.error
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    return;
+                }
+                if (isTerminalScenarioStatus(scenario.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.endTime ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'step',
+                        targetId: event.stepId,
+                        currentStatus: scenario.status,
+                        attemptedStatus: status,
+                        reason: `Ignored late step_finished ('${status}') after scenario '${scenario.id}' reached terminal status '${scenario.status}'.`,
+                        error: event.error
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    return;
+                }
+                if (scenario.status === 'pending' && canTransitionScenarioStatus(scenario.status, 'running')) {
+                    scenario.status = 'running';
+                    if (event.startTime !== undefined && scenario.startTime === undefined) {
+                        scenario.startTime = event.startTime;
+                    }
+                }
                 const existing = scenario.steps.find(s => s.id === event.stepId);
                 if (existing) {
-                    // Ignore duplicate identical terminal step events
-                    if (isTerminalScenarioStatus(existing.status) && existing.status === status && existing.durationMs === event.durationMs) {
+                    // Preserve first authoritative terminal step outcome; record conflicting/error duplicates separately
+                    if (!canTransitionStepStatus(existing.status, status)) {
+                        if (existing.status !== status || (event.error && !existing.error)) {
+                            this.recordLateDiagnostic(run, {
+                                timestamp: event.endTime ?? Date.now(),
+                                eventType: event.type,
+                                scope: 'step',
+                                targetId: existing.id,
+                                currentStatus: existing.status,
+                                attemptedStatus: status,
+                                reason: `Preserved authoritative terminal step status '${existing.status}' against late/duplicate step_finished ('${status}').`,
+                                error: event.error
+                            });
+                            this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                        }
                         return;
                     }
                     existing.status = status;
@@ -300,7 +459,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.error && isFailureStatus(status) && !scenario.error) {
                     scenario.error = event.error;
                 }
-                if (event.durationMs === undefined && status !== 'skipped' && status !== 'pending') {
+                if (
+                    event.durationMs === undefined &&
+                    status !== 'skipped' &&
+                    status !== 'not_executed' &&
+                    status !== 'unknown' &&
+                    status !== 'cancelled'
+                ) {
                     scenario.timingComplete = false;
                 }
 
@@ -313,13 +478,53 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
-                const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
-                if (!scenario) {
+                const normalizedStatus = normalizeStatus(event.status);
+                const nextStatus: ExecutionStatus = isTerminalScenarioStatus(normalizedStatus) ? normalizedStatus : 'unknown';
+
+                if (isTerminalRunStatus(run.status)) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.endTime ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'scenario',
+                        targetId: event.scenarioId,
+                        currentStatus: run.status,
+                        attemptedStatus: nextStatus,
+                        reason: `Ignored late scenario_finished ('${nextStatus}') after run reached terminal status '${run.status}'.`,
+                        error: event.error
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                     return;
                 }
-                const nextStatus = normalizeStatus(event.status);
-                // Ignore duplicate terminal finish with same status
-                if (isTerminalScenarioStatus(scenario.status) && scenario.status === nextStatus && scenario.endTime !== undefined) {
+                const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
+                if (!scenario) {
+                    this.recordLateDiagnostic(run, {
+                        timestamp: event.endTime ?? Date.now(),
+                        eventType: event.type,
+                        scope: 'scenario',
+                        targetId: event.scenarioId,
+                        currentStatus: run.status,
+                        attemptedStatus: nextStatus,
+                        reason: `Ignored out-of-order scenario_finished for unknown scenario '${event.scenarioId}'.`,
+                        error: event.error
+                    });
+                    this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    return;
+                }
+                // Preserve first authoritative terminal outcome; record conflicting or error-carrying duplicates separately
+                if (!canTransitionScenarioStatus(scenario.status, nextStatus)) {
+                    if (scenario.status !== nextStatus || (event.error && !scenario.error)) {
+                        this.recordLateDiagnostic(run, {
+                            timestamp: event.endTime ?? Date.now(),
+                            eventType: event.type,
+                            scope: 'scenario',
+                            targetId: scenario.id,
+                            currentStatus: scenario.status,
+                            attemptedStatus: nextStatus,
+                            reason: `Preserved authoritative terminal scenario status '${scenario.status}' against late/duplicate scenario_finished ('${nextStatus}').`,
+                            error: event.error
+                        });
+                        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    }
                     return;
                 }
                 scenario.status = nextStatus;
@@ -331,10 +536,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                 } else if (scenario.startTime !== undefined && scenario.endTime !== undefined) {
                     scenario.durationMs = Math.max(0, scenario.endTime - scenario.startTime);
                 } else {
-                    const stepDurations = scenario.steps
+                    const executedSteps = scenario.steps.filter(
+                        s => s.status !== 'skipped' && s.status !== 'not_executed' && s.status !== 'cancelled'
+                    );
+                    const stepDurations = executedSteps
                         .map(s => s.durationMs)
                         .filter((d): d is number => typeof d === 'number' && Number.isFinite(d));
-                    if (stepDurations.length > 0 && stepDurations.length === scenario.steps.filter(s => s.status !== 'skipped').length) {
+                    if (stepDurations.length > 0 && stepDurations.length === executedSteps.length) {
                         scenario.durationMs = stepDurations.reduce((sum, d) => sum + d, 0);
                     }
                 }
@@ -346,16 +554,18 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
                 if (event.timingComplete !== undefined) {
                     scenario.timingComplete = event.timingComplete;
-                } else if (scenario.durationMs === undefined && nextStatus !== 'skipped' && nextStatus !== 'cancelled') {
+                } else if (
+                    scenario.durationMs === undefined &&
+                    nextStatus !== 'skipped' &&
+                    nextStatus !== 'not_executed' &&
+                    nextStatus !== 'unknown' &&
+                    nextStatus !== 'cancelled'
+                ) {
                     scenario.timingComplete = false;
                 }
 
-                // Mark any still-running step as terminated consistently
-                for (const step of scenario.steps) {
-                    if (step.status === 'running') {
-                        step.status = isFailureStatus(nextStatus) ? nextStatus : 'skipped';
-                    }
-                }
+                // Finalize all non-terminal child steps consistently
+                this.finalizeScenarioChildren(scenario, nextStatus, event.endTime, event.error);
 
                 this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                 return;
@@ -388,24 +598,10 @@ export class ExecutionResultStore implements vscode.Disposable {
 
             case 'run_cancelled': {
                 const run = this.runsById.get(event.runId);
-                if (!run || isTerminalRunStatus(run.status)) {
+                if (!run) {
                     return;
                 }
-                run.status = 'cancelled';
-                run.endTime = event.timestamp;
-                run.durationMs = Math.max(0, event.timestamp - run.startTime);
-                for (const scenario of run.scenarios) {
-                    if (!isTerminalScenarioStatus(scenario.status)) {
-                        scenario.status = 'cancelled';
-                        for (const step of scenario.steps) {
-                            if (!isTerminalScenarioStatus(step.status)) {
-                                step.status = 'cancelled';
-                            }
-                        }
-                    }
-                }
-                this.pruneCompletedRuns();
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.finalizeRun(run, 'cancelled', event.timestamp, 'run_cancelled');
                 return;
             }
 
@@ -414,50 +610,26 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
-                run.processError = event.error;
-                run.status = 'errored';
-                run.endTime = event.timestamp;
-                run.durationMs = Math.max(0, event.timestamp - run.startTime);
-                for (const scenario of run.scenarios) {
-                    if (scenario.status === 'running') {
-                        scenario.status = 'errored';
-                        if (!scenario.error) {
-                            scenario.error = event.error;
-                        }
-                    }
-                }
-                this.pruneCompletedRuns();
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.finalizeRun(run, 'errored', event.timestamp, 'run_errored', event.error);
                 return;
             }
 
             case 'run_finished': {
                 const run = this.runsById.get(event.runId);
-                if (!run || isTerminalRunStatus(run.status)) {
+                if (!run) {
                     return;
                 }
-                run.endTime = event.timestamp;
-                run.durationMs = Math.max(0, event.timestamp - run.startTime);
-
-                // Finalize any non-terminal scenarios
-                for (const scenario of run.scenarios) {
-                    if (!isTerminalScenarioStatus(scenario.status)) {
-                        scenario.status = 'skipped';
-                    }
-                }
-
-                if (event.status) {
-                    run.status = event.status;
+                let derivedStatus: ExecutionRunStatus;
+                if (event.status && isTerminalRunStatus(event.status)) {
+                    derivedStatus = event.status;
                 } else if (run.processError) {
-                    run.status = 'errored';
+                    derivedStatus = 'errored';
                 } else if (run.scenarios.some(s => isFailureStatus(s.status))) {
-                    run.status = 'failed';
+                    derivedStatus = 'failed';
                 } else {
-                    run.status = 'passed';
+                    derivedStatus = 'passed';
                 }
-
-                this.pruneCompletedRuns();
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                this.finalizeRun(run, derivedStatus, event.timestamp, 'run_finished');
                 return;
             }
         }
@@ -638,6 +810,133 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.runOrder.length = 0;
         this._onDidChange.dispose();
         this._onDidChangeSelection.dispose();
+    }
+
+    /**
+     * Centralized, idempotent terminal finalizer for an ExecutionRun.
+     * Preserves the first authoritative terminal status, records any conflicting or
+     * error-carrying late terminal events as separate diagnostics, and guarantees
+     * that no child scenario or step remains active (`pending` or `running`).
+     */
+    private finalizeRun(
+        run: ExecutionRun,
+        outcome: ExecutionRunStatus,
+        timestamp: number,
+        eventType: 'run_cancelled' | 'run_errored' | 'run_finished',
+        error?: ExecutionError
+    ): void {
+        if (!isTerminalRunStatus(outcome)) {
+            return;
+        }
+        if (!canTransitionRunStatus(run.status, outcome)) {
+            // Preserve the first authoritative terminal outcome; capture late errors or conflicting transitions separately
+            if (run.status !== outcome || error !== undefined) {
+                this.recordLateDiagnostic(run, {
+                    timestamp,
+                    eventType,
+                    scope: 'run',
+                    targetId: run.id,
+                    currentStatus: run.status,
+                    attemptedStatus: outcome,
+                    reason: `Preserved authoritative terminal run status '${run.status}' against late ${eventType} ('${outcome}').`,
+                    error
+                });
+                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+            }
+            return;
+        }
+
+        const safeEnd = Math.max(run.startTime, timestamp);
+        run.endTime = safeEnd;
+        run.durationMs = Math.max(0, safeEnd - run.startTime);
+        if (outcome === 'errored' && error) {
+            run.processError = error;
+        }
+
+        for (const scenario of run.scenarios) {
+            if (!isTerminalScenarioStatus(scenario.status)) {
+                let childOutcome: ExecutionStatus;
+                if (outcome === 'cancelled') {
+                    childOutcome = 'cancelled';
+                } else if (outcome === 'errored') {
+                    childOutcome = scenario.status === 'running' ? 'errored' : 'not_executed';
+                } else {
+                    childOutcome = scenario.status === 'running' ? 'unknown' : 'not_executed';
+                }
+
+                const wasRunning = scenario.status === 'running';
+                scenario.status = childOutcome;
+                scenario.endTime = safeEnd;
+                if (wasRunning && scenario.startTime !== undefined && scenario.durationMs === undefined) {
+                    scenario.durationMs = Math.max(0, safeEnd - scenario.startTime);
+                }
+                if (childOutcome === 'errored' && error && !scenario.error) {
+                    scenario.error = error;
+                }
+            }
+
+            // Defense-in-depth: guarantee zero active steps remain inside any scenario
+            this.finalizeScenarioChildren(scenario, scenario.status, safeEnd, error);
+        }
+
+        run.status = outcome;
+        this.pruneCompletedRuns();
+        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+    }
+
+    /**
+     * Ensures every non-terminal step inside a finalized scenario transitions
+     * deterministically to a legal terminal state (`cancelled`, failure status,
+     * `skipped`, `not_executed`, or `unknown`).
+     */
+    private finalizeScenarioChildren(
+        scenario: ScenarioExecution,
+        parentStatus: ExecutionStatus,
+        endTime?: number,
+        error?: ExecutionError
+    ): void {
+        for (const step of scenario.steps) {
+            if (isTerminalStepStatus(step.status)) {
+                continue;
+            }
+            if (step.status === 'running') {
+                if (parentStatus === 'cancelled') {
+                    step.status = 'cancelled';
+                } else if (isFailureStatus(parentStatus)) {
+                    step.status = parentStatus;
+                    if (error && !step.error) {
+                        step.error = error;
+                    }
+                } else {
+                    step.status = 'unknown';
+                }
+                if (endTime !== undefined) {
+                    step.endTime = endTime;
+                    if (step.startTime !== undefined && step.durationMs === undefined) {
+                        step.durationMs = Math.max(0, endTime - step.startTime);
+                    }
+                }
+            } else {
+                // step.status === 'pending'
+                if (parentStatus === 'cancelled') {
+                    step.status = 'cancelled';
+                } else if (parentStatus === 'skipped') {
+                    step.status = 'skipped';
+                } else {
+                    step.status = 'not_executed';
+                }
+            }
+        }
+    }
+
+    private recordLateDiagnostic(run: ExecutionRun, diagnostic: LateExecutionDiagnostic): void {
+        if (!run.lateDiagnostics) {
+            run.lateDiagnostics = [];
+        }
+        if (run.lateDiagnostics.length >= MAX_LATE_DIAGNOSTICS_PER_RUN) {
+            return;
+        }
+        run.lateDiagnostics.push(diagnostic);
     }
 
     private getOrCreateScenario(

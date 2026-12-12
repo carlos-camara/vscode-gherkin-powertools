@@ -73,6 +73,21 @@ export class BehaveEventNormalizer {
         return this.currentScenarioId;
     }
 
+    /**
+     * Clears active scenario and step tracking pointers without emitting events
+     * (used after process-level finalization to prevent cross-feature leakage).
+     */
+    public resetActiveScenario(): void {
+        this.currentScenarioId = undefined;
+        this.scenarioStartTime = undefined;
+        this.stepCounter = 0;
+        this.activeStepId = undefined;
+        this.activeStepStartTime = undefined;
+        this.activeStepText = undefined;
+        this.activeStepKeyword = undefined;
+        this.activeStepLine = undefined;
+    }
+
     public normalize(
         raw: BehaveRawEvent,
         resolveScenario: (line: number | undefined, name: string | undefined) => BehaveScenarioDescriptor | undefined,
@@ -96,6 +111,18 @@ export class BehaveEventNormalizer {
         }
 
         if (raw.event === 'scenario') {
+            // If a previous scenario never emitted scenario_result, close it as unknown before starting the next
+            if (this.currentScenarioId) {
+                events.push({
+                    type: 'scenario_finished',
+                    runId: this.runId,
+                    scenarioId: this.currentScenarioId,
+                    status: 'unknown',
+                    durationMs: this.scenarioStartTime !== undefined ? Math.max(0, now - this.scenarioStartTime) : undefined,
+                    endTime: now
+                });
+            }
+
             const line = typeof data.line === 'number' ? data.line : undefined;
             const name = typeof data.name === 'string' ? data.name : undefined;
             const resolved = resolveScenario(line, name);
@@ -226,7 +253,7 @@ export class BehaveEventNormalizer {
                 keyword,
                 text: stepText,
                 status,
-                durationMs: status === 'skipped' && rawDurationSec === 0 ? undefined : durationMs,
+                durationMs: (status === 'skipped' || status === 'not_executed') && rawDurationSec === 0 ? undefined : durationMs,
                 startTime,
                 endTime,
                 location: this.buildStepLocation(this.currentFeatureUri, stepLine),
@@ -280,6 +307,21 @@ export class BehaveEventNormalizer {
 
             this.currentScenarioId = undefined;
             this.scenarioStartTime = undefined;
+            return events;
+        }
+
+        if (raw.event === 'eof') {
+            if (this.currentScenarioId) {
+                events.push({
+                    type: 'scenario_finished',
+                    runId: this.runId,
+                    scenarioId: this.currentScenarioId,
+                    status: 'unknown',
+                    durationMs: this.scenarioStartTime !== undefined ? Math.max(0, now - this.scenarioStartTime) : undefined,
+                    endTime: now
+                });
+                this.resetActiveScenario();
+            }
             return events;
         }
 
