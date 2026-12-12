@@ -7,10 +7,188 @@ import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
-let memoryAdditionalArgs: string | undefined = undefined;
+export type ExecutionFrameworkId = 'behave' | string;
 
-export function clearMemoryArgs() {
-    memoryAdditionalArgs = undefined;
+interface SessionExecutionArgsEntry {
+    readonly projectKey: string;
+    readonly framework: string;
+    readonly args: readonly string[];
+}
+
+/**
+ * Volatile, strictly in-memory temporary execution arguments isolated by
+ * `(workspaceRoot/projectKey, framework)`. Never persisted to disk, settings,
+ * or VS Code state so sensitive runtime tokens cannot leak across sessions.
+ */
+const sessionAdditionalArgs = new Map<string, SessionExecutionArgsEntry>();
+
+const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)\s*=\s*\S+/i;
+const SENSITIVE_FLAG_NAMES = new Set([
+    '--password',
+    '--passwd',
+    '--secret',
+    '--token',
+    '--api-key',
+    '--apikey',
+    '--auth-token',
+    '--client-secret',
+    '--private-key'
+]);
+
+function normalizeFrameworkKey(framework: ExecutionFrameworkId = 'behave'): string {
+    const trimmed = String(framework || 'behave').trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : 'behave';
+}
+
+function getProjectScopeKey(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFolder): string {
+    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
+    if (folder) {
+        return ResourceIdentity.getCanonicalUriString(folder.uri);
+    }
+    return `no-workspace::${ResourceIdentity.getCanonicalUriString(uri)}`;
+}
+
+export function getSessionExecutionArgsKey(
+    uri: vscode.Uri,
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): string {
+    return `${getProjectScopeKey(uri, workspaceFolder)}::${normalizeFrameworkKey(framework)}`;
+}
+
+/**
+ * Returns `true` when an argument vector appears to contain secret/credential
+ * values (e.g., `-D api_key=...`, `--token ...`, `password=...`) so callers can
+ * refuse to persist them to Workspace Settings or logs.
+ */
+export function containsSensitiveExecutionArg(args: readonly string[]): boolean {
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (SENSITIVE_ARG_PATTERN.test(arg)) {
+            return true;
+        }
+        const normalizedFlag = arg.trim().toLowerCase();
+        if (SENSITIVE_FLAG_NAMES.has(normalizedFlag) && i + 1 < args.length && args[i + 1].trim().length > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Stores volatile session-only execution arguments strictly for a single
+ * `(project, framework)` scope in memory. Never persists to disk or state.
+ */
+export function setSessionExecutionArgs(
+    uri: vscode.Uri,
+    args: string | readonly string[],
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): readonly string[] {
+    const parsed = typeof args === 'string' ? parseArgsStringToVector(args) : [...args];
+    const normalized = Object.freeze(parsed.filter(a => a.trim().length > 0));
+    const projectKey = getProjectScopeKey(uri, workspaceFolder);
+    const frameworkKey = normalizeFrameworkKey(framework);
+    const key = `${projectKey}::${frameworkKey}`;
+    sessionAdditionalArgs.set(key, {
+        projectKey,
+        framework: frameworkKey,
+        args: normalized
+    });
+    return [...normalized];
+}
+
+/**
+ * Returns a defensive copy of active in-memory session arguments for
+ * `(project, framework)`, or `undefined` when falling back to Workspace Settings.
+ */
+export function getSessionExecutionArgs(
+    uri: vscode.Uri,
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): readonly string[] | undefined {
+    const entry = sessionAdditionalArgs.get(getSessionExecutionArgsKey(uri, framework, workspaceFolder));
+    return entry ? [...entry.args] : undefined;
+}
+
+/**
+ * Clears in-memory session arguments for a single `(project, framework)` scope.
+ */
+export function clearSessionExecutionArgs(
+    uri: vscode.Uri,
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): boolean {
+    return sessionAdditionalArgs.delete(getSessionExecutionArgsKey(uri, framework, workspaceFolder));
+}
+
+/**
+ * Evicts all temporary session arguments associated with a removed workspace folder
+ * across every framework.
+ */
+export function clearWorkspaceSessionArgs(folderUri: vscode.Uri): number {
+    const targetProjectKey = ResourceIdentity.getCanonicalUriString(folderUri);
+    let removed = 0;
+    for (const [key, entry] of sessionAdditionalArgs.entries()) {
+        if (entry.projectKey === targetProjectKey) {
+            sessionAdditionalArgs.delete(key);
+            removed++;
+        }
+    }
+    return removed;
+}
+
+/**
+ * Returns the number of active scoped session argument overrides without
+ * exposing raw argument strings or potential secret values.
+ */
+export function getActiveSessionArgsCount(): number {
+    return sessionAdditionalArgs.size;
+}
+
+/**
+ * Clears temporary in-memory execution arguments.
+ * When `uri` is provided, clears only that `(project, framework)` scope;
+ * when omitted, clears every scope across the extension.
+ */
+export function clearMemoryArgs(
+    uri?: vscode.Uri,
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): void {
+    if (uri) {
+        clearSessionExecutionArgs(uri, framework, workspaceFolder);
+        return;
+    }
+    sessionAdditionalArgs.clear();
+}
+
+/**
+ * Synchronously resolves and freezes the effective additional arguments for a
+ * launch using strict precedence:
+ * 1. Scoped in-memory session override for `(project, framework)` (if present)
+ * 2. Resource-scoped workspace/project configuration (`configService.getConfiguration(uri)`)
+ *
+ * Callers capture this snapshot synchronously before any asynchronous setup so
+ * mid-run setting or session edits never mutate an in-flight execution.
+ */
+export function snapshotExecutionAdditionalArgs(
+    uri: vscode.Uri,
+    configService: ConfigurationService,
+    framework: ExecutionFrameworkId = 'behave',
+    workspaceFolder?: vscode.WorkspaceFolder
+): readonly string[] {
+    const sessionArgs = getSessionExecutionArgs(uri, framework, workspaceFolder);
+    if (sessionArgs !== undefined) {
+        return Object.freeze(sessionArgs.filter(a => a.trim().length > 0));
+    }
+    const config = configService.getConfiguration(uri);
+    const configured = config?.behave?.additionalArguments ?? [];
+    return Object.freeze(configured.filter(a => a.trim().length > 0));
+}
+
+function formatArgsVectorForPrompt(args: readonly string[]): string {
+    return args.map(arg => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(' ');
 }
 
 export type ExecutionModeKind = 'task' | 'debug' | 'testrun';
@@ -194,6 +372,7 @@ export function disposeAllActiveExecutions(): void {
     const entries = Array.from(activeExecutions.values());
     activeExecutions.clear();
     reservationTokens.clear();
+    sessionAdditionalArgs.clear();
 
     for (const handle of entries) {
         try {
@@ -232,6 +411,13 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
                     reservationTokens.delete(key);
                     break;
                 }
+            }
+        })
+    );
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeWorkspaceFolders(e => {
+            for (const removed of e.removed) {
+                clearWorkspaceSessionArgs(removed.uri);
             }
         })
     );
@@ -538,11 +724,16 @@ function detectLocalWorkspaceVenvPython(workspaceFolder: vscode.WorkspaceFolder)
 export async function resolveBehaveExecutionDetails(
     uri: vscode.Uri,
     line: number | undefined,
-    configService: ConfigurationService
+    configService: ConfigurationService,
+    preSnapshottedAdditionalArgs?: readonly string[]
 ): Promise<ExecutionDetails | undefined> {
     const config = configService.getConfiguration(uri);
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     const resourceUri = workspaceFolder?.uri ?? uri;
+    // Snapshot additional arguments synchronously at entry BEFORE any async interpreter lookup
+    const additionalArgsSnapshot = preSnapshottedAdditionalArgs !== undefined
+        ? preSnapshottedAdditionalArgs.filter(a => a.trim().length > 0)
+        : [...snapshotExecutionAdditionalArgs(uri, configService, 'behave', workspaceFolder)];
 
     let executable: string;
     let baseArgs: string[] = [];
@@ -599,14 +790,7 @@ export async function resolveBehaveExecutionDetails(
         }
     }
 
-    let additionalArgs: string[];
-    if (memoryAdditionalArgs !== undefined) {
-        additionalArgs = parseArgsStringToVector(memoryAdditionalArgs);
-    } else {
-        additionalArgs = [...config.behave.additionalArguments];
-    }
-
-    additionalArgs = additionalArgs.filter(a => a.trim().length > 0);
+    const additionalArgs = [...additionalArgsSnapshot];
 
     let pathArg = uri.fsPath;
     if (workspaceFolder) {
@@ -635,11 +819,14 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
         return;
     }
 
+    // Capture immutable argument snapshot synchronously at launch before async interpreter lookup
+    const launchAdditionalArgs = snapshotExecutionAdditionalArgs(uri, configService, 'behave', workspaceFolder);
+
     let boundToTask = false;
     try {
         let details: ExecutionDetails | undefined;
         try {
-            details = await resolveBehaveExecutionDetails(uri, line, configService);
+            details = await resolveBehaveExecutionDetails(uri, line, configService, launchAdditionalArgs);
         } catch (err) {
             if (err instanceof InvalidExecutionExecutableError) {
                 vscode.window.showErrorMessage(err.message);
@@ -690,36 +877,50 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 }
 
 export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undefined, configService: ConfigurationService) {
+    const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+    const existingSessionArgs = getSessionExecutionArgs(uri, 'behave', workspaceFolder);
     const config = configService.getConfiguration(uri);
-    
-    let defaultArgsStr = config.behave.additionalArguments.join(' ');
-    if (memoryAdditionalArgs !== undefined) {
-        defaultArgsStr = memoryAdditionalArgs;
-    }
-    
+
+    const defaultArgsStr = existingSessionArgs !== undefined
+        ? formatArgsVectorForPrompt(existingSessionArgs)
+        : formatArgsVectorForPrompt(config.behave.additionalArguments);
+
+    const scopeLabel = workspaceFolder ? ` for "${workspaceFolder.name}"` : '';
     const newArgsStr = await vscode.window.showInputBox({
-        prompt: "Edit Behave additional arguments (e.g., --tags=@wip --no-capture)",
+        prompt: `Edit Behave additional arguments${scopeLabel} (e.g., --tags=@wip --no-capture)`,
         value: defaultArgsStr,
         placeHolder: "Enter additional arguments..."
     });
-    
+
     if (newArgsStr !== undefined) {
+        const actions = existingSessionArgs !== undefined
+            ? ['Save to Workspace', 'Just for this session', 'Reset to Workspace Settings']
+            : ['Save to Workspace', 'Just for this session'];
         const action = await vscode.window.showInformationMessage(
-            'Execution arguments updated. Do you want to save them permanently to your Workspace Settings?',
-            'Save to Workspace',
-            'Just for this session'
+            `Execution arguments updated${scopeLabel}. Do you want to save them permanently to your Workspace Settings?`,
+            ...actions
         );
 
         if (action === 'Save to Workspace') {
             const argsArray = parseArgsStringToVector(newArgsStr);
-            const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+            if (containsSensitiveExecutionArg(argsArray)) {
+                // Never persist secret-like arguments into Workspace Settings on disk
+                setSessionExecutionArgs(uri, argsArray, 'behave', workspaceFolder);
+                vscode.window.showWarningMessage(
+                    'Detected potential secret values in execution arguments. Kept in memory for this session only and not saved to Workspace Settings.'
+                );
+                return;
+            }
             const target = workspaceFolder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
             await vscode.workspace.getConfiguration('gherkinPowerTools.behave', uri).update('additionalArguments', argsArray, target);
-            memoryAdditionalArgs = undefined;
+            clearSessionExecutionArgs(uri, 'behave', workspaceFolder);
             vscode.window.showInformationMessage('Execution arguments saved.');
         } else if (action === 'Just for this session') {
-            memoryAdditionalArgs = newArgsStr;
+            setSessionExecutionArgs(uri, newArgsStr, 'behave', workspaceFolder);
             vscode.window.showInformationMessage('Execution arguments updated for this session.');
+        } else if (action === 'Reset to Workspace Settings') {
+            clearSessionExecutionArgs(uri, 'behave', workspaceFolder);
+            vscode.window.showInformationMessage('Session execution arguments reset to Workspace Settings.');
         }
     }
 }
@@ -758,7 +959,8 @@ export async function debugBehave(
     line: number | undefined,
     configService: ConfigurationService,
     onEvent?: (event: any) => void,
-    token?: vscode.CancellationToken
+    token?: vscode.CancellationToken,
+    preSnapshottedAdditionalArgs?: readonly string[]
 ) {
     if (token?.isCancellationRequested) {
         return;
@@ -769,6 +971,11 @@ export async function debugBehave(
         vscode.window.showWarningMessage('This test is already running.');
         return;
     }
+
+    // Capture immutable argument snapshot synchronously at launch before any async prompt/setup
+    const launchAdditionalArgs = preSnapshottedAdditionalArgs !== undefined
+        ? preSnapshottedAdditionalArgs.filter(a => a.trim().length > 0)
+        : [...snapshotExecutionAdditionalArgs(uri, configService, 'behave', workspaceFolder)];
 
     let delegatedToPromise = false;
     try {
@@ -791,15 +998,7 @@ export async function debugBehave(
             return;
         }
 
-        const config = configService.getConfiguration(uri);
-
-        let additionalArgs: string[];
-        if (memoryAdditionalArgs !== undefined) {
-            additionalArgs = parseArgsStringToVector(memoryAdditionalArgs);
-        } else {
-            additionalArgs = [...config.behave.additionalArguments];
-        }
-        additionalArgs = additionalArgs.filter(a => a.trim().length > 0);
+        const additionalArgs = [...launchAdditionalArgs];
 
         let pathArg = './' + vscode.workspace.asRelativePath(uri, false);
         if (line !== undefined) {
@@ -1030,7 +1229,8 @@ export async function runBehaveForTestRun(
     token: vscode.CancellationToken,
     onEvent?: (event: any) => void,
     existingReservation?: ExecutionReservation,
-    onDiagnostic?: (diagnostic: ProcessFailureDiagnostic) => void
+    onDiagnostic?: (diagnostic: ProcessFailureDiagnostic) => void,
+    preSnapshottedAdditionalArgs?: readonly string[]
 ): Promise<number | null> {
     if (token.isCancellationRequested) {
         return null;
@@ -1050,10 +1250,15 @@ export async function runBehaveForTestRun(
         return null;
     }
 
+    // Snapshot additional arguments synchronously at launch before async interpreter lookup
+    const launchAdditionalArgs = preSnapshottedAdditionalArgs !== undefined
+        ? preSnapshottedAdditionalArgs.filter(a => a.trim().length > 0)
+        : [...snapshotExecutionAdditionalArgs(uri, configService, 'behave', workspaceFolder)];
+
     try {
         let details: ExecutionDetails | undefined;
         try {
-            details = await resolveBehaveExecutionDetails(uri, line, configService);
+            details = await resolveBehaveExecutionDetails(uri, line, configService, launchAdditionalArgs);
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             onOutput(`\r\n\x1b[31m[Gherkin PowerTools] Failed to resolve Python/Behave execution details: ${msg}\x1b[0m\r\n`);

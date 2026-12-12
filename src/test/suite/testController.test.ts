@@ -5,7 +5,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { GherkinTestController, extractLineFromId, getCanonicalId } from '../../testController';
 import { ConfigurationService } from '../../configuration';
-import { activeExecutions, clearAllExecutionReservations } from '../../execution';
+import {
+    activeExecutions,
+    clearAllExecutionReservations,
+    clearMemoryArgs,
+    setSessionExecutionArgs
+} from '../../execution';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { computeExecutionCounts, isTerminalRunStatus, isTerminalScenarioStatus, isTerminalStepStatus } from '../../executionInspector/models';
 
@@ -999,7 +1004,10 @@ Feature: Debug Feature
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         const spawned: Array<{ cwd: string; child: any }> = [];
-        cp.spawn = (_exe: string, _args: string[], opts: any) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -1099,7 +1107,10 @@ Feature: Debug Feature
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         const launchedExecutables: string[] = [];
-        cp.spawn = (exe: string) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             launchedExecutables.push(exe);
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -1199,7 +1210,10 @@ Feature: Debug Feature
         try {
             // 1. Cancel BEFORE spawn: zero processes spawned, native TestRun ended exactly once, zero active executions
             let spawnCount = 0;
-            cp.spawn = () => {
+            cp.spawn = (exe: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(exe, args, opts);
+                }
                 spawnCount++;
                 throw new Error('Must not spawn on pre-cancelled run');
             };
@@ -1592,6 +1606,159 @@ Feature: Debug Feature
             partialController.dispose();
             store.dispose();
             clearAllExecutionReservations();
+        }
+    });
+
+    test('Workspace argument isolation integration: multi-root TestRuns receive only their own tags and mid-run changes never mutate in-flight runs', async () => {
+        clearAllExecutionReservations();
+        clearMemoryArgs();
+
+        const rootA = vscode.Uri.file(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-args-a-'))).fsPath;
+        const rootB = vscode.Uri.file(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-args-b-'))).fsPath;
+        const featA1 = vscode.Uri.file(path.join(rootA, 'auth.feature'));
+        const featA2 = vscode.Uri.file(path.join(rootA, 'checkout.feature'));
+        const featB = vscode.Uri.file(path.join(rootB, 'billing.feature'));
+
+        fs.writeFileSync(featA1.fsPath, 'Feature: Auth\n  Scenario: Login\n    Given ok\n');
+        fs.writeFileSync(featA2.fsPath, 'Feature: Checkout\n  Scenario: Pay\n    Given ok\n');
+        fs.writeFileSync(featB.fsPath, 'Feature: Billing\n  Scenario: Invoice\n    Given ok\n');
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootA), name: 'root-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootB), name: 'root-b', index: 1 };
+
+        const prevGetWs = vscode.workspace.getWorkspaceFolder;
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+            u.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? folderA : folderB;
+
+        let configRootATags = ['--tags=@cfg-a'];
+        const scopedConfigService = {
+            getConfiguration: (u?: vscode.Uri) => ({
+                behave: {
+                    stepGlobs: ['**/steps/**/*.py'],
+                    ignoreGlobs: [],
+                    execution: { executable: 'behave', arguments: [] },
+                    additionalArguments: u?.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? configRootATags : ['--tags=@cfg-b']
+                },
+                featureGlobs: ['**/*.feature'],
+                rules: {}
+            })
+        } as unknown as ConfigurationService;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-args-iso-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const isoController = new GherkinTestController(mockCtx, scopedConfigService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const spawnedCalls: Array<{ cwd: string; args: string[]; child: any }> = [];
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            spawnedCalls.push({ cwd: opts?.cwd || '', args: [...args], child });
+            return child;
+        };
+
+        try {
+            const priv = isoController as any;
+            const itemA1 = priv.getOrCreateFile(featA1);
+            const itemA2 = priv.getOrCreateFile(featA2);
+            const itemB = priv.getOrCreateFile(featB);
+            await priv.parseTestsInFileContents(itemA1);
+            await priv.parseTestsInFileContents(itemA2);
+            await priv.parseTestsInFileContents(itemB);
+
+            // 1. Two workspace roots with different tags run concurrently and receive ONLY their own arguments
+            setSessionExecutionArgs(featA1, '--tags=@session-a', 'behave', folderA);
+
+            const ctsA = new vscode.CancellationTokenSource();
+            const ctsB = new vscode.CancellationTokenSource();
+            const pA = priv.runHandler(new vscode.TestRunRequest([itemA1]), ctsA.token, 'run');
+            const pB = priv.runHandler(new vscode.TestRunRequest([itemB]), ctsB.token, 'run');
+
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(spawnedCalls.length, 2);
+
+            const callA = spawnedCalls.find(c => c.cwd.toLowerCase() === rootA.toLowerCase())!;
+            const callB = spawnedCalls.find(c => c.cwd.toLowerCase() === rootB.toLowerCase())!;
+            assert.ok(callA && callA.args.includes('--tags=@session-a'), 'Root A must receive its scoped session tag');
+            assert.strictEqual(callA.args.includes('--tags=@cfg-b'), false, 'Root A must never receive Root B tags');
+            assert.ok(callB && callB.args.includes('--tags=@cfg-b'), 'Root B must receive its own configured tag');
+            assert.strictEqual(callB.args.includes('--tags=@session-a'), false, 'Root B must never receive Root A session tag');
+
+            for (const entry of spawnedCalls) {
+                const scName = entry.cwd.toLowerCase() === rootA.toLowerCase() ? 'Login' : 'Invoice';
+                entry.child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"${scName}"}}\n`));
+                entry.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                entry.child.emit('close', 0);
+            }
+            await Promise.all([pA, pB]);
+            ctsA.dispose();
+            ctsB.dispose();
+
+            // 2. Settings and session arguments changed mid-run do not affect remaining targets in the same TestRun
+            spawnedCalls.length = 0;
+            setSessionExecutionArgs(featA1, '--tags=@launch-v1', 'behave', folderA);
+
+            const ctsMulti = new vscode.CancellationTokenSource();
+            const pMulti = priv.runHandler(new vscode.TestRunRequest([itemA1, itemA2]), ctsMulti.token, 'run');
+
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(spawnedCalls.length, 1, 'First feature should be running');
+            assert.ok(spawnedCalls[0].args.includes('--tags=@launch-v1'));
+
+            // Mutate BOTH session override and workspace config mid-run before featA2 launches!
+            setSessionExecutionArgs(featA1, '--tags=@mutated-v2', 'behave', folderA);
+            configRootATags = ['--tags=@cfg-v3'];
+
+            // Finish featA1 so featA2 starts inside the same TestRun
+            spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Login"}}\n'));
+            spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            spawnedCalls[0].child.emit('close', 0);
+
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(spawnedCalls.length, 2, 'Second feature in same TestRun should now be running');
+            assert.ok(spawnedCalls[1].args.includes('--tags=@launch-v1'), 'Second feature in same TestRun must keep launch-time snapshot');
+            assert.strictEqual(spawnedCalls[1].args.includes('--tags=@mutated-v2'), false);
+            assert.strictEqual(spawnedCalls[1].args.includes('--tags=@cfg-v3'), false);
+
+            spawnedCalls[1].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Pay"}}\n'));
+            spawnedCalls[1].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            spawnedCalls[1].child.emit('close', 0);
+            await pMulti;
+            ctsMulti.dispose();
+
+            // 3. New TestRun launched afterwards receives the updated arguments cleanly
+            spawnedCalls.length = 0;
+            const ctsNext = new vscode.CancellationTokenSource();
+            const pNext = priv.runHandler(new vscode.TestRunRequest([itemA1]), ctsNext.token, 'run');
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(spawnedCalls.length, 1);
+            assert.ok(spawnedCalls[0].args.includes('--tags=@mutated-v2'));
+            spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Login"}}\n'));
+            spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            spawnedCalls[0].child.emit('close', 0);
+            await pNext;
+            ctsNext.dispose();
+
+            assert.strictEqual(store.getLatestRun()?.status, 'passed');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            (vscode.workspace as any).getWorkspaceFolder = prevGetWs;
+            cp.spawn = originalSpawn;
+            isoController.dispose();
+            store.dispose();
+            clearMemoryArgs();
+            clearAllExecutionReservations();
+            try { fs.rmSync(rootA, { recursive: true, force: true }); } catch { /* ignore */ }
+            try { fs.rmSync(rootB, { recursive: true, force: true }); } catch { /* ignore */ }
         }
     });
 });

@@ -9,6 +9,13 @@ import {
     parseArgsStringToVector,
     debugBehave,
     clearMemoryArgs,
+    setSessionExecutionArgs,
+    getSessionExecutionArgs,
+    clearSessionExecutionArgs,
+    clearWorkspaceSessionArgs,
+    getActiveSessionArgsCount,
+    containsSensitiveExecutionArg,
+    registerExecutionListeners,
     clearAllExecutionReservations,
     resolveBehaveExecutionDetails,
     runBehaveForTestRun,
@@ -425,7 +432,10 @@ suite('Execution Test Suite', () => {
         const originalSpawn = cp.spawn;
         const spawnedArgs: string[][] = [];
 
-        cp.spawn = (_exe: string, args: string[]) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnedArgs.push([...args]);
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -723,7 +733,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -777,7 +790,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -1075,7 +1091,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             throw new Error('cp.spawn must not be called when token is already cancelled');
         };
@@ -1180,7 +1199,10 @@ suite('Execution Test Suite', () => {
 
         let killCount = 0;
         let spawnedChild: any;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
             child.stderr = new EventEmitter();
@@ -1554,6 +1576,257 @@ suite('Execution Test Suite', () => {
         } finally {
             cts2.dispose();
             cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Workspace argument isolation: two roots and frameworks maintain independent session arguments and precedence', async () => {
+        const rootA = vscode.Uri.file(path.join(tempRoot, 'root-a')).fsPath;
+        const rootB = vscode.Uri.file(path.join(tempRoot, 'root-b')).fsPath;
+        const uriA = vscode.Uri.file(path.join(rootA, 'features', 'auth.feature'));
+        const uriB = vscode.Uri.file(path.join(rootB, 'features', 'billing.feature'));
+
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) => {
+            if (u.fsPath.toLowerCase().startsWith(rootA.toLowerCase())) {
+                return { uri: vscode.Uri.file(rootA), name: 'root-a', index: 0 };
+            }
+            return { uri: vscode.Uri.file(rootB), name: 'root-b', index: 1 };
+        };
+
+        const perRootConfig = {
+            getConfiguration: (u?: vscode.Uri) => ({
+                behave: {
+                    execution: { executable: 'behave', arguments: [] },
+                    additionalArguments: u?.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? ['--tags=@default-a'] : ['--tags=@default-b']
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        // 1. Without session overrides, each root resolves its own configured tags
+        const defaultA = await resolveBehaveExecutionDetails(uriA, undefined, perRootConfig);
+        const defaultB = await resolveBehaveExecutionDetails(uriB, undefined, perRootConfig);
+        assert.ok(defaultA?.args.includes('--tags=@default-a'));
+        assert.strictEqual(defaultA?.args.includes('--tags=@default-b'), false);
+        assert.ok(defaultB?.args.includes('--tags=@default-b'));
+        assert.strictEqual(defaultB?.args.includes('--tags=@default-a'), false);
+
+        // 2. Scoped session overrides isolate both workspace roots AND frameworks
+        setSessionExecutionArgs(uriA, '--tags=@smoke', 'behave');
+        setSessionExecutionArgs(uriB, '--tags=@billing', 'behave');
+        setSessionExecutionArgs(uriA, '--tags=@other-fw', 'pytest-bdd');
+
+        const scopedA = await resolveBehaveExecutionDetails(uriA, undefined, perRootConfig);
+        const scopedB = await resolveBehaveExecutionDetails(uriB, undefined, perRootConfig);
+        assert.ok(scopedA?.args.includes('--tags=@smoke'));
+        assert.strictEqual(scopedA?.args.includes('--tags=@billing'), false);
+        assert.strictEqual(scopedA?.args.includes('--tags=@other-fw'), false);
+        assert.strictEqual(scopedA?.args.includes('--tags=@default-a'), false);
+        assert.ok(scopedB?.args.includes('--tags=@billing'));
+        assert.strictEqual(scopedB?.args.includes('--tags=@smoke'), false);
+        assert.deepStrictEqual(getSessionExecutionArgs(uriA, 'pytest-bdd'), ['--tags=@other-fw']);
+
+        // 3. Resetting Root A behave override restores Root A default without touching Root B or other frameworks
+        assert.strictEqual(clearSessionExecutionArgs(uriA, 'behave'), true);
+        const resetA = await resolveBehaveExecutionDetails(uriA, undefined, perRootConfig);
+        const stillB = await resolveBehaveExecutionDetails(uriB, undefined, perRootConfig);
+        assert.ok(resetA?.args.includes('--tags=@default-a'));
+        assert.ok(stillB?.args.includes('--tags=@billing'));
+        assert.deepStrictEqual(getSessionExecutionArgs(uriA, 'pytest-bdd'), ['--tags=@other-fw']);
+    });
+
+    test('Workspace argument isolation: removing a workspace folder evicts its session arguments without affecting other roots', () => {
+        const rootA = vscode.Uri.file(path.join(tempRoot, 'evict-a')).fsPath;
+        const rootB = vscode.Uri.file(path.join(tempRoot, 'evict-b')).fsPath;
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootA), name: 'evict-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootB), name: 'evict-b', index: 1 };
+        const uriA = vscode.Uri.file(path.join(rootA, 'features', 'a.feature'));
+        const uriB = vscode.Uri.file(path.join(rootB, 'features', 'b.feature'));
+
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+            u.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? folderA : folderB;
+
+        const origOnDidChangeFolders = vscode.workspace.onDidChangeWorkspaceFolders;
+        const origOnDidEndTask = vscode.tasks.onDidEndTask;
+        const origOnDidTerminateDebug = vscode.debug.onDidTerminateDebugSession;
+        let folderChangeCb: ((e: vscode.WorkspaceFoldersChangeEvent) => void) | undefined;
+
+        (vscode.workspace as any).onDidChangeWorkspaceFolders = (cb: (e: vscode.WorkspaceFoldersChangeEvent) => void) => {
+            folderChangeCb = cb;
+            return { dispose: () => {} };
+        };
+        (vscode.tasks as any).onDidEndTask = () => ({ dispose: () => {} });
+        (vscode.debug as any).onDidTerminateDebugSession = () => ({ dispose: () => {} });
+
+        try {
+            const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+            registerExecutionListeners(mockCtx);
+
+            setSessionExecutionArgs(uriA, '--tags=@a-behave', 'behave', folderA);
+            setSessionExecutionArgs(uriA, '--tags=@a-other', 'cucumber', folderA);
+            setSessionExecutionArgs(uriB, '--tags=@b-behave', 'behave', folderB);
+            assert.strictEqual(getActiveSessionArgsCount(), 3);
+
+            // Simulate user removing folderA from the multi-root workspace
+            folderChangeCb?.({ added: [], removed: [folderA] });
+
+            assert.strictEqual(getSessionExecutionArgs(uriA, 'behave', folderA), undefined);
+            assert.strictEqual(getSessionExecutionArgs(uriA, 'cucumber', folderA), undefined);
+            assert.deepStrictEqual(getSessionExecutionArgs(uriB, 'behave', folderB), ['--tags=@b-behave']);
+            assert.strictEqual(getActiveSessionArgsCount(), 1);
+
+            // Deactivation teardown scrubs all remaining volatile session arguments
+            disposeAllActiveExecutions();
+            assert.strictEqual(getActiveSessionArgsCount(), 0);
+            assert.strictEqual(clearWorkspaceSessionArgs(folderB.uri), 0);
+        } finally {
+            (vscode.workspace as any).onDidChangeWorkspaceFolders = origOnDidChangeFolders;
+            (vscode.tasks as any).onDidEndTask = origOnDidEndTask;
+            (vscode.debug as any).onDidTerminateDebugSession = origOnDidTerminateDebug;
+        }
+    });
+
+    test('Workspace argument isolation: launch-time snapshot isolates in-flight execution from mid-run session and settings changes', async () => {
+        const uri = vscode.Uri.file('/workspace/features/snapshot_midrun.feature');
+        let resolveActivation!: () => void;
+        let activationPending = true;
+
+        getExtensionMock = (name: string) => name === 'ms-python.python' ? {
+            id: name,
+            isActive: !activationPending,
+            activate: () => new Promise<void>(r => { resolveActivation = r; }),
+            exports: {
+                settings: {
+                    getExecutionDetails: () => ({ execCommand: [fakePythonPath] })
+                }
+            }
+        } : undefined;
+
+        let configuredTags = ['--tags=@config-v1'];
+        const mutableConfigService = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: 'behave', arguments: [] },
+                    additionalArguments: configuredTags
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+        const capturedSpawnArgs: string[][] = [];
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            capturedSpawnArgs.push([...args]);
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => child.emit('close', 0), 5);
+            return child;
+        };
+
+        const cts = new vscode.CancellationTokenSource();
+        try {
+            setSessionExecutionArgs(uri, '--tags=@launch-v1', 'behave');
+
+            // Launch first run (pauses on async pythonExt.activate())
+            const run1 = runBehaveForTestRun(uri, undefined, mutableConfigService, () => {}, cts.token);
+
+            // Mutate BOTH session arguments and workspace settings while launch setup is in flight
+            setSessionExecutionArgs(uri, '--tags=@mutated-v2', 'behave');
+            configuredTags = ['--tags=@config-v3'];
+
+            activationPending = false;
+            resolveActivation();
+            assert.strictEqual(await run1, 0);
+
+            assert.strictEqual(capturedSpawnArgs.length, 1);
+            assert.ok(capturedSpawnArgs[0].includes('--tags=@launch-v1'), 'In-flight execution must keep its launch-time snapshot');
+            assert.strictEqual(capturedSpawnArgs[0].includes('--tags=@mutated-v2'), false);
+            assert.strictEqual(capturedSpawnArgs[0].includes('--tags=@config-v3'), false);
+
+            // Subsequent run picks up the updated session override cleanly
+            const run2 = runBehaveForTestRun(uri, undefined, mutableConfigService, () => {}, cts.token);
+            assert.strictEqual(await run2, 0);
+            assert.strictEqual(capturedSpawnArgs.length, 2);
+            assert.ok(capturedSpawnArgs[1].includes('--tags=@mutated-v2'));
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Workspace argument isolation: secrets are never persisted to Workspace Settings and prompt reset/error paths stay consistent', async () => {
+        assert.strictEqual(containsSensitiveExecutionArg(['-D', 'api_key=sk-live-12345']), true);
+        assert.strictEqual(containsSensitiveExecutionArg(['--token', 'ghp_secretValue']), true);
+        assert.strictEqual(containsSensitiveExecutionArg(['--define', 'password=hunter2']), true);
+        assert.strictEqual(containsSensitiveExecutionArg(['--tags=@smoke', '--no-capture']), false);
+
+        const rootA = vscode.Uri.file(path.join(tempRoot, 'secret-a')).fsPath;
+        const rootB = vscode.Uri.file(path.join(tempRoot, 'secret-b')).fsPath;
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootA), name: 'secret-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootB), name: 'secret-b', index: 1 };
+        const uriA = vscode.Uri.file(path.join(rootA, 'features', 'a.feature'));
+        const uriB = vscode.Uri.file(path.join(rootB, 'features', 'b.feature'));
+
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+            u.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? folderA : folderB;
+
+        setSessionExecutionArgs(uriB, '--tags=@keep-b', 'behave', folderB);
+
+        let updateCalled = false;
+        let shouldUpdateThrow = false;
+        const warnings: string[] = [];
+        const origGetConfiguration = vscode.workspace.getConfiguration;
+        const origShowWarning = vscode.window.showWarningMessage;
+        const origShowInfo = vscode.window.showInformationMessage;
+
+        (vscode.workspace as any).getConfiguration = () => ({
+            update: async () => {
+                updateCalled = true;
+                if (shouldUpdateThrow) {
+                    throw new Error('Read-only settings.json');
+                }
+            }
+        });
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            // 1. Secret argument + Save to Workspace -> refuses to write to settings, keeps volatile session copy only
+            (vscode.window as any).showInputBox = async () => '-D api_key=sk-secret-99 --tags=@smoke';
+            (vscode.window as any).showInformationMessage = async () => 'Save to Workspace';
+            await runBehaveWithPrompt(uriA, undefined, mockConfigService);
+
+            assert.strictEqual(updateCalled, false, 'Secrets must NEVER be persisted to Workspace Settings');
+            assert.strictEqual(warnings.length, 1);
+            assert.ok(warnings[0].includes('secret'));
+            assert.deepStrictEqual(getSessionExecutionArgs(uriA, 'behave', folderA), ['-D', 'api_key=sk-secret-99', '--tags=@smoke']);
+
+            // 2. Failed settings.update leaves existing session override and other workspaces intact
+            shouldUpdateThrow = true;
+            (vscode.window as any).showInputBox = async () => '--tags=@safe-save';
+            (vscode.window as any).showInformationMessage = async () => 'Save to Workspace';
+            await assert.rejects(
+                () => runBehaveWithPrompt(uriA, undefined, mockConfigService),
+                /Read-only settings\.json/
+            );
+            assert.strictEqual(updateCalled, true);
+            assert.deepStrictEqual(getSessionExecutionArgs(uriA, 'behave', folderA), ['-D', 'api_key=sk-secret-99', '--tags=@smoke']);
+            assert.deepStrictEqual(getSessionExecutionArgs(uriB, 'behave', folderB), ['--tags=@keep-b']);
+
+            // 3. Reset to Workspace Settings clears ONLY Root A's override
+            (vscode.window as any).showInputBox = async () => '--tags=@ignored';
+            (vscode.window as any).showInformationMessage = async () => 'Reset to Workspace Settings';
+            await runBehaveWithPrompt(uriA, undefined, mockConfigService);
+
+            assert.strictEqual(getSessionExecutionArgs(uriA, 'behave', folderA), undefined);
+            assert.deepStrictEqual(getSessionExecutionArgs(uriB, 'behave', folderB), ['--tags=@keep-b']);
+        } finally {
+            (vscode.workspace as any).getConfiguration = origGetConfiguration;
+            (vscode.window as any).showWarningMessage = origShowWarning;
+            (vscode.window as any).showInformationMessage = origShowInfo;
         }
     });
 });

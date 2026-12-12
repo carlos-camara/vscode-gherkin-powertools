@@ -9,6 +9,7 @@ import {
     ProcessFailureDiagnostic,
     classifyRunnerOutputFailure,
     runBehaveForTestRun,
+    snapshotExecutionAdditionalArgs,
     tryReserveExecution
 } from './execution';
 import * as path from 'path';
@@ -883,6 +884,20 @@ export class GherkinTestController {
             effectiveExecutionItems = reservedItems;
         }
 
+        // Snapshot resource-scoped additional arguments synchronously at launch for every
+        // target so mid-run workspace setting or session edits never mutate an in-flight run.
+        const launchAdditionalArgsByItem = new Map<vscode.TestItem, readonly string[]>();
+        for (const item of effectiveExecutionItems) {
+            if (!item.uri) {
+                continue;
+            }
+            const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+            launchAdditionalArgsByItem.set(
+                item,
+                snapshotExecutionAdditionalArgs(item.uri, this.configService, 'behave', itemFolder)
+            );
+        }
+
         const releaseAllReservations = () => {
             for (const reservation of itemReservations.values()) {
                 reservation.release();
@@ -1080,7 +1095,8 @@ export class GherkinTestController {
                             debugUri,
                             line,
                             onDebugEvent,
-                            token
+                            token,
+                            launchAdditionalArgsByItem.get(item)
                         );
                     } finally {
                         this.clearActiveStepDecoration(debugUri);
@@ -1280,7 +1296,8 @@ export class GherkinTestController {
                         itemReservation,
                         (diag) => {
                             itemDiagnostics.push(diag);
-                        }
+                        },
+                        launchAdditionalArgsByItem.get(item)
                     );
                     } finally {
                         if (itemReservation) {
