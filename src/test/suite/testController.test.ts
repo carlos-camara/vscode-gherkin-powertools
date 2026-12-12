@@ -2075,4 +2075,293 @@ Feature: Debug Feature
             clearAllExecutionReservations();
         }
     });
+
+    test('Concurrent execution isolation: interleaved events, same names in two roots, cancel A while B runs, failure isolation, and same-project overlap policy', async () => {
+        clearAllExecutionReservations();
+        const rootADir = vscode.Uri.file(path.join(tempDir, 'root-alpha')).fsPath;
+        const rootBDir = vscode.Uri.file(path.join(tempDir, 'root-beta')).fsPath;
+        fs.mkdirSync(path.join(rootADir, 'features'), { recursive: true });
+        fs.mkdirSync(path.join(rootBDir, 'features'), { recursive: true });
+
+        // Identical relative filename, Feature name, Scenario names, Step text, and line numbers in two separate roots
+        const sharedFeatureContent = [
+            'Feature: Authentication',
+            '  Scenario: Sign in',
+            '    Given user opens login page',
+            '  Scenario: Sign out',
+            '    Given user closes session'
+        ].join('\n');
+
+        const uriA = vscode.Uri.file(path.join(rootADir, 'features', 'login.feature'));
+        const uriA2 = vscode.Uri.file(path.join(rootADir, 'features', 'billing.feature'));
+        const uriB = vscode.Uri.file(path.join(rootBDir, 'features', 'login.feature'));
+        fs.writeFileSync(uriA.fsPath, sharedFeatureContent);
+        fs.writeFileSync(uriA2.fsPath, [
+            'Feature: Billing',
+            '  Scenario: Charge card',
+            '    Given billing is ready'
+        ].join('\n'));
+        fs.writeFileSync(uriB.fsPath, sharedFeatureContent);
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootADir), name: 'root-alpha', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootBDir), name: 'root-beta', index: 1 };
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+            u.fsPath.toLowerCase().startsWith(rootADir.toLowerCase()) ? folderA : folderB;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-concurrent-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const concurrentController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = concurrentController as any;
+        const fileItemA = priv.getOrCreateFile(uriA);
+        const fileItemA2 = priv.getOrCreateFile(uriA2);
+        const fileItemB = priv.getOrCreateFile(uriB);
+        await priv.parseTestsInFileContents(fileItemA);
+        await priv.parseTestsInFileContents(fileItemA2);
+        await priv.parseTestsInFileContents(fileItemB);
+
+        const scenarioA1 = priv.findItemByLineRecursive(fileItemA, 2) as vscode.TestItem;
+        assert.ok(scenarioA1, 'Scenario line 2 in Root A must resolve');
+
+        const runLogs: Array<{
+            id: number;
+            outputs: string[];
+            outcomes: Map<string, string>;
+            ended: number;
+        }> = [];
+        const origCreate = priv.controller.createTestRun;
+        priv.controller.createTestRun = (req: any) => {
+            const run = origCreate.call(priv.controller, req);
+            const record = { id: runLogs.length + 1, outputs: [] as string[], outcomes: new Map<string, string>(), ended: 0 };
+            runLogs.push(record);
+            run.appendOutput = (text: string) => { record.outputs.push(text); };
+            run.passed = (it: vscode.TestItem) => { record.outcomes.set(it.id, 'passed'); };
+            run.failed = (it: vscode.TestItem) => { record.outcomes.set(it.id, 'failed'); };
+            run.errored = (it: vscode.TestItem) => { record.outcomes.set(it.id, 'errored'); };
+            run.skipped = (it: vscode.TestItem) => { record.outcomes.set(it.id, 'skipped'); };
+            run.end = () => { record.ended++; };
+            return run;
+        };
+
+        interface ControlledChild {
+            child: any;
+            cwd: string;
+            args: string[];
+            killCalls: number;
+        }
+        const spawned: ControlledChild[] = [];
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.pid = 50000 + spawned.length;
+            child.exitCode = null;
+            child.signalCode = null;
+            const entry: ControlledChild = {
+                child,
+                cwd: String(opts?.cwd ?? ''),
+                args: [...args],
+                killCalls: 0
+            };
+            child.kill = () => {
+                entry.killCalls++;
+                child.killed = true;
+            };
+            spawned.push(entry);
+            return child;
+        };
+
+        const waitForSpawnCount = async (expected: number) => {
+            for (let i = 0; i < 60 && spawned.length < expected; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
+            assert.strictEqual(spawned.length, expected, `Expected ${expected} spawned processes`);
+        };
+
+        const warnings: string[] = [];
+        const origWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            // --- Case 1: Interleaved events + identical names/paths in two separate roots (normal success + mixed pass/fail) ---
+            const cts1A = new vscode.CancellationTokenSource();
+            const cts1B = new vscode.CancellationTokenSource();
+            const p1A = priv.runHandler(new vscode.TestRunRequest([fileItemA]), cts1A.token, 'run');
+            const p1B = priv.runHandler(new vscode.TestRunRequest([fileItemB]), cts1B.token, 'run');
+            await waitForSpawnCount(2);
+
+            const procA = spawned[0];
+            const procB = spawned[1];
+            const nativeRunA = runLogs[0];
+            const nativeRunB = runLogs[1];
+
+            // Interleave scenario starts, step events, raw stdout logs, and results across Root A and Root B
+            procA.child.stdout.emit('data', Buffer.from('ROOT_A_LOG_1\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Sign in"}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('ROOT_B_LOG_1\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Sign in"}}\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"user opens login page"}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"user opens login page"}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"user opens login page","status":"passed","duration":0.02}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"user opens login page","status":"passed","duration":0.01}}\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+
+            // Second scenario: Root A fails while Root B passes
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Sign out"}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Sign out"}}\n'));
+            procA.child.stdout.emit('data', Buffer.from('ROOT_A_FAIL_LOG\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":5,"keyword":"Given","name":"user closes session","status":"failed","duration":0.03,"error_message":"AssertionError: session still open"}}\n'));
+            procA.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"failed","error_message":"AssertionError: session still open"}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('ROOT_B_PASS_LOG\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":5,"keyword":"Given","name":"user closes session","status":"passed","duration":0.01}}\n'));
+            procB.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"passed"}}\n'));
+
+            procB.child.exitCode = 0;
+            procB.child.emit('close', 0);
+            procA.child.exitCode = 1;
+            procA.child.emit('close', 1);
+
+            await Promise.all([p1A, p1B]);
+            cts1A.dispose();
+            cts1B.dispose();
+
+            const runsAfterCase1 = store.getAllRuns();
+            const inspectorRunA = runsAfterCase1.find(r => r.workspaceName === 'root-alpha')!;
+            const inspectorRunB = runsAfterCase1.find(r => r.workspaceName === 'root-beta')!;
+            assert.ok(inspectorRunA && inspectorRunB, 'Both roots must have independent runs in ExecutionResultStore');
+            assert.notStrictEqual(inspectorRunA.id, inspectorRunB.id);
+            assert.notStrictEqual(inspectorRunA.workspaceId, inspectorRunB.workspaceId);
+
+            // Output isolation (both Inspector and native TestRun)
+            assert.ok(inspectorRunA.output.includes('ROOT_A_LOG_1') && inspectorRunA.output.includes('ROOT_A_FAIL_LOG'));
+            assert.strictEqual(inspectorRunA.output.includes('ROOT_B_LOG_1'), false, 'Run A output must never receive Run B logs');
+            assert.ok(inspectorRunB.output.includes('ROOT_B_LOG_1') && inspectorRunB.output.includes('ROOT_B_PASS_LOG'));
+            assert.strictEqual(inspectorRunB.output.includes('ROOT_A_LOG_1'), false, 'Run B output must never receive Run A logs');
+            assert.strictEqual(nativeRunA.outputs.join('').includes('ROOT_B_LOG_1'), false);
+            assert.strictEqual(nativeRunB.outputs.join('').includes('ROOT_A_LOG_1'), false);
+
+            // Reconciled independent counters
+            const countsA = computeExecutionCounts(inspectorRunA);
+            const countsB = computeExecutionCounts(inspectorRunB);
+            assert.strictEqual(inspectorRunA.status, 'failed');
+            assert.strictEqual(countsA.passed, 1);
+            assert.strictEqual(countsA.failed, 1);
+            assert.strictEqual(countsA.running, 0);
+            assert.strictEqual(inspectorRunB.status, 'passed');
+            assert.strictEqual(countsB.passed, 2);
+            assert.strictEqual(countsB.failed, 0);
+            assert.strictEqual(countsB.running, 0);
+            assert.strictEqual(nativeRunA.ended, 1);
+            assert.strictEqual(nativeRunB.ended, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // --- Case 2: Cancel Run A while Run B is mid-step (verifies zero cross-cancel & decoration isolation) ---
+            const cts2A = new vscode.CancellationTokenSource();
+            const cts2B = new vscode.CancellationTokenSource();
+            const p2A = priv.runHandler(new vscode.TestRunRequest([fileItemA]), cts2A.token, 'run');
+            const p2B = priv.runHandler(new vscode.TestRunRequest([fileItemB]), cts2B.token, 'run');
+            await waitForSpawnCount(4);
+
+            const proc2A = spawned[2];
+            const proc2B = spawned[3];
+
+            // Both runs advance into an active step so activeStepByUri holds both URIs
+            proc2A.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Sign in"}}\n'));
+            proc2A.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"user opens login page"}}\n'));
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Sign in"}}\n'));
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"user opens login page"}}\n'));
+
+            const activeStepMap: Map<string, Map<string, number>> = priv.activeStepByUri;
+            assert.strictEqual(activeStepMap.has(getCanonicalId(uriA)), true, 'Run A active step decoration must be tracked');
+            assert.strictEqual(activeStepMap.has(getCanonicalId(uriB)), true, 'Run B active step decoration must be tracked');
+
+            // Cancel ONLY Run A
+            cts2A.cancel();
+            await p2A;
+            cts2A.dispose();
+
+            assert.strictEqual(proc2A.killCalls, 1, 'Run A process must be terminated on cancellation');
+            assert.strictEqual(proc2B.killCalls, 0, 'Cancelling Run A must NEVER terminate Run B process');
+            assert.strictEqual(activeStepMap.has(getCanonicalId(uriA)), false, 'Run A active step decoration must be cleared on cancel');
+            assert.strictEqual(activeStepMap.has(getCanonicalId(uriB)), true, 'Run A finishing must NOT wipe Run B active step decoration');
+
+            // Complete Run B normally
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"user opens login page","status":"passed","duration":0.01}}\n'));
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Sign out"}}\n'));
+            proc2B.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"passed"}}\n'));
+            proc2B.child.exitCode = 0;
+            proc2B.child.emit('close', 0);
+            await p2B;
+            cts2B.dispose();
+
+            const runsAfterCase2 = store.getAllRuns();
+            const cancelledRunA = runsAfterCase2.find(r => r.workspaceName === 'root-alpha' && r.id !== inspectorRunA.id)!;
+            const passedRunB = runsAfterCase2.find(r => r.workspaceName === 'root-beta' && r.id !== inspectorRunB.id)!;
+            assert.strictEqual(cancelledRunA.status, 'cancelled');
+            assert.strictEqual(passedRunB.status, 'passed');
+            assert.strictEqual(computeExecutionCounts(passedRunB).passed, 2);
+            assert.strictEqual(activeStepMap.size, 0, 'All active step decorations must be cleared after both runs settle');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // --- Case 3: Failure in Run A while Run B succeeds + same-project concurrency policy ---
+            const cts3A = new vscode.CancellationTokenSource();
+            const cts3AOverlap = new vscode.CancellationTokenSource();
+            const cts3A2 = new vscode.CancellationTokenSource();
+            warnings.length = 0;
+
+            const p3A = priv.runHandler(new vscode.TestRunRequest([fileItemA]), cts3A.token, 'run');
+            await waitForSpawnCount(5);
+
+            // Overlapping scenario-level request in SAME project + SAME file must be blocked
+            const overlapAccepted = await priv.runHandler(new vscode.TestRunRequest([scenarioA1]), cts3AOverlap.token, 'run');
+            assert.strictEqual(overlapAccepted, false, 'Overlapping scenario run in same file while feature run is active must be rejected');
+            assert.ok(warnings.some(w => w.includes('already running')));
+
+            // Disjoint feature in SAME project must be allowed concurrently
+            const p3A2 = priv.runHandler(new vscode.TestRunRequest([fileItemA2]), cts3A2.token, 'run');
+            await waitForSpawnCount(6);
+
+            // Crash feature A with exit code 2 while disjoint feature A2 passes cleanly
+            const proc3A = spawned[4];
+            const proc3A2 = spawned[5];
+            proc3A.child.stderr.emit('data', Buffer.from('RuntimeError: root A crashed\n'));
+            proc3A.child.exitCode = 2;
+            proc3A.child.emit('close', 2);
+
+            proc3A2.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Charge card"}}\n'));
+            proc3A2.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+            proc3A2.child.exitCode = 0;
+            proc3A2.child.emit('close', 0);
+
+            await Promise.all([p3A, p3A2]);
+            cts3A.dispose();
+            cts3AOverlap.dispose();
+            cts3A2.dispose();
+
+            const runsAfterCase3 = store.getAllRuns();
+            const billingRun = runsAfterCase3.find(r => r.scenarios.some(s => s.scenarioName === 'Charge card'))!;
+            const crashedRun = runsAfterCase3.find(r => r.status === 'errored' && r.processError?.message.includes('root A crashed'))!;
+            assert.ok(crashedRun, 'Crashed Run A must settle coherently as errored');
+            assert.ok(billingRun, 'Disjoint same-project feature run must succeed independently');
+            assert.strictEqual(billingRun.status, 'passed');
+            assert.strictEqual(computeExecutionCounts(billingRun).passed, 1);
+            assert.strictEqual(activeExecutions.size, 0, 'Failure and concurrent paths must leave zero stranded reservations');
+        } finally {
+            (vscode.window as any).showWarningMessage = origWarn;
+            cp.spawn = originalSpawn;
+            concurrentController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });

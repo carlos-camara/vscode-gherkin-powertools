@@ -225,23 +225,76 @@ export interface ExecutionReservation {
 
 export const activeExecutions = new Map<string, ActiveExecutionHandle>();
 const reservationTokens = new Map<string, symbol>();
+interface ExecutionReservationMeta {
+    readonly rootScope: string;
+    readonly targetUri: string;
+    readonly line: number | undefined;
+    readonly mode: ExecutionModeKind;
+}
+const reservationMeta = new Map<string, ExecutionReservationMeta>();
+
+function resolveExecutionScope(
+    uri: vscode.Uri,
+    workspaceFolder?: vscode.WorkspaceFolder
+): { rootScope: string; targetUri: string } {
+    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
+    const rootScope = folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'no-workspace';
+    const targetUri = ResourceIdentity.getCanonicalUriString(uri);
+    return { rootScope, targetUri };
+}
 
 export function getExecutionSignature(
     uri: vscode.Uri,
     line: number | undefined,
     workspaceFolder?: vscode.WorkspaceFolder
 ): string {
-    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
-    const rootScope = folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'no-workspace';
-    const targetUri = ResourceIdentity.getCanonicalUriString(uri);
+    const { rootScope, targetUri } = resolveExecutionScope(uri, workspaceFolder);
     return `${rootScope}::${targetUri}#${line ?? 'all'}`;
+}
+
+/**
+ * Returns `true` when an active execution in the same workspace root already covers
+ * the requested target — either via an exact `(rootScope, targetUri, line)` match
+ * or via an overlapping file-level (`line === undefined`) vs scenario-level
+ * (`line !== undefined`) execution on the exact same `.feature` file.
+ *
+ * Independent targets remain concurrent:
+ * - Separate workspace roots are always isolated, even with identical file/scenario names.
+ * - Different `.feature` files in the same workspace root run concurrently.
+ * - Disjoint scenario lines within the same `.feature` file run concurrently.
+ */
+export function hasOverlappingExecution(
+    uri: vscode.Uri,
+    line: number | undefined,
+    workspaceFolder?: vscode.WorkspaceFolder
+): boolean {
+    const { rootScope, targetUri } = resolveExecutionScope(uri, workspaceFolder);
+    const key = `${rootScope}::${targetUri}#${line ?? 'all'}`;
+    if (activeExecutions.has(key)) {
+        return true;
+    }
+    for (const [existingKey, meta] of reservationMeta.entries()) {
+        if (!activeExecutions.has(existingKey)) {
+            continue;
+        }
+        if (meta.rootScope === rootScope && meta.targetUri === targetUri) {
+            if (meta.line === line || meta.line === undefined || line === undefined) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /**
  * Synchronously reserves a scoped execution slot before any asynchronous setup
  * (such as interpreter lookup, extension activation, or process spawn) begins.
- * Returns `undefined` if an execution for the exact same `(workspaceRoot, uri, line)`
- * is already reserved or running.
+ *
+ * Concurrency policy:
+ * - Separate workspace roots: always allowed concurrently.
+ * - Same workspace root, disjoint `.feature` files or disjoint scenario lines: allowed concurrently.
+ * - Same workspace root, exact duplicate target OR overlapping file-level (`#all`)
+ *   vs scenario-level (`#line`) execution on the same `.feature` file: rejected (`undefined`).
  */
 export function tryReserveExecution(
     uri: vscode.Uri,
@@ -249,8 +302,9 @@ export function tryReserveExecution(
     mode: ExecutionModeKind,
     workspaceFolder?: vscode.WorkspaceFolder
 ): ExecutionReservation | undefined {
-    const key = getExecutionSignature(uri, line, workspaceFolder);
-    if (activeExecutions.has(key)) {
+    const { rootScope, targetUri } = resolveExecutionScope(uri, workspaceFolder);
+    const key = `${rootScope}::${targetUri}#${line ?? 'all'}`;
+    if (hasOverlappingExecution(uri, line, workspaceFolder)) {
         return undefined;
     }
 
@@ -263,6 +317,7 @@ export function tryReserveExecution(
     };
     activeExecutions.set(key, pendingHandle);
     reservationTokens.set(key, token);
+    reservationMeta.set(key, { rootScope, targetUri, line, mode });
 
     let released = false;
     return {
@@ -285,6 +340,7 @@ export function tryReserveExecution(
             released = true;
             if (reservationTokens.get(key) === token) {
                 reservationTokens.delete(key);
+                reservationMeta.delete(key);
                 activeExecutions.delete(key);
             }
         }
@@ -366,6 +422,7 @@ export function terminateOwnedProcessTree(
 export function clearAllExecutionReservations(): void {
     activeExecutions.clear();
     reservationTokens.clear();
+    reservationMeta.clear();
 }
 
 /**
@@ -376,6 +433,7 @@ export function disposeAllActiveExecutions(): void {
     const entries = Array.from(activeExecutions.values());
     activeExecutions.clear();
     reservationTokens.clear();
+    reservationMeta.clear();
     sessionAdditionalArgs.clear();
 
     for (const handle of entries) {
@@ -402,6 +460,7 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
                 if (execution === e.execution) {
                     activeExecutions.delete(key);
                     reservationTokens.delete(key);
+                    reservationMeta.delete(key);
                     break;
                 }
             }
@@ -413,6 +472,7 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
                 if (execution === session) {
                     activeExecutions.delete(key);
                     reservationTokens.delete(key);
+                    reservationMeta.delete(key);
                     break;
                 }
             }
@@ -1088,6 +1148,10 @@ export async function debugBehave(
         }
         debugArgs.push(pathArg);
 
+        const debugSessionId = crypto.randomBytes(6).toString('hex');
+        const expectedWorkspaceScope = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+        debugEnv.GHERKIN_PT_DEBUG_SESSION_ID = debugSessionId;
+
         const debugConfig: vscode.DebugConfiguration = {
             name: "Debug Behave (PowerTools)",
             type: "python",
@@ -1096,7 +1160,31 @@ export async function debugBehave(
             args: debugArgs,
             console: "internalConsole",
             justMyCode: true,
-            env: debugEnv
+            env: debugEnv,
+            __gherkinPowerToolsSessionId: debugSessionId
+        };
+
+        const matchesDebugSession = (session: vscode.DebugSession): boolean => {
+            const sessionToken =
+                session.configuration?.__gherkinPowerToolsSessionId ??
+                session.configuration?.env?.GHERKIN_PT_DEBUG_SESSION_ID;
+            if (typeof sessionToken === 'string' && sessionToken.length > 0) {
+                return sessionToken === debugSessionId;
+            }
+            if (session.workspaceFolder?.uri) {
+                const sessionScope = ResourceIdentity.getCanonicalUriString(session.workspaceFolder.uri);
+                if (sessionScope !== expectedWorkspaceScope) {
+                    return false;
+                }
+            }
+            return (
+                session.name === debugConfig.name ||
+                (
+                    session.configuration?.type === 'python' &&
+                    session.configuration?.module === 'behave' &&
+                    Boolean(session.configuration?.args?.includes(pathArg))
+                )
+            );
         };
 
         delegatedToPromise = true;
@@ -1183,10 +1271,7 @@ export async function debugBehave(
             }
 
             const startDisposable = vscode.debug.onDidStartDebugSession(session => {
-                if (
-                    session.name === debugConfig.name ||
-                    (session.configuration.type === 'python' && session.configuration.module === 'behave' && session.configuration.args?.includes(pathArg))
-                ) {
+                if (matchesDebugSession(session)) {
                     activeSession = session;
                     reservation.bind(session);
                     if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
@@ -1206,10 +1291,7 @@ export async function debugBehave(
             const terminateDisposable = vscode.debug.onDidTerminateDebugSession(session => {
                 if (activeSession && session === activeSession) {
                     cleanupAndResolve();
-                } else if (
-                    !activeSession &&
-                    (session.name === debugConfig.name || (session.configuration.type === 'python' && session.configuration.module === 'behave' && session.configuration.args?.includes(pathArg)))
-                ) {
+                } else if (!activeSession && matchesDebugSession(session)) {
                     cleanupAndResolve();
                 }
             });
