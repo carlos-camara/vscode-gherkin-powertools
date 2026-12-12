@@ -77,7 +77,15 @@ export class GherkinTestController {
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, Map<string, number>>();
-    private exampleMetaById = new Map<string, { exampleGroup: string; exampleRowValues: string }>();
+    private exampleMetaById = new Map<string, {
+        exampleGroup: string;
+        exampleGroupIndex: number;
+        exampleGroupLine?: number;
+        exampleRowIndex: number;
+        exampleColumns: string[];
+        exampleValues: string[];
+        exampleRowValues: string;
+    }>();
     private runOriginItems = new Map<string, {
         targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
         excludedIds: ReadonlySet<string>;
@@ -592,9 +600,9 @@ export class GherkinTestController {
                 const exGroupName = (examplesBlock.name && examplesBlock.name.trim())
                     ? examplesBlock.name.trim()
                     : `Examples ${exIdx + 1}`;
+                const exLine: number = examplesBlock.location?.line ?? line;
                 let rowParent: vscode.TestItem = scenarioItem;
                 if (shouldGroupExamples) {
-                    const exLine: number = examplesBlock.location?.line ?? line;
                     const examplesItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#examples:${exLine}`,
                         exGroupName,
@@ -610,13 +618,17 @@ export class GherkinTestController {
                     rowParent = examplesItem;
                 }
 
-                for (const row of tableRows) {
+                for (let rowIdx = 0; rowIdx < tableRows.length; rowIdx++) {
+                    const row = tableRows[rowIdx];
                     const rowLine = row.location.line;
-                    const cellValues: string[] = (row.cells || []).map((c: any) => c.value);
+                    const cellValues: string[] = (row.cells || []).map((c: any) => String(c.value ?? ''));
+                    const orderedColumns: string[] = headerCells.length > 0
+                        ? [...headerCells]
+                        : cellValues.map((_, i) => `col${i + 1}`);
                     // Build a readable label using first two columns as preview
-                    const preview = cellValues.slice(0, 2).map((v, i) => `${headerCells[i]}=${v}`).join(', ');
+                    const preview = cellValues.slice(0, 2).map((v, i) => `${orderedColumns[i] ?? `col${i + 1}`}=${v}`).join(', ');
                     const fullRowValues = cellValues
-                        .map((v, i) => `${headerCells[i] ?? `col${i + 1}`}=${v}`)
+                        .map((v, i) => `${orderedColumns[i] ?? `col${i + 1}`}=${v}`)
                         .join(' | ');
                     const exampleItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#scenario:${rowLine}`,
@@ -631,6 +643,11 @@ export class GherkinTestController {
                     exampleItem.range = new vscode.Range(rowLine - 1, 0, rowLine - 1, 100);
                     this.exampleMetaById.set(exampleItem.id, {
                         exampleGroup: exGroupName,
+                        exampleGroupIndex: exIdx,
+                        exampleGroupLine: exLine,
+                        exampleRowIndex: rowIdx,
+                        exampleColumns: orderedColumns,
+                        exampleValues: cellValues,
                         exampleRowValues: fullRowValues || `Row ${rowLine}`
                     });
                     rowParent.children.add(exampleItem);
@@ -895,7 +912,11 @@ export class GherkinTestController {
             });
 
             if (realChildren.length === 0) {
-                if (node.id.includes('#scenario:') && !seen.has(node.id)) {
+                if (
+                    node.id.includes('#scenario:') &&
+                    node.description !== 'Scenario Outline' &&
+                    !seen.has(node.id)
+                ) {
                     seen.add(node.id);
                     result.push(node);
                 }
@@ -923,8 +944,13 @@ export class GherkinTestController {
         let scenarioId = item.id;
         let exampleId: string | undefined;
         let exampleGroup: string | undefined;
+        let exampleGroupIndex: number | undefined;
+        let exampleGroupLine: number | undefined;
+        let exampleRowIndex: number | undefined;
         let exampleLabel: string | undefined;
         let exampleRowValues: string | undefined;
+        let exampleColumns: string[] | undefined;
+        let exampleValues: string[] | undefined;
 
         if (isOutlineExample) {
             exampleId = item.id;
@@ -932,6 +958,11 @@ export class GherkinTestController {
             const meta = this.exampleMetaById.get(item.id);
             if (meta) {
                 exampleGroup = meta.exampleGroup;
+                exampleGroupIndex = meta.exampleGroupIndex;
+                exampleGroupLine = meta.exampleGroupLine;
+                exampleRowIndex = meta.exampleRowIndex;
+                exampleColumns = [...meta.exampleColumns];
+                exampleValues = [...meta.exampleValues];
                 exampleRowValues = meta.exampleRowValues;
             }
         }
@@ -969,8 +1000,13 @@ export class GherkinTestController {
             scenarioName,
             exampleId,
             exampleGroup,
+            exampleGroupIndex,
+            exampleGroupLine,
+            exampleRowIndex,
             exampleLabel,
             exampleRowValues,
+            exampleColumns,
+            exampleValues,
             isOutlineExample,
             tags,
             line
@@ -1043,11 +1079,18 @@ export class GherkinTestController {
                 }
             });
 
-            if (node.id.includes('#examples:') && realChildren.length > 0) {
+            if (node.id.includes('#examples:')) {
                 for (const child of realChildren) {
                     collectExecutionTargets(child);
                 }
                 return;
+            }
+
+            if (node.description === 'Scenario Outline') {
+                const outlineLeaves = this.collectExecutableLeafItems([node]);
+                if (outlineLeaves.length === 0) {
+                    return; // Empty Examples table(s): no executable rows
+                }
             }
 
             if (realChildren.length > 0 && hasExcludedDescendant(node)) {

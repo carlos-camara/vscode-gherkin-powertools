@@ -3,6 +3,8 @@ import {
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
     LEGAL_STEP_TRANSITIONS,
+    buildAllScenarioOutlineResults,
+    buildScenarioOutlineResults,
     canTransitionRunStatus,
     canTransitionScenarioStatus,
     canTransitionStepStatus,
@@ -1753,5 +1755,194 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         const cleanMd = formatExecutionSummaryMarkdown(cleanCur, cleanDelta);
         assert.ok(cleanMd.includes('wall-clock -120ms'));
         assert.ok(cleanMd.includes('+50% over 2 common'));
+    });
+
+    test('Scenario Outline Results builder: groups multiple Examples blocks, preserves duplicate/escaped/long cells, skipped rows, partial selection, and capability gating', () => {
+        const longCellValue = 'payload-' + 'x'.repeat(320);
+        const escapedCellValue = 'a|b\\c\nline2 <script>';
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'outline-res-1',
+            name: 'Outline Results Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///workspace/outlines',
+            capabilities: BEHAVE_CAPABILITIES,
+            selection: { kind: 'full' },
+            totalSelected: 5,
+            timestamp: 1000
+        });
+
+        // Out-of-order block insertion to verify builder restores exact original block & row ordering
+        const rows = [
+            {
+                id: 'file:///workspace/outlines/pricing.feature#scenario:22',
+                group: 'International',
+                groupIndex: 1,
+                groupLine: 19,
+                rowIndex: 1,
+                line: 22,
+                cols: ['tier', 'note', 'currency'],
+                vals: ['silver', longCellValue, 'USD'],
+                status: 'skipped' as const,
+                durationMs: undefined
+            },
+            {
+                id: 'file:///workspace/outlines/pricing.feature#scenario:21',
+                group: 'International',
+                groupIndex: 1,
+                groupLine: 19,
+                rowIndex: 0,
+                line: 21,
+                cols: ['tier', 'note', 'currency'],
+                vals: ['gold', escapedCellValue, 'EUR'],
+                status: 'failed' as const,
+                durationMs: 42
+            },
+            {
+                id: 'file:///workspace/outlines/pricing.feature#scenario:11',
+                group: 'Domestic',
+                groupIndex: 0,
+                groupLine: 8,
+                rowIndex: 1,
+                line: 11,
+                cols: ['tier', 'note'],
+                vals: ['gold', 'duplicate-row'],
+                status: 'failed' as const,
+                durationMs: 18
+            },
+            {
+                id: 'file:///workspace/outlines/pricing.feature#scenario:10',
+                group: 'Domestic',
+                groupIndex: 0,
+                groupLine: 8,
+                rowIndex: 0,
+                line: 10,
+                cols: ['tier', 'note'],
+                vals: ['gold', 'duplicate-row'],
+                status: 'passed' as const,
+                durationMs: 12
+            }
+        ];
+
+        for (const r of rows) {
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'outline-res-1',
+                scenario: {
+                    id: r.id,
+                    featureId: 'file:///workspace/outlines/pricing.feature#feature',
+                    featureName: 'Pricing',
+                    featureUri: 'file:///workspace/outlines/pricing.feature',
+                    scenarioId: 'file:///workspace/outlines/pricing.feature#scenario:4',
+                    scenarioName: 'Tier quote',
+                    exampleId: r.id,
+                    exampleGroup: r.group,
+                    exampleGroupIndex: r.groupIndex,
+                    exampleGroupLine: r.groupLine,
+                    exampleRowIndex: r.rowIndex,
+                    exampleLabel: `tier=${r.vals[0]}`,
+                    exampleColumns: r.cols,
+                    exampleValues: r.vals,
+                    isOutlineExample: true,
+                    line: r.line
+                }
+            });
+            store.applyEvent({ type: 'scenario_started', runId: 'outline-res-1', scenarioId: r.id, timestamp: 1010 });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'outline-res-1',
+                scenarioId: r.id,
+                status: r.status,
+                durationMs: r.durationMs,
+                endTime: r.durationMs !== undefined ? 1010 + r.durationMs : undefined
+            });
+        }
+        // Also enqueue a plain non-outline scenario in the same run
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'outline-res-1',
+            scenario: {
+                id: 'file:///workspace/outlines/pricing.feature#scenario:30',
+                featureId: 'file:///workspace/outlines/pricing.feature#feature',
+                featureName: 'Pricing',
+                featureUri: 'file:///workspace/outlines/pricing.feature',
+                scenarioId: 'file:///workspace/outlines/pricing.feature#scenario:30',
+                scenarioName: 'Plain Scenario',
+                isOutlineExample: false,
+                line: 30
+            }
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'outline-res-1', scenarioId: 'file:///workspace/outlines/pricing.feature#scenario:30', timestamp: 1050 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'outline-res-1', scenarioId: 'file:///workspace/outlines/pricing.feature#scenario:30', status: 'passed', durationMs: 5, endTime: 1055 });
+        store.applyEvent({ type: 'run_finished', runId: 'outline-res-1', timestamp: 1100 });
+
+        const run = store.getRun('outline-res-1')!;
+        const plain = run.scenarios.find(s => !s.isOutlineExample)!;
+        assert.strictEqual(buildScenarioOutlineResults(run, plain), undefined, 'Plain scenario must not produce an Outline Results view');
+
+        const selectedRow = run.scenarios.find(s => s.line === 21)!;
+        const view = buildScenarioOutlineResults(run, selectedRow, { isWorkspaceTrusted: true })!;
+        assert.ok(view);
+        assert.strictEqual(view.totalRows, 4);
+        assert.strictEqual(view.isPartialSelection, false);
+        assert.strictEqual(view.blocks.length, 2);
+
+        // Block 0: Domestic (ordered columns, duplicate rows BOTH preserved in original rowIndex order!)
+        const domestic = view.blocks[0];
+        assert.strictEqual(domestic.groupName, 'Domestic');
+        assert.strictEqual(domestic.groupLine, 8);
+        assert.deepStrictEqual(domestic.columns, ['tier', 'note']);
+        assert.strictEqual(domestic.rows.length, 2, 'Duplicate rows must both be preserved without overwriting');
+        assert.strictEqual(domestic.rows[0].line, 10);
+        assert.strictEqual(domestic.rows[0].status, 'passed');
+        assert.strictEqual(domestic.rows[0].durationMs, 12);
+        assert.strictEqual(domestic.rows[1].line, 11);
+        assert.strictEqual(domestic.rows[1].status, 'failed');
+        assert.strictEqual(domestic.rows[1].durationMs, 18);
+        assert.strictEqual(domestic.passedCount, 1);
+        assert.strictEqual(domestic.failedCount, 1);
+
+        // Block 1: International (escaped cell, long cell, skipped row with undefined duration)
+        const intl = view.blocks[1];
+        assert.strictEqual(intl.groupName, 'International');
+        assert.strictEqual(intl.groupLine, 19);
+        assert.deepStrictEqual(intl.columns, ['tier', 'note', 'currency']);
+        assert.strictEqual(intl.rows[0].line, 21);
+        assert.strictEqual(intl.rows[0].isSelected, true);
+        assert.strictEqual(intl.rows[0].values[1], escapedCellValue, 'Escaped pipe/backslash/newline/HTML cell must be preserved verbatim');
+        assert.strictEqual(intl.rows[0].canNavigate, true);
+        assert.strictEqual(intl.rows[0].canRerun, true);
+        assert.strictEqual(intl.rows[0].canDebug, true);
+        assert.strictEqual(intl.rows[1].line, 22);
+        assert.strictEqual(intl.rows[1].status, 'skipped');
+        assert.strictEqual(intl.rows[1].durationMs, undefined, 'Skipped row must not fabricate 0ms duration');
+        assert.strictEqual(intl.rows[1].values[1], longCellValue, 'Long cell value must be preserved intact');
+        assert.strictEqual(intl.skippedCount, 1);
+
+        // Unsupported capabilities & untrusted workspace disable actions explicitly
+        const restrictedRun = {
+            ...run,
+            selection: { kind: 'partial' as const },
+            capabilities: createDefaultCapabilities({
+                outlineExampleGranularity: false,
+                debugging: false,
+                sourceNavigation: false
+            })
+        };
+        const restrictedView = buildScenarioOutlineResults(restrictedRun, selectedRow, { isWorkspaceTrusted: true })!;
+        assert.strictEqual(restrictedView.isPartialSelection, true);
+        assert.strictEqual(restrictedView.blocks[0].rows[0].canNavigate, false);
+        assert.strictEqual(restrictedView.blocks[0].rows[0].canRerun, false);
+        assert.strictEqual(restrictedView.blocks[0].rows[0].canDebug, false);
+
+        const untrustedView = buildScenarioOutlineResults(run, selectedRow, { isWorkspaceTrusted: false })!;
+        assert.strictEqual(untrustedView.blocks[0].rows[0].canRerun, false);
+        assert.strictEqual(untrustedView.blocks[0].rows[0].canDebug, false);
+        assert.strictEqual(untrustedView.blocks[0].rows[0].canNavigate, true);
+
+        const allMap = buildAllScenarioOutlineResults(run, { isWorkspaceTrusted: true });
+        assert.strictEqual(Object.keys(allMap).length, 4);
     });
 });
