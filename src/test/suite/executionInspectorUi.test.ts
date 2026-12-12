@@ -14,7 +14,11 @@ import {
     getExecutionInspectorHtml,
     validateInspectorMessage
 } from '../../executionInspector/inspectorPanel';
-import { createDefaultCapabilities } from '../../executionInspector/models';
+import {
+    createDefaultCapabilities,
+    extractErrorHeadline,
+    extractStackTraceLocations
+} from '../../executionInspector/models';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 
 suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
@@ -193,6 +197,8 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         assert.deepStrictEqual(validateInspectorMessage({ type: 'openExecutionSidebar' }), { type: 'openExecutionSidebar' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'selectCompareRun', compareRunId: 'r0' }), { type: 'selectCompareRun', compareRunId: 'r0' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'rerunFailed', runId: 'r1' }), { type: 'rerunFailed', runId: 'r1' });
+        assert.deepStrictEqual(validateInspectorMessage({ type: 'rerunRun', runId: 'r1' }), { type: 'rerunRun', runId: 'r1' });
+        assert.strictEqual(validateInspectorMessage({ type: 'rerunRun', runId: '   ' }), undefined);
         assert.deepStrictEqual(validateInspectorMessage({ type: 'exportMarkdown', runId: 'r1' }), { type: 'exportMarkdown', runId: 'r1' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'openStepImplementation', runId: 'r1', scenarioId: 's1', stepId: 'st1' }), {
             type: 'openStepImplementation',
@@ -220,6 +226,7 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
     test('ExecutionInspectorController reuses runner, caches step implementation resolution, and cleans up on dispose', async () => {
         const rerunCalls: Array<{ uri: string; line?: number }> = [];
         const batchRerunCalls: Array<Array<{ uri: string; line?: number }>> = [];
+        const rerunRunCalls: string[] = [];
         const debugCalls: Array<{ uri: string; line?: number }> = [];
         let symbolLookupCount = 0;
 
@@ -243,6 +250,10 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             async rerunTargets(targets: Array<{ uri: vscode.Uri; line?: number }>) {
                 batchRerunCalls.push(targets.map(t => ({ uri: t.uri.toString(), line: t.line })));
                 return { executed: true, resolvedCount: targets.length, skippedCount: 0 };
+            },
+            async rerunRun(runId: string) {
+                rerunRunCalls.push(runId);
+                return { executed: true };
             },
             async debugTarget(uri: vscode.Uri, line?: number) {
                 debugCalls.push({ uri: uri.toString(), line });
@@ -314,9 +325,10 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             assert.strictEqual(symbolLookupCount, 1, 'Resolved step implementation must be cached to avoid repeated matching');
             assert.strictEqual(store.getRun('ctrl-run')!.scenarios[0].steps[0].implementationLocation?.line, 10);
 
-            // Rerun, batch rerunFailed, and debug messages delegate to single runner
+            // Rerun, batch rerunFailed, rerunRun, and debug messages delegate to single runner
             await controller.handleWebviewMessage({ type: 'rerunScenario', runId: 'ctrl-run', scenarioId: 'sc-login' });
             await controller.handleWebviewMessage({ type: 'rerunFailed', runId: 'ctrl-run' });
+            await controller.handleWebviewMessage({ type: 'rerunRun', runId: 'ctrl-run' });
             await controller.handleWebviewMessage({ type: 'debugScenario', runId: 'ctrl-run', scenarioId: 'sc-login' });
 
             if (vscode.workspace.isTrusted) {
@@ -325,6 +337,7 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
                 assert.strictEqual(batchRerunCalls.length, 1);
                 assert.strictEqual(batchRerunCalls[0].length, 1);
                 assert.strictEqual(batchRerunCalls[0][0].line, 12);
+                assert.deepStrictEqual(rerunRunCalls, ['ctrl-run']);
                 assert.strictEqual(debugCalls.length, 1);
                 assert.strictEqual(debugCalls[0].line, 12);
             }
@@ -335,5 +348,86 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
 
         // State remains retained in store after closing/disposing panel
         assert.ok(store.getRun('ctrl-run'));
+    });
+
+    test('ParserError messages strip runner preamble, extract file:line location, and form clean failure clusters', () => {
+        const parseErrMsg = [
+            'USING RUNNER: behave.runner:Runner',
+            'ParserError: Failed to parse "c:\\Users\\user\\repo\\features\\12_on_type_table_formatting.feature":',
+            'Parser failure in state-steps at line 53: "```"'
+        ].join('\n');
+
+        const headline = extractErrorHeadline({ message: parseErrMsg });
+        assert.ok(!headline.includes('USING RUNNER'), 'Error headline must skip runner preamble');
+        assert.ok(headline.includes('12_on_type_table_formatting.feature:53'), `Expected concise file:line in headline, got: ${headline}`);
+
+        const locs = extractStackTraceLocations(parseErrMsg);
+        assert.strictEqual(locs.length, 1);
+        assert.strictEqual(locs[0].line, 53);
+        assert.ok(locs[0].filePath.endsWith('12_on_type_table_formatting.feature'));
+
+        const relLocs = extractStackTraceLocations('ParserError: Malformed table row at features/broken.feature:17');
+        assert.strictEqual(relLocs.length, 1);
+        assert.strictEqual(relLocs[0].line, 17);
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'parse-run',
+            name: 'Parse Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: vscode.Uri.file('/repo').toString(),
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({
+            type: 'scenario_started',
+            runId: 'parse-run',
+            scenarioId: 'sc-parse-1',
+            featureName: '12 - On-Type Table Auto-Alignment',
+            scenarioName: '1 - Data Table live alignment',
+            timestamp: 1010
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'parse-run',
+            scenarioId: 'sc-parse-1',
+            status: 'errored',
+            error: { message: parseErrMsg, isHookOrProcessError: true },
+            endTime: 1050
+        });
+        store.applyEvent({
+            type: 'scenario_started',
+            runId: 'parse-run',
+            scenarioId: 'sc-assert-1',
+            featureName: '01 - Checkout',
+            scenarioName: 'Failing scenario',
+            timestamp: 1055
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'parse-run',
+            scenarioId: 'sc-assert-1',
+            status: 'failed',
+            error: {
+                message: 'ASSERT FAILED: Checkout mismatch for user alice: expected 999.99, got 15.0',
+                exceptionType: 'AssertionError'
+            },
+            endTime: 1060
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'parse-run', timestamp: 1100 });
+
+        const snap = buildInspectorSnapshot(store);
+        const run = snap.selectedRun!;
+        const scParse = run.scenarios.find(s => s.id === 'sc-parse-1')!;
+        assert.ok(!scParse.error?.message.includes('USING RUNNER'), 'Snapshot error message must strip USING RUNNER preamble');
+        assert.strictEqual(scParse.error?.exceptionType, 'ParserError');
+        assert.strictEqual(scParse.error?.location?.line, 53);
+        assert.strictEqual(scParse.error?.location?.displayPath, '12_on_type_table_formatting.feature');
+
+        const assertCluster = run.failureClusters.find(c => c.scenarioIds.includes('sc-assert-1'));
+        assert.ok(assertCluster, 'Assertion failure cluster should exist');
+        assert.ok(!assertCluster!.signature.startsWith('AssertionError: ASSERT FAILED:'), 'Should not double-prefix AssertionError before ASSERT FAILED');
     });
 });

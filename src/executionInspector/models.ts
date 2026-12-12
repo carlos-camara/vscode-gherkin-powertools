@@ -859,9 +859,35 @@ export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
 }
 
 /**
+ * Shortens absolute or nested file paths inside an error line to their basename
+ * (e.g. `"c:\Users\...\features\foo.feature"` -> `foo.feature`) for compact display.
+ */
+function shortenPathsInErrorLine(line: string): string {
+    return line
+        .replace(/"(?:[A-Za-z]:[\\/]|\/)[^"\r\n]*?[\\/]([^\\/"\r\n]+)"/g, '"$1"')
+        .replace(/\b(?:[A-Za-z]:[\\/]|\/)[^\s:"'\r\n]*?[\\/]([^\\/:\s"'\r\n]+\.(?:feature|py|ts|js|java|cs))/gi, '$1');
+}
+
+/**
+ * Strips runner startup noise lines (e.g. Behave's `USING RUNNER: ...` preamble)
+ * from raw error text while preserving actual diagnostic content.
+ */
+export function cleanErrorMessageForDisplay(rawMessage: string): string {
+    const cleaned = stripAnsi(rawMessage || '').trim();
+    if (!cleaned) {
+        return '';
+    }
+    const lines = cleaned.split(/\r?\n/);
+    const filtered = lines.filter(l => !/^\s*USING RUNNER:\s*/i.test(l));
+    const joined = filtered.join('\n').trim();
+    return joined || cleaned;
+}
+
+/**
  * Extracts the concise, real error headline from an ExecutionError, skipping
- * runner boilerplate prefixes (`Step: ...`, Python `Traceback (most recent call last):`,
- * and `File "..."` stack frames) so summaries and clusters show the actual exception.
+ * runner boilerplate prefixes (`USING RUNNER: ...`, `Step: ...`, Python
+ * `Traceback (most recent call last):`, and `File "..."` stack frames) so
+ * summaries and clusters show the actual exception.
  */
 export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'Execution failed'): string {
     if (!err) {
@@ -877,21 +903,36 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             .split(/\r?\n/)
             .map(l => l.trim())
             .filter(Boolean)
-            .filter(l => !/^Step:\s*/i.test(l));
+            .filter(l => !/^Step:\s*/i.test(l) && !/^USING RUNNER:\s*/i.test(l));
         if (lines.length === 0) {
             return undefined;
+        }
+        // Combine multi-line ParserError ("Failed to parse <file>:" + "Parser failure ... at line N: ...")
+        const parseIdx = lines.findIndex(l => /^ParserError:\s*Failed to parse\s+"([^"]+)"/i.test(l));
+        if (parseIdx !== -1) {
+            const fileMatch = lines[parseIdx].match(/Failed to parse\s+"([^"]+)"/i);
+            const rawFile = fileMatch ? fileMatch[1] : '';
+            const baseFile = rawFile.split(/[\\/]/).pop() || rawFile;
+            const detailLine = lines.slice(parseIdx + 1).find(l => !/^File\s+"/.test(l) && !/^Traceback\b/i.test(l));
+            if (detailLine) {
+                const lineMatch = detailLine.match(/\bat\s+line\s+(\d+)\b/i);
+                const locTag = baseFile ? (lineMatch ? `${baseFile}:${lineMatch[1]}` : baseFile) : '';
+                const compactDetail = detailLine.replace(/^Parser failure\s+in\s+\S+\s+at\s+line\s+\d+:\s*/i, 'syntax error near ');
+                return locTag ? `ParserError: ${locTag} — ${compactDetail}` : `ParserError: ${detailLine}`;
+            }
+            return baseFile ? `ParserError: Failed to parse ${baseFile}` : shortenPathsInErrorLine(lines[parseIdx]);
         }
         const hasTraceback = lines.some(l => /^Traceback \(most recent call last\):/i.test(l));
         if (hasTraceback) {
             for (let i = lines.length - 1; i >= 0; i--) {
                 const line = lines[i];
                 if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^\^+$/.test(line)) {
-                    return line;
+                    return shortenPathsInErrorLine(line);
                 }
             }
         }
         const nonFrame = lines.find(l => !/^File\s+"/.test(l) && !/^at\s+/.test(l) && !/^Traceback\b/i.test(l));
-        return nonFrame || lines[0];
+        return shortenPathsInErrorLine(nonFrame || lines[0]);
     };
 
     const headline = pickFromText(rawMsg) || pickFromText(rawStack);
@@ -921,7 +962,12 @@ export function buildFailureSignature(scenario: ScenarioExecution): { signature:
         .replace(/\s+/g, ' ')
         .slice(0, 140);
 
-    const signature = exceptionType && !normalized.startsWith(exceptionType)
+    const shouldPrefixType = Boolean(
+        exceptionType &&
+        !normalized.startsWith(exceptionType) &&
+        !(exceptionType === 'AssertionError' && /^ASSERT FAILED:/i.test(normalized))
+    );
+    const signature = shouldPrefixType
         ? `${exceptionType}: ${normalized}`
         : normalized;
 
@@ -1170,8 +1216,10 @@ export function extractExceptionType(errorText: string): string | undefined {
 }
 
 /**
- * Parses file path and line references from stack traces (Python `File "...", line N`
- * and JS/TS/JVM `at ... (path:line:col)`).
+ * Parses file path and line references from stack traces and parser errors:
+ * - Python `File "...", line N`
+ * - Gherkin/Behave parser errors (`Failed to parse "<path>"` + `at line N`, or `at <path>.feature:N`)
+ * - JS/TS/JVM `at ... (path:line:col)`
  */
 export function extractStackTraceLocations(stackTrace: string): Array<{ filePath: string; line: number; rawLine: string }> {
     const locations: Array<{ filePath: string; line: number; rawLine: string }> = [];
@@ -1180,7 +1228,40 @@ export function extractStackTraceLocations(stackTrace: string): Array<{ filePath
     }
 
     const lines = stackTrace.split(/\r?\n/);
+    let pendingParseFile: string | undefined;
     for (const rawLine of lines) {
+        const parseFileMatch = rawLine.match(/Failed to parse\s+"([^"]+)"/i);
+        if (parseFileMatch) {
+            pendingParseFile = parseFileMatch[1];
+            const inlineLineMatch = rawLine.match(/\bat\s+line\s+(\d+)\b/i);
+            if (inlineLineMatch) {
+                const lineNum = parseInt(inlineLineMatch[1], 10);
+                if (Number.isFinite(lineNum) && lineNum > 0) {
+                    locations.push({ filePath: pendingParseFile, line: lineNum, rawLine });
+                    pendingParseFile = undefined;
+                }
+            }
+            continue;
+        }
+        if (pendingParseFile) {
+            const parseLineMatch = rawLine.match(/\bat\s+line\s+(\d+)\b/i);
+            if (parseLineMatch) {
+                const lineNum = parseInt(parseLineMatch[1], 10);
+                if (Number.isFinite(lineNum) && lineNum > 0) {
+                    locations.push({ filePath: pendingParseFile, line: lineNum, rawLine });
+                    pendingParseFile = undefined;
+                    continue;
+                }
+            }
+        }
+        const featureAtLineMatch = rawLine.match(/\bat\s+([^\r\n:"]+\.feature):(\d+)\b/i);
+        if (featureAtLineMatch) {
+            const lineNum = parseInt(featureAtLineMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: featureAtLineMatch[1].trim(), line: lineNum, rawLine });
+                continue;
+            }
+        }
         const pyMatch = rawLine.match(/File\s+"([^"]+)",\s*line\s+(\d+)/);
         if (pyMatch) {
             const lineNum = parseInt(pyMatch[2], 10);
@@ -1196,6 +1277,9 @@ export function extractStackTraceLocations(stackTrace: string): Array<{ filePath
                 locations.push({ filePath: jsMatch[1], line: lineNum, rawLine });
             }
         }
+    }
+    if (pendingParseFile) {
+        locations.push({ filePath: pendingParseFile, line: 1, rawLine: pendingParseFile });
     }
     return locations;
 }

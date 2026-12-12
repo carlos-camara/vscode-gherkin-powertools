@@ -66,6 +66,7 @@ export class GherkinTestController {
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, number>();
+    private runOriginItems = new Map<string, vscode.TestItem[]>();
 
     constructor(
         context: vscode.ExtensionContext,
@@ -212,6 +213,7 @@ export class GherkinTestController {
         this.stepDurationDecoration.dispose();
         this.stepDurationsByUri.clear();
         this.activeStepByUri.clear();
+        this.runOriginItems.clear();
     }
 
     private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number, status: string) {
@@ -593,6 +595,29 @@ export class GherkinTestController {
     }
 
     /**
+     * Re-executes the exact original TestItem selection of a previously recorded run
+     * without broadening scope or spawning redundant per-scenario runner processes.
+     */
+    public async rerunRun(runId: string): Promise<{ executed: boolean; reason?: string }> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+            return { executed: false, reason: 'Workspace is untrusted.' };
+        }
+        const items = this.runOriginItems.get(runId);
+        if (!items || items.length === 0) {
+            return { executed: false, reason: 'Original run targets are no longer retained.' };
+        }
+        const cts = new vscode.CancellationTokenSource();
+        try {
+            const request = new vscode.TestRunRequest(items);
+            await this.runHandler(request, cts.token, 'run');
+            return { executed: true };
+        } finally {
+            cts.dispose();
+        }
+    }
+
+    /**
      * Reuses the existing TestController debug pipeline to debug a specific
      * feature, scenario, or Scenario Outline example row.
      */
@@ -800,6 +825,12 @@ export class GherkinTestController {
         const featureProcessErrors: string[] = [];
 
         if (store && runId) {
+            this.runOriginItems.set(runId, [...itemsToRun]);
+            while (this.runOriginItems.size > 20) {
+                const oldestKey = this.runOriginItems.keys().next().value;
+                if (oldestKey === undefined) { break; }
+                this.runOriginItems.delete(oldestKey);
+            }
             store.applyEvent({
                 type: 'run_started',
                 runId,
