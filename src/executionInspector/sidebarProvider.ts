@@ -116,7 +116,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         }
 
         const counts = computeExecutionCounts(run);
-        const failedTotal = counts.failed + counts.errored;
+        const failedTotal = counts.failedTotal;
         const elapsedMs = isTerminalRunStatus(run.status)
             ? run.durationMs
             : Math.max(0, Date.now() - run.startTime);
@@ -147,12 +147,28 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
         }
 
+        const scopeTooltip = `Selected: ${counts.selected} · Discovered: ${counts.discovered} · Executed: ${counts.executed} · Completed: ${counts.completed}/${counts.total}`;
+        const executedDescParts: string[] = [
+            counts.discovered !== counts.selected
+                ? `${counts.executed} (${counts.discovered} discovered / ${counts.selected} selected)`
+                : `${counts.executed} / ${counts.selected}`
+        ];
+        if (counts.passRatePercent !== undefined) {
+            executedDescParts.push(`${counts.passRatePercent}% pass`);
+        }
+
         items.push(
             new ExecutionSidebarItem('Progress', {
-                description: counts.totalSelected > 0
-                    ? `${counts.completed} / ${counts.totalSelected} (${counts.progressPercent}%)`
-                    : '—',
+                description: counts.total > 0
+                    ? `${counts.completed} / ${counts.total} (${counts.progressPercent}%)`
+                    : '0 / 0',
+                tooltip: scopeTooltip,
                 iconPath: new vscode.ThemeIcon('pulse')
+            }),
+            new ExecutionSidebarItem('Executed', {
+                description: executedDescParts.join(' · '),
+                tooltip: scopeTooltip,
+                iconPath: new vscode.ThemeIcon('run-all')
             }),
             new ExecutionSidebarItem('Passed', {
                 description: String(counts.passed),
@@ -299,7 +315,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const run = this.store.getSelectedRun();
         const selection = this.store.getSelection();
         const counts = run ? computeExecutionCounts(run) : undefined;
-        const failureCount = counts ? counts.failed + counts.errored : 0;
+        const failureCount = counts ? counts.failedTotal : 0;
 
         const isOverviewActive = selection.tab === 'overview' && !selection.showOutput;
         const isTimelineActive = selection.tab === 'timeline' && !selection.showOutput;
@@ -427,7 +443,7 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
 
     private buildRunItem(run: ExecutionRun, isSelected: boolean): ExecutionSidebarItem {
         const counts = computeExecutionCounts(run);
-        const failedTotal = counts.failed + counts.errored;
+        const failedTotal = counts.failedTotal;
         const durationText = isTerminalRunStatus(run.status)
             ? formatDurationMs(run.durationMs)
             : 'running…';
@@ -453,7 +469,24 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         }
         tooltip.appendMarkdown(`- **Started:** ${startedAt}\n`);
         tooltip.appendMarkdown(`- **Duration:** ${durationText}\n`);
-        tooltip.appendMarkdown(`- **Results:** ${counts.passed} passed, ${failedTotal} failed, ${counts.skipped} skipped (${counts.totalSelected} selected)`);
+        const resultBits: string[] = [
+            `${counts.passed} passed`,
+            `${failedTotal} failed`,
+            `${counts.skipped} skipped`
+        ];
+        if (counts.notExecuted > 0) {
+            resultBits.push(`${counts.notExecuted} not executed`);
+        }
+        if (counts.unknown > 0) {
+            resultBits.push(`${counts.unknown} unknown`);
+        }
+        if (counts.cancelled > 0) {
+            resultBits.push(`${counts.cancelled} cancelled`);
+        }
+        const scopeSummary = counts.discovered !== counts.selected
+            ? `${counts.executed} executed · ${counts.discovered} discovered · ${counts.selected} selected`
+            : `${counts.executed} executed · ${counts.selected} selected`;
+        tooltip.appendMarkdown(`- **Results:** ${resultBits.join(', ')} (${scopeSummary})`);
 
         return new ExecutionSidebarItem(label, {
             id: `recent-run:${run.id}`,
@@ -577,11 +610,11 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             return;
         }
         const counts = computeExecutionCounts(run);
-        const failures = counts.failed + counts.errored;
+        const failures = counts.failedTotal;
         if (!isTerminalRunStatus(run.status)) {
             this.currentView.badge = {
                 value: Math.max(1, counts.running),
-                tooltip: `Execution in progress (${counts.completed}/${counts.totalSelected})`
+                tooltip: `Execution in progress (${counts.completed}/${counts.total})`
             };
         } else if (failures > 0) {
             this.currentView.badge = {

@@ -73,6 +73,9 @@ export class BehaveEventNormalizer {
     private activeStepText: string | undefined;
     private activeStepKeyword: string | undefined;
     private activeStepLine: number | undefined;
+    private lastCompletedStepId: string | undefined;
+    private lastCompletedStepLine: number | undefined;
+    private lastCompletedStepText: string | undefined;
     private scenarioStartTime: number | undefined;
 
     constructor(
@@ -97,6 +100,9 @@ export class BehaveEventNormalizer {
         this.activeStepText = undefined;
         this.activeStepKeyword = undefined;
         this.activeStepLine = undefined;
+        this.lastCompletedStepId = undefined;
+        this.lastCompletedStepLine = undefined;
+        this.lastCompletedStepText = undefined;
     }
 
     public normalize(
@@ -146,6 +152,9 @@ export class BehaveEventNormalizer {
             this.activeStepText = undefined;
             this.activeStepKeyword = undefined;
             this.activeStepLine = undefined;
+            this.lastCompletedStepId = undefined;
+            this.lastCompletedStepLine = undefined;
+            this.lastCompletedStepText = undefined;
             this.scenarioStartTime = now;
 
             const featureUri = resolved?.featureUri
@@ -228,11 +237,18 @@ export class BehaveEventNormalizer {
 
             const matchesActive = this.activeStepId !== undefined &&
                 (stepLine === undefined || this.activeStepLine === undefined || stepLine === this.activeStepLine);
+            const isDuplicateOfLastStep = !matchesActive &&
+                this.lastCompletedStepId !== undefined &&
+                stepLine !== undefined &&
+                stepLine === this.lastCompletedStepLine &&
+                stepText === this.lastCompletedStepText;
 
-            const stepIndex = this.stepCounter;
+            const stepIndex = isDuplicateOfLastStep ? Math.max(0, this.stepCounter - 1) : this.stepCounter;
             const stepId = matchesActive && this.activeStepId
                 ? this.activeStepId
-                : `${this.currentScenarioId}#step:${stepIndex}:${stepLine ?? 'na'}`;
+                : (isDuplicateOfLastStep && this.lastCompletedStepId
+                    ? this.lastCompletedStepId
+                    : `${this.currentScenarioId}#step:${stepIndex}:${stepLine ?? 'na'}`);
             const startTime = matchesActive ? this.activeStepStartTime : undefined;
             const endTime = startTime !== undefined ? now : undefined;
             const isSkippedZero = (status === 'skipped' || status === 'not_executed') && rawDurationSec === 0;
@@ -291,7 +307,12 @@ export class BehaveEventNormalizer {
                 error
             });
 
-            this.stepCounter++;
+            if (!isDuplicateOfLastStep) {
+                this.stepCounter++;
+                this.lastCompletedStepId = stepId;
+                this.lastCompletedStepLine = stepLine;
+                this.lastCompletedStepText = stepText;
+            }
             this.activeStepId = undefined;
             this.activeStepStartTime = undefined;
             this.activeStepText = undefined;
@@ -349,6 +370,9 @@ export class BehaveEventNormalizer {
 
             this.currentScenarioId = undefined;
             this.scenarioStartTime = undefined;
+            this.lastCompletedStepId = undefined;
+            this.lastCompletedStepLine = undefined;
+            this.lastCompletedStepText = undefined;
             return events;
         }
 

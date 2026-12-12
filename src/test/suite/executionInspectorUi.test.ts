@@ -15,9 +15,11 @@ import {
     validateInspectorMessage
 } from '../../executionInspector/inspectorPanel';
 import {
+    computeExecutionCounts,
     createDefaultCapabilities,
     extractErrorHeadline,
-    extractStackTraceLocations
+    extractStackTraceLocations,
+    formatExecutionSummaryMarkdown
 } from '../../executionInspector/models';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 
@@ -910,5 +912,96 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         assert.ok(html.includes('Framework-measured'), 'Inspector HTML must label framework-measured timing');
         assert.ok(html.includes('Timing provenance for this chart'), 'Performance & Bottlenecks chart must expose timing provenance');
         assert.ok(html.includes('Parallel · '), 'Wall-Clock tile must surface parallel accumulated distinction');
+    });
+
+    test('Counters and scope reconcile identically across store, sidebar, Overview, Timeline, Failures, and Markdown export', () => {
+        const current = new CurrentExecutionTreeProvider(store);
+        const analysis = new ExecutionAnalysisTreeProvider(store);
+        const recent = new RecentExecutionsTreeProvider(store);
+
+        try {
+            // 1. Partial run with hook failure + unknown + skipped + unreported selected cases
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'reconcile-partial',
+                name: 'Partial Reconcile Run',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///ws/reconcile',
+                capabilities: BEHAVE_CAPABILITIES,
+                selection: { kind: 'partial' },
+                totalSelected: 5,
+                timestamp: 1000
+            });
+            store.applyEvent({ type: 'scenario_started', runId: 'reconcile-partial', scenarioId: 'r1', featureId: 'f1', featureName: 'Checkout', scenarioName: 'Ok', timestamp: 1010 });
+            store.applyEvent({ type: 'scenario_finished', runId: 'reconcile-partial', scenarioId: 'r1', status: 'passed', durationMs: 100, endTime: 1110 });
+            store.applyEvent({ type: 'scenario_started', runId: 'reconcile-partial', scenarioId: 'r2', featureId: 'f1', featureName: 'Checkout', scenarioName: 'Hook boom', timestamp: 1120 });
+            store.applyEvent({ type: 'scenario_finished', runId: 'reconcile-partial', scenarioId: 'r2', status: 'errored', error: { message: 'RuntimeError: hook failed', isHookOrProcessError: true }, endTime: 1140 });
+            store.applyEvent({ type: 'scenario_started', runId: 'reconcile-partial', scenarioId: 'r3', featureId: 'f1', featureName: 'Checkout', scenarioName: 'Unknown', timestamp: 1150 });
+            store.applyEvent({ type: 'scenario_finished', runId: 'reconcile-partial', scenarioId: 'r3', status: 'unknown', endTime: 1160 });
+            store.applyEvent({ type: 'run_finished', runId: 'reconcile-partial', timestamp: 1200 });
+
+            const run = store.getRun('reconcile-partial')!;
+            const storeCounts = computeExecutionCounts(run);
+            const snap = buildInspectorSnapshot(store);
+            assert.deepStrictEqual(snap.selectedRun!.counts, storeCounts, 'Inspector snapshot counts must equal store counts');
+            assert.strictEqual(snap.selectedRun!.scenarios.length, storeCounts.discovered);
+
+            const sidebarItems = current.getChildren();
+            assert.ok(sidebarItems.some(i => i.label === 'Progress' && i.description === '5 / 5 (100%)'));
+            assert.ok(sidebarItems.some(i => i.label === 'Executed' && i.description === '2 (3 discovered / 5 selected) · 50% pass'));
+            assert.ok(sidebarItems.some(i => i.label === 'Passed' && i.description === '1'));
+            assert.ok(sidebarItems.some(i => i.label === 'Failed' && i.description === '1'));
+            assert.ok(sidebarItems.some(i => i.label === 'Not Executed' && i.description === '2'));
+            assert.ok(sidebarItems.some(i => i.label === 'Unknown' && i.description === '1'));
+
+            const analysisItems = analysis.getChildren();
+            assert.strictEqual(analysisItems[2].label, `Failures (${storeCounts.failedTotal})`);
+
+            const recentTip = String((recent.getChildren()[0].tooltip as vscode.MarkdownString).value);
+            assert.ok(recentTip.includes('1 passed, 1 failed, 0 skipped, 2 not executed, 1 unknown'));
+            assert.ok(recentTip.includes('2 executed · 3 discovered · 5 selected'));
+
+            const md = formatExecutionSummaryMarkdown(run);
+            assert.ok(md.includes('50.0%'));
+            assert.ok(md.includes('2 executed · 3 discovered · 5 selected'));
+
+            const html = getExecutionInspectorHtml({ nonce: 'reconcileNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+            const scriptMatch = html.match(/<script nonce="reconcileNonce">([\s\S]*?)<\/script>/);
+            assert.ok(scriptMatch && scriptMatch[1]);
+            assert.doesNotThrow(() => {
+                // eslint-disable-next-line no-new-func
+                new Function(scriptMatch[1]);
+            }, 'Generated webview script must remain syntactically valid JavaScript');
+            assert.ok(html.includes('unreported of '), 'Execution Map must explicitly display unreported selected count');
+            assert.ok(html.includes("'not_executed', 'unknown', 'cancelled'"), 'Timeline status filter must support full taxonomy');
+            assert.ok(html.includes('No Test Cases Selected in Run #'), 'Failures view must handle zero-test runs accurately');
+
+            // 2. Empty / No-tests run reconciles cleanly in sidebar & snapshot
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'reconcile-empty',
+                name: 'Zero Tests Run',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///ws/reconcile',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 0,
+                timestamp: 2000
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'reconcile-empty', timestamp: 2010 });
+
+            const emptySnap = buildInspectorSnapshot(store);
+            assert.strictEqual(emptySnap.selectedRun!.counts.total, 0);
+            assert.strictEqual(emptySnap.selectedRun!.counts.executed, 0);
+            assert.strictEqual(emptySnap.selectedRun!.counts.passRatePercent, undefined);
+            const emptySidebar = current.getChildren();
+            assert.ok(emptySidebar.some(i => i.label === 'Progress' && i.description === '0 / 0'));
+            assert.ok(emptySidebar.some(i => i.label === 'Executed' && i.description === '0 / 0'));
+        } finally {
+            current.dispose();
+            analysis.dispose();
+            recent.dispose();
+        }
     });
 });

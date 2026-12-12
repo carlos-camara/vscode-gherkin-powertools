@@ -3011,4 +3011,179 @@ Feature: Debug Feature
             clearAllExecutionReservations();
         }
     });
+
+    test('Counter consistency integration: duplicate events, hook failure, partial run, outline rows counted once, unknown status never inferred as pass, and normal recovery', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = path.join(tempDir, 'counters-integration-ws');
+        fs.mkdirSync(wsRoot, { recursive: true });
+
+        const mixedUri = vscode.Uri.file(path.join(wsRoot, 'mixed.feature'));
+        const cleanUri = vscode.Uri.file(path.join(wsRoot, 'clean.feature'));
+
+        fs.writeFileSync(mixedUri.fsPath, [
+            'Feature: Counter Consistency',
+            '  Scenario Outline: Payment tiers',
+            '    Given tier <tier>',
+            '    Examples: Standard',
+            '      | tier   |',
+            '      | silver |',
+            '      | gold   |',
+            '  Scenario: Unknown status scenario',
+            '    Given ambiguous runner result',
+            '  Scenario: Unreached scenario',
+            '    Given never reached in partial run'
+        ].join('\n'));
+
+        fs.writeFileSync(cleanUri.fsPath, [
+            'Feature: Clean Recovery',
+            '  Scenario: Normal pass',
+            '    Given healthy state'
+        ].join('\n'));
+
+        const wsFolder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(wsRoot), name: 'counters-integration-ws', index: 0 };
+        (vscode.workspace as any).getWorkspaceFolder = () => wsFolder;
+
+        const store = new ExecutionResultStore({ maxCompletedRuns: 10 });
+        const uniqueId = `gherkin-tests-cnt-int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const cntController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+        const priv = cntController as any;
+        const origCreateTestRun = priv.controller.createTestRun.bind(priv.controller);
+        const nativeEvents: Array<{ kind: string; id: string }> = [];
+        priv.controller.createTestRun = (request: vscode.TestRunRequest) => {
+            const realRun = origCreateTestRun(request);
+            return {
+                ...realRun,
+                enqueued: (i: vscode.TestItem) => { realRun.enqueued(i); },
+                started: (i: vscode.TestItem) => { realRun.started(i); },
+                passed: (i: vscode.TestItem, d?: number) => {
+                    nativeEvents.push({ kind: 'passed', id: i.id });
+                    realRun.passed(i, d);
+                },
+                failed: (i: vscode.TestItem, m: any, d?: number) => {
+                    nativeEvents.push({ kind: 'failed', id: i.id });
+                    realRun.failed(i, m, d);
+                },
+                errored: (i: vscode.TestItem, m: any, d?: number) => {
+                    nativeEvents.push({ kind: 'errored', id: i.id });
+                    realRun.errored(i, m, d);
+                },
+                skipped: (i: vscode.TestItem) => {
+                    nativeEvents.push({ kind: 'skipped', id: i.id });
+                    realRun.skipped(i);
+                },
+                appendOutput: (o: string, l?: vscode.Location, i?: vscode.TestItem) => { realRun.appendOutput(o, l, i); },
+                end: () => { realRun.end(); }
+            };
+        };
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+        let spawnSeq = 0;
+
+        try {
+            const mixedFileItem = priv.getOrCreateFile(mixedUri);
+            await priv.parseTestsInFileContents(mixedFileItem);
+
+            const cleanFileItem = priv.getOrCreateFile(cleanUri);
+            await priv.parseTestsInFileContents(cleanFileItem);
+
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
+                spawnSeq++;
+                const seq = spawnSeq;
+                const child = new EventEmitter() as any;
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.pid = 7900 + seq;
+                child.killed = false;
+                child.exitCode = null;
+                child.kill = () => { child.killed = true; return true; };
+
+                setTimeout(() => {
+                    if (seq === 1) {
+                        // Row 1 (line 6): passes, plus duplicate step and duplicate scenario_result
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":6,"name":"Payment tiers -- @1.1 Standard"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"tier silver"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"tier silver","status":"passed","duration":0.02}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"tier silver","status":"passed","duration":0.02}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":6,"status":"passed"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":6,"status":"failed","error_message":"duplicate"}}\n'));
+
+                        // Row 2 (line 7): hook failure
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":7,"name":"Payment tiers -- @1.2 Standard"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":7,"status":"hook_error","error_message":"RuntimeError: before_scenario failed"}}\n'));
+
+                        // Scenario 3 (line 8): unknown/unrecognized status — MUST NOT be marked passed!
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":8,"name":"Unknown status scenario"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":8,"status":"mystery_state"}}\n'));
+
+                        // Scenario 4 (line 10): omitted (partial run -> not_executed)
+                        child.exitCode = 1;
+                        child.emit('close', 1);
+                    } else {
+                        // Clean recovery run
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Normal pass"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"healthy state"}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"healthy state","status":"passed","duration":0.01}}\n'));
+                        child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                        child.exitCode = 0;
+                        child.emit('close', 0);
+                    }
+                }, 10);
+
+                return child;
+            };
+
+            // 1. Run mixed.feature (4 executable leaves: 2 outline rows + 2 regular scenarios)
+            const cts1 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([mixedFileItem]), cts1.token, 'run');
+            cts1.dispose();
+
+            const mixedRun = store.getLatestRun()!;
+            const mixedCounts = computeExecutionCounts(mixedRun);
+            assert.strictEqual(mixedCounts.selected, 4, 'Outline parent must not inflate selected leaf count');
+            assert.strictEqual(mixedCounts.discovered, 4, 'Each outline row and scenario must be counted exactly once');
+            assert.strictEqual(mixedCounts.total, 4);
+            assert.strictEqual(mixedCounts.passed, 1);
+            assert.strictEqual(mixedCounts.errored, 1);
+            assert.strictEqual(mixedCounts.failedTotal, 1);
+            assert.strictEqual(mixedCounts.executed, 2);
+            assert.strictEqual(mixedCounts.unknown, 1);
+            assert.strictEqual(mixedCounts.notExecuted, 1);
+            assert.strictEqual(mixedCounts.passRatePercent, 50);
+
+            const unknownNative = nativeEvents.filter(e => e.id.endsWith('#scenario:8'));
+            assert.strictEqual(unknownNative.length, 1);
+            assert.strictEqual(unknownNative[0].kind, 'errored', 'Native Testing must never infer pass for unknown status');
+
+            const row1Native = nativeEvents.filter(e => e.id.endsWith('#scenario:6'));
+            assert.strictEqual(row1Native.length, 1, 'Duplicate scenario_result must settle native leaf exactly once');
+            assert.strictEqual(row1Native[0].kind, 'passed');
+
+            // 2. Normal success run afterwards stays completely clean
+            const cts2 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([cleanFileItem]), cts2.token, 'run');
+            cts2.dispose();
+
+            const cleanRun = store.getLatestRun()!;
+            const cleanCounts = computeExecutionCounts(cleanRun);
+            assert.strictEqual(cleanRun.status, 'passed');
+            assert.strictEqual(cleanCounts.selected, 1);
+            assert.strictEqual(cleanCounts.discovered, 1);
+            assert.strictEqual(cleanCounts.executed, 1);
+            assert.strictEqual(cleanCounts.passed, 1);
+            assert.strictEqual(cleanCounts.failedTotal, 0);
+            assert.strictEqual(cleanCounts.passRatePercent, 100);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            cntController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });

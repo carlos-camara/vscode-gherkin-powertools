@@ -178,19 +178,45 @@ export interface ExecutionRun {
     lateDiagnostics?: LateExecutionDiagnostic[];
 }
 
+export type ExecutionStatusCategory =
+    | 'passed'
+    | 'failed'
+    | 'errored'
+    | 'skipped'
+    | 'not_executed'
+    | 'unknown'
+    | 'cancelled'
+    | 'running'
+    | 'pending';
+
 export interface ExecutionCounts {
+    /** Canonical executable leaf denominator (`Math.max(selected, discovered)`). */
+    total: number;
+    /** Canonical denominator alias retained for backwards compatibility (`=== total`). */
     totalSelected: number;
+    /** Exact count of executable leaf cases selected at run start (`run.totalSelected`). */
+    selected: number;
+    /** Exact count of unique executable leaf cases tracked in `run.scenarios` (outline rows counted once). */
+    discovered: number;
+    /** Executable leaf cases that produced a definitive executed outcome (`passed + failedTotal`). */
+    executed: number;
     passed: number;
     failed: number;
     errored: number;
+    /** Combined failure count (`failed + errored`), centralized so every view agrees. */
+    failedTotal: number;
     running: number;
     pending: number;
     skipped: number;
     notExecuted: number;
     unknown: number;
     cancelled: number;
+    /** Selected leaf cases without a recorded scenario entry (`Math.max(0, selected - discovered)`). */
+    unreportedSelected: number;
     completed: number;
     progressPercent: number;
+    /** Centralized pass rate over `executed` (`undefined` when `executed === 0`). */
+    passRatePercent?: number;
 }
 
 export interface PerformanceSummary {
@@ -253,9 +279,17 @@ export interface CumulativeStepCost {
 export interface TagBreakdownEntry {
     tag: string;
     total: number;
+    executed: number;
     passed: number;
     failed: number;
+    errored: number;
+    failedTotal: number;
     skipped: number;
+    notExecuted: number;
+    unknown: number;
+    running: number;
+    pending: number;
+    cancelled: number;
     passRatePercent?: number;
     totalDurationMs?: number;
 }
@@ -265,9 +299,11 @@ export interface FeatureBreakdownEntry {
     featureName: string;
     featureUri?: string;
     total: number;
+    executed: number;
     passed: number;
     failed: number;
     errored: number;
+    failedTotal: number;
     skipped: number;
     notExecuted: number;
     unknown: number;
@@ -662,12 +698,96 @@ export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
 }
 
 /**
- * Computes internally consistent execution counters for a run.
- * Distinguishes selected executable cases from dynamically reported cases,
- * explicitly separates `skipped`, `notExecuted`, and `unknown`, and ensures
- * `completed <= totalSelected` with zero active counts on terminal runs.
+ * Maps any raw or normalized status into the canonical execution status taxonomy
+ * used identically across store, sidebar, Inspector, breakdowns, and exports.
+ */
+export function classifyExecutionStatus(status: ExecutionStatus | string | undefined | null): ExecutionStatusCategory {
+    const normalized = normalizeStatus(status);
+    switch (normalized) {
+        case 'passed':
+            return 'passed';
+        case 'failed':
+        case 'undefined':
+        case 'ambiguous':
+            return 'failed';
+        case 'errored':
+            return 'errored';
+        case 'skipped':
+            return 'skipped';
+        case 'not_executed':
+            return 'not_executed';
+        case 'cancelled':
+            return 'cancelled';
+        case 'running':
+            return 'running';
+        case 'pending':
+            return 'pending';
+        case 'unknown':
+        default:
+            return 'unknown';
+    }
+}
+
+/**
+ * Centralized pass-rate formula over definitively executed leaf cases (`passed + failedTotal`).
+ * Returns `undefined` when no leaf cases were executed (`executed <= 0`).
+ */
+export function computePassRatePercent(passed: number, executed: number): number | undefined {
+    if (!Number.isFinite(passed) || !Number.isFinite(executed) || executed <= 0) {
+        return undefined;
+    }
+    return Math.round((Math.max(0, passed) / executed) * 1000) / 10;
+}
+
+/**
+ * Returns the deduplicated executable leaf scenarios for a run:
+ * - Each regular `Scenario` counts once.
+ * - Each `Scenario Outline` `Examples` row (`isOutlineExample === true`) counts once.
+ * - Duplicate entries sharing the same `id` or `testItemId` are deduplicated.
+ * - Non-leaf outline parent containers (a non-example entry whose `id`/`scenarioId` matches
+ *   the parent `scenarioId` of recorded outline rows) are excluded so outline rows are never
+ *   double-counted alongside their parent outline header.
+ */
+export function getExecutableLeafScenarios(run: Pick<ExecutionRun, 'scenarios'>): ScenarioExecution[] {
+    const outlineParentIds = new Set<string>();
+    for (const sc of run.scenarios) {
+        if (sc.isOutlineExample && sc.scenarioId && sc.scenarioId !== sc.id) {
+            outlineParentIds.add(sc.scenarioId);
+        }
+    }
+
+    const leaves: ScenarioExecution[] = [];
+    const seenIds = new Set<string>();
+    const seenTestItemIds = new Set<string>();
+
+    for (const sc of run.scenarios) {
+        if (!sc.isOutlineExample && outlineParentIds.has(sc.id)) {
+            continue;
+        }
+        if (seenIds.has(sc.id)) {
+            continue;
+        }
+        if (sc.testItemId && seenTestItemIds.has(sc.testItemId)) {
+            continue;
+        }
+        seenIds.add(sc.id);
+        if (sc.testItemId) {
+            seenTestItemIds.add(sc.testItemId);
+        }
+        leaves.push(sc);
+    }
+    return leaves;
+}
+
+/**
+ * Computes internally consistent execution counters for a run using the single
+ * executable leaf denominator (`Math.max(selected, discovered)`) and canonical
+ * status taxonomy. Explicitly distinguishes `selected`, `discovered`, `executed`,
+ * `failedTotal`, `skipped`, `notExecuted`, `unknown`, and `cancelled`, and ensures
+ * exact partition reconciliation with zero active counts on terminal runs.
  */
 export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
+    const leaves = getExecutableLeafScenarios(run);
     let passed = 0;
     let failed = 0;
     let errored = 0;
@@ -678,14 +798,12 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
     let unknown = 0;
     let cancelled = 0;
 
-    for (const scenario of run.scenarios) {
-        switch (scenario.status) {
+    for (const scenario of leaves) {
+        switch (classifyExecutionStatus(scenario.status)) {
             case 'passed':
                 passed++;
                 break;
             case 'failed':
-            case 'undefined':
-            case 'ambiguous':
                 failed++;
                 break;
             case 'errored':
@@ -709,16 +827,19 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
             case 'pending':
                 pending++;
                 break;
-            default:
-                unknown++;
-                break;
         }
     }
 
-    const totalSelected = Math.max(run.totalSelected, run.scenarios.length);
+    const selected = typeof run.totalSelected === 'number' && Number.isFinite(run.totalSelected) && run.totalSelected > 0
+        ? Math.floor(run.totalSelected)
+        : 0;
+    const discovered = leaves.length;
+    const total = Math.max(selected, discovered);
+    const unreportedSelected = Math.max(0, selected - discovered);
+
     const accounted = passed + failed + errored + running + pending + skipped + notExecuted + unknown + cancelled;
-    if (accounted < totalSelected) {
-        const deficit = totalSelected - accounted;
+    if (accounted < total) {
+        const deficit = total - accounted;
         if (run.status === 'cancelled') {
             cancelled += deficit;
         } else if (isTerminalRunStatus(run.status)) {
@@ -728,24 +849,34 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
         }
     }
 
-    const completed = passed + failed + errored + skipped + notExecuted + unknown + cancelled;
-    const progressPercent = totalSelected > 0
-        ? Math.min(100, Math.round((completed / totalSelected) * 1000) / 10)
+    const failedTotal = failed + errored;
+    const executed = passed + failedTotal;
+    const completed = passed + failedTotal + skipped + notExecuted + unknown + cancelled;
+    const progressPercent = total > 0
+        ? Math.min(100, Math.round((completed / total) * 1000) / 10)
         : 0;
+    const passRatePercent = computePassRatePercent(passed, executed);
 
     return {
-        totalSelected,
+        total,
+        totalSelected: total,
+        selected,
+        discovered,
+        executed,
         passed,
         failed,
         errored,
+        failedTotal,
         running,
         pending,
         skipped,
         notExecuted,
         unknown,
         cancelled,
+        unreportedSelected,
         completed,
-        progressPercent
+        progressPercent,
+        passRatePercent
     };
 }
 
@@ -820,6 +951,7 @@ export function formatTimingProvenanceLabel(provenance: AggregateTimingProvenanc
  * (preserving parallel overlap detection and explicit timing provenance).
  */
 export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): PerformanceSummary {
+    const leaves = getExecutableLeafScenarios(run);
     const measuredScenarioList: PerformanceSummary['slowestScenarios'] = [];
     const measuredStepList: PerformanceSummary['slowestSteps'] = [];
     const scenarioProvenances: TimingProvenance[] = [];
@@ -829,7 +961,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
     let totalScenarioDurationMs = 0;
     let timingIncomplete = false;
 
-    for (const scenario of run.scenarios) {
+    for (const scenario of leaves) {
         const validScDur = sanitizeDurationMs(scenario.durationMs);
         if (validScDur !== undefined) {
             totalScenarioDurationMs += validScDur;
@@ -958,7 +1090,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
             ? Math.round((measuredStepList[0].durationMs / totalMeasuredStepMs) * 1000) / 10
             : undefined;
 
-    const completedCount = run.scenarios.filter(s => isTerminalScenarioStatus(s.status)).length;
+    const completedCount = leaves.filter(s => isTerminalScenarioStatus(s.status)).length;
     const throughputScenariosPerSec =
         wallClockDurationMs !== undefined && wallClockDurationMs >= 100 && completedCount > 0
             ? Math.round((completedCount / (wallClockDurationMs / 1000)) * 10) / 10
@@ -966,7 +1098,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
 
     return {
         hasTimingData,
-        timingIncomplete: hasTimingData && (timingIncomplete || (run.scenarios.length > 0 && measuredScenarios < run.scenarios.length)),
+        timingIncomplete: hasTimingData && (timingIncomplete || (leaves.length > 0 && measuredScenarios < leaves.length)),
         wallClockDurationMs,
         wallClockTimingSource,
         scenarioTimingSource: aggregateTimingProvenance(scenarioProvenances),
@@ -982,7 +1114,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
         slowestStepSharePercent,
         totalMeasuredStepDurationMs: measuredSteps > 0 ? Math.round(totalMeasuredStepMs) : undefined,
         measuredScenarios,
-        totalScenarios: run.scenarios.length,
+        totalScenarios: leaves.length,
         measuredSteps,
         totalSteps,
         slowestScenarios: measuredScenarioList.slice(0, topN),
@@ -991,13 +1123,13 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
 }
 
 /**
- * Aggregates real scenario results by Feature so developers can immediately spot
- * which feature files concentrate failures or execution time.
+ * Aggregates real executable leaf scenario results by Feature using the canonical
+ * status taxonomy so feature totals reconcile strictly with run-level counts.
  */
 export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntry[] {
     const byFeature = new Map<string, FeatureBreakdownEntry & { measuredDurationSum: number; hasDuration: boolean }>();
 
-    for (const sc of run.scenarios) {
+    for (const sc of getExecutableLeafScenarios(run)) {
         const resourceKey = normalizeComparisonResource(sc);
         const key = resourceKey || sc.featureId || sc.featureName || 'Feature';
         let entry = byFeature.get(key);
@@ -1007,9 +1139,11 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
                 featureName: sc.featureName || 'Feature',
                 featureUri: sc.featureUri,
                 total: 0,
+                executed: 0,
                 passed: 0,
                 failed: 0,
                 errored: 0,
+                failedTotal: 0,
                 skipped: 0,
                 notExecuted: 0,
                 unknown: 0,
@@ -1024,13 +1158,11 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
         }
 
         entry.total++;
-        switch (sc.status) {
+        switch (classifyExecutionStatus(sc.status)) {
             case 'passed':
                 entry.passed++;
                 break;
             case 'failed':
-            case 'undefined':
-            case 'ambiguous':
                 entry.failed++;
                 if (!entry.firstFailedScenarioId) {
                     entry.firstFailedScenarioId = sc.id;
@@ -1060,35 +1192,36 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
             case 'pending':
                 entry.pending++;
                 break;
-            default:
-                entry.unknown++;
-                break;
         }
 
-        if (typeof sc.durationMs === 'number' && Number.isFinite(sc.durationMs) && sc.durationMs >= 0) {
-            entry.measuredDurationSum += sc.durationMs;
+        const validDur = sanitizeDurationMs(sc.durationMs);
+        if (validDur !== undefined) {
+            entry.measuredDurationSum += validDur;
             entry.hasDuration = true;
         }
     }
 
     const entries: FeatureBreakdownEntry[] = [];
     for (const entry of byFeature.values()) {
-        const executed = entry.passed + entry.failed + entry.errored;
+        const failedTotal = entry.failed + entry.errored;
+        const executed = entry.passed + failedTotal;
         entries.push({
             featureId: entry.featureId,
             featureName: entry.featureName,
             featureUri: entry.featureUri,
             total: entry.total,
+            executed,
             passed: entry.passed,
             failed: entry.failed,
             errored: entry.errored,
+            failedTotal,
             skipped: entry.skipped,
             notExecuted: entry.notExecuted,
             unknown: entry.unknown,
             running: entry.running,
             pending: entry.pending,
             cancelled: entry.cancelled,
-            passRatePercent: executed > 0 ? Math.round((entry.passed / executed) * 1000) / 10 : undefined,
+            passRatePercent: computePassRatePercent(entry.passed, executed),
             totalDurationMs: entry.hasDuration ? Math.round(entry.measuredDurationSum) : undefined,
             firstFailedScenarioId: entry.firstFailedScenarioId,
             firstScenarioId: entry.firstScenarioId
@@ -1097,7 +1230,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
 
     // Sort: failing features first, then slowest, then alphabetically
     entries.sort((a, b) => {
-        const failDiff = (b.failed + b.errored) - (a.failed + a.errored);
+        const failDiff = b.failedTotal - a.failedTotal;
         if (failDiff !== 0) {
             return failDiff;
         }
@@ -1132,7 +1265,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
     >();
     let grandTotalMs = 0;
 
-    for (const sc of run.scenarios) {
+    for (const sc of getExecutableLeafScenarios(run)) {
         for (const st of sc.steps) {
             if (typeof st.durationMs !== 'number' || !Number.isFinite(st.durationMs) || st.durationMs < 0) {
                 continue;
@@ -1200,40 +1333,74 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
 }
 
 /**
- * Aggregates real scenario outcomes by Gherkin `@tag` (when tags are supplied by the runner/controller).
+ * Aggregates real executable leaf scenario outcomes by Gherkin `@tag` using the
+ * canonical status taxonomy so tag metrics never conflate skipped, not_executed,
+ * cancelled, or unknown cases.
  */
 export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
     const map = new Map<string, TagBreakdownEntry & { durSum: number; hasDur: boolean }>();
 
-    for (const sc of run.scenarios) {
+    for (const sc of getExecutableLeafScenarios(run)) {
         if (!sc.tags || sc.tags.length === 0) {
             continue;
         }
         const uniqueTags = new Set(sc.tags.map(t => t.trim()).filter(Boolean));
+        const category = classifyExecutionStatus(sc.status);
+        const validDur = sanitizeDurationMs(sc.durationMs);
         for (const tag of uniqueTags) {
             let entry = map.get(tag);
             if (!entry) {
                 entry = {
                     tag,
                     total: 0,
+                    executed: 0,
                     passed: 0,
                     failed: 0,
+                    errored: 0,
+                    failedTotal: 0,
                     skipped: 0,
+                    notExecuted: 0,
+                    unknown: 0,
+                    running: 0,
+                    pending: 0,
+                    cancelled: 0,
                     durSum: 0,
                     hasDur: false
                 };
                 map.set(tag, entry);
             }
             entry.total++;
-            if (sc.status === 'passed') {
-                entry.passed++;
-            } else if (isFailureStatus(sc.status)) {
-                entry.failed++;
-            } else if (sc.status === 'skipped' || sc.status === 'not_executed' || sc.status === 'cancelled') {
-                entry.skipped++;
+            switch (category) {
+                case 'passed':
+                    entry.passed++;
+                    break;
+                case 'failed':
+                    entry.failed++;
+                    break;
+                case 'errored':
+                    entry.errored++;
+                    break;
+                case 'skipped':
+                    entry.skipped++;
+                    break;
+                case 'not_executed':
+                    entry.notExecuted++;
+                    break;
+                case 'unknown':
+                    entry.unknown++;
+                    break;
+                case 'running':
+                    entry.running++;
+                    break;
+                case 'pending':
+                    entry.pending++;
+                    break;
+                case 'cancelled':
+                    entry.cancelled++;
+                    break;
             }
-            if (typeof sc.durationMs === 'number' && Number.isFinite(sc.durationMs) && sc.durationMs >= 0) {
-                entry.durSum += sc.durationMs;
+            if (validDur !== undefined) {
+                entry.durSum += validDur;
                 entry.hasDur = true;
             }
         }
@@ -1241,18 +1408,27 @@ export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
 
     return Array.from(map.values())
         .map(e => {
-            const executed = e.passed + e.failed;
+            const failedTotal = e.failed + e.errored;
+            const executed = e.passed + failedTotal;
             return {
                 tag: e.tag,
                 total: e.total,
+                executed,
                 passed: e.passed,
                 failed: e.failed,
+                errored: e.errored,
+                failedTotal,
                 skipped: e.skipped,
-                passRatePercent: executed > 0 ? Math.round((e.passed / executed) * 1000) / 10 : undefined,
+                notExecuted: e.notExecuted,
+                unknown: e.unknown,
+                running: e.running,
+                pending: e.pending,
+                cancelled: e.cancelled,
+                passRatePercent: computePassRatePercent(e.passed, executed),
                 totalDurationMs: e.hasDur ? Math.round(e.durSum) : undefined
             };
         })
-        .sort((a, b) => b.failed - a.failed || b.total - a.total || a.tag.localeCompare(b.tag));
+        .sort((a, b) => b.failedTotal - a.failedTotal || b.total - a.total || a.tag.localeCompare(b.tag));
 }
 
 /**
@@ -1382,7 +1558,7 @@ export function computeFailureClusters(run: ExecutionRun): FailureCluster[] {
     const map = new Map<string, FailureCluster>();
     let idx = 0;
 
-    for (const sc of run.scenarios) {
+    for (const sc of getExecutableLeafScenarios(run)) {
         if (!isFailureStatus(sc.status)) {
             continue;
         }
@@ -1550,7 +1726,7 @@ export function buildScenarioOutlineResults(
     }
 
     const outlineKey = getOutlineIdentityKey(selected);
-    const matchingRows = run.scenarios.filter(
+    const matchingRows = getExecutableLeafScenarios(run).filter(
         other => other.isOutlineExample && getOutlineIdentityKey(other) === outlineKey
     );
     if (matchingRows.length === 0) {
@@ -1747,7 +1923,7 @@ export function buildAllScenarioOutlineResults(
     const byOutlineKey = new Map<string, ScenarioOutlineResultsView>();
     const byScenarioId: Record<string, ScenarioOutlineResultsView> = {};
 
-    for (const sc of run.scenarios) {
+    for (const sc of getExecutableLeafScenarios(run)) {
         if (!sc.isOutlineExample) {
             continue;
         }
@@ -1803,8 +1979,10 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         return undefined;
     }
 
+    const prevLeaves = getExecutableLeafScenarios(previous);
+    const curLeaves = getExecutableLeafScenarios(current);
     const prevBuckets = new Map<string, ScenarioExecution[]>();
-    for (const sc of previous.scenarios) {
+    for (const sc of prevLeaves) {
         const key = getScenarioComparisonKey(sc, previous);
         const bucket = prevBuckets.get(key);
         if (bucket) {
@@ -1815,7 +1993,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
     }
 
     const curBuckets = new Map<string, ScenarioExecution[]>();
-    for (const sc of current.scenarios) {
+    for (const sc of curLeaves) {
         const key = getScenarioComparisonKey(sc, current);
         const bucket = curBuckets.get(key);
         if (bucket) {
@@ -1918,7 +2096,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
             current.selection?.kind !== 'full' &&
             addedScenarioIds.length === 0 &&
             prevOnlyUniqueIds.length > 0 &&
-            current.scenarios.length < previous.scenarios.length
+            curLeaves.length < prevLeaves.length
         );
     const removedScenarioIds: string[] = isNarrowedSubsetSelection ? [] : [...prevOnlyUniqueIds];
     const notSelectedScenarioIds: string[] = isNarrowedSubsetSelection
@@ -1927,8 +2105,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
 
     const matchedCount = commonPairs.length;
     const prevCounts = computeExecutionCounts(previous);
-    const prevExecutedCount = prevCounts.passed + prevCounts.failed + prevCounts.errored;
-    const isZeroBaseline = previous.scenarios.length === 0 || prevExecutedCount === 0;
+    const isZeroBaseline = prevLeaves.length === 0 || prevCounts.executed === 0;
 
     if (isZeroBaseline) {
         incompatibilityReasons.push('zero_baseline');
@@ -2079,11 +2256,13 @@ export function formatExecutionSummaryMarkdown(
     const counts = computeExecutionCounts(run);
     const perf = computePerformanceSummary(run, 5);
     const clusters = computeFailureClusters(run);
-    const executed = counts.passed + counts.failed + counts.errored;
-    const passRate = executed > 0 ? `${((counts.passed / executed) * 100).toFixed(1)}%` : '—';
+    const passRate = counts.passRatePercent !== undefined ? `${counts.passRatePercent.toFixed(1)}%` : '—';
+    const failPart = counts.errored > 0 && counts.failed > 0
+        ? `${counts.failedTotal} failed (${counts.failed} failed, ${counts.errored} errored)`
+        : (counts.errored > 0 ? `${counts.failedTotal} failed (${counts.errored} errored)` : `${counts.failedTotal} failed`);
     const countParts: string[] = [
         `${counts.passed} passed`,
-        `${counts.failed + counts.errored} failed`,
+        failPart,
         `${counts.skipped} skipped`
     ];
     if (counts.notExecuted > 0) {
@@ -2095,7 +2274,18 @@ export function formatExecutionSummaryMarkdown(
     if (counts.cancelled > 0) {
         countParts.push(`${counts.cancelled} cancelled`);
     }
-    countParts.push(`${counts.totalSelected} selected`);
+    if (counts.running > 0) {
+        countParts.push(`${counts.running} running`);
+    }
+    if (counts.pending > 0) {
+        countParts.push(`${counts.pending} pending`);
+    }
+    const scopeParts: string[] = [`${counts.executed} executed`];
+    if (counts.discovered !== counts.selected) {
+        scopeParts.push(`${counts.discovered} discovered`);
+    }
+    scopeParts.push(`${counts.selected} selected`);
+    countParts.push(scopeParts.join(' · '));
 
     const lines: string[] = [
         `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${run.name})`,
@@ -2152,7 +2342,7 @@ export function formatExecutionSummaryMarkdown(
     }
 
     if (clusters.length > 0) {
-        lines.push('', `### Failures (${counts.failed + counts.errored} across ${clusters.length} group${clusters.length === 1 ? '' : 's'})`);
+        lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} group${clusters.length === 1 ? '' : 's'})`);
         for (const c of clusters.slice(0, 10)) {
             lines.push(`- **(${c.count}×)** \`${c.signature}\``);
         }
