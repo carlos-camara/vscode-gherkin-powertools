@@ -1498,4 +1498,260 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(delta4vs3.unmatchedScenarioIds.length, 0);
         assert.strictEqual(delta4vs3.removedPreviousScenarioIds.length, 0);
     });
+
+    test('Comparison accuracy: smoke vs full suite suppresses false wall-clock gain, compares common cases with explicit denominators, and labels accumulated time', () => {
+        const recordSuiteRun = (
+            runId: string,
+            startTime: number,
+            wallDurationMs: number,
+            selectionKind: 'full' | 'partial',
+            items: Array<{ id: string; name: string; status: 'passed' | 'failed' | 'skipped' | 'unknown' | 'not_executed'; durationMs?: number }>,
+            opts?: { mode?: 'run' | 'debug'; environmentId?: string; filterSummary?: string }
+        ) => {
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: runId,
+                framework: 'Behave',
+                mode: opts?.mode ?? 'run',
+                workspaceId: 'file:///workspace/acc',
+                capabilities: BEHAVE_CAPABILITIES,
+                selection: {
+                    kind: selectionKind,
+                    filterSummary: opts?.filterSummary,
+                    environmentId: opts?.environmentId
+                },
+                totalSelected: items.length,
+                timestamp: startTime
+            });
+            for (const item of items) {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: {
+                        id: item.id,
+                        featureId: 'file:///workspace/acc/features/suite.feature#feature',
+                        featureName: 'Suite',
+                        featureUri: 'file:///workspace/acc/features/suite.feature',
+                        scenarioId: item.id,
+                        scenarioName: item.name,
+                        isOutlineExample: false
+                    }
+                });
+                store.applyEvent({ type: 'scenario_started', runId, scenarioId: item.id, timestamp: startTime + 10 });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId,
+                    scenarioId: item.id,
+                    status: item.status,
+                    durationMs: item.durationMs,
+                    endTime: item.durationMs !== undefined ? startTime + 10 + item.durationMs : undefined
+                });
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: startTime + wallDurationMs });
+        };
+
+        // Full suite baseline: 5 scenarios (2 smoke pass in 100ms each, 3 non-smoke: 2 fail + 1 pass), wall-clock 10,000ms (60% overall pass rate)
+        recordSuiteRun('full-1', 1000, 10000, 'full', [
+            { id: 'f#scenario:2', name: 'Smoke Login', status: 'passed', durationMs: 100 },
+            { id: 'f#scenario:6', name: 'Smoke Checkout', status: 'passed', durationMs: 100 },
+            { id: 'f#scenario:10', name: 'Slow Export', status: 'failed', durationMs: 3000 },
+            { id: 'f#scenario:14', name: 'Bulk Import', status: 'failed', durationMs: 3000 },
+            { id: 'f#scenario:18', name: 'Audit Trail', status: 'passed', durationMs: 2500 }
+        ], { environmentId: '/venv/py311/bin/python' });
+
+        // Smoke run: only the 2 smoke scenarios, BOTH actually SLOWER (160ms each), wall-clock 400ms (100% overall pass rate)
+        recordSuiteRun('smoke-2', 20000, 400, 'partial', [
+            { id: 'f#scenario:2', name: 'Smoke Login', status: 'passed', durationMs: 160 },
+            { id: 'f#scenario:6', name: 'Smoke Checkout', status: 'passed', durationMs: 160 }
+        ], { environmentId: '/venv/py311/bin/python', filterSummary: '--tags=@smoke' });
+
+        const fullRun = store.getRun('full-1')!;
+        const smokeRun = store.getRun('smoke-2')!;
+        const delta = computeRunComparisonDelta(smokeRun, fullRun)!;
+
+        // 1. Classified as partial — NEVER shows false wall-clock speedup (-9.6s) from smaller selection
+        assert.strictEqual(delta.comparability, 'partial');
+        assert.ok(delta.comparabilityReasons.includes('partial_selection'));
+        assert.strictEqual(delta.wallClockDeltaMs, undefined, 'Wall-clock delta must be suppressed on partial selection');
+        assert.strictEqual(delta.durationDeltaMs, undefined, 'Legacy durationDeltaMs alias must also be suppressed on partial selection');
+
+        // 2. Common accumulated time surfaces the REAL +120ms slowdown across the 2 common smoke scenarios
+        assert.strictEqual(delta.matchedCount, 2);
+        assert.strictEqual(delta.commonMeasuredDurationCount, 2);
+        assert.strictEqual(delta.commonTimingIncomplete, false);
+        assert.strictEqual(delta.commonAccumulatedPreviousMs, 200);
+        assert.strictEqual(delta.commonAccumulatedCurrentMs, 320);
+        assert.strictEqual(delta.commonAccumulatedDurationDeltaMs, 120);
+
+        // 3. Pass-rate delta uses common denominator (2), NOT 2/2 (100%) vs 3/5 (60%)
+        assert.strictEqual(delta.passRateDenominator, 2);
+        assert.strictEqual(delta.commonCurrentPassed, 2);
+        assert.strictEqual(delta.commonPreviousPassed, 2);
+        assert.strictEqual(delta.passRateDelta, 0, 'Skipping failing non-smoke tests must not produce a fake +40% pass-rate jump');
+
+        // 4. Unselected baseline scenarios are separated into notSelected (NOT removed)
+        assert.strictEqual(delta.notSelectedScenarioIds.length, 3);
+        assert.strictEqual(delta.removedScenarioIds.length, 0);
+        assert.strictEqual(delta.addedScenarioIds.length, 0);
+        assert.strictEqual(delta.unknownScenarioIds.length, 0);
+
+        // 5. Markdown labels partial comparability, not selected count, and common accumulated time explicitly
+        const md = formatExecutionSummaryMarkdown(smokeRun, delta);
+        assert.ok(md.includes('partial (2 common)'));
+        assert.ok(md.includes('3 not selected'));
+        assert.ok(md.includes('common accumulated +120ms (2/2 measured)'));
+        assert.strictEqual(md.includes('wall-clock -'), false, 'Markdown must not claim wall-clock speedup on partial smoke run');
+    });
+
+    test('Comparison accuracy: handles different environment/mode, zero baseline, missing durations, added/removed/unknown separation, and clean full recovery', () => {
+        const buildRun = (
+            runId: string,
+            startTime: number,
+            wallDurationMs: number | undefined,
+            selection: { kind: 'full' | 'partial'; environmentId?: string },
+            items: Array<{ id: string; name: string; status: 'passed' | 'failed' | 'skipped' | 'unknown' | 'not_executed'; durationMs?: number }>,
+            mode: 'run' | 'debug' = 'run'
+        ) => {
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: runId,
+                framework: 'Behave',
+                mode,
+                workspaceId: 'file:///workspace/edge',
+                capabilities: BEHAVE_CAPABILITIES,
+                selection,
+                totalSelected: items.length,
+                timestamp: startTime
+            });
+            for (const item of items) {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: {
+                        id: item.id,
+                        featureId: 'file:///workspace/edge/features/core.feature#feature',
+                        featureName: 'Core',
+                        featureUri: 'file:///workspace/edge/features/core.feature',
+                        scenarioId: item.id,
+                        scenarioName: item.name,
+                        isOutlineExample: false
+                    }
+                });
+                store.applyEvent({ type: 'scenario_started', runId, scenarioId: item.id, timestamp: startTime + 5 });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId,
+                    scenarioId: item.id,
+                    status: item.status,
+                    durationMs: item.durationMs,
+                    endTime: item.durationMs !== undefined ? startTime + 5 + item.durationMs : undefined
+                });
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: startTime + (wallDurationMs ?? 0) });
+            const created = store.getRun(runId)!;
+            if (wallDurationMs === undefined) {
+                created.durationMs = undefined;
+            }
+            return created;
+        };
+
+        // 1. Different environment & different mode -> non_comparable, suppresses misleading deltas
+        const envA = buildRun('env-a', 1000, 500, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 100 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed', durationMs: 150 }
+        ]);
+        const envB = buildRun('env-b', 2000, 250, { kind: 'full', environmentId: '/conda/py312/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'failed', durationMs: 80 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed', durationMs: 90 }
+        ]);
+        const diffEnvDelta = computeRunComparisonDelta(envB, envA)!;
+        assert.strictEqual(diffEnvDelta.comparability, 'non_comparable');
+        assert.ok(diffEnvDelta.comparabilityReasons.includes('different_environment'));
+        assert.strictEqual(diffEnvDelta.passRateDelta, undefined);
+        assert.strictEqual(diffEnvDelta.wallClockDeltaMs, undefined);
+        assert.strictEqual(diffEnvDelta.commonAccumulatedDurationDeltaMs, undefined);
+        assert.strictEqual(diffEnvDelta.regressionScenarioIds.length, 0);
+        assert.ok(formatExecutionSummaryMarkdown(envB, diffEnvDelta).includes('non-comparable'));
+
+        const dbgRun = buildRun('dbg-a', 2500, 1200, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 600 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed', durationMs: 500 }
+        ], 'debug');
+        const diffModeDelta = computeRunComparisonDelta(dbgRun, envA)!;
+        assert.strictEqual(diffModeDelta.comparability, 'non_comparable');
+        assert.ok(diffModeDelta.comparabilityReasons.includes('different_mode'));
+        assert.strictEqual(diffModeDelta.wallClockDeltaMs, undefined);
+
+        // 2. Zero baseline (all scenarios skipped/unknown in baseline -> 0 executed baseline cases)
+        const zeroBase = buildRun('zero-base', 3000, 100, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'skipped' },
+            { id: 'c#scenario:6', name: 'Beta', status: 'unknown' }
+        ]);
+        const afterZero = buildRun('after-zero', 4000, 300, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 120 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'failed', durationMs: 110 }
+        ]);
+        const zeroDelta = computeRunComparisonDelta(afterZero, zeroBase)!;
+        assert.strictEqual(zeroDelta.comparability, 'non_comparable');
+        assert.ok(zeroDelta.comparabilityReasons.includes('zero_baseline'));
+        assert.strictEqual(zeroDelta.passRateDelta, undefined);
+        assert.strictEqual(zeroDelta.passRateDenominator, 0);
+        assert.strictEqual(zeroDelta.wallClockDeltaMs, undefined);
+        assert.strictEqual(zeroDelta.unknownScenarioIds.length, 2);
+
+        // 3. Missing durations (no measured scenario durations + missing wall-clock) & added/removed/unknown/notSelected separation
+        const missingDurBase = buildRun('miss-base', 5000, undefined, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 100 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed' },
+            { id: 'c#scenario:10', name: 'Gamma', status: 'passed' },
+            { id: 'c#scenario:14', name: 'Delta', status: 'passed' },
+            { id: 'c#scenario:18', name: 'Removed Case', status: 'passed' }
+        ]);
+        const missingDurCur = buildRun('miss-cur', 6000, undefined, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 140 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'failed' },
+            { id: 'c#scenario:10', name: 'Gamma', status: 'skipped' },
+            { id: 'c#scenario:14', name: 'Delta', status: 'not_executed' },
+            { id: 'c#scenario:22', name: 'Added Case', status: 'passed', durationMs: 50 }
+        ]);
+        const missDelta = computeRunComparisonDelta(missingDurCur, missingDurBase)!;
+        assert.strictEqual(missDelta.comparability, 'partial');
+        assert.strictEqual(missDelta.wallClockDeltaMs, undefined, 'Missing wall-clock duration must remain undefined');
+        assert.strictEqual(missDelta.commonMeasuredDurationCount, 1, 'Only 1 of 4 common cases had measured durations in both runs');
+        assert.strictEqual(missDelta.commonTimingIncomplete, true);
+        assert.strictEqual(missDelta.commonAccumulatedDurationDeltaMs, 40, 'Accumulated delta reflects strictly the 1 measured common case');
+        assert.strictEqual(missDelta.passRateDenominator, 2, 'Only Alpha and Beta had definitive pass/fail outcomes in both runs');
+        assert.strictEqual(missDelta.passRateDelta, -50);
+        assert.deepStrictEqual(missDelta.addedScenarioIds, ['c#scenario:22']);
+        assert.deepStrictEqual(missDelta.removedScenarioIds, ['c#scenario:18']);
+        assert.deepStrictEqual(missDelta.notSelectedScenarioIds, ['c#scenario:14']);
+        assert.deepStrictEqual(missDelta.unknownScenarioIds, ['c#scenario:10']);
+
+        // 4. Normal full comparable success case right afterwards confirms clean state & both wall-clock + accumulated timing
+        const cleanBase = buildRun('clean-1', 7000, 600, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'failed', durationMs: 200 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed', durationMs: 250 }
+        ]);
+        const cleanCur = buildRun('clean-2', 8000, 480, { kind: 'full', environmentId: '/venv/py311/python' }, [
+            { id: 'c#scenario:2', name: 'Alpha', status: 'passed', durationMs: 160 },
+            { id: 'c#scenario:6', name: 'Beta', status: 'passed', durationMs: 210 }
+        ]);
+        const cleanDelta = computeRunComparisonDelta(cleanCur, cleanBase)!;
+        assert.strictEqual(cleanDelta.comparability, 'full');
+        assert.deepStrictEqual(cleanDelta.comparabilityReasons, []);
+        assert.strictEqual(cleanDelta.matchedCount, 2);
+        assert.strictEqual(cleanDelta.passRateDenominator, 2);
+        assert.strictEqual(cleanDelta.passRateDelta, 50);
+        assert.strictEqual(cleanDelta.wallClockDeltaMs, -120);
+        assert.strictEqual(cleanDelta.durationDeltaMs, -120);
+        assert.strictEqual(cleanDelta.commonAccumulatedDurationDeltaMs, -80);
+        assert.strictEqual(cleanDelta.commonMeasuredDurationCount, 2);
+        assert.strictEqual(cleanDelta.commonTimingIncomplete, false);
+        assert.deepStrictEqual(cleanDelta.fixedScenarioIds, ['c#scenario:2']);
+        const cleanMd = formatExecutionSummaryMarkdown(cleanCur, cleanDelta);
+        assert.ok(cleanMd.includes('wall-clock -120ms'));
+        assert.ok(cleanMd.includes('+50% over 2 common'));
+    });
 });

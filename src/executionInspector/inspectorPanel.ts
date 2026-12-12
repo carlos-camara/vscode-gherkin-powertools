@@ -3325,22 +3325,44 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '</select>'
                 );
             }
+            if (delta && delta.comparability === 'non_comparable') {
+                const reasonText = (delta.comparabilityReasons || []).join(', ').replace(/_/g, ' ') || 'incompatible runs';
+                pills.push('<span class="meta-pill delta-warn" title="Run #' + delta.previousSequenceNumber + ' is not comparable (' + esc(reasonText) + '); percentage and timing deltas are suppressed">Not comparable</span>');
+            } else if (delta && delta.comparability === 'partial') {
+                pills.push('<span class="meta-pill delta-warn" title="Partial comparison over ' + delta.matchedCount + ' common case(s); wall-clock delta omitted because selection scopes differ">Partial · ' + delta.matchedCount + ' common</span>');
+            }
             if (delta && delta.regressionScenarioIds.length > 0) {
-                pills.push('<button type="button" class="meta-pill delta-bad clickable" data-action="open-regressions" title="Passed in Run #' + delta.previousSequenceNumber + ' and failed here">▲ ' + delta.regressionScenarioIds.length + ' Regression' + (delta.regressionScenarioIds.length === 1 ? '' : 's') + '</button>');
+                pills.push('<button type="button" class="meta-pill delta-bad clickable" data-action="open-regressions" title="Passed in Run #' + delta.previousSequenceNumber + ' and failed here (among ' + delta.passRateDenominator + ' common evaluated)">▲ ' + delta.regressionScenarioIds.length + ' Regression' + (delta.regressionScenarioIds.length === 1 ? '' : 's') + '</button>');
             }
             if (delta && delta.fixedScenarioIds.length > 0) {
-                pills.push('<span class="meta-pill delta-good" title="Failed in Run #' + delta.previousSequenceNumber + ' and passed here">' + svgIcon('check', 11) + ' ' + delta.fixedScenarioIds.length + ' Fixed</span>');
+                pills.push('<span class="meta-pill delta-good" title="Failed in Run #' + delta.previousSequenceNumber + ' and passed here (among ' + delta.passRateDenominator + ' common evaluated)">' + svgIcon('check', 11) + ' ' + delta.fixedScenarioIds.length + ' Fixed</span>');
+            }
+            if (delta && delta.addedScenarioIds && delta.addedScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill" title="Present in this run but not in Run #' + delta.previousSequenceNumber + '">+' + delta.addedScenarioIds.length + ' Added</span>');
+            }
+            if (delta && delta.removedScenarioIds && delta.removedScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill" title="Present in Run #' + delta.previousSequenceNumber + ' but removed or renamed here">-' + delta.removedScenarioIds.length + ' Removed</span>');
+            }
+            if (delta && delta.notSelectedScenarioIds && delta.notSelectedScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill" title="Present in Run #' + delta.previousSequenceNumber + ' but not selected or not executed in this run">' + delta.notSelectedScenarioIds.length + ' Not selected</span>');
+            }
+            if (delta && delta.unknownScenarioIds && delta.unknownScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill" title="Common case(s) with skipped, cancelled, or unknown status in either run">' + delta.unknownScenarioIds.length + ' Unknown</span>');
             }
             if (delta && delta.ambiguousScenarioIds && delta.ambiguousScenarioIds.length > 0) {
                 pills.push('<span class="meta-pill delta-warn" title="' + delta.ambiguousScenarioIds.length + ' test case(s) had duplicate identities against Run #' + delta.previousSequenceNumber + ' and were not guessed">⚠ ' + delta.ambiguousScenarioIds.length + ' Ambiguous</span>');
             }
-            if (delta && typeof delta.passRateDelta === 'number' && delta.passRateDelta !== 0) {
+            if (delta && delta.comparability !== 'non_comparable' && typeof delta.passRateDelta === 'number' && delta.passRateDelta !== 0 && delta.passRateDenominator > 0) {
                 const up = delta.passRateDelta > 0;
-                pills.push('<span class="meta-pill ' + (up ? 'delta-good' : 'delta-bad') + '">' + (up ? '+' : '') + delta.passRateDelta + '%</span>');
+                pills.push('<span class="meta-pill ' + (up ? 'delta-good' : 'delta-bad') + '" title="Common pass rate: ' + delta.commonCurrentPassed + '/' + delta.passRateDenominator + ' vs ' + delta.commonPreviousPassed + '/' + delta.passRateDenominator + ' in Run #' + delta.previousSequenceNumber + '">' + (up ? '+' : '') + delta.passRateDelta + '% (' + delta.passRateDenominator + ' common)</span>');
             }
-            if (delta && typeof delta.durationDeltaMs === 'number' && Math.abs(delta.durationDeltaMs) >= 10) {
-                const faster = delta.durationDeltaMs < 0;
-                pills.push('<span class="meta-pill ' + (faster ? 'delta-good' : '') + '">' + (faster ? '-' + fmtMs(Math.abs(delta.durationDeltaMs)) + ' faster' : '+' + fmtMs(delta.durationDeltaMs) + ' slower') + '</span>');
+            if (delta && delta.comparability === 'full' && typeof delta.wallClockDeltaMs === 'number' && Math.abs(delta.wallClockDeltaMs) >= 10) {
+                const faster = delta.wallClockDeltaMs < 0;
+                pills.push('<span class="meta-pill ' + (faster ? 'delta-good' : '') + '" title="Full-run wall-clock delta vs Run #' + delta.previousSequenceNumber + '">' + (faster ? '-' + fmtMs(Math.abs(delta.wallClockDeltaMs)) + ' wall-clock' : '+' + fmtMs(delta.wallClockDeltaMs) + ' wall-clock') + '</span>');
+            } else if (delta && delta.comparability === 'partial' && typeof delta.commonAccumulatedDurationDeltaMs === 'number' && Math.abs(delta.commonAccumulatedDurationDeltaMs) >= 10 && delta.commonMeasuredDurationCount > 0) {
+                const faster = delta.commonAccumulatedDurationDeltaMs < 0;
+                const partialTimingTitle = 'Accumulated scenario time across ' + delta.commonMeasuredDurationCount + '/' + delta.matchedCount + ' common measured cases (wall-clock omitted due to partial selection)';
+                pills.push('<span class="meta-pill ' + (faster ? 'delta-good' : '') + '" title="' + esc(partialTimingTitle) + '">' + (faster ? '-' + fmtMs(Math.abs(delta.commonAccumulatedDurationDeltaMs)) : '+' + fmtMs(delta.commonAccumulatedDurationDeltaMs)) + ' acc. (' + delta.commonMeasuredDurationCount + '/' + delta.matchedCount + ' common)</span>');
             }
             if (pills.length > 0) {
                 deltaHtml = '<div class="hero-deltas" aria-label="Comparison with previous run">' + pills.join('') + '</div>';
@@ -3449,9 +3471,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         ? (run.durationMs - perf.totalMeasuredStepDurationMs)
                         : null;
                     const subParts = [];
+                    if (typeof perf.totalMeasuredStepDurationMs === 'number') { subParts.push(fmtMs(perf.totalMeasuredStepDurationMs) + ' acc. steps'); }
                     if (perf.throughputScenariosPerSec) { subParts.push(perf.throughputScenariosPerSec + ' sc/s'); }
                     if (overheadMs !== null && !run.isActive) { subParts.push(fmtMs(overheadMs) + ' overhead'); }
-                    else if (!perf.throughputScenariosPerSec) { subParts.push(perf.measuredScenarios + ' measured'); }
+                    else if (!perf.throughputScenariosPerSec) { subParts.push(perf.measuredScenarios + '/' + perf.totalScenarios + ' measured'); }
                     return '<div class="insight-tile" tabindex="0" data-hover-insight="wallclock">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                         '<div class="kpi-value" data-live-wall-clock="1">' + esc(fmtMs(run.durationMs)) + '</div>' +

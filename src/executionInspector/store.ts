@@ -98,6 +98,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     projectName: event.projectName,
                     status: 'running',
                     capabilities: { ...event.capabilities },
+                    selection: event.selection ? { ...event.selection } : undefined,
                     startTime: event.timestamp,
                     totalSelected: Math.max(0, event.totalSelected),
                     scenarios: [],
