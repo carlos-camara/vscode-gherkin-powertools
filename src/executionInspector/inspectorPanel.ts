@@ -3302,6 +3302,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         );
     }
 
+    function timingProvenanceLabel(src) {
+        if (src === 'framework') { return 'Framework-measured'; }
+        if (src === 'observed') { return 'Observed'; }
+        if (src === 'estimated') { return 'Estimated'; }
+        if (src === 'mixed') { return 'Mixed timing'; }
+        return 'Timing unavailable';
+    }
+
     function renderOutlineResultsCard(run, selected) {
         if (!selected || !selected.isOutlineExample) { return ''; }
         const outlineMap = run.outlineResultsByScenarioId || {};
@@ -3734,17 +3742,21 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '</div>' +
                 '</div>' +
                 (function () {
-                    const overheadMs = (typeof run.durationMs === 'number' && typeof perf.totalMeasuredStepDurationMs === 'number' && run.durationMs > perf.totalMeasuredStepDurationMs + 20)
+                    const overheadMs = (!perf.hasParallelOverlap && typeof run.durationMs === 'number' && typeof perf.totalMeasuredStepDurationMs === 'number' && run.durationMs > perf.totalMeasuredStepDurationMs + 20)
                         ? (run.durationMs - perf.totalMeasuredStepDurationMs)
                         : null;
-                    const subParts = [];
-                    if (typeof perf.totalMeasuredStepDurationMs === 'number') { subParts.push(fmtMs(perf.totalMeasuredStepDurationMs) + ' acc. steps'); }
+                    const subParts = [timingProvenanceLabel(perf.wallClockTimingSource)];
+                    if (perf.hasParallelOverlap && typeof perf.accumulatedScenarioDurationMs === 'number') {
+                        subParts.push('Parallel · ' + fmtMs(perf.accumulatedScenarioDurationMs) + ' acc.');
+                    } else if (typeof perf.totalMeasuredStepDurationMs === 'number') {
+                        subParts.push(fmtMs(perf.totalMeasuredStepDurationMs) + ' acc. steps');
+                    }
                     if (perf.throughputScenariosPerSec) { subParts.push(perf.throughputScenariosPerSec + ' sc/s'); }
                     if (overheadMs !== null && !run.isActive) { subParts.push(fmtMs(overheadMs) + ' overhead'); }
-                    else if (!perf.throughputScenariosPerSec) { subParts.push(perf.measuredScenarios + '/' + perf.totalScenarios + ' measured'); }
+                    else if (!perf.throughputScenariosPerSec && !perf.hasParallelOverlap) { subParts.push(perf.measuredScenarios + '/' + perf.totalScenarios + ' measured'); }
                     return '<div class="insight-tile" tabindex="0" data-hover-insight="wallclock">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
-                        '<div class="kpi-value" data-live-wall-clock="1">' + esc(fmtMs(run.durationMs)) + '</div>' +
+                        '<div class="kpi-value" data-live-wall-clock="1">' + esc(fmtMs(perf.wallClockDurationMs)) + '</div>' +
                         '<div class="kpi-sub">' + esc(subParts.join(' · ')) + '</div>' +
                     '</div>';
                 })() +
@@ -3754,6 +3766,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     const p50Share = (typeof p50 === 'number' && typeof p95 === 'number' && p95 > 0)
                         ? Math.max(4, Math.min(100, Math.round((p50 / p95) * 100)))
                         : 0;
+                    const latencySub = perf.measuredScenarios > 0
+                        ? (timingProvenanceLabel(perf.scenarioTimingSource) + ' · avg ' + fmtMs(perf.averageScenarioDurationMs) + ' · max ' + fmtMs(perf.maxScenarioDurationMs))
+                        : 'Timing unavailable';
                     return '<div class="insight-tile" tabindex="0" data-hover-insight="latency">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-purple);">' + svgIcon('activity', 12) + '</span><span>Latency</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                         '<div class="latency-pair">' +
@@ -3764,7 +3779,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         (p50Share > 0
                             ? '<div class="micro-bar-track"><div class="micro-bar-fill" style="width:' + p50Share + '%;background:var(--ei-purple);"></div></div>'
                             : '') +
-                        '<div class="kpi-sub">avg ' + esc(fmtMs(perf.averageScenarioDurationMs)) + ' · max ' + esc(fmtMs(perf.maxScenarioDurationMs)) + '</div>' +
+                        '<div class="kpi-sub">' + esc(latencySub) + '</div>' +
                     '</div>';
                 })() +
                 (topCum
@@ -4100,6 +4115,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                             '<h3 class="section-title">Feature Breakdown</h3>' +
                         '</button>' +
                         '<span class="map-count-pill">' + features.length + '</span>' +
+                        (perf.measuredScenarios > 0 ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;" title="Feature durations are accumulated scenario times (' + esc(timingProvenanceLabel(perf.scenarioTimingSource)) + ')">Acc. · ' + esc(timingProvenanceLabel(perf.scenarioTimingSource)) + '</span>' : '') +
                         '<span class="section-info-btn" tabindex="0" data-hover-insight="features" aria-label="About Feature Breakdown">' + svgIcon('info', 12) + '</span>' +
                         (activeFeatureFilter ? '<button type="button" class="map-reset-btn" data-action="clear-map-search">Reset</button>' : '') +
                     '</div>' +
@@ -4495,6 +4511,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             }
 
             const perfCollapsed = Boolean(ui.collapsedSections.perf);
+            const activePerfSource = activePerf === 'scenarios' ? perf.scenarioTimingSource : perf.stepTimingSource;
+            const perfProvenanceText = timingProvenanceLabel(activePerfSource) + (activePerf === 'cumulative' || (activePerf === 'scenarios' && perf.hasParallelOverlap) ? ' · Accumulated' : '');
             perfSection = '<section class="section-card' + (perfCollapsed ? ' collapsed' : '') + '" aria-label="Performance summary">' +
                 '<div class="section-header">' +
                     '<div class="map-header-left">' +
@@ -4502,6 +4520,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                             '<span class="section-collapse-chev" aria-hidden="true">' + svgIcon('chevronDown', 12) + '</span>' +
                             '<h3 class="section-title">Performance & Bottlenecks</h3>' +
                         '</button>' +
+                        '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;" title="Timing provenance for this chart">' + esc(perfProvenanceText) + '</span>' +
                         '<span class="section-info-btn" tabindex="0" data-hover-insight="perf" aria-label="About Performance & Bottlenecks">' + svgIcon('info', 12) + '</span>' +
                     '</div>' +
                     (!perfCollapsed
@@ -4716,16 +4735,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         }
 
         const measuredSteps = steps.filter(s => typeof s.durationMs === 'number' && Number.isFinite(s.durationMs));
+        const monotonicTimedSteps = steps.filter(s => typeof s.startTime === 'number' && typeof s.endTime === 'number' && s.endTime >= s.startTime);
+        const hasClockSkewInSteps = steps.some(s => typeof s.startTime === 'number' && typeof s.endTime === 'number' && s.endTime < s.startTime);
         const hasTimestamps = Boolean(
             run.capabilities.stepTimestamps &&
-            steps.some(s => typeof s.startTime === 'number' && typeof s.endTime === 'number')
+            !hasClockSkewInSteps &&
+            monotonicTimedSteps.length > 0
         );
 
         let timelineStart = 0;
         let totalSpanMs = 0;
         if (hasTimestamps) {
-            const starts = steps.map(s => s.startTime).filter(v => typeof v === 'number');
-            const ends = steps.map(s => s.endTime).filter(v => typeof v === 'number');
+            const starts = monotonicTimedSteps.map(s => s.startTime);
+            const ends = monotonicTimedSteps.map(s => (s.timingSource === 'framework' && typeof s.durationMs === 'number') ? (s.startTime + s.durationMs) : s.endTime);
             timelineStart = Math.min(...starts);
             totalSpanMs = Math.max(1, Math.max(...ends) - timelineStart);
         } else {
@@ -4765,8 +4787,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                   let widthPct = 0;
                   if (hasTimestamps && typeof st.startTime === 'number') {
                       leftPct = Math.max(0, Math.min(98, ((st.startTime - timelineStart) / totalSpanMs) * 100));
-                      const endT = typeof st.endTime === 'number' ? st.endTime : (st.startTime + dur);
-                      widthPct = isInstant ? 0 : Math.max(1.2, Math.min(100 - leftPct, ((Math.max(0, endT - st.startTime)) / totalSpanMs) * 100));
+                      const spanDur = (st.timingSource === 'framework' && typeof st.durationMs === 'number')
+                          ? st.durationMs
+                          : (typeof st.endTime === 'number' && st.endTime >= st.startTime ? (st.endTime - st.startTime) : dur);
+                      widthPct = isInstant ? 0 : Math.max(1.2, Math.min(100 - leftPct, (spanDur / totalSpanMs) * 100));
                   } else {
                       leftPct = Math.max(0, Math.min(98, (runningOffset / totalSpanMs) * 100));
                       widthPct = dur > 0 ? Math.max(1.2, Math.min(100 - leftPct, (dur / totalSpanMs) * 100)) : 0;
@@ -4793,9 +4817,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                   '</button>';
               }).join('');
 
-        const modeNote = hasTimestamps
-            ? 'Real step timestamps'
-            : (measuredSteps.length > 0 ? 'Sequential durations' : 'Timing unavailable');
+        const stepSources = Array.from(new Set(measuredSteps.map(s => s.timingSource || 'framework').filter(s => s !== 'unavailable')));
+        const scenarioStepProv = stepSources.length === 0 ? 'unavailable' : (stepSources.length === 1 ? stepSources[0] : 'mixed');
+        const modeNote = measuredSteps.length === 0
+            ? 'Timing unavailable'
+            : (timingProvenanceLabel(scenarioStepProv) + (hasTimestamps ? ' · timestamps' : ' · sequential'));
 
         const waterfallCard = '<section class="section-card" aria-label="Step execution timeline">' +
             '<div class="section-header">' +
@@ -4842,7 +4868,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '<div class="detail-kv">' +
                     '<div class="detail-k">Step</div><div>' + renderStepMarkup(selectedStep) + '</div>' +
                     '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
-                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + esc(sharePct) + ' of measured scenario time)</span></div>' +
+                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + esc(sharePct) + ' of measured scenario time · ' + esc(timingProvenanceLabel(selectedStep.durationMs !== undefined ? (selectedStep.timingSource || 'framework') : 'unavailable')) + ')</span></div>' +
                     '<div class="detail-k">Gherkin Source</div><div>' +
                         (gherkinLoc
                             ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line) + '</button>'

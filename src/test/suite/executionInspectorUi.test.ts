@@ -875,4 +875,40 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             controller.dispose();
         }
     });
+
+    test('Inspector charts and snapshot expose explicit timing provenance and parallel overlap metadata', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'prov-ui-run',
+            name: 'Provenance UI Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://prov',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'prov-ui-run', scenarioId: 'p-s1', featureId: 'f1', featureName: 'F1', scenarioName: 'S1', timestamp: 1000 });
+        store.applyEvent({ type: 'step_finished', runId: 'prov-ui-run', scenarioId: 'p-s1', stepId: 'st1', text: 'step 1', status: 'passed', durationMs: 250, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'prov-ui-run', scenarioId: 'p-s1', status: 'passed', durationMs: 250, timingSource: 'framework', endTime: 1250 });
+        store.applyEvent({ type: 'scenario_started', runId: 'prov-ui-run', scenarioId: 'p-s2', featureId: 'f1', featureName: 'F1', scenarioName: 'S2', timestamp: 1000 });
+        store.applyEvent({ type: 'step_finished', runId: 'prov-ui-run', scenarioId: 'p-s2', stepId: 'st2', text: 'step 2', status: 'passed', durationMs: 250, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'prov-ui-run', scenarioId: 'p-s2', status: 'passed', durationMs: 250, timingSource: 'framework', endTime: 1250 });
+        store.applyEvent({ type: 'run_finished', runId: 'prov-ui-run', timestamp: 1250 });
+
+        const snap = buildInspectorSnapshot(store);
+        const perf = snap.selectedRun!.performance;
+        assert.strictEqual(perf.wallClockDurationMs, 250);
+        assert.strictEqual(perf.accumulatedScenarioDurationMs, 500);
+        assert.strictEqual(perf.hasParallelOverlap, true);
+        assert.strictEqual(perf.wallClockTimingSource, 'observed');
+        assert.strictEqual(perf.scenarioTimingSource, 'framework');
+        assert.strictEqual(perf.stepTimingSource, 'framework');
+
+        const html = getExecutionInspectorHtml({ nonce: 'testnonce123', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+        assert.ok(html.includes('timingProvenanceLabel'), 'Inspector HTML must include timing provenance formatter');
+        assert.ok(html.includes('Framework-measured'), 'Inspector HTML must label framework-measured timing');
+        assert.ok(html.includes('Timing provenance for this chart'), 'Performance & Bottlenecks chart must expose timing provenance');
+        assert.ok(html.includes('Parallel · '), 'Wall-Clock tile must surface parallel accumulated distinction');
+    });
 });

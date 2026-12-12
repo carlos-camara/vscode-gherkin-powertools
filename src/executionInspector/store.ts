@@ -10,15 +10,18 @@ import {
     NormalizedExecutionEvent,
     ScenarioExecution,
     StepExecution,
+    TimingProvenance,
     canTransitionRunStatus,
     canTransitionScenarioStatus,
     canTransitionStepStatus,
+    computeObservedElapsedMs,
     isFailureStatus,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
     isTerminalStepStatus,
     normalizeCanonicalComparisonUri,
-    normalizeStatus
+    normalizeStatus,
+    sanitizeDurationMs
 } from './models';
 
 export interface ExecutionStoreOptions {
@@ -440,10 +443,19 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.endTime !== undefined) {
                         existing.endTime = event.endTime;
                     }
-                    if (event.durationMs !== undefined && Number.isFinite(event.durationMs)) {
-                        existing.durationMs = Math.max(0, event.durationMs);
-                    } else if (existing.startTime !== undefined && existing.endTime !== undefined) {
-                        existing.durationMs = Math.max(0, existing.endTime - existing.startTime);
+                    const validEventDur = sanitizeDurationMs(event.durationMs);
+                    if (validEventDur !== undefined) {
+                        existing.durationMs = validEventDur;
+                        existing.timingSource = event.timingSource ?? 'framework';
+                    } else {
+                        const observedDur = computeObservedElapsedMs(existing.startTime, existing.endTime);
+                        if (observedDur !== undefined) {
+                            existing.durationMs = observedDur;
+                            existing.timingSource = 'observed';
+                        } else {
+                            existing.durationMs = undefined;
+                            existing.timingSource = 'unavailable';
+                        }
                     }
                     if (event.location) {
                         existing.location = event.location;
@@ -458,12 +470,19 @@ export class ExecutionResultStore implements vscode.Disposable {
                         existing.output = existing.output ? `${existing.output}\n${event.output}` : event.output;
                     }
                 } else {
-                    const computedDuration =
-                        event.durationMs !== undefined && Number.isFinite(event.durationMs)
-                            ? Math.max(0, event.durationMs)
-                            : event.startTime !== undefined && event.endTime !== undefined
-                                ? Math.max(0, event.endTime - event.startTime)
-                                : undefined;
+                    const validEventDur = sanitizeDurationMs(event.durationMs);
+                    let computedDuration: number | undefined;
+                    let stepTimingSource: TimingProvenance = 'unavailable';
+                    if (validEventDur !== undefined) {
+                        computedDuration = validEventDur;
+                        stepTimingSource = event.timingSource ?? 'framework';
+                    } else {
+                        const observedDur = computeObservedElapsedMs(event.startTime, event.endTime);
+                        if (observedDur !== undefined) {
+                            computedDuration = observedDur;
+                            stepTimingSource = 'observed';
+                        }
+                    }
 
                     const step: StepExecution = {
                         id: event.stepId,
@@ -474,6 +493,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         startTime: event.startTime,
                         endTime: event.endTime,
                         durationMs: computedDuration,
+                        timingSource: stepTimingSource,
                         location: event.location,
                         implementationLocation: event.implementationLocation,
                         error: event.error,
@@ -487,8 +507,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.error && isFailureStatus(status) && !scenario.error) {
                     scenario.error = event.error;
                 }
+                const recordedStep = scenario.steps.find(s => s.id === event.stepId);
                 if (
-                    event.durationMs === undefined &&
+                    recordedStep?.durationMs === undefined &&
                     status !== 'skipped' &&
                     status !== 'not_executed' &&
                     status !== 'unknown' &&
@@ -559,21 +580,30 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.endTime !== undefined) {
                     scenario.endTime = event.endTime;
                 }
-                if (event.durationMs !== undefined && Number.isFinite(event.durationMs)) {
-                    scenario.durationMs = Math.max(0, event.durationMs);
+                const validScEventDur = sanitizeDurationMs(event.durationMs);
+                const observedScDur = computeObservedElapsedMs(scenario.startTime, scenario.endTime);
+                if (validScEventDur !== undefined) {
+                    scenario.durationMs = validScEventDur;
+                    scenario.timingSource = event.timingSource ?? 'observed';
                 } else if ((nextStatus === 'skipped' || nextStatus === 'not_executed') && scenario.steps.length === 0) {
                     scenario.durationMs = undefined;
-                } else if (scenario.startTime !== undefined && scenario.endTime !== undefined) {
-                    scenario.durationMs = Math.max(0, scenario.endTime - scenario.startTime);
+                    scenario.timingSource = 'unavailable';
+                } else if (observedScDur !== undefined) {
+                    scenario.durationMs = observedScDur;
+                    scenario.timingSource = 'observed';
                 } else {
                     const executedSteps = scenario.steps.filter(
                         s => s.status !== 'skipped' && s.status !== 'not_executed' && s.status !== 'cancelled'
                     );
                     const stepDurations = executedSteps
-                        .map(s => s.durationMs)
-                        .filter((d): d is number => typeof d === 'number' && Number.isFinite(d));
+                        .map(s => sanitizeDurationMs(s.durationMs))
+                        .filter((d): d is number => d !== undefined);
                     if (stepDurations.length > 0 && stepDurations.length === executedSteps.length) {
                         scenario.durationMs = stepDurations.reduce((sum, d) => sum + d, 0);
+                        scenario.timingSource = 'estimated';
+                    } else {
+                        scenario.durationMs = undefined;
+                        scenario.timingSource = 'unavailable';
                     }
                 }
                 if (event.error) {
@@ -881,13 +911,15 @@ export class ExecutionResultStore implements vscode.Disposable {
             return;
         }
 
-        const safeEnd = Math.max(run.startTime, timestamp);
-        run.endTime = safeEnd;
-        run.durationMs = Math.max(0, safeEnd - run.startTime);
+        const runWallClockMs = computeObservedElapsedMs(run.startTime, timestamp);
+        run.endTime = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : undefined;
+        run.durationMs = runWallClockMs;
+        run.wallClockTimingSource = runWallClockMs !== undefined ? 'observed' : 'unavailable';
         if (outcome === 'errored' && error) {
             run.processError = error;
         }
 
+        const safeChildEnd = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : undefined;
         for (const scenario of run.scenarios) {
             if (!isTerminalScenarioStatus(scenario.status)) {
                 let childOutcome: ExecutionStatus;
@@ -901,9 +933,16 @@ export class ExecutionResultStore implements vscode.Disposable {
 
                 const wasRunning = scenario.status === 'running';
                 scenario.status = childOutcome;
-                scenario.endTime = safeEnd;
-                if (wasRunning && scenario.startTime !== undefined && scenario.durationMs === undefined) {
-                    scenario.durationMs = Math.max(0, safeEnd - scenario.startTime);
+                scenario.endTime = safeChildEnd;
+                if (wasRunning && scenario.durationMs === undefined) {
+                    const observedChildDur = computeObservedElapsedMs(scenario.startTime, safeChildEnd);
+                    if (observedChildDur !== undefined) {
+                        scenario.durationMs = observedChildDur;
+                        scenario.timingSource = 'observed';
+                    } else {
+                        scenario.timingSource = 'unavailable';
+                        scenario.timingComplete = false;
+                    }
                 }
                 if (childOutcome === 'errored' && error && !scenario.error) {
                     scenario.error = error;
@@ -911,7 +950,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             }
 
             // Defense-in-depth: guarantee zero active steps remain inside any scenario
-            this.finalizeScenarioChildren(scenario, scenario.status, safeEnd, error);
+            this.finalizeScenarioChildren(scenario, scenario.status, safeChildEnd, error);
         }
 
         run.status = outcome;
@@ -947,8 +986,14 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
                 if (endTime !== undefined) {
                     step.endTime = endTime;
-                    if (step.startTime !== undefined && step.durationMs === undefined) {
-                        step.durationMs = Math.max(0, endTime - step.startTime);
+                    if (step.durationMs === undefined) {
+                        const observedStepDur = computeObservedElapsedMs(step.startTime, endTime);
+                        if (observedStepDur !== undefined) {
+                            step.durationMs = observedStepDur;
+                            step.timingSource = 'observed';
+                        } else {
+                            step.timingSource = 'unavailable';
+                        }
                     }
                 }
             } else {
