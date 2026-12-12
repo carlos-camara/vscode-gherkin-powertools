@@ -4,7 +4,13 @@ import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
 import { ConfigurationService } from './configuration';
-import { ExecutionReservation, runBehaveForTestRun, tryReserveExecution } from './execution';
+import {
+    ExecutionReservation,
+    ProcessFailureDiagnostic,
+    classifyRunnerOutputFailure,
+    runBehaveForTestRun,
+    tryReserveExecution
+} from './execution';
 import * as path from 'path';
 import { WorkspaceEventBus } from './eventBus';
 import { ExecutionResultStore } from './executionInspector/store';
@@ -893,7 +899,6 @@ export class GherkinTestController {
         const leafItems = store ? this.collectExecutableLeafItems(effectiveExecutionItems) : [];
         let runFinalized = false;
         let nativeRunEnded = false;
-        let processedAnyScenario = false;
         const featureProcessErrors: string[] = [];
         const finalizedNativeItems = new Set<string>();
 
@@ -1097,6 +1102,9 @@ export class GherkinTestController {
                     let currentScenarioErrorLine: number | undefined;
                     let currentScenarioErrorMessage: string | undefined;
                     const processedItems = new Set<vscode.TestItem>();
+                    const itemDiagnostics: ProcessFailureDiagnostic[] = [];
+                    let itemEventsReceived = 0;
+                    let itemReportedFailure = false;
 
                     let exitCode: number | null = null;
                     try {
@@ -1120,6 +1128,7 @@ export class GherkinTestController {
                             },
                             token,
                             (event) => {
+                            itemEventsReceived++;
                             if (store && normalizer) {
                                 const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
                                 for (const nEvent of normalized) {
@@ -1219,6 +1228,7 @@ export class GherkinTestController {
                                     const rawStatus = String(event.data.status || '').trim().toLowerCase();
                                     const isFailure = ['failed', 'error', 'errored', 'hook_error', 'undefined', 'ambiguous'].includes(rawStatus) || currentScenarioFailed;
                                     if (isFailure) {
+                                        itemReportedFailure = true;
                                         if (event.data.error_message) {
                                             currentScenarioErrorMessage = event.data.error_message;
                                         }
@@ -1267,7 +1277,10 @@ export class GherkinTestController {
                                 }
                             }
                         },
-                        itemReservation
+                        itemReservation,
+                        (diag) => {
+                            itemDiagnostics.push(diag);
+                        }
                     );
                     } finally {
                         if (itemReservation) {
@@ -1297,6 +1310,45 @@ export class GherkinTestController {
                         break;
                     }
 
+                    const resolveActionableFailure = (fallbackContext?: string): string => {
+                        const startupDiag = itemDiagnostics.find(d =>
+                            d.kind === 'missing_executable' ||
+                            d.kind === 'permission_denied' ||
+                            d.kind === 'spawn_error' ||
+                            d.kind === 'timeout'
+                        );
+                        if (startupDiag) {
+                            return startupDiag.message;
+                        }
+                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, exitCode);
+                        if (outputDiag && (outputDiag.kind === 'formatter_import_failure' || outputDiag.kind === 'missing_behave')) {
+                            return outputDiag.message;
+                        }
+                        const streamDiag = itemDiagnostics.find(d =>
+                            d.kind === 'truncated_stream' || d.kind === 'malformed_event'
+                        );
+                        if (streamDiag) {
+                            const clean = stripAnsi(capturedOutput).trim();
+                            return clean && !clean.includes(streamDiag.message)
+                                ? `${streamDiag.message}\n${clean}`
+                                : streamDiag.message;
+                        }
+                        if (outputDiag) {
+                            return outputDiag.message;
+                        }
+                        if (itemDiagnostics.length > 0) {
+                            return itemDiagnostics[0].message;
+                        }
+                        const clean = stripAnsi(capturedOutput).trim();
+                        if (clean) {
+                            return clean;
+                        }
+                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                        return fallbackContext
+                            ? `Behave exited (${exitDesc}) ${fallbackContext}.`
+                            : `Behave exited with ${exitDesc}.`;
+                    };
+
                     // 2. Handle process termination mid-scenario / mid-step (scenario started but never emitted scenario_result).
                     if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
                         const crashedScenario = currentScenarioItem;
@@ -1305,12 +1357,11 @@ export class GherkinTestController {
                         currentScenarioItem = undefined;
                         normalizer?.resetActiveScenario();
                         processedItems.add(crashedScenario);
-                        processedAnyScenario = true;
 
-                        if (exitCode !== 0 || exitCode === null) {
-                            const cleanOutput = stripAnsi(capturedOutput).trim();
+                        if (exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) {
+                            itemReportedFailure = true;
                             const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
-                            const errMsg = cleanOutput || `Behave process exited (${exitDetail}) while executing "${crashedScenario.label}".`;
+                            const errMsg = resolveActionableFailure(`while executing "${crashedScenario.label}"`);
                             const md = new vscode.MarkdownString(`**Behave terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
                             finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
                             if (store && runId) {
@@ -1337,26 +1388,29 @@ export class GherkinTestController {
                                     endTime: Date.now()
                                 });
                             }
+                            featureProcessErrors.push(
+                                `Behave exited with code 0 before reporting completion for "${crashedScenario.label}".`
+                            );
                         }
                     }
 
-                    // 3. Process failed before executing any scenarios in this target.
-                    if ((exitCode !== 0 || exitCode === null) && processedItems.size === 0) {
-                        const cleanOutput = stripAnsi(capturedOutput);
+                    const targetLeaves = this.collectExecutableLeafItems([item]);
+
+                    // 3. Process failed before executing any scenarios, or exited 0 with zero formatter events.
+                    if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
                         const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
-                        const md = new vscode.MarkdownString(`**Behave exited with ${exitDesc}.**\n\n\`\`\`text\n${cleanOutput}\n\`\`\``);
+                        const errMessage = resolveActionableFailure();
+                        const md = new vscode.MarkdownString(`**Behave exited with ${exitDesc}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
                         const testMsg = new vscode.TestMessage(md);
-                        const failedLeaves = this.collectExecutableLeafItems([item]);
                         finalizeNativeItem(item, 'failed', testMsg);
-                        for (const leaf of failedLeaves) {
+                        for (const leaf of targetLeaves) {
                             if (leaf.id !== item.id) {
                                 finalizeNativeItem(leaf, 'errored', testMsg);
                             }
                         }
-                        const errMessage = cleanOutput.trim() || `Behave exited with ${exitDesc}.`;
                         if (store && runId) {
                             const nowTs = Date.now();
-                            for (const leaf of failedLeaves) {
+                            for (const leaf of targetLeaves) {
                                 store.applyEvent({
                                     type: 'scenario_finished',
                                     runId,
@@ -1377,11 +1431,35 @@ export class GherkinTestController {
                                 featureProcessErrors.push(`${item.label}: ${errMessage}`);
                             }
                         }
-                    } else {
-                        // 4. Mark any remaining unreached leaves / pending Scenario Outline examples cleanly.
-                        if (processedItems.size > 0) {
-                            processedAnyScenario = true;
+                    } else if (exitCode === 0 && processedItems.size === 0 && itemEventsReceived === 0 && targetLeaves.length > 0) {
+                        // Never infer pass from missing events: exit code 0 without a single formatter event
+                        // indicates the formatter did not run or stdout was swallowed/corrupted.
+                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, 0);
+                        const errMessage = outputDiag?.message
+                            || 'Behave exited with code 0 without emitting any execution events. Verify that the selected interpreter runs Behave and does not suppress the VS Code formatter ("vscode_behave_formatter").';
+                        const md = new vscode.MarkdownString(`**No execution events received from Behave.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                        const testMsg = new vscode.TestMessage(md);
+                        finalizeNativeItem(item, 'errored', testMsg);
+                        for (const leaf of targetLeaves) {
+                            if (leaf.id !== item.id) {
+                                finalizeNativeItem(leaf, 'errored', testMsg);
+                            }
                         }
+                        if (store && runId) {
+                            const nowTs = Date.now();
+                            for (const leaf of targetLeaves) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: leaf.id,
+                                    status: 'unknown',
+                                    endTime: nowTs
+                                });
+                            }
+                        }
+                        featureProcessErrors.push(errMessage);
+                    } else {
+                        // 4. Preserve completed partial results and mark remaining unreached leaves cleanly.
                         const markUnprocessed = (node: vscode.TestItem) => {
                             const realChildren: vscode.TestItem[] = [];
                             node.children.forEach(child => {
@@ -1407,6 +1485,26 @@ export class GherkinTestController {
                             }
                         };
                         markUnprocessed(item);
+
+                        // Detect unexpected process failure or stream corruption after partial results
+                        // so partial passes are preserved while the run itself ends coherently as errored.
+                        const hasStreamOrStartupDiagnostic = itemDiagnostics.some(d =>
+                            d.kind === 'truncated_stream' ||
+                            d.kind === 'malformed_event' ||
+                            d.kind === 'timeout' ||
+                            d.kind === 'missing_executable' ||
+                            d.kind === 'permission_denied' ||
+                            d.kind === 'spawn_error'
+                        );
+                        const hasUnexpectedExitAfterPartial =
+                            exitCode === null ||
+                            (exitCode !== 0 && !itemReportedFailure);
+                        if (hasStreamOrStartupDiagnostic || hasUnexpectedExitAfterPartial) {
+                            const partialErr = resolveActionableFailure(
+                                `after completing ${processedItems.size} scenario(s)`
+                            );
+                            featureProcessErrors.push(partialErr);
+                        }
                     }
                     normalizer?.resetActiveScenario();
                 }
@@ -1416,7 +1514,7 @@ export class GherkinTestController {
             releaseAllReservations();
             if (token.isCancellationRequested) {
                 finalizeRun('cancelled');
-            } else if (!processedAnyScenario && featureProcessErrors.length > 0) {
+            } else if (featureProcessErrors.length > 0) {
                 finalizeRun('errored', featureProcessErrors.join('\n\n'));
             } else {
                 finalizeRun('finished');

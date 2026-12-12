@@ -250,6 +250,116 @@ export interface ExecutionDetails {
     source: ExecutionResolutionSource;
 }
 
+export type ProcessFailureKind =
+    | 'missing_executable'
+    | 'permission_denied'
+    | 'formatter_import_failure'
+    | 'missing_behave'
+    | 'malformed_event'
+    | 'truncated_stream'
+    | 'unexpected_exit'
+    | 'spawn_error'
+    | 'timeout';
+
+export interface ProcessFailureDiagnostic {
+    kind: ProcessFailureKind;
+    code?: string;
+    message: string;
+    rawDetail?: string;
+}
+
+function stripAnsiCodes(text: string): string {
+    return text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+}
+
+/**
+ * Maps low-level Node.js `child_process.spawn` or task launch errors into
+ * actionable diagnostics (missing executable, permission denial, generic spawn error).
+ */
+export function classifySpawnError(
+    err: unknown,
+    executable: string
+): ProcessFailureDiagnostic {
+    const errObj = err as (Error & { code?: string }) | undefined;
+    const rawMsg = errObj instanceof Error ? errObj.message : String(err ?? 'Unknown spawn error');
+    const code = typeof errObj?.code === 'string' ? errObj.code : undefined;
+
+    if (code === 'ENOENT' || /\bENOENT\b/i.test(rawMsg)) {
+        return {
+            kind: 'missing_executable',
+            code: 'ENOENT',
+            message: `Executable "${executable}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".`,
+            rawDetail: rawMsg
+        };
+    }
+
+    if (code === 'EACCES' || code === 'EPERM' || /\b(EACCES|EPERM)\b/i.test(rawMsg)) {
+        const permCode = code === 'EPERM' || /\bEPERM\b/i.test(rawMsg) ? 'EPERM' : 'EACCES';
+        return {
+            kind: 'permission_denied',
+            code: permCode,
+            message: `Permission denied when launching "${executable}" (${permCode}). Verify execute permissions or OS security policy for this executable.`,
+            rawDetail: rawMsg
+        };
+    }
+
+    return {
+        kind: 'spawn_error',
+        code,
+        message: `Failed to start Behave with "${executable}": ${rawMsg}`,
+        rawDetail: rawMsg
+    };
+}
+
+/**
+ * Inspects captured runner output and exit code to produce actionable diagnostics
+ * for formatter import errors, missing Behave installations, or unexpected exits.
+ */
+export function classifyRunnerOutputFailure(
+    output: string,
+    exitCode: number | null,
+    executable?: string
+): ProcessFailureDiagnostic | undefined {
+    const clean = stripAnsiCodes(output).trim();
+
+    if (
+        /vscode_behave_formatter/i.test(clean) &&
+        /(ModuleNotFoundError|ImportError|No module named|Could not load formatter|Invalid format|FormatError|ConfigError|Traceback)/i.test(clean)
+    ) {
+        return {
+            kind: 'formatter_import_failure',
+            message: `Behave failed to load the Gherkin PowerTools formatter ("vscode_behave_formatter"). Ensure your interpreter wrapper preserves PYTHONPATH and uses a supported Behave version.\n${clean}`,
+            rawDetail: clean
+        };
+    }
+
+    if (
+        /No module named ['"]?behave['"]?/i.test(clean) ||
+        /\bbehave:\s*command not found\b/i.test(clean) ||
+        /'behave' is not recognized/i.test(clean)
+    ) {
+        const envHint = executable ? ` ("${executable}")` : '';
+        return {
+            kind: 'missing_behave',
+            message: `Behave is not installed in the selected Python environment${envHint}. Install it with "pip install behave" or select another interpreter.\n${clean}`,
+            rawDetail: clean
+        };
+    }
+
+    if (exitCode === null || exitCode !== 0) {
+        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+        return {
+            kind: 'unexpected_exit',
+            message: clean
+                ? `Behave exited unexpectedly (${exitDesc}):\n${clean}`
+                : `Behave exited unexpectedly (${exitDesc}) without reporting scenario results.`,
+            rawDetail: clean || undefined
+        };
+    }
+
+    return undefined;
+}
+
 export class InvalidExecutionExecutableError extends Error {
     constructor(
         public readonly source: ExecutionResolutionSource,
@@ -563,9 +673,15 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
             clear: true
         };
 
-        const taskExecution = await vscode.tasks.executeTask(task);
-        reservation.bind(taskExecution);
-        boundToTask = true;
+        try {
+            const taskExecution = await vscode.tasks.executeTask(task);
+            reservation.bind(taskExecution);
+            boundToTask = true;
+        } catch (err) {
+            const diag = classifySpawnError(err, details.executable);
+            vscode.window.showErrorMessage(diag.message);
+            return;
+        }
     } finally {
         if (!boundToTask) {
             reservation.release();
@@ -913,7 +1029,8 @@ export async function runBehaveForTestRun(
     onOutput: (text: string) => void,
     token: vscode.CancellationToken,
     onEvent?: (event: any) => void,
-    existingReservation?: ExecutionReservation
+    existingReservation?: ExecutionReservation,
+    onDiagnostic?: (diagnostic: ProcessFailureDiagnostic) => void
 ): Promise<number | null> {
     if (token.isCancellationRequested) {
         return null;
@@ -1009,19 +1126,39 @@ export async function runBehaveForTestRun(
             let exited = false;
             let terminationRequested = false;
 
-            const processLine = (rawLine: string, parseEvents: boolean) => {
+            const processLine = (rawLine: string, parseEvents: boolean, isTrailingAtClose: boolean = false) => {
                 if (settled) {
                     return;
                 }
                 if (parseEvents && rawLine.startsWith('##VSCODE_BEHAVE_EVENT:')) {
-                    if (onEvent) {
-                        try {
-                            const eventJson = rawLine.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
-                            const event = JSON.parse(eventJson);
-                            onEvent(event);
-                        } catch {
-                            // ignore malformed event frames
+                    const eventJson = rawLine.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
+                    const snippet = eventJson.length > 160 ? `${eventJson.slice(0, 160)}...` : eventJson;
+                    try {
+                        const event = JSON.parse(eventJson);
+                        if (!event || typeof event !== 'object' || typeof event.event !== 'string' || !event.event.trim()) {
+                            const diag: ProcessFailureDiagnostic = {
+                                kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
+                                message: `Received malformed Behave event payload from runner: ${snippet || '<empty>'}`,
+                                rawDetail: eventJson
+                            };
+                            onDiagnostic?.(diag);
+                            onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
+                            return;
                         }
+                        if (onEvent) {
+                            onEvent(event);
+                        }
+                    } catch (parseErr) {
+                        const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+                        const diag: ProcessFailureDiagnostic = {
+                            kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
+                            message: isTrailingAtClose
+                                ? `Behave event stream was truncated before completing a JSON event frame (${parseMsg}): ${snippet || '<empty>'}`
+                                : `Received malformed Behave JSON event frame (${parseMsg}): ${snippet || '<empty>'}`,
+                            rawDetail: eventJson
+                        };
+                        onDiagnostic?.(diag);
+                        onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
                     }
                 } else {
                     // Send to VS Code terminal replacing newlines with \r\n
@@ -1063,19 +1200,28 @@ export async function runBehaveForTestRun(
                 terminateOwnedProcessTree(child);
             };
 
-            const handleClose = (code: number | null) => {
+            const handleClose = (code: number | null, signal?: NodeJS.Signals | null) => {
                 exited = true;
                 if (settled) {
                     return;
                 }
                 if (!token.isCancellationRequested) {
                     if (stdoutBuffer.length > 0) {
-                        processLine(stdoutBuffer, true);
+                        processLine(stdoutBuffer, true, true);
                         stdoutBuffer = '';
                     }
                     if (stderrBuffer.length > 0) {
-                        processLine(stderrBuffer, false);
+                        processLine(stderrBuffer, false, true);
                         stderrBuffer = '';
+                    }
+                    if (code === null) {
+                        const diag: ProcessFailureDiagnostic = {
+                            kind: 'unexpected_exit',
+                            message: signal
+                                ? `Behave process terminated unexpectedly by signal ${signal}.`
+                                : 'Behave process terminated unexpectedly without an exit code.'
+                        };
+                        onDiagnostic?.(diag);
                     }
                 }
                 settle(token.isCancellationRequested ? null : (code ?? null));
@@ -1086,7 +1232,9 @@ export async function runBehaveForTestRun(
                 if (settled) {
                     return;
                 }
-                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${err.message}\r\n`);
+                const diag = classifySpawnError(err, details!.executable);
+                onDiagnostic?.(diag);
+                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${diag.message}\r\n`);
                 settle(null);
             };
 
@@ -1117,6 +1265,14 @@ export async function runBehaveForTestRun(
 
             // Safety timeout: 5 minutes
             const timeout = setTimeout(() => {
+                if (!settled && !exited) {
+                    const diag: ProcessFailureDiagnostic = {
+                        kind: 'timeout',
+                        message: 'Behave execution timed out after 5 minutes and was terminated.'
+                    };
+                    onDiagnostic?.(diag);
+                    onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
+                }
                 terminateOnce();
                 settle(null);
             }, 5 * 60 * 1000);
