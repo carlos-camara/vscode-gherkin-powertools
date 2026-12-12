@@ -187,8 +187,12 @@ export function snapshotExecutionAdditionalArgs(
     return Object.freeze(configured.filter(a => a.trim().length > 0));
 }
 
-function formatArgsVectorForPrompt(args: readonly string[]): string {
-    return args.map(arg => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(' ');
+export function formatArgsVectorForPrompt(args: readonly string[]): string {
+    return args.map(arg => (
+        /[\s"']/.test(arg)
+            ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+            : arg
+    )).join(' ');
 }
 
 export type ExecutionModeKind = 'task' | 'debug' | 'testrun';
@@ -966,6 +970,14 @@ export function parseArgsStringToVector(argsString: string): string[] {
 
     for (let i = 0; i < argsString.length; i++) {
         const char = argsString[i];
+        if (char === '\\' && inQuotes && quoteChar === '"' && i + 1 < argsString.length) {
+            const next = argsString[i + 1];
+            if (next === '"' || next === '\\') {
+                currentArg += next;
+                i++;
+                continue;
+            }
+        }
         if (char === ' ' && !inQuotes) {
             if (currentArg.length > 0) {
                 args.push(currentArg);

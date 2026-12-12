@@ -7,6 +7,7 @@ import {
     runBehave,
     runBehaveWithPrompt,
     parseArgsStringToVector,
+    formatArgsVectorForPrompt,
     debugBehave,
     clearMemoryArgs,
     setSessionExecutionArgs,
@@ -300,6 +301,12 @@ suite('Execution Test Suite', () => {
     test('parseArgsStringToVector correctly splits arguments and unquotes strings', () => {
         const args = parseArgsStringToVector('--no-capture --tags "@wip or @dev" -D env="test env"');
         assert.deepStrictEqual(args, ['--no-capture', '--tags', '@wip or @dev', '-D', 'env=test env']);
+
+        // Round-trip escaping of backslashes, quotes, and Windows paths with spaces
+        const complex = ['--tags=@wip', '-D', 'dir=C:\\My Folder\\', '-D', 'msg=say "hi"'];
+        const formatted = formatArgsVectorForPrompt(complex);
+        assert.strictEqual(formatted, '--tags=@wip -D "dir=C:\\\\My Folder\\\\" -D "msg=say \\"hi\\""');
+        assert.deepStrictEqual(parseArgsStringToVector(formatted), complex);
     });
 
     test('debugBehave creates valid debug configuration bypassing shell injection', async () => {
