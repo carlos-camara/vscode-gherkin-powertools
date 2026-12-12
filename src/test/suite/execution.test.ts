@@ -29,6 +29,7 @@ import {
     InvalidExecutionExecutableError
 } from '../../execution';
 import { ConfigurationService } from '../../configuration';
+import { resolveEditorScenarioLine } from '../../activation/commands';
 
 suite('Execution Test Suite', () => {
     let tempRoot: string;
@@ -1827,6 +1828,64 @@ suite('Execution Test Suite', () => {
             (vscode.workspace as any).getConfiguration = origGetConfiguration;
             (vscode.window as any).showWarningMessage = origShowWarning;
             (vscode.window as any).showInformationMessage = origShowInfo;
+        }
+    });
+
+    test('Command cursor line resolution: maps 0-based cursor to exact 1-based scenario or outline row and refuses outside scenarios', async () => {
+        const featureText = [
+            'Feature: Checkout',                // line 1 (0-based: 0)
+            '  Background:',                    // line 2 (0-based: 1)
+            '    Given a cart',                 // line 3 (0-based: 2)
+            '  Scenario: Plain purchase',       // line 4 (0-based: 3)
+            '    When user pays',               // line 5 (0-based: 4)
+            '    Then receipt is shown',        // line 6 (0-based: 5)
+            '  Scenario Outline: Tiered',       // line 7 (0-based: 6)
+            '    Given tier <tier>',            // line 8 (0-based: 7)
+            '    Examples:',                    // line 9 (0-based: 8)
+            '      | tier |',                   // line 10 (0-based: 9)
+            '      | gold |',                   // line 11 (0-based: 10)
+            '      | silver |'                  // line 12 (0-based: 11)
+        ].join('\n');
+
+        // Outside any scenario (Feature / Background) -> undefined (never broaden to full feature)
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 0), undefined);
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 2), undefined);
+
+        // Inside plain scenario (header or step) -> 1-based scenario header line 4
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 3), 4);
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 4), 4);
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 5), 4);
+
+        // Inside Scenario Outline header/step -> 1-based outline header line 7
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 6), 7);
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 7), 7);
+
+        // Directly on Examples data rows -> exact 1-based row line (11 and 12)
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 10), 11);
+        assert.strictEqual(await resolveEditorScenarioLine(featureText, 11), 12);
+
+        // Deleted source file inside an existing workspace folder blocks runBehave and debugBehave cleanly
+        const liveWsDir = path.join(tempRoot, 'deleted_source_ws');
+        fs.mkdirSync(liveWsDir, { recursive: true });
+        const deletedFeatureUri = vscode.Uri.file(path.join(liveWsDir, 'gone.feature'));
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(liveWsDir), name: 'deleted_source_ws', index: 0 });
+
+        const warnings: string[] = [];
+        const origWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+        try {
+            executeTaskCalledWith = undefined;
+            await runBehave(deletedFeatureUri, 4, mockConfigService);
+            assert.strictEqual(executeTaskCalledWith, undefined, 'Deleted source must not launch a task');
+            assert.ok(warnings.some(w => w.includes('no longer exists') && w.includes('gone.feature')));
+
+            startDebuggingCalledWith = undefined;
+            const dbgStarted = await debugBehave(deletedFeatureUri, 4, mockConfigService);
+            assert.strictEqual(dbgStarted, false);
+            assert.strictEqual(startDebuggingCalledWith, undefined, 'Deleted source must not launch a debug session');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            (vscode.window as any).showWarningMessage = origWarn;
         }
     });
 });

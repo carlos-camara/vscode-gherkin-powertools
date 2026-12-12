@@ -1761,4 +1761,318 @@ Feature: Debug Feature
             try { fs.rmSync(rootB, { recursive: true, force: true }); } catch { /* ignore */ }
         }
     });
+
+    test('Consistent Run/Debug/Rerun: feature, scenario, outline row, exclusions, and unsupported debug gating', async () => {
+        clearAllExecutionReservations();
+        clearMemoryArgs();
+
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'consistent_routing.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Consistent Routing',      // 1
+            '  Scenario: Alpha',                // 2
+            '    Given alpha step',             // 3
+            '  Scenario: Beta',                 // 4
+            '    Given beta step',              // 5
+            '  Scenario Outline: Matrix',       // 6
+            '    Given size <sz>',              // 7
+            '    Examples: Small',              // 8
+            '      | sz |',                     // 9
+            '      | s1 |',                     // 10
+            '      | s2 |',                     // 11
+            '    Examples: Large',              // 12
+            '      | sz |',                     // 13
+            '      | l1 |'                      // 14
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-routing-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const routeController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+        const spawnedPathArgs: string[] = [];
+
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const pathArg = args[args.length - 1] || '';
+            spawnedPathArgs.push(pathArg);
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                const lineMatch = pathArg.match(/:(\d+)$/);
+                if (lineMatch) {
+                    const targetLine = parseInt(lineMatch[1], 10);
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":${targetLine},"name":"Case ${targetLine}"}}\n`));
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":${targetLine},"status":"passed"}}\n`));
+                } else {
+                    for (const l of [2, 4, 10, 11, 14]) {
+                        child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":${l},"name":"Case ${l}"}}\n`));
+                        child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":${l},"status":"passed"}}\n`));
+                    }
+                }
+                child.emit('close', 0);
+            }, 5);
+            return child;
+        };
+
+        const origExecuteCommand = vscode.commands.executeCommand;
+        const debugCalls: Array<{ cmd: string; line?: number }> = [];
+        vscode.commands.executeCommand = async <T = unknown>(command: string, ...args: any[]): Promise<T> => {
+            if (command === 'gherkinPowerTools.debugFeature' || command === 'gherkinPowerTools.debugScenario') {
+                debugCalls.push({ cmd: command, line: args[1] });
+                return true as unknown as T;
+            }
+            return origExecuteCommand<T>(command, ...args);
+        };
+
+        const warnings: string[] = [];
+        const origWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            const priv = routeController as any;
+            const fileItem = priv.getOrCreateFile(featureUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const alphaItem = priv.findItemByLineRecursive(fileItem, 2)!;
+            const betaItem = priv.findItemByLineRecursive(fileItem, 4)!;
+            const row11Item = priv.findItemByLineRecursive(fileItem, 11)!;
+            const findExamplesGroup = (node: vscode.TestItem): vscode.TestItem | undefined => {
+                if (node.id.includes('#examples:')) { return node; }
+                for (const [, ch] of node.children) {
+                    const f = findExamplesGroup(ch);
+                    if (f) { return f; }
+                }
+                return undefined;
+            };
+            const smallExamplesGroup = findExamplesGroup(fileItem)!;
+            assert.ok(alphaItem && betaItem && row11Item && smallExamplesGroup);
+
+            // 1. Feature run targets whole feature in 1 process
+            spawnedPathArgs.length = 0;
+            const ctsFeat = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), ctsFeat.token, 'run');
+            ctsFeat.dispose();
+            assert.strictEqual(spawnedPathArgs.length, 1);
+            assert.strictEqual(/:\d+$/.test(spawnedPathArgs[0]), false, 'Feature run should target the feature file without a line suffix');
+            assert.strictEqual(store.getLatestRun()?.totalSelected, 5);
+
+            // 2. Exact Scenario rerunTarget(uri, 2)
+            spawnedPathArgs.length = 0;
+            const scRes = await routeController.rerunTarget(featureUri, 2);
+            assert.strictEqual(scRes.executed, true);
+            assert.strictEqual(spawnedPathArgs.length, 1);
+            assert.ok(spawnedPathArgs[0].endsWith(':2'));
+            assert.strictEqual(store.getLatestRun()?.totalSelected, 1);
+
+            // 3. Exact Outline Row rerunTarget(uri, 10) & debugTarget(uri, 11)
+            spawnedPathArgs.length = 0;
+            const rowRes = await routeController.rerunTarget(featureUri, 10);
+            assert.strictEqual(rowRes.executed, true);
+            assert.strictEqual(spawnedPathArgs.length, 1);
+            assert.ok(spawnedPathArgs[0].endsWith(':10'));
+
+            debugCalls.length = 0;
+            const dbgRowRes = await routeController.debugTarget(featureUri, 11);
+            assert.strictEqual(dbgRowRes.executed, true);
+            assert.deepStrictEqual(debugCalls, [{ cmd: 'gherkinPowerTools.debugScenario', line: 11 }]);
+
+            // 4. Exclusions in TestRunRequest: exclude Beta (4) and Row 11 -> ONLY lines 2, 10, 14 execute!
+            spawnedPathArgs.length = 0;
+            const ctsExcl = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem], [betaItem, row11Item]), ctsExcl.token, 'run');
+            ctsExcl.dispose();
+
+            const executedLines = spawnedPathArgs.map(p => Number(p.split(':').pop())).sort((a, b) => a - b);
+            assert.deepStrictEqual(executedLines, [2, 10, 14], 'Excluded scenario and outline row must NEVER execute');
+            const exclRun = store.getLatestRun()!;
+            assert.strictEqual(exclRun.totalSelected, 3);
+            assert.strictEqual(exclRun.status, 'passed');
+
+            // 4b. rerunRun preserves original selection + exclusions
+            spawnedPathArgs.length = 0;
+            const rerunExclRes = await routeController.rerunRun(exclRun.id);
+            assert.strictEqual(rerunExclRes.executed, true);
+            const rerunLines = spawnedPathArgs.map(p => Number(p.split(':').pop())).sort((a, b) => a - b);
+            assert.deepStrictEqual(rerunLines, [2, 10, 14], 'rerunRun must preserve original exclusions without broadening');
+
+            // 4c. Excluding the entire included root spawns zero processes and creates no new Inspector run
+            spawnedPathArgs.length = 0;
+            const runsBeforeAllExcl = store.getAllRuns().length;
+            const ctsAllExcl = new vscode.CancellationTokenSource();
+            const ranAllExcl = await priv.runHandler(new vscode.TestRunRequest([fileItem], [fileItem]), ctsAllExcl.token, 'run');
+            ctsAllExcl.dispose();
+            assert.strictEqual(ranAllExcl, false);
+            assert.strictEqual(spawnedPathArgs.length, 0);
+            assert.strictEqual(store.getAllRuns().length, runsBeforeAllExcl);
+
+            // 5. Unsupported debug gating: Examples table (2 rows) & multi-select refuse to silently expand
+            debugCalls.length = 0;
+            warnings.length = 0;
+            const ctsDbgEx = new vscode.CancellationTokenSource();
+            const dbgExRan = await priv.runHandler(new vscode.TestRunRequest([smallExamplesGroup]), ctsDbgEx.token, 'debug');
+            ctsDbgEx.dispose();
+            assert.strictEqual(dbgExRan, false);
+            assert.strictEqual(debugCalls.length, 0, 'Debugging an Examples group must never silently broaden to parent Scenario Outline');
+            assert.ok(warnings.some(w => w.includes('single feature, scenario, or Scenario Outline example row')));
+
+            warnings.length = 0;
+            const ctsDbgMulti = new vscode.CancellationTokenSource();
+            const dbgMultiRan = await priv.runHandler(new vscode.TestRunRequest([alphaItem, betaItem]), ctsDbgMulti.token, 'debug');
+            ctsDbgMulti.dispose();
+            assert.strictEqual(dbgMultiRan, false);
+            assert.strictEqual(debugCalls.length, 0);
+            assert.strictEqual(warnings.length, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            (vscode.window as any).showWarningMessage = origWarn;
+            vscode.commands.executeCommand = origExecuteCommand;
+            cp.spawn = originalSpawn;
+            routeController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
+
+    test('Consistent Run/Debug/Rerun: deleted source file, stale edited history, and clean recovery', async () => {
+        clearAllExecutionReservations();
+        clearMemoryArgs();
+
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'stale_and_deleted.feature'));
+        const recoveryUri = vscode.Uri.file(path.join(tempDir, 'recovery_ok.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Mutable Suite',
+            '  Scenario: Survivor',
+            '    Given survivor step',
+            '  Scenario: Removed Later',
+            '    Given removed step'
+        ].join('\n'));
+        fs.writeFileSync(recoveryUri.fsPath, [
+            'Feature: Recovery Suite',
+            '  Scenario: Clean Run',
+            '    Given ok'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-stale-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const staleController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+        const spawnedPathArgs: string[] = [];
+
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const pathArg = args[args.length - 1] || '';
+            spawnedPathArgs.push(pathArg);
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                const lineMatch = pathArg.match(/:(\d+)$/);
+                const targetLine = lineMatch ? parseInt(lineMatch[1], 10) : 2;
+                child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":${targetLine},"name":"Case ${targetLine}"}}\n`));
+                child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":${targetLine},"status":"passed"}}\n`));
+                child.emit('close', 0);
+            }, 5);
+            return child;
+        };
+
+        const warnings: string[] = [];
+        const origWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            const priv = staleController as any;
+
+            // 1. Run scenario at line 4, then edit file on disk to remove line 4
+            assert.strictEqual((await staleController.rerunTarget(featureUri, 4)).executed, true);
+            const runLine4Id = store.getLatestRun()!.id;
+            assert.strictEqual((await staleController.rerunTarget(featureUri, 2)).executed, true);
+            const runLine2Id = store.getLatestRun()!.id;
+
+            fs.writeFileSync(featureUri.fsPath, [
+                'Feature: Mutable Suite',
+                '  Scenario: Survivor',
+                '    Given survivor step'
+            ].join('\n'));
+
+            // 1a. rerunTarget(uri, 4) detects stale edit on disk and refuses to broaden
+            spawnedPathArgs.length = 0;
+            const staleTargetRes = await staleController.rerunTarget(featureUri, 4);
+            assert.strictEqual(staleTargetRes.executed, false);
+            assert.ok(staleTargetRes.reason?.includes('line 4') && staleTargetRes.reason?.includes('Refusing to broaden'));
+            assert.strictEqual(spawnedPathArgs.length, 0);
+
+            // 1b. rerunRun(runLine4Id) detects removed scenario and refuses to broaden
+            const staleRunRes = await staleController.rerunRun(runLine4Id);
+            assert.strictEqual(staleRunRes.executed, false);
+            assert.strictEqual(spawnedPathArgs.length, 0);
+
+            // 1c. rerunTargets with 1 live + 1 stale target runs ONLY live target and reports skippedCount=1
+            const partialBatchRes = await staleController.rerunTargets([
+                { uri: featureUri, line: 2 },
+                { uri: featureUri, line: 4 }
+            ]);
+            assert.strictEqual(partialBatchRes.executed, true);
+            assert.strictEqual(partialBatchRes.resolvedCount, 1);
+            assert.strictEqual(partialBatchRes.skippedCount, 1);
+            assert.strictEqual(spawnedPathArgs.length, 1);
+            assert.ok(spawnedPathArgs[0].endsWith(':2'));
+
+            // 1d. Stale evicted runId explains clearly why unavailable
+            const evictedRes = await staleController.rerunRun('evicted-old-run-id');
+            assert.strictEqual(evictedRes.executed, false);
+            assert.ok(evictedRes.reason?.includes('no longer retained'));
+
+            // 2. Delete source feature file on disk -> ALL entry points reject cleanly without spawning
+            const cachedFileItem = priv.getOrCreateFile(featureUri);
+            fs.unlinkSync(featureUri.fsPath);
+            spawnedPathArgs.length = 0;
+            warnings.length = 0;
+
+            const delRerunTarget = await staleController.rerunTarget(featureUri, 2);
+            assert.strictEqual(delRerunTarget.executed, false);
+            assert.ok(delRerunTarget.reason?.includes('no longer exists'));
+
+            const delDebugTarget = await staleController.debugTarget(featureUri, 2);
+            assert.strictEqual(delDebugTarget.executed, false);
+            assert.ok(delDebugTarget.reason?.includes('no longer exists'));
+
+            const delRerunRun = await staleController.rerunRun(runLine2Id);
+            assert.strictEqual(delRerunRun.executed, false);
+            assert.ok(delRerunRun.reason?.includes('no longer exists'));
+
+            const ctsDel = new vscode.CancellationTokenSource();
+            const delNativeRan = await priv.runHandler(new vscode.TestRunRequest([cachedFileItem]), ctsDel.token, 'run');
+            ctsDel.dispose();
+            assert.strictEqual(delNativeRan, false);
+            assert.ok(warnings.some(w => w.includes('no longer exists')));
+            assert.strictEqual(spawnedPathArgs.length, 0, 'Deleted source must never spawn Behave');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 3. Normal success on another valid feature proves no inconsistent state remains
+            const okRes = await staleController.rerunTarget(recoveryUri, 2);
+            assert.strictEqual(okRes.executed, true);
+            assert.strictEqual(store.getLatestRun()?.status, 'passed');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            (vscode.window as any).showWarningMessage = origWarn;
+            cp.spawn = originalSpawn;
+            staleController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });

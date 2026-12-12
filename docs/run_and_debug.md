@@ -40,6 +40,10 @@ You can run your tests at any level of granularity:
 
 Version 1.7.8 introduced the ability to run or debug specific data rows within a `Scenario Outline`. You will see "Run" and "Debug" icons directly in the editor's gutter for each row under the `Examples:` table. This allows you to isolate and test specific datasets without running the entire matrix.
 
+- **Exact Selection & Exclusions:** Test Explorer filters and exclusions (`request.exclude`) run only the non-excluded scenarios or example rows—never silently broadening to a parent feature or outline.
+- **Single-Target Debugging:** Debugging supports a single feature, scenario, or example row at a time; multi-select or grouped `Examples:` table debug requests explain why they are unavailable rather than expanding to the full outline.
+- **Deleted & Stale Targets:** Reruns from Test Explorer, editor commands, or Execution Inspector history re-validate source files on disk and explain cleanly if a file was deleted or a scenario line moved instead of running the wrong scope.
+
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/examples-run.gif" alt="Run a specific example row inside a Scenario Outline" width="600" height="340" />
 </div>

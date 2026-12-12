@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
@@ -8,6 +9,7 @@ import {
     ExecutionReservation,
     ProcessFailureDiagnostic,
     classifyRunnerOutputFailure,
+    isDeletedWorkspaceFeatureFile,
     runBehaveForTestRun,
     snapshotExecutionAdditionalArgs,
     tryReserveExecution
@@ -73,7 +75,10 @@ export class GherkinTestController {
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, number>();
-    private runOriginItems = new Map<string, vscode.TestItem[]>();
+    private runOriginItems = new Map<string, {
+        targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
+        excludedIds: ReadonlySet<string>;
+    }>();
     private activeCancellationSources = new Set<vscode.CancellationTokenSource>();
 
     constructor(
@@ -152,7 +157,7 @@ export class GherkinTestController {
         this.controller.createRunProfile(
             '▶ Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.runHandler(request, token, 'run'),
+            async (request, token) => { await this.runHandler(request, token, 'run'); },
             true
         );
 
@@ -160,7 +165,7 @@ export class GherkinTestController {
         this.controller.createRunProfile(
             '🐞 Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.runHandler(request, token, 'debug'),
+            async (request, token) => { await this.runHandler(request, token, 'debug'); },
             true
         );
 
@@ -400,6 +405,25 @@ export class GherkinTestController {
     private async parseTestsInFileContents(fileItem: vscode.TestItem) {
         if (!fileItem.uri) { return; }
         try {
+            const targetKey = getCanonicalId(fileItem.uri);
+            const openDoc = vscode.workspace.textDocuments.find(d => getCanonicalId(d.uri) === targetKey);
+            if (openDoc && openDoc.isDirty) {
+                await this.parseTestsInDocumentContent(fileItem, openDoc);
+                return;
+            }
+            if (fileItem.uri.scheme === 'file' && fs.existsSync(fileItem.uri.fsPath)) {
+                const diskText = fs.readFileSync(fileItem.uri.fsPath, 'utf8');
+                if (openDoc && openDoc.getText() === diskText) {
+                    await this.parseTestsInDocumentContent(fileItem, openDoc);
+                    return;
+                }
+                await this.parseTestsInDocumentContent(fileItem, {
+                    uri: fileItem.uri,
+                    version: Date.now(),
+                    getText: () => diskText
+                } as unknown as vscode.TextDocument);
+                return;
+            }
             const doc = await vscode.workspace.openTextDocument(fileItem.uri);
             await this.parseTestsInDocumentContent(fileItem, doc);
         } catch (e) {
@@ -548,6 +572,47 @@ export class GherkinTestController {
         }
     }
 
+    private async resolveLiveTargetItem(
+        uri: vscode.Uri,
+        line: number | undefined,
+        refreshedFiles?: Set<string>
+    ): Promise<{ ok: true; item: vscode.TestItem } | { ok: false; reason: string }> {
+        if (isDeletedWorkspaceFeatureFile(uri)) {
+            this.controller.items.delete(getCanonicalId(uri));
+            return {
+                ok: false,
+                reason: `Source feature file no longer exists on disk (${path.basename(uri.fsPath)}).`
+            };
+        }
+
+        const canonical = getCanonicalId(uri);
+        const fileItem = this.getOrCreateFile(uri);
+        if (!refreshedFiles || !refreshedFiles.has(canonical)) {
+            await this.parseTestsInFileContents(fileItem);
+            refreshedFiles?.add(canonical);
+        }
+
+        if (line !== undefined) {
+            const exact = this.findItemByLineRecursive(fileItem, line);
+            if (!exact) {
+                return {
+                    ok: false,
+                    reason: `Exact test item at line ${line} could not be resolved (the file may have been edited). Refusing to broaden execution scope.`
+                };
+            }
+            return { ok: true, item: exact };
+        }
+
+        const leaves = this.collectExecutableLeafItems([fileItem]);
+        if (leaves.length === 0) {
+            return {
+                ok: false,
+                reason: `Feature "${fileItem.label}" contains no executable scenarios.`
+            };
+        }
+        return { ok: true, item: fileItem };
+    }
+
     /**
      * Reuses the existing TestController run pipeline to re-execute a specific
      * feature, scenario, or Scenario Outline example row without duplicating execution logic.
@@ -573,21 +638,20 @@ export class GherkinTestController {
 
         const resolvedItems: vscode.TestItem[] = [];
         const seen = new Set<string>();
+        const refreshedFiles = new Set<string>();
         let skippedCount = 0;
+        let lastFailureReason: string | undefined;
 
         for (const t of targets) {
-            const fileItem = this.getOrCreateFile(t.uri);
-            if (fileItem.children.size === 0) {
-                await this.parseTestsInFileContents(fileItem);
-            }
-            const item = t.line !== undefined ? this.findItemByLineRecursive(fileItem, t.line) : fileItem;
-            if (!item) {
+            const resolved = await this.resolveLiveTargetItem(t.uri, t.line, refreshedFiles);
+            if (!resolved.ok) {
                 skippedCount++;
+                lastFailureReason = resolved.reason;
                 continue;
             }
-            if (!seen.has(item.id)) {
-                seen.add(item.id);
-                resolvedItems.push(item);
+            if (!seen.has(resolved.item.id)) {
+                seen.add(resolved.item.id);
+                resolvedItems.push(resolved.item);
             }
         }
 
@@ -596,7 +660,7 @@ export class GherkinTestController {
                 executed: false,
                 resolvedCount: 0,
                 skippedCount,
-                reason: 'None of the failed scenarios could be resolved to exact test items. Refusing to broaden execution scope.'
+                reason: lastFailureReason || 'None of the selected scenarios could be resolved to exact test items. Refusing to broaden execution scope.'
             };
         }
 
@@ -604,8 +668,13 @@ export class GherkinTestController {
         this.activeCancellationSources.add(cts);
         try {
             const request = new vscode.TestRunRequest(resolvedItems);
-            await this.runHandler(request, cts.token, 'run');
-            return { executed: true, resolvedCount: resolvedItems.length, skippedCount };
+            const ran = await this.runHandler(request, cts.token, 'run');
+            return {
+                executed: ran,
+                resolvedCount: ran ? resolvedItems.length : 0,
+                skippedCount,
+                reason: ran ? undefined : 'Target execution could not be started.'
+            };
         } finally {
             this.activeCancellationSources.delete(cts);
             cts.dispose();
@@ -613,24 +682,63 @@ export class GherkinTestController {
     }
 
     /**
-     * Re-executes the exact original TestItem selection of a previously recorded run
-     * without broadening scope or spawning redundant per-scenario runner processes.
+     * Re-executes the exact original TestItem selection (and exclusions) of a
+     * previously recorded run after re-validating every source target on disk.
      */
     public async rerunRun(runId: string): Promise<{ executed: boolean; reason?: string }> {
         if (!vscode.workspace.isTrusted) {
             vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
             return { executed: false, reason: 'Workspace is untrusted.' };
         }
-        const items = this.runOriginItems.get(runId);
-        if (!items || items.length === 0) {
+        const origin = this.runOriginItems.get(runId);
+        if (!origin || origin.targets.length === 0) {
             return { executed: false, reason: 'Original run targets are no longer retained.' };
         }
+
+        const refreshedFiles = new Set<string>();
+        const liveItems: vscode.TestItem[] = [];
+        const seen = new Set<string>();
+        let lastFailureReason: string | undefined;
+
+        for (const t of origin.targets) {
+            const resolved = await this.resolveLiveTargetItem(t.uri, t.line, refreshedFiles);
+            if (!resolved.ok) {
+                lastFailureReason = resolved.reason;
+                continue;
+            }
+            if (!seen.has(resolved.item.id)) {
+                seen.add(resolved.item.id);
+                liveItems.push(resolved.item);
+            }
+        }
+
+        if (liveItems.length === 0) {
+            return {
+                executed: false,
+                reason: lastFailureReason || 'Original run targets are no longer available (source files may have been deleted or modified). Refusing to broaden execution scope.'
+            };
+        }
+
+        const liveExcluded: vscode.TestItem[] = [];
+        if (origin.excludedIds.size > 0) {
+            const collectExcluded = (node: vscode.TestItem) => {
+                if (origin.excludedIds.has(node.id)) {
+                    liveExcluded.push(node);
+                    return;
+                }
+                node.children.forEach(collectExcluded);
+            };
+            liveItems.forEach(collectExcluded);
+        }
+
         const cts = new vscode.CancellationTokenSource();
         this.activeCancellationSources.add(cts);
         try {
-            const request = new vscode.TestRunRequest(items);
-            await this.runHandler(request, cts.token, 'run');
-            return { executed: true };
+            const request = new vscode.TestRunRequest(liveItems, liveExcluded.length > 0 ? liveExcluded : undefined);
+            const ran = await this.runHandler(request, cts.token, 'run');
+            return ran
+                ? { executed: true }
+                : { executed: false, reason: 'No executable targets remained after applying exclusions.' };
         } finally {
             this.activeCancellationSources.delete(cts);
             cts.dispose();
@@ -655,18 +763,18 @@ export class GherkinTestController {
             return { executed: false, reason: 'Workspace is untrusted.' };
         }
 
-        const fileItem = this.getOrCreateFile(uri);
-        if (fileItem.children.size === 0) {
-            await this.parseTestsInFileContents(fileItem);
+        const resolved = await this.resolveLiveTargetItem(uri, line);
+        if (!resolved.ok) {
+            return { executed: false, reason: resolved.reason };
         }
 
-        let target: vscode.TestItem | undefined = fileItem;
-        if (line !== undefined) {
-            target = this.findItemByLineRecursive(fileItem, line);
-            if (!target) {
+        const target = resolved.item;
+        if (mode === 'debug' && target.id.includes('#examples:')) {
+            const rowCount = this.collectExecutableLeafItems([target]).length;
+            if (rowCount !== 1) {
                 return {
                     executed: false,
-                    reason: `Exact test item at line ${line} could not be resolved. Refusing to broaden execution scope.`
+                    reason: 'Debugging an Examples table directly is not supported; select a single Scenario Outline example row to debug.'
                 };
             }
         }
@@ -675,8 +783,15 @@ export class GherkinTestController {
         this.activeCancellationSources.add(cts);
         try {
             const request = new vscode.TestRunRequest([target]);
-            await this.runHandler(request, cts.token, mode);
-            return { executed: true };
+            const ran = await this.runHandler(request, cts.token, mode);
+            return ran
+                ? { executed: true }
+                : {
+                    executed: false,
+                    reason: mode === 'debug'
+                        ? 'Debug session could not be started for the selected target.'
+                        : 'Target execution could not be started.'
+                };
         } finally {
             this.activeCancellationSources.delete(cts);
             cts.dispose();
@@ -799,23 +914,81 @@ export class GherkinTestController {
         request: vscode.TestRunRequest,
         token: vscode.CancellationToken,
         mode: 'run' | 'debug' | 'edit'
-    ) {
+    ): Promise<boolean> {
         if (!vscode.workspace.isTrusted) {
             vscode.window.showWarningMessage("Test execution disabled in untrusted workspace.");
-            return;
+            return false;
         }
 
         const run = mode !== 'debug' ? this.controller.createTestRun(request) : undefined;
 
-        const itemsToRun: vscode.TestItem[] = [];
+        const includeRoots: vscode.TestItem[] = [];
         if (request.include) {
-            itemsToRun.push(...request.include);
+            includeRoots.push(...request.include);
         } else {
-            this.controller.items.forEach(item => itemsToRun.push(item));
+            this.controller.items.forEach(item => includeRoots.push(item));
         }
 
-        // Recursively enqueue all children so the UI shows spinners
+        const excludedIds = new Set<string>(request.exclude?.map(i => i.id) ?? []);
+        const hasExcludedDescendant = (node: vscode.TestItem): boolean => {
+            if (excludedIds.has(node.id)) {
+                return true;
+            }
+            let found = false;
+            node.children.forEach(child => {
+                if (!found && !child.id.includes('#error:') && hasExcludedDescendant(child)) {
+                    found = true;
+                }
+            });
+            return found;
+        };
+
+        // Resolve exact execution targets honoring `request.exclude` and decomposing
+        // `#examples:` tables or partially-excluded containers into exact non-excluded
+        // subtrees/leaves so excluded tests are never executed and scope is never broadened.
+        const executionItems: vscode.TestItem[] = [];
+        const seenExecutionIds = new Set<string>();
+        const collectExecutionTargets = (node: vscode.TestItem) => {
+            if (node.id.includes('#error:') || excludedIds.has(node.id)) {
+                return;
+            }
+            const realChildren: vscode.TestItem[] = [];
+            node.children.forEach(child => {
+                if (!child.id.includes('#error:')) {
+                    realChildren.push(child);
+                }
+            });
+
+            if (node.id.includes('#examples:') && realChildren.length > 0) {
+                for (const child of realChildren) {
+                    collectExecutionTargets(child);
+                }
+                return;
+            }
+
+            if (realChildren.length > 0 && hasExcludedDescendant(node)) {
+                for (const child of realChildren) {
+                    collectExecutionTargets(child);
+                }
+                return;
+            }
+
+            if (!seenExecutionIds.has(node.id)) {
+                seenExecutionIds.add(node.id);
+                executionItems.push(node);
+            }
+        };
+        for (const root of includeRoots) {
+            collectExecutionTargets(root);
+        }
+
+        const itemsToRun = executionItems;
+
+        // Recursively enqueue only non-excluded targets so the UI shows accurate spinners
         const enqueueItem = (item: vscode.TestItem) => {
+            if (item.id.includes('#error:') || excludedIds.has(item.id)) {
+                return;
+            }
             run?.enqueued(item);
             item.children.forEach(enqueueItem);
         };
@@ -823,47 +996,66 @@ export class GherkinTestController {
 
         if (token.isCancellationRequested) {
             run?.end();
-            return;
+            return false;
         }
 
         if (mode === 'edit') {
-            const firstUri = itemsToRun[0]?.uri;
+            const firstUri = itemsToRun[0]?.uri ?? includeRoots[0]?.uri;
             if (firstUri) {
                 await vscode.commands.executeCommand('gherkinPowerTools.runScenarioWithArgs', firstUri, undefined);
             }
             run?.end();
-            return;
+            return true;
         }
 
-        // Expand grouped Examples nodes into their individual rows when running so only
-        // the selected Examples table executes (Behave treats the Examples header line as
-        // the whole Scenario Outline).
-        const executionItems: vscode.TestItem[] = [];
-        for (const item of itemsToRun) {
-            if (mode === 'run' && item.id.includes('#examples:') && item.children.size > 0) {
-                item.children.forEach(child => executionItems.push(child));
-            } else {
-                executionItems.push(item);
+        // Filter out targets whose source feature files were deleted from disk
+        const missingFiles: string[] = [];
+        const liveExecutionItems: vscode.TestItem[] = [];
+        for (const item of executionItems) {
+            if (item.uri && isDeletedWorkspaceFeatureFile(item.uri)) {
+                this.controller.items.delete(getCanonicalId(item.uri));
+                const name = path.basename(item.uri.fsPath);
+                if (!missingFiles.includes(name)) {
+                    missingFiles.push(name);
+                }
+                continue;
             }
+            liveExecutionItems.push(item);
+        }
+
+        if (missingFiles.length > 0 && liveExecutionItems.length === 0) {
+            vscode.window.showWarningMessage(
+                `Source feature file no longer exists on disk: ${missingFiles.join(', ')}.`
+            );
+            run?.end();
+            return false;
+        }
+
+        if (liveExecutionItems.length === 0) {
+            run?.end();
+            return false;
+        }
+
+        if (mode === 'debug' && liveExecutionItems.length > 1) {
+            vscode.window.showWarningMessage(
+                'Debugging supports a single feature, scenario, or Scenario Outline example row at a time. Select one target to debug.'
+            );
+            return false;
         }
 
         const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
-            let line = extractLineFromId(item.id);
-            if (line === undefined && item.id.includes('#examples:') && item.parent) {
-                line = extractLineFromId(item.parent.id);
-            }
-            return line;
+            return extractLineFromId(item.id);
         };
 
         // Synchronously reserve scoped execution slots BEFORE any async work or store run creation
         // so simultaneous requests for the same target cannot race into duplicate processes while
         // independent targets / separate workspace roots still run concurrently.
         const itemReservations = new Map<vscode.TestItem, ExecutionReservation>();
-        let effectiveExecutionItems: vscode.TestItem[] = executionItems;
+        let effectiveExecutionItems: vscode.TestItem[] = liveExecutionItems;
         if (mode === 'run') {
             const reservedItems: vscode.TestItem[] = [];
             let runnableWithUriCount = 0;
-            for (const item of executionItems) {
+            for (const item of liveExecutionItems) {
                 if (!item.uri) {
                     continue;
                 }
@@ -879,7 +1071,7 @@ export class GherkinTestController {
             if (runnableWithUriCount > 0 && reservedItems.length === 0) {
                 vscode.window.showWarningMessage('This test is already running.');
                 run?.end();
-                return;
+                return false;
             }
             effectiveExecutionItems = reservedItems;
         }
@@ -988,7 +1180,13 @@ export class GherkinTestController {
         };
 
         if (store && runId) {
-            this.runOriginItems.set(runId, [...itemsToRun]);
+            const originTargets = effectiveExecutionItems
+                .filter((it): it is vscode.TestItem & { uri: vscode.Uri } => Boolean(it.uri))
+                .map(it => ({ uri: it.uri, line: resolveTargetLine(it) }));
+            this.runOriginItems.set(runId, {
+                targets: originTargets,
+                excludedIds: new Set(excludedIds)
+            });
             while (this.runOriginItems.size > 20) {
                 const oldestKey = this.runOriginItems.keys().next().value;
                 if (oldestKey === undefined) { break; }
@@ -997,7 +1195,7 @@ export class GherkinTestController {
             store.applyEvent({
                 type: 'run_started',
                 runId,
-                name: this.buildRunDisplayName(itemsToRun, leafItems),
+                name: this.buildRunDisplayName(effectiveExecutionItems, leafItems),
                 framework: BEHAVE_FRAMEWORK_ID,
                 mode,
                 workspaceId: folder ? folder.uri.toString() : 'workspace:default',
@@ -1054,6 +1252,7 @@ export class GherkinTestController {
             return undefined;
         };
 
+        let debugAbortedBeforeStart = false;
         try {
             for (const item of effectiveExecutionItems) {
                 if (token.isCancellationRequested || runFinalized) break;
@@ -1090,7 +1289,7 @@ export class GherkinTestController {
                         }
                     };
                     try {
-                        await vscode.commands.executeCommand(
+                        const debugOutcome = await vscode.commands.executeCommand<boolean | undefined>(
                             line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
                             debugUri,
                             line,
@@ -1098,6 +1297,9 @@ export class GherkinTestController {
                             token,
                             launchAdditionalArgsByItem.get(item)
                         );
+                        if (debugOutcome === false) {
+                            debugAbortedBeforeStart = true;
+                        }
                     } finally {
                         this.clearActiveStepDecoration(debugUri);
                         normalizer?.resetActiveScenario();
@@ -1529,7 +1731,7 @@ export class GherkinTestController {
         } finally {
             cancelDisposable.dispose();
             releaseAllReservations();
-            if (token.isCancellationRequested) {
+            if (token.isCancellationRequested || debugAbortedBeforeStart) {
                 finalizeRun('cancelled');
             } else if (featureProcessErrors.length > 0) {
                 finalizeRun('errored', featureProcessErrors.join('\n\n'));
@@ -1542,6 +1744,7 @@ export class GherkinTestController {
                 run.end();
             }
         }
+        return !debugAbortedBeforeStart;
     }
 
 }

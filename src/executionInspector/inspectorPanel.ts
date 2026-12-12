@@ -5985,14 +5985,17 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const run = this.store.getRun(msg.runId);
                 if (!run) {
+                    vscode.window.showWarningMessage('Selected execution run is no longer in history.');
                     return;
                 }
                 const targets: Array<{ uri: vscode.Uri; line?: number }> = [];
+                let unsupportedOutlineRows = 0;
                 for (const sc of run.scenarios) {
                     if (!isFailureStatus(sc.status) || !sc.featureUri) {
                         continue;
                     }
                     if (sc.isOutlineExample && !run.capabilities.outlineExampleGranularity) {
+                        unsupportedOutlineRows++;
                         continue;
                     }
                     const uri = isAllowedOpenFileUri(sc.featureUri);
@@ -6001,13 +6004,21 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     }
                 }
                 if (targets.length === 0) {
-                    vscode.window.showWarningMessage('No failed scenarios with resolvable source locations to rerun.');
+                    if (unsupportedOutlineRows > 0) {
+                        vscode.window.showWarningMessage('Precise Scenario Outline example rerun is not supported for this framework.');
+                    } else {
+                        vscode.window.showWarningMessage('No failed scenarios with resolvable source locations to rerun.');
+                    }
                     return;
                 }
                 if (typeof this.runner.rerunTargets === 'function') {
                     const res = await this.runner.rerunTargets(targets);
                     if (!res.executed && res.reason) {
                         vscode.window.showWarningMessage(res.reason);
+                    } else if (res.executed && res.skippedCount > 0) {
+                        vscode.window.showWarningMessage(
+                            `Reran ${res.resolvedCount} failed scenario(s); skipped ${res.skippedCount} whose source location is no longer available.`
+                        );
                     }
                 } else {
                     for (const t of targets) {
@@ -6024,6 +6035,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const run = this.store.getRun(msg.runId);
                 if (!run) {
+                    vscode.window.showWarningMessage('Selected execution run is no longer in history.');
                     return;
                 }
                 if (typeof this.runner.rerunRun === 'function') {
@@ -6031,13 +6043,21 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     if (res.executed) {
                         return;
                     }
+                    // Only fall back to per-scenario target resolution when origin metadata was evicted
+                    // from retention; surface deleted/stale/untrusted reasons directly instead of broadening.
+                    if (res.reason && !res.reason.includes('no longer retained')) {
+                        vscode.window.showWarningMessage(res.reason);
+                        return;
+                    }
                 }
                 const targets: Array<{ uri: vscode.Uri; line?: number }> = [];
+                let unsupportedOutlineRows = 0;
                 for (const sc of run.scenarios) {
                     if (!sc.featureUri) {
                         continue;
                     }
                     if (sc.isOutlineExample && !run.capabilities.outlineExampleGranularity) {
+                        unsupportedOutlineRows++;
                         continue;
                     }
                     const uri = isAllowedOpenFileUri(sc.featureUri);
@@ -6046,13 +6066,21 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     }
                 }
                 if (targets.length === 0) {
-                    vscode.window.showWarningMessage('No scenarios with resolvable source locations to rerun.');
+                    if (unsupportedOutlineRows > 0) {
+                        vscode.window.showWarningMessage('Precise Scenario Outline example rerun is not supported for this framework.');
+                    } else {
+                        vscode.window.showWarningMessage('No scenarios with resolvable source locations to rerun.');
+                    }
                     return;
                 }
                 if (typeof this.runner.rerunTargets === 'function') {
                     const res = await this.runner.rerunTargets(targets);
                     if (!res.executed && res.reason) {
                         vscode.window.showWarningMessage(res.reason);
+                    } else if (res.executed && res.skippedCount > 0) {
+                        vscode.window.showWarningMessage(
+                            `Reran ${res.resolvedCount} scenario(s); skipped ${res.skippedCount} whose source location is no longer available.`
+                        );
                     }
                 } else {
                     for (const t of targets) {
