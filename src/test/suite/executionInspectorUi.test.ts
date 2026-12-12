@@ -462,21 +462,28 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             store.selectTab('failures');
             assert.strictEqual(store.getSelection().tab, 'failures');
 
-            // New execution resets active tab back to Overview by default
-            store.applyEvent({
-                type: 'run_started',
-                runId: 'run-2',
-                name: 'Run 2',
-                framework: 'Behave',
-                mode: 'run',
-                workspaceId: 'file:///repo',
-                capabilities: BEHAVE_CAPABILITIES,
-                totalSelected: 1,
-                timestamp: 2000
-            });
-            assert.strictEqual(store.getSelection().runId, 'run-2');
-            assert.strictEqual(store.getSelection().tab, 'overview');
-            assert.strictEqual(controller.isOpen(), false, 'Starting a run must not auto-open inspector by default');
+            // New execution resets active tab back to Overview by default and updates Recent Executions selection
+            const recentProvider = new RecentExecutionsTreeProvider(store);
+            try {
+                assert.strictEqual(recentProvider.getSelectedItem()?.id, 'recent-run:run-1');
+                store.applyEvent({
+                    type: 'run_started',
+                    runId: 'run-2',
+                    name: 'Run 2',
+                    framework: 'Behave',
+                    mode: 'run',
+                    workspaceId: 'file:///repo',
+                    capabilities: BEHAVE_CAPABILITIES,
+                    totalSelected: 1,
+                    timestamp: 2000
+                });
+                assert.strictEqual(store.getSelection().runId, 'run-2');
+                assert.strictEqual(store.getSelection().tab, 'overview');
+                assert.strictEqual(recentProvider.getSelectedItem()?.id, 'recent-run:run-2');
+                assert.strictEqual(controller.isOpen(), false, 'Starting a run must not auto-open inspector by default');
+            } finally {
+                recentProvider.dispose();
+            }
 
             // Clicking the Gherkin Execution Activity Bar icon opens Overview automatically
             visible = true;

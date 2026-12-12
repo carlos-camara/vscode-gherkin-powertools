@@ -331,6 +331,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
 export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<ExecutionSidebarItem>, vscode.Disposable {
     private readonly _onDidChangeTreeData = new vscode.EventEmitter<ExecutionSidebarItem | undefined | void>();
     public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+    private cachedItems: ExecutionSidebarItem[] = [];
 
     constructor(private readonly store: ExecutionResultStore) {}
 
@@ -342,22 +343,42 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         return element;
     }
 
+    public getParent(): undefined {
+        return undefined;
+    }
+
+    public getSelectedItem(): ExecutionSidebarItem | undefined {
+        const selectedRunId = this.store.getSelectedRun()?.id;
+        if (!selectedRunId) {
+            return undefined;
+        }
+        const targetId = `recent-run:${selectedRunId}`;
+        const existing = this.cachedItems.find(item => item.id === targetId);
+        if (existing) {
+            return existing;
+        }
+        this.getChildren();
+        return this.cachedItems.find(item => item.id === targetId);
+    }
+
     public getChildren(element?: ExecutionSidebarItem): ExecutionSidebarItem[] {
         if (element) {
             return [];
         }
         const runs = this.store.getAllRuns();
         if (runs.length === 0) {
-            return [
+            this.cachedItems = [
                 new ExecutionSidebarItem('No recent executions', {
                     description: 'Run tests to populate',
                     iconPath: new vscode.ThemeIcon('history')
                 })
             ];
+            return this.cachedItems;
         }
 
         const selectedRunId = this.store.getSelectedRun()?.id;
-        return runs.map((run) => this.buildRunItem(run, run.id === selectedRunId));
+        this.cachedItems = runs.map((run) => this.buildRunItem(run, run.id === selectedRunId));
+        return this.cachedItems;
     }
 
     private buildRunItem(run: ExecutionRun, isSelected: boolean): ExecutionSidebarItem {
@@ -424,6 +445,7 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     private readonly _onDidChangeVisibility = new vscode.EventEmitter<boolean>();
     public readonly onDidChangeVisibility = this._onDidChangeVisibility.event;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    private selectionSyncTimer: ReturnType<typeof setTimeout> | undefined;
     private lastVisible = false;
 
     constructor(private readonly store: ExecutionResultStore, private readonly throttleMs: number = 120) {
@@ -448,7 +470,7 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         const handleVisibilityChange = () => {
             const next = this.isVisible();
             if (next) {
-                this.syncAnalysisSelection();
+                this.scheduleTreeSelectionSync();
             }
             if (next !== this.lastVisible) {
                 this.lastVisible = next;
@@ -487,18 +509,33 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         this.analysisProvider.refresh();
         this.recentProvider.refresh();
         this.updateBadge();
-        this.syncAnalysisSelection();
+        this.scheduleTreeSelectionSync();
     }
 
-    private syncAnalysisSelection(): void {
-        if (!this.analysisView.visible || typeof this.analysisView.reveal !== 'function') {
-            return;
+    private scheduleTreeSelectionSync(): void {
+        if (this.selectionSyncTimer) {
+            clearTimeout(this.selectionSyncTimer);
         }
-        const activeItem = this.analysisProvider.getActiveItem();
-        if (!activeItem) {
-            return;
+        // Defer reveal slightly so VS Code finishes resolving refreshed TreeView children first
+        this.selectionSyncTimer = setTimeout(() => {
+            this.selectionSyncTimer = undefined;
+            this.syncTreeSelections();
+        }, 40);
+    }
+
+    private syncTreeSelections(): void {
+        if (this.analysisView.visible && typeof this.analysisView.reveal === 'function') {
+            const activeItem = this.analysisProvider.getActiveItem();
+            if (activeItem) {
+                void Promise.resolve(this.analysisView.reveal(activeItem, { select: true, focus: false })).catch(() => undefined);
+            }
         }
-        void Promise.resolve(this.analysisView.reveal(activeItem, { select: true, focus: false })).catch(() => undefined);
+        if (this.recentView.visible && typeof this.recentView.reveal === 'function') {
+            const selectedRunItem = this.recentProvider.getSelectedItem();
+            if (selectedRunItem) {
+                void Promise.resolve(this.recentView.reveal(selectedRunItem, { select: true, focus: false })).catch(() => undefined);
+            }
+        }
     }
 
     private scheduleRefresh(): void {
@@ -538,6 +575,10 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         if (this.refreshTimer) {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
+        }
+        if (this.selectionSyncTimer) {
+            clearTimeout(this.selectionSyncTimer);
+            this.selectionSyncTimer = undefined;
         }
         while (this.disposables.length > 0) {
             const d = this.disposables.pop();

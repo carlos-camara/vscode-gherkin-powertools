@@ -1599,6 +1599,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     border-color: color-mix(in srgb, var(--ei-focus) 50%, transparent);
     font-weight: 600;
 }
+.chip:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+}
+.chip:disabled:hover {
+    color: var(--ei-muted);
+    background: transparent;
+}
 .chip-dot {
     width: 6.5px;
     height: 6.5px;
@@ -4561,17 +4569,27 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         const stackHtml = (activeError && activeError.stackTrace)
             ? '<details open style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Stack Trace</summary>' +
-                (activeError.stackLinks && activeError.stackLinks.length > 0
-                    ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
-                        activeError.stackLinks.slice(0, 6).map(l =>
-                            '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(l.uri) + '" data-line="' + esc(l.line) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + l.line) + '</span></button>'
-                        ).join('') +
-                      '</div>'
-                    : '') +
+                '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+                        (activeError.stackLinks && activeError.stackLinks.length > 0
+                            ? activeError.stackLinks.slice(0, 6).map(l =>
+                                '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(l.uri) + '" data-line="' + esc(l.line) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + l.line) + '</span></button>'
+                              ).join('')
+                            : '') +
+                    '</div>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Stack trace" data-text="' + esc(activeError.stackTrace) + '" title="Copy full stack trace to clipboard">' + svgIcon('copy', 12) + '<span>Copy Stack</span></button>' +
+                '</div>' +
                 '<pre class="code-block">' + esc(activeError.stackTrace) + '</pre>' +
               '</details>'
             : '';
 
+        const gherkinLine = (failedStep && failedStep.location ? failedStep.location.line : selected.line) || 1;
+        const errLocDuplicatesGherkin = Boolean(
+            errLoc &&
+            selected.featureUri &&
+            errLoc.uri.toLowerCase() === selected.featureUri.toLowerCase() &&
+            (errLoc.line || 1) === gherkinLine
+        );
         const isParseErr = Boolean(
             (activeError && activeError.exceptionType && /ParserError/i.test(activeError.exceptionType)) ||
             /ParserError|Failed to parse/i.test(cleanErrMsg)
@@ -4625,16 +4643,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(rerunHint) + '"' + (canRerun ? '' : ' disabled') + '>' + svgIcon('play', 11) + '<span>Rerun</span></button>' +
                     '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(debugHint) + '"' + (canDebug ? '' : ' disabled') + '>' + svgIcon('bug', 12) + '<span>Debug</span></button>' +
                     (selected.featureUri && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc((failedStep && failedStep.location ? failedStep.location.line : selected.line) || 1) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(gherkinLine) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
                         : '') +
                     (failedStep && failedStep.implementationLocation && run.capabilities.sourceNavigation
                         ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(failedStep.implementationLocation.uri) + '" data-line="' + esc(failedStep.implementationLocation.line) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
                         : '') +
-                    (errLoc && run.capabilities.sourceNavigation
+                    (errLoc && !errLocDuplicatesGherkin && run.capabilities.sourceNavigation
                         ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '" title="Jump directly to ' + esc(errLocLabel) + '">' + svgIcon('alert', 12) + '<span>' + esc(errLocLabel) + '</span></button>'
-                        : '') +
-                    (activeError && activeError.stackTrace
-                        ? '<button class="btn compact" type="button" data-action="copy-text" data-label="Stack trace" data-text="' + esc(activeError.stackTrace) + '">' + svgIcon('copy', 12) + '<span>Copy Stack</span></button>'
                         : '') +
                 '</div>' +
             '</div>' +
@@ -4654,33 +4669,48 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
     function renderOutputDrawer(run) {
         if (!snapshot.selection.showOutput) { return ''; }
-        const selectedScenario = run ? getSelectedScenario(run, false) : null;
+        const selectedScenario = run ? getSelectedScenario(run, snapshot.selection.tab === 'failures') : null;
         const hasScenarioOutput = Boolean(selectedScenario && selectedScenario.output && selectedScenario.output.trim().length > 0);
-        if (ui.outputScope === 'scenario' && !hasScenarioOutput) {
+        if (ui.outputScope === 'scenario' && !selectedScenario) {
             ui.outputScope = 'run';
         }
+        const scenarioScopeEmptyMsg = selectedScenario
+            ? (selectedScenario.steps.length === 0 && selectedScenario.status === 'errored'
+                ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because the error occurred before its steps executed. Switch to "Complete Run" to inspect the full runner log.'
+                : (selectedScenario.status === 'skipped'
+                    ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was skipped.'
+                    : (selectedScenario.status === 'pending'
+                        ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it has not executed.'
+                        : 'No stdout/stderr output was emitted while running "' + formatScenarioTitle(selectedScenario) + '". Switch to "Complete Run" to view the full runner output.')))
+            : 'Select a scenario to inspect its captured output.';
+
         const rawText = !run
             ? 'No execution output available yet.'
-            : (ui.outputScope === 'scenario' && hasScenarioOutput ? selectedScenario.output : (run.output || 'No execution output captured for this run.'));
+            : (ui.outputScope === 'scenario'
+                ? (hasScenarioOutput ? selectedScenario.output : scenarioScopeEmptyMsg)
+                : (run.output || 'No execution output captured for this run.'));
         const rawLines = rawText.split('\\n');
         const q = ui.outputSearch.trim().toLowerCase();
         const matchedLines = q ? rawLines.filter(l => l.toLowerCase().includes(q)) : rawLines;
         const displayText = matchedLines.length > 0 ? matchedLines.join('\\n') : '(No matching lines)';
         const matchInfo = q ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;">' + matchedLines.length + ' / ' + rawLines.length + ' lines</span>' : '';
+        const scenarioTitleHint = selectedScenario
+            ? ('View output captured during "' + formatScenarioTitle(selectedScenario) + '"')
+            : 'No scenario selected in this run';
 
         return '<section class="output-drawer" aria-label="Execution output">' +
             '<div class="output-drawer-header">' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                     '<strong style="font-size:12px;">Execution Output</strong>' +
                     '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="run">Complete Run</button>' +
-                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="scenario"' + (hasScenarioOutput ? '' : ' disabled title="No scenario-scoped output available"') + '>Selected Scenario</button>' +
+                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
                     (run && run.outputTruncated ? '<span style="font-size:11px;color:var(--ei-warning);">Output truncated to preserve memory</span>' : '') +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;">' +
                     matchInfo +
                     '<input class="search-input" style="min-width:140px;max-width:210px;padding:3px 8px;" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-text="' + esc(rawText) + '">Copy</button>' +
-                    '<button class="btn compact" type="button" data-action="open-native-output" title="Open native VS Code Test Results panel">Test Results</button>' +
+                    '<button class="btn compact" type="button" data-action="open-native-output" title="Open native VS Code Test Results output panel">VS Code Output</button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">Close</button>' +
                 '</div>' +
             '</div>' +
