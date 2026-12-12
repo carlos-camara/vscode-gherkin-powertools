@@ -13,6 +13,7 @@ import {
 } from '../../execution';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import {
+    buildScenarioOutlineResults,
     computeExecutionCounts,
     computeRunComparisonDelta,
     getScenarioComparisonKey,
@@ -20,6 +21,7 @@ import {
     isTerminalScenarioStatus,
     isTerminalStepStatus
 } from '../../executionInspector/models';
+import { buildInspectorSnapshot } from '../../executionInspector/inspectorPanel';
 
 suite('GherkinTestController Test Suite', () => {
     let originalGetWorkspaceFolder: any;
@@ -2674,6 +2676,188 @@ Feature: Debug Feature
         } finally {
             cp.spawn = originalSpawn;
             accController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
+
+    test('Scenario Outline Results integration: AST metadata for multi-block, duplicate/escaped/long cells, empty table, skipped row, partial rerun, and Inspector/native agreement', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = vscode.Uri.file(path.join(tempDir, 'outline-int-ws')).fsPath;
+        fs.mkdirSync(wsRoot, { recursive: true });
+        const longText = 'long-value-' + 'Z'.repeat(260);
+        const outlineUri = vscode.Uri.file(path.join(wsRoot, 'matrix.feature'));
+        fs.writeFileSync(outlineUri.fsPath, [
+            'Feature: Outline Matrix',                                      // 1
+            '  Scenario Outline: Empty Examples Outline',                   // 2
+            '    Given empty <val>',                                        // 3
+            '    Examples: No Rows Yet',                                    // 4
+            '      | val |',                                                // 5
+            '  Scenario Outline: Payment Matrix',                           // 6
+            '    Given payment <tier> with <payload> in <region>',          // 7
+            '    Examples: Standard',                                       // 8
+            '      | tier   | payload             | region |',              // 9
+            '      | gold   | a\\|b\\\\c          | eu     |',              // 10 (escaped pipe & backslash)
+            '      | gold   | a\\|b\\\\c          | eu     |',              // 11 (duplicate values)
+            '    Examples: Extended',                                       // 12
+            '      | tier   | payload             | region |',              // 13
+            `      | silver | ${longText}         | us     |`,              // 14 (long cell)
+            '      | bronze | skipped-row         | apac   |'               // 15 (skipped row)
+        ].join('\n'));
+
+        const wsFolder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(wsRoot), name: 'outline-int-ws', index: 0 };
+        (vscode.workspace as any).getWorkspaceFolder = () => wsFolder;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-outline-int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const outlineController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = outlineController as any;
+        const fileItem = priv.getOrCreateFile(outlineUri);
+        await priv.parseTestsInFileContents(fileItem);
+
+        // Locate empty Examples block item and empty Scenario Outline item
+        const emptyOutlineItem = priv.findItemByLineRecursive(fileItem, 2) as vscode.TestItem;
+        let emptyExamplesItem: vscode.TestItem | undefined;
+        emptyOutlineItem.children.forEach(c => {
+            if (c.id.includes('#examples:4')) {
+                emptyExamplesItem = c;
+            }
+        });
+        assert.ok(emptyOutlineItem && emptyExamplesItem, 'Empty Examples block must parse cleanly into Test Explorer without crashing');
+
+        const nativeByLine = new Map<number, string>();
+        const origCreate = priv.controller.createTestRun;
+        priv.controller.createTestRun = (req: any) => {
+            const run = origCreate.call(priv.controller, req);
+            const record = (it: vscode.TestItem, st: string) => {
+                const ln = extractLineFromId(it.id);
+                if (ln !== undefined) { nativeByLine.set(ln, st); }
+            };
+            run.passed = (it: vscode.TestItem) => record(it, 'passed');
+            run.failed = (it: vscode.TestItem) => record(it, 'failed');
+            run.errored = (it: vscode.TestItem) => record(it, 'errored');
+            run.skipped = (it: vscode.TestItem) => record(it, 'skipped');
+            return run;
+        };
+
+        const spawnedTargets: string[] = [];
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const targetArg = args[args.length - 1] || '';
+            spawnedTargets.push(targetArg);
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                if (targetArg.endsWith(':11')) {
+                    // Single-row rerun of line 11 (now passes!)
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":11,"name":"Payment Matrix"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":7,"keyword":"Given","name":"payment gold with a|b\\\\c in eu","status":"passed","duration":0.015}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":11,"status":"passed"}}\n'));
+                    child.emit('close', 0);
+                    return;
+                }
+                // Full file run: line 10 passes, duplicate line 11 fails, long line 14 passes, line 15 skipped
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":10,"name":"Payment Matrix"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":7,"keyword":"Given","name":"payment gold with a|b\\\\c in eu","status":"passed","duration":0.02}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":10,"status":"passed"}}\n'));
+
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":11,"name":"Payment Matrix"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":7,"keyword":"Given","name":"payment gold with a|b\\\\c in eu","status":"failed","duration":0.03,"error_message":"AssertionError: duplicate mismatch"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":11,"status":"failed","error_message":"AssertionError: duplicate mismatch"}}\n'));
+
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":14,"name":"Payment Matrix"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":7,"keyword":"Given","name":"payment silver in us","status":"passed","duration":0.04}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":14,"status":"passed"}}\n'));
+
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":15,"name":"Payment Matrix"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":15,"status":"skipped","skip_reason":"@wip tag excluded"}}\n'));
+
+                child.emit('close', 1);
+            }, 10);
+            return child;
+        };
+
+        try {
+            // 1. Running empty Examples block or empty Scenario Outline must NOT broaden scope or spawn Behave
+            const ctsEmptyEx = new vscode.CancellationTokenSource();
+            const ranEmptyEx = await priv.runHandler(new vscode.TestRunRequest([emptyExamplesItem!]), ctsEmptyEx.token, 'run');
+            ctsEmptyEx.dispose();
+            assert.strictEqual(ranEmptyEx, false, 'Empty Examples table must not run or broaden scope');
+
+            const ctsEmptyOut = new vscode.CancellationTokenSource();
+            const ranEmptyOut = await priv.runHandler(new vscode.TestRunRequest([emptyOutlineItem]), ctsEmptyOut.token, 'run');
+            ctsEmptyOut.dispose();
+            assert.strictEqual(ranEmptyOut, false, 'Scenario Outline with empty Examples table must not spawn Behave');
+            assert.strictEqual(spawnedTargets.length, 0);
+
+            // 2. Full file execution maps every row to exact original AST metadata and matches native Testing outcomes
+            const ctsFull = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), ctsFull.token, 'run');
+            ctsFull.dispose();
+
+            const fullRun = store.getLatestRun()!;
+            assert.strictEqual(fullRun.scenarios.length, 4, 'Only the 4 executable rows from Payment Matrix should be enqueued');
+            assert.strictEqual(nativeByLine.get(10), 'passed');
+            assert.strictEqual(nativeByLine.get(11), 'failed');
+            assert.strictEqual(nativeByLine.get(14), 'passed');
+            assert.strictEqual(nativeByLine.get(15), 'skipped');
+
+            const row10 = fullRun.scenarios.find(s => s.line === 10)!;
+            const outlineView = buildScenarioOutlineResults(fullRun, row10, { isWorkspaceTrusted: true })!;
+            assert.strictEqual(outlineView.blocks.length, 2);
+            assert.strictEqual(outlineView.blocks[0].groupName, 'Standard');
+            assert.strictEqual(outlineView.blocks[0].groupLine, 8);
+            assert.deepStrictEqual(outlineView.blocks[0].columns, ['tier', 'payload', 'region']);
+            assert.strictEqual(outlineView.blocks[0].rows.length, 2);
+            assert.strictEqual(outlineView.blocks[0].rows[0].values[1], 'a|b\\c', 'Escaped Gherkin pipe & backslash must unescape cleanly from AST');
+            assert.strictEqual(outlineView.blocks[0].rows[0].status, 'passed');
+            assert.strictEqual(outlineView.blocks[0].rows[1].values[1], 'a|b\\c', 'Duplicate row values preserved independently');
+            assert.strictEqual(outlineView.blocks[0].rows[1].status, 'failed');
+
+            assert.strictEqual(outlineView.blocks[1].groupName, 'Extended');
+            assert.strictEqual(outlineView.blocks[1].groupLine, 12);
+            assert.strictEqual(outlineView.blocks[1].rows[0].values[1], longText, 'Long cell value preserved verbatim from AST');
+            assert.strictEqual(outlineView.blocks[1].rows[0].status, 'passed');
+            assert.strictEqual(outlineView.blocks[1].rows[1].status, 'skipped');
+            assert.strictEqual(outlineView.blocks[1].rows[1].durationMs, undefined);
+
+            // Snapshot exposes precomputed outlineResultsByScenarioId for Inspector rendering
+            const snap = buildInspectorSnapshot(store, fullRun.id);
+            assert.ok(snap.selectedRun?.outlineResultsByScenarioId?.[row10.id]);
+            assert.strictEqual(snap.selectedRun?.outlineResultsByScenarioId?.[row10.id].blocks.length, 2);
+
+            // 3. Reusing existing rerunTarget on exact row line 11 executes ONLY line 11 (partial selection) and succeeds cleanly
+            spawnedTargets.length = 0;
+            nativeByLine.clear();
+            const rerunRes = await outlineController.rerunTarget(outlineUri, 11);
+            assert.strictEqual(rerunRes.executed, true);
+            assert.strictEqual(spawnedTargets.length, 1);
+            assert.ok(spawnedTargets[0].endsWith(':11'), 'Row rerun must reuse TestController and target exact line 11');
+            assert.strictEqual(nativeByLine.get(11), 'passed');
+
+            const partialRun = store.getLatestRun()!;
+            assert.strictEqual(partialRun.status, 'passed');
+            assert.strictEqual(partialRun.scenarios.length, 1);
+            const partialView = buildScenarioOutlineResults(partialRun, partialRun.scenarios[0], { isWorkspaceTrusted: true })!;
+            assert.strictEqual(partialView.isPartialSelection, true);
+            assert.strictEqual(partialView.totalRows, 1);
+            assert.strictEqual(partialView.blocks[0].groupName, 'Standard');
+            assert.strictEqual(partialView.blocks[0].rows[0].line, 11);
+            assert.strictEqual(partialView.blocks[0].rows[0].status, 'passed');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            outlineController.dispose();
             store.dispose();
             clearAllExecutionReservations();
         }

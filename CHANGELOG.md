@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.8.9] - 2026-12-09
 
 ### 🚀 Added
+- **Scenario Outline Results Table in Execution Inspector Timeline (`src/executionInspector/models.ts`, `src/executionInspector/inspectorPanel.ts`, `src/executionInspector/behaveAdapter.ts`, `src/executionInspector/store.ts`, `src/testController.ts`)**:
+  - Added structured Scenario Outline `Examples` metadata (`exampleGroupIndex`, `exampleGroupLine`, `exampleRowIndex`, ordered `exampleColumns`, and exact AST `exampleValues`) propagated through `GherkinTestController`, `BehaveEventNormalizer`, and `ExecutionResultStore`.
+  - Added `buildScenarioOutlineResults` / `buildAllScenarioOutlineResults` and rendered a grouped **Scenario Outline Results** table in the Timeline tab showing each `Examples` block in source order with ordered columns, escaped and long cell values, duplicate rows preserved independently, per-row status and measured duration (`—` when skipped/unmeasured), click-to-inspect step timeline, exact row line navigation, and capability-gated row **Rerun** / **Debug** reusing `GherkinTestController` with zero duplicate execution engines.
+  - Prevented empty `Examples` tables or empty `Scenario Outline` containers from broadening execution scope or spawning no-op runner processes.
 - **Gherkin Execution Inspector (*Execution Intelligence*)**:
   - Added a dedicated **Gherkin Execution** Activity Bar icon (`assets/execution-inspector.svg`) and three native sidebar views (**Current Execution**, **Execution Analysis**, and **Recent Executions**) with live throttled progress updates, active-view icon highlighting, leading `Inspecting` markers on the selected run, automatic Overview opening from the Activity Bar, onboarding welcome view, and toolbar actions.
   - Added a shared, theme-native **Gherkin Execution Inspector** Webview editor (`src/executionInspector/inspectorPanel.ts`) with strict nonce CSP, zero inline handlers, full keyboard accessibility, scroll-position preservation across in-page interactions, dynamic `Testing ↔ Execution` toolbar switching, and three synchronized tabs:

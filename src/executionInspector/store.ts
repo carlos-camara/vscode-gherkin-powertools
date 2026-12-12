@@ -161,8 +161,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     scenarioName: event.scenario.scenarioName,
                     exampleId: event.scenario.exampleId,
                     exampleGroup: event.scenario.exampleGroup,
+                    exampleGroupIndex: event.scenario.exampleGroupIndex,
+                    exampleGroupLine: event.scenario.exampleGroupLine,
+                    exampleRowIndex: event.scenario.exampleRowIndex,
                     exampleLabel: event.scenario.exampleLabel,
                     exampleRowValues: event.scenario.exampleRowValues,
+                    exampleColumns: event.scenario.exampleColumns ? [...event.scenario.exampleColumns] : undefined,
+                    exampleValues: event.scenario.exampleValues ? [...event.scenario.exampleValues] : undefined,
                     isOutlineExample: event.scenario.isOutlineExample,
                     tags: event.scenario.tags ? [...event.scenario.tags] : undefined,
                     line: event.scenario.line,
@@ -209,8 +214,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     scenarioName: event.scenarioName || 'Unnamed Scenario',
                     exampleId: event.exampleId,
                     exampleGroup: event.exampleGroup,
+                    exampleGroupIndex: event.exampleGroupIndex,
+                    exampleGroupLine: event.exampleGroupLine,
+                    exampleRowIndex: event.exampleRowIndex,
                     exampleLabel: event.exampleLabel,
                     exampleRowValues: event.exampleRowValues,
+                    exampleColumns: event.exampleColumns,
+                    exampleValues: event.exampleValues,
                     isOutlineExample: Boolean(event.isOutlineExample),
                     tags: event.tags,
                     line: event.line
@@ -540,6 +550,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
                 if (event.durationMs !== undefined && Number.isFinite(event.durationMs)) {
                     scenario.durationMs = Math.max(0, event.durationMs);
+                } else if ((nextStatus === 'skipped' || nextStatus === 'not_executed') && scenario.steps.length === 0) {
+                    scenario.durationMs = undefined;
                 } else if (scenario.startTime !== undefined && scenario.endTime !== undefined) {
                     scenario.durationMs = Math.max(0, scenario.endTime - scenario.startTime);
                 } else {
@@ -964,8 +976,13 @@ export class ExecutionResultStore implements vscode.Disposable {
             scenarioName: string;
             exampleId?: string;
             exampleGroup?: string;
+            exampleGroupIndex?: number;
+            exampleGroupLine?: number;
+            exampleRowIndex?: number;
             exampleLabel?: string;
             exampleRowValues?: string;
+            exampleColumns?: string[];
+            exampleValues?: string[];
             isOutlineExample: boolean;
             tags?: string[];
             line?: number;
@@ -990,8 +1007,13 @@ export class ExecutionResultStore implements vscode.Disposable {
             scenarioName: seed.scenarioName,
             exampleId: seed.exampleId,
             exampleGroup: seed.exampleGroup,
+            exampleGroupIndex: seed.exampleGroupIndex,
+            exampleGroupLine: seed.exampleGroupLine,
+            exampleRowIndex: seed.exampleRowIndex,
             exampleLabel: seed.exampleLabel,
             exampleRowValues: seed.exampleRowValues,
+            exampleColumns: seed.exampleColumns ? [...seed.exampleColumns] : undefined,
+            exampleValues: seed.exampleValues ? [...seed.exampleValues] : undefined,
             isOutlineExample: seed.isOutlineExample,
             tags: seed.tags ? [...seed.tags] : undefined,
             line: seed.line,

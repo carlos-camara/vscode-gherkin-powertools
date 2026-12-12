@@ -91,8 +91,13 @@ export interface ScenarioExecution {
     scenarioName: string;
     exampleId?: string;
     exampleGroup?: string;
+    exampleGroupIndex?: number;
+    exampleGroupLine?: number;
+    exampleRowIndex?: number;
     exampleLabel?: string;
     exampleRowValues?: string;
+    exampleColumns?: string[];
+    exampleValues?: string[];
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
@@ -316,6 +321,45 @@ export interface RunComparisonDelta {
     removedPreviousScenarioIds: string[];
 }
 
+export interface ScenarioOutlineRowResult {
+    scenarioId: string;
+    rowIndex: number;
+    line?: number;
+    status: ExecutionStatus;
+    durationMs?: number;
+    columns: string[];
+    values: string[];
+    exampleLabel?: string;
+    tags?: string[];
+    isSelected: boolean;
+    canNavigate: boolean;
+    canRerun: boolean;
+    canDebug: boolean;
+}
+
+export interface ScenarioOutlineExamplesBlockResult {
+    groupKey: string;
+    groupName: string;
+    groupIndex: number;
+    groupLine?: number;
+    columns: string[];
+    rows: ScenarioOutlineRowResult[];
+    passedCount: number;
+    failedCount: number;
+    skippedCount: number;
+    otherCount: number;
+}
+
+export interface ScenarioOutlineResultsView {
+    outlineScenarioId: string;
+    outlineName: string;
+    featureName: string;
+    featureUri?: string;
+    totalRows: number;
+    isPartialSelection: boolean;
+    blocks: ScenarioOutlineExamplesBlockResult[];
+}
+
 export interface ExecutionSelectionState {
     runId?: string;
     tab: InspectorTab;
@@ -352,8 +396,13 @@ export type NormalizedExecutionEvent =
               scenarioName: string;
               exampleId?: string;
               exampleGroup?: string;
+              exampleGroupIndex?: number;
+              exampleGroupLine?: number;
+              exampleRowIndex?: number;
               exampleLabel?: string;
               exampleRowValues?: string;
+              exampleColumns?: string[];
+              exampleValues?: string[];
               isOutlineExample: boolean;
               tags?: string[];
               line?: number;
@@ -371,8 +420,13 @@ export type NormalizedExecutionEvent =
           scenarioName?: string;
           exampleId?: string;
           exampleGroup?: string;
+          exampleGroupIndex?: number;
+          exampleGroupLine?: number;
+          exampleRowIndex?: number;
           exampleLabel?: string;
           exampleRowValues?: string;
+          exampleColumns?: string[];
+          exampleValues?: string[];
           isOutlineExample?: boolean;
           tags?: string[];
           line?: number;
@@ -1258,12 +1312,251 @@ export function getScenarioComparisonKey(
     const resource = normalizeComparisonResource(sc);
     const rule = (sc.ruleName ?? '').trim();
     const scenario = (sc.scenarioName ?? '').trim();
-    const isExample = Boolean(sc.isOutlineExample || sc.exampleGroup || sc.exampleRowValues || sc.exampleLabel);
+    const isExample = Boolean(
+        sc.isOutlineExample ||
+        sc.exampleGroup ||
+        sc.exampleRowValues ||
+        (sc.exampleValues && sc.exampleValues.length > 0) ||
+        sc.exampleLabel
+    );
     const exampleKind = isExample ? 'example' : 'scenario';
     const exampleGroup = isExample ? (sc.exampleGroup ?? '').trim() : '';
-    const exampleRow = isExample ? (sc.exampleRowValues ?? sc.exampleLabel ?? '').trim() : '';
+    const exampleRow = isExample
+        ? (
+            sc.exampleValues && sc.exampleValues.length > 0
+                ? JSON.stringify({
+                      columns: sc.exampleColumns ?? [],
+                      values: sc.exampleValues
+                  })
+                : (sc.exampleRowValues ?? sc.exampleLabel ?? '').trim()
+        )
+        : '';
 
     return JSON.stringify([project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow]);
+}
+
+function getOutlineIdentityKey(sc: ScenarioExecution): string {
+    const resource = normalizeComparisonResource(sc);
+    if (sc.scenarioId && sc.scenarioId !== sc.id) {
+        return `${resource}::${sc.scenarioId}`;
+    }
+    return `${resource}::${(sc.ruleName ?? '').trim()}::${sc.scenarioName}`;
+}
+
+/**
+ * Builds a structured, framework-independent Scenario Outline Results view grouped by
+ * `Examples` blocks in original source order, preserving ordered columns, escaped/long
+ * cell values, duplicate rows, row status/duration, exact row line navigation, and
+ * capability-gated rerun/debug actions.
+ *
+ * Returns `undefined` when `selected` is not a Scenario Outline example row.
+ */
+export function buildScenarioOutlineResults(
+    run: ExecutionRun,
+    selected: ScenarioExecution,
+    options?: { isWorkspaceTrusted?: boolean }
+): ScenarioOutlineResultsView | undefined {
+    if (!selected.isOutlineExample) {
+        return undefined;
+    }
+
+    const outlineKey = getOutlineIdentityKey(selected);
+    const matchingRows = run.scenarios.filter(
+        other => other.isOutlineExample && getOutlineIdentityKey(other) === outlineKey
+    );
+    if (matchingRows.length === 0) {
+        return undefined;
+    }
+
+    const isActive = !isTerminalRunStatus(run.status);
+    const isWorkspaceTrusted = options?.isWorkspaceTrusted !== false;
+    const blocksByKey = new Map<
+        string,
+        {
+            groupKey: string;
+            groupName: string;
+            groupIndex: number;
+            groupLine?: number;
+            encounterOrder: number;
+            columns: string[];
+            entries: Array<{ row: ScenarioOutlineRowResult; sortOrder: number; encounterOrder: number }>;
+            passedCount: number;
+            failedCount: number;
+            skippedCount: number;
+            otherCount: number;
+        }
+    >();
+
+    let blockEncounter = 0;
+    let rowEncounter = 0;
+
+    for (const sc of matchingRows) {
+        const groupIndex = typeof sc.exampleGroupIndex === 'number' && Number.isFinite(sc.exampleGroupIndex)
+            ? sc.exampleGroupIndex
+            : 0;
+        const groupName = (sc.exampleGroup && sc.exampleGroup.trim())
+            ? sc.exampleGroup.trim()
+            : `Examples ${groupIndex + 1}`;
+        const groupKey = `${groupIndex}::${sc.exampleGroupLine ?? 'na'}::${groupName}`;
+
+        const hasStructuredCols = Array.isArray(sc.exampleColumns) && sc.exampleColumns.length > 0;
+        const hasStructuredVals = Array.isArray(sc.exampleValues) && sc.exampleValues.length > 0;
+        const rawColumns = hasStructuredCols
+            ? [...sc.exampleColumns!]
+            : (hasStructuredVals
+                ? sc.exampleValues!.map((_, idx) => `Column ${idx + 1}`)
+                : (sc.exampleLabel || sc.exampleRowValues ? ['Example'] : []));
+        const rawValues = hasStructuredVals
+            ? [...sc.exampleValues!]
+            : (rawColumns.length > 0 ? [sc.exampleLabel || sc.exampleRowValues || ''] : []);
+
+        let block = blocksByKey.get(groupKey);
+        if (!block) {
+            block = {
+                groupKey,
+                groupName,
+                groupIndex,
+                groupLine: sc.exampleGroupLine,
+                encounterOrder: blockEncounter++,
+                columns: [...rawColumns],
+                entries: [],
+                passedCount: 0,
+                failedCount: 0,
+                skippedCount: 0,
+                otherCount: 0
+            };
+            blocksByKey.set(groupKey, block);
+        } else if (rawColumns.length > block.columns.length) {
+            block.columns = [...rawColumns];
+        }
+
+        const canNavigate = Boolean(
+            run.capabilities.sourceNavigation &&
+            sc.featureUri &&
+            typeof sc.line === 'number' &&
+            sc.line > 0
+        );
+        const canRerun = Boolean(
+            isWorkspaceTrusted &&
+            !isActive &&
+            sc.featureUri &&
+            run.capabilities.outlineExampleGranularity
+        );
+        const canDebug = Boolean(canRerun && run.capabilities.debugging);
+
+        const rowIndex = typeof sc.exampleRowIndex === 'number' && Number.isFinite(sc.exampleRowIndex)
+            ? sc.exampleRowIndex
+            : block.entries.length;
+        const sortOrder = typeof sc.exampleRowIndex === 'number' && Number.isFinite(sc.exampleRowIndex)
+            ? sc.exampleRowIndex
+            : (typeof sc.line === 'number' ? sc.line : rowEncounter);
+
+        if (sc.status === 'passed') {
+            block.passedCount++;
+        } else if (isFailureStatus(sc.status)) {
+            block.failedCount++;
+        } else if (sc.status === 'skipped') {
+            block.skippedCount++;
+        } else {
+            block.otherCount++;
+        }
+
+        block.entries.push({
+            sortOrder,
+            encounterOrder: rowEncounter++,
+            row: {
+                scenarioId: sc.id,
+                rowIndex,
+                line: sc.line,
+                status: sc.status,
+                durationMs: isValidMeasuredDuration(sc.durationMs) ? sc.durationMs : undefined,
+                columns: rawColumns,
+                values: rawValues,
+                exampleLabel: sc.exampleLabel,
+                tags: sc.tags ? [...sc.tags] : undefined,
+                isSelected: sc.id === selected.id,
+                canNavigate,
+                canRerun,
+                canDebug
+            }
+        });
+    }
+
+    const sortedBlocks: ScenarioOutlineExamplesBlockResult[] = Array.from(blocksByKey.values())
+        .sort((a, b) =>
+            a.groupIndex - b.groupIndex ||
+            (a.groupLine ?? Number.MAX_SAFE_INTEGER) - (b.groupLine ?? Number.MAX_SAFE_INTEGER) ||
+            a.encounterOrder - b.encounterOrder
+        )
+        .map(b => {
+            const orderedRows = b.entries
+                .sort((a, c) => a.sortOrder - c.sortOrder || a.encounterOrder - c.encounterOrder)
+                .map((entry, idx) => {
+                    const normalizedValues = b.columns.length > 0
+                        ? b.columns.map((_, colIdx) => entry.row.values[colIdx] ?? '')
+                        : entry.row.values;
+                    return {
+                        ...entry.row,
+                        rowIndex: typeof entry.row.rowIndex === 'number' ? entry.row.rowIndex : idx,
+                        columns: [...b.columns],
+                        values: normalizedValues
+                    };
+                });
+
+            return {
+                groupKey: b.groupKey,
+                groupName: b.groupName,
+                groupIndex: b.groupIndex,
+                groupLine: b.groupLine,
+                columns: b.columns,
+                rows: orderedRows,
+                passedCount: b.passedCount,
+                failedCount: b.failedCount,
+                skippedCount: b.skippedCount,
+                otherCount: b.otherCount
+            };
+        });
+
+    return {
+        outlineScenarioId: selected.scenarioId || selected.id,
+        outlineName: selected.scenarioName,
+        featureName: selected.featureName,
+        featureUri: selected.featureUri,
+        totalRows: matchingRows.length,
+        isPartialSelection: run.selection?.kind === 'partial',
+        blocks: sortedBlocks
+    };
+}
+
+/**
+ * Precomputes Scenario Outline Results views keyed by each outline example's `scenarioId`
+ * so the Execution Inspector renders grouped Examples tables with zero duplicated logic.
+ */
+export function buildAllScenarioOutlineResults(
+    run: ExecutionRun,
+    options?: { isWorkspaceTrusted?: boolean }
+): Record<string, ScenarioOutlineResultsView> {
+    const byOutlineKey = new Map<string, ScenarioOutlineResultsView>();
+    const byScenarioId: Record<string, ScenarioOutlineResultsView> = {};
+
+    for (const sc of run.scenarios) {
+        if (!sc.isOutlineExample) {
+            continue;
+        }
+        const outlineKey = getOutlineIdentityKey(sc);
+        let view = byOutlineKey.get(outlineKey);
+        if (!view) {
+            const built = buildScenarioOutlineResults(run, sc, options);
+            if (!built) {
+                continue;
+            }
+            view = built;
+            byOutlineKey.set(outlineKey, view);
+        }
+        byScenarioId[sc.id] = view;
+    }
+
+    return byScenarioId;
 }
 
 function isDefinitiveOutcomeStatus(status: ExecutionStatus): boolean {

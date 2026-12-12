@@ -44,8 +44,13 @@ export interface BehaveScenarioDescriptor {
     scenarioName: string;
     exampleId?: string;
     exampleGroup?: string;
+    exampleGroupIndex?: number;
+    exampleGroupLine?: number;
+    exampleRowIndex?: number;
     exampleLabel?: string;
     exampleRowValues?: string;
+    exampleColumns?: string[];
+    exampleValues?: string[];
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
@@ -159,8 +164,13 @@ export class BehaveEventNormalizer {
                 scenarioName: resolved?.scenarioName || name || 'Unnamed Scenario',
                 exampleId: resolved?.exampleId,
                 exampleGroup: resolved?.exampleGroup,
+                exampleGroupIndex: resolved?.exampleGroupIndex,
+                exampleGroupLine: resolved?.exampleGroupLine,
+                exampleRowIndex: resolved?.exampleRowIndex,
                 exampleLabel: resolved?.exampleLabel,
                 exampleRowValues: resolved?.exampleRowValues,
+                exampleColumns: resolved?.exampleColumns,
+                exampleValues: resolved?.exampleValues,
                 isOutlineExample: Boolean(resolved?.isOutlineExample),
                 tags: resolved?.tags,
                 line: resolved?.line ?? line,
@@ -292,7 +302,8 @@ export class BehaveEventNormalizer {
                   )
                 : undefined;
 
-            const durationMs = this.scenarioStartTime !== undefined
+            const isSkippedWithoutSteps = (status === 'skipped' || status === 'not_executed') && this.stepCounter === 0;
+            const durationMs = !isSkippedWithoutSteps && this.scenarioStartTime !== undefined
                 ? Math.max(0, now - this.scenarioStartTime)
                 : undefined;
 

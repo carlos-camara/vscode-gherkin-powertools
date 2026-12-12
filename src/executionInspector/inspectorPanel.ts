@@ -15,9 +15,11 @@ import {
     PerformanceSummary,
     RunComparisonDelta,
     ScenarioExecution,
+    ScenarioOutlineResultsView,
     SourceLocationRef,
     StepExecution,
     TagBreakdownEntry,
+    buildAllScenarioOutlineResults,
     computeCumulativeStepCosts,
     computeExecutionCounts,
     computeFailureClusters,
@@ -114,6 +116,7 @@ export interface InspectorRunDetail {
     failureClusters: FailureCluster[];
     comparisonDelta?: RunComparisonDelta;
     comparableRuns: Array<{ id: string; sequenceNumber: number; name: string }>;
+    outlineResultsByScenarioId?: Record<string, ScenarioOutlineResultsView>;
     scenarios: InspectorScenarioView[];
     output: string;
     outputTruncated?: boolean;
@@ -389,6 +392,9 @@ export function buildInspectorSnapshot(
                 ? requestedBase
                 : store.getPreviousCompletedRun(selectedRun.id);
         const comparisonDelta = computeRunComparisonDelta(selectedRun, baselineRun);
+        const outlineResultsByScenarioId = buildAllScenarioOutlineResults(selectedRun, {
+            isWorkspaceTrusted: vscode.workspace.isTrusted
+        });
 
         let workspaceRootPath: string | undefined;
         if (selectedRun.workspaceId && selectedRun.workspaceId.startsWith('file:')) {
@@ -421,6 +427,7 @@ export function buildInspectorSnapshot(
             failureClusters,
             comparisonDelta,
             comparableRuns,
+            outlineResultsByScenarioId,
             scenarios: selectedRun.scenarios.map(sc => ({
                 ...sc,
                 steps: sc.steps.map(st => ({
@@ -2316,6 +2323,111 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .sibling-pill.failed, .sibling-pill.errored { border-color: color-mix(in srgb, var(--ei-failed) 42%, transparent); color: var(--ei-failed); }
 .sibling-pill.passed { border-color: color-mix(in srgb, var(--ei-passed) 32%, transparent); }
 
+/* Scenario Outline Results Grouped Examples Tables */
+.outline-results-card {
+    margin-bottom: 12px;
+}
+.outline-block {
+    border: 1px solid var(--ei-hairline);
+    border-radius: 10px;
+    background: var(--ei-bg);
+    overflow: hidden;
+    margin-top: 8px;
+}
+.outline-block:first-of-type { margin-top: 0; }
+.outline-block-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--ei-surface-elevated);
+    border-bottom: 1px solid var(--ei-hairline);
+    font-size: 12px;
+}
+.outline-block-title {
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.outline-block-meta {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--ei-muted);
+}
+.outline-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+}
+.outline-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    table-layout: auto;
+}
+.outline-table th {
+    text-align: left;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ei-muted);
+    background: color-mix(in srgb, var(--ei-surface-elevated) 55%, transparent);
+    border-bottom: 1px solid var(--ei-hairline);
+    white-space: nowrap;
+}
+.outline-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--ei-hairline);
+    vertical-align: middle;
+}
+.outline-table tbody tr:last-child td { border-bottom: none; }
+.outline-row {
+    cursor: pointer;
+    transition: background 110ms var(--ei-ease);
+}
+.outline-row:hover { background: var(--ei-hover); }
+.outline-row.selected {
+    background: color-mix(in srgb, var(--ei-focus) 12%, transparent);
+    box-shadow: inset 3px 0 0 var(--ei-focus);
+}
+.outline-row-idx-btn {
+    border: none;
+    background: transparent;
+    color: var(--ei-muted);
+    font-family: var(--ei-mono);
+    font-size: 11px;
+    padding: 2px 4px;
+    cursor: pointer;
+}
+.outline-row.selected .outline-row-idx-btn { color: var(--ei-fg); font-weight: 600; }
+.outline-cell-val {
+    display: inline-block;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+    font-family: var(--ei-mono);
+    font-size: 11.5px;
+}
+.outline-dur {
+    font-family: var(--ei-mono);
+    font-size: 11.5px;
+    color: var(--ei-muted);
+    white-space: nowrap;
+}
+.outline-row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
 .kw { font-weight: 600; color: var(--ei-purple); margin-right: 4px; }
 
 /* Timeline Waterfall with Quarter Gridlines */
@@ -3118,6 +3230,83 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             other.featureId === sc.featureId &&
             other.scenarioName === sc.scenarioName
         );
+    }
+
+    function renderOutlineResultsCard(run, selected) {
+        if (!selected || !selected.isOutlineExample) { return ''; }
+        const outlineMap = run.outlineResultsByScenarioId || {};
+        const view = outlineMap[selected.id];
+        if (!view || !view.blocks || view.blocks.length === 0) { return ''; }
+
+        const blocksHtml = view.blocks.map(block => {
+            const countsBits = [];
+            if (block.passedCount > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + block.passedCount + ' passed</span>'); }
+            if (block.failedCount > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + block.failedCount + ' failed</span>'); }
+            if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
+            if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
+
+            const blockLineBtn = (view.featureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number')
+                ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri) + '" data-line="' + esc(block.groupLine) + '" title="Open Examples block in feature file">L' + esc(block.groupLine) + '</button>'
+                : '';
+
+            const headerColsHtml = block.columns.map(col => '<th>' + esc(col) + '</th>').join('');
+            const rowsHtml = block.rows.map((row, idx) => {
+                const isSel = row.scenarioId === selected.id;
+                const cellsHtml = block.columns.map((_, colIdx) => {
+                    const val = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
+                    return '<td><span class="outline-cell-val" title="' + esc(val) + '">' + esc(val) + '</span></td>';
+                }).join('');
+                const navTitle = row.canNavigate
+                    ? ('Open exact Examples row (line ' + row.line + ')')
+                    : 'Source navigation unavailable for this row';
+                const rerunTitle = row.canRerun
+                    ? 'Rerun this Examples row via TestController'
+                    : (!snapshot.isWorkspaceTrusted
+                        ? 'Disabled in untrusted workspace'
+                        : (run.isActive
+                            ? 'Unavailable while run is active'
+                            : (!run.capabilities.outlineExampleGranularity
+                                ? 'Row-level rerun unsupported by framework'
+                                : 'Source file unavailable')));
+                const debugTitle = row.canDebug
+                    ? 'Debug this Examples row'
+                    : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
+                return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
+                    '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" title="Inspect step timeline for row #' + (idx + 1) + '">#' + (idx + 1) + (row.line ? ' · L' + row.line : '') + '</button></td>' +
+                    '<td><span class="meta-pill status-' + esc(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                    cellsHtml +
+                    '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
+                    '<td><div class="outline-row-actions">' +
+                        '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri || '') + '" data-line="' + esc(row.line || 1) + '"' + (row.canNavigate ? '' : ' disabled') + ' title="' + esc(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
+                        '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + esc(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
+                        '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + esc(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
+                    '</div></td>' +
+                '</tr>';
+            }).join('');
+
+            return '<div class="outline-block" aria-label="' + esc(block.groupName) + '">' +
+                '<div class="outline-block-header">' +
+                    '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
+                    '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
+                '</div>' +
+                '<div class="outline-table-wrap">' +
+                    '<table class="outline-table">' +
+                        '<thead><tr><th>Row</th><th>Status</th>' + headerColsHtml + '<th>Duration</th><th>Actions</th></tr></thead>' +
+                        '<tbody>' + rowsHtml + '</tbody>' +
+                    '</table>' +
+                '</div>' +
+            '</div>';
+        }).join('');
+
+        return '<section class="section-card outline-results-card" aria-label="Scenario Outline Results">' +
+            '<div class="section-header" style="margin-bottom:8px;">' +
+                '<h3 class="section-title">Scenario Outline Results <span style="font-weight:400;color:var(--ei-muted);">(' + view.totalRows + ' row' + (view.totalRows === 1 ? '' : 's') + ' · ' + view.blocks.length + ' Examples block' + (view.blocks.length === 1 ? '' : 's') + ')</span></h3>' +
+                (view.isPartialSelection
+                    ? '<span class="meta-pill delta-warn" title="Only a subset of rows was selected for this run">Partial selection</span>'
+                    : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row to inspect its step timeline</span>') +
+            '</div>' +
+            blocksHtml +
+        '</section>';
     }
 
     function renderSiblingStrip(run, sc, targetTab) {
@@ -4382,8 +4571,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         : '') +
                 '</div>' +
             '</div>' +
-            renderSiblingStrip(run, selected, 'timeline') +
-        '</section>';
+        '</section>' +
+        renderOutlineResultsCard(run, selected);
 
         if (steps.length === 0) {
             let emptyHeading = 'No Step Events Recorded';
