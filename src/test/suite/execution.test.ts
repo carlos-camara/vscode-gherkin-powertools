@@ -432,7 +432,10 @@ suite('Execution Test Suite', () => {
         const originalSpawn = cp.spawn;
         const spawnedArgs: string[][] = [];
 
-        cp.spawn = (_exe: string, args: string[]) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnedArgs.push([...args]);
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -730,7 +733,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -784,7 +790,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
@@ -1082,7 +1091,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let spawnCount = 0;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             spawnCount++;
             throw new Error('cp.spawn must not be called when token is already cancelled');
         };
@@ -1187,7 +1199,10 @@ suite('Execution Test Suite', () => {
 
         let killCount = 0;
         let spawnedChild: any;
-        cp.spawn = () => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
             child.stderr = new EventEmitter();

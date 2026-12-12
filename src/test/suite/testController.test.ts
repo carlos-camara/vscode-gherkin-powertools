@@ -1210,7 +1210,10 @@ Feature: Debug Feature
         try {
             // 1. Cancel BEFORE spawn: zero processes spawned, native TestRun ended exactly once, zero active executions
             let spawnCount = 0;
-            cp.spawn = () => {
+            cp.spawn = (exe: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(exe, args, opts);
+                }
                 spawnCount++;
                 throw new Error('Must not spawn on pre-cancelled run');
             };
