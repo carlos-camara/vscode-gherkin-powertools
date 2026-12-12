@@ -1,6 +1,16 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
-import { runBehave, runBehaveWithPrompt, parseArgsStringToVector, debugBehave, clearMemoryArgs, resolveBehaveExecutionDetails, activeExecutions } from '../../execution';
+import {
+    runBehave,
+    runBehaveWithPrompt,
+    parseArgsStringToVector,
+    debugBehave,
+    clearMemoryArgs,
+    clearAllExecutionReservations,
+    resolveBehaveExecutionDetails,
+    runBehaveForTestRun,
+    activeExecutions
+} from '../../execution';
 import { ConfigurationService } from '../../configuration';
 
 suite('Execution Test Suite', () => {
@@ -68,7 +78,7 @@ suite('Execution Test Suite', () => {
         (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file('/workspace'), name: 'workspace', index: 0 });
         (vscode.workspace as any).asRelativePath = () => 'features/test.feature';
         
-        activeExecutions.clear();
+        clearAllExecutionReservations();
     });
 
     teardown(() => {
@@ -79,7 +89,7 @@ suite('Execution Test Suite', () => {
         (vscode.workspace as any).getWorkspaceFolder = originalWorkspaceFolder;
         (vscode.workspace as any).asRelativePath = originalAsRelativePath;
         clearMemoryArgs();
-        activeExecutions.clear();
+        clearAllExecutionReservations();
     });
 
     test('resolveBehaveExecutionDetails uses Python extension active interpreter', async () => {
@@ -411,20 +421,21 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         let killCalled = false;
-        
+        const tokenSource = new vscode.CancellationTokenSource();
+
         cp.spawn = () => {
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
             child.stderr = new EventEmitter();
             child.kill = () => { killCalled = true; };
+            // Cancel once the child process has spawned
+            setTimeout(() => tokenSource.cancel(), 5);
             return child; // Hangs forever until killed
         };
 
-        const tokenSource = new vscode.CancellationTokenSource();
-        
         try {
-            const runPromise = runBehaveForTestRun(
+            const exitCode = await runBehaveForTestRun(
                 uri,
                 undefined,
                 mockConfigService,
@@ -432,14 +443,11 @@ suite('Execution Test Suite', () => {
                 tokenSource.token,
                 () => {}
             );
-
-            // Cancel immediately
-            tokenSource.cancel();
-            
-            const exitCode = await runPromise;
             assert.strictEqual(exitCode, null, 'Should return null on cancellation');
             assert.strictEqual(killCalled, true, 'Should invoke child.kill()');
+            assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after cancellation');
         } finally {
+            tokenSource.dispose();
             cp.spawn = originalSpawn;
         }
     });
@@ -576,6 +584,231 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(receivedEvents[0].data.line, 4);
             assert.ok(outputs.some(o => o.includes('DeprecationWarning')));
         } finally {
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Race protection: two simultaneous runBehave requests during async activation launch only one task', async () => {
+        const uri = vscode.Uri.file('/workspace/features/race.feature');
+        let activateCalls = 0;
+        let resolveActivation!: () => void;
+        getExtensionMock = (name: string) => {
+            if (name === 'ms-python.python') {
+                return {
+                    id: name,
+                    isActive: false,
+                    activate: () => {
+                        activateCalls++;
+                        return new Promise<void>(r => { resolveActivation = r; });
+                    },
+                    exports: {
+                        settings: {
+                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                        }
+                    }
+                };
+            }
+            return undefined;
+        };
+
+        let executeTaskCount = 0;
+        (vscode.tasks as any).executeTask = async (task: vscode.Task) => {
+            executeTaskCount++;
+            return { task } as vscode.TaskExecution;
+        };
+
+        const warnings: string[] = [];
+        const originalWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            // Fire two identical requests synchronously before async interpreter lookup finishes
+            const p1 = runBehave(uri, 12, mockConfigService);
+            const p2 = runBehave(uri, 12, mockConfigService);
+
+            // Second request must immediately see the synchronous reservation and warn
+            await p2;
+            assert.strictEqual(warnings.length, 1);
+            assert.strictEqual(activateCalls, 1, 'Duplicate request must not trigger a second activation');
+
+            resolveActivation();
+            await p1;
+
+            assert.strictEqual(executeTaskCount, 1, 'Only one Behave task may be started for duplicate simultaneous requests');
+            assert.strictEqual(activeExecutions.size, 1);
+        } finally {
+            (vscode.window as any).showWarningMessage = originalWarn;
+        }
+    });
+
+    test('Race protection: failed interpreter lookup releases reservation so subsequent execution succeeds', async () => {
+        const uri = vscode.Uri.file('/workspace/features/interp_fail.feature');
+        let shouldFail = true;
+        getExtensionMock = (name: string) => {
+            if (name === 'ms-python.python') {
+                return {
+                    id: name,
+                    isActive: false,
+                    activate: async () => {
+                        if (shouldFail) {
+                            throw new Error('Python extension activation failed');
+                        }
+                    },
+                    exports: {
+                        settings: {
+                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                        }
+                    }
+                };
+            }
+            return undefined;
+        };
+
+        // 1. runBehave rejects on interpreter lookup failure, leaving zero stranded reservations
+        await assert.rejects(
+            () => runBehave(uri, 8, mockConfigService),
+            /Python extension activation failed/
+        );
+        assert.strictEqual(activeExecutions.size, 0, 'Failed runBehave interpreter lookup must not strand a reservation');
+
+        // 2. runBehaveForTestRun handles failed interpreter lookup cleanly and releases reservation
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        let spawnCount = 0;
+        cp.spawn = () => {
+            spawnCount++;
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => child.emit('close', 0), 5);
+            return child;
+        };
+
+        const outputs: string[] = [];
+        const cts = new vscode.CancellationTokenSource();
+        try {
+            const failCode = await runBehaveForTestRun(uri, 8, mockConfigService, t => outputs.push(t), cts.token);
+            assert.strictEqual(failCode, null);
+            assert.strictEqual(spawnCount, 0);
+            assert.strictEqual(activeExecutions.size, 0, 'Failed runBehaveForTestRun interpreter lookup must release reservation');
+            assert.ok(outputs.some(t => t.includes('Failed to resolve Python/Behave execution details')));
+
+            // 3. Subsequent retry once interpreter lookup recovers succeeds cleanly
+            shouldFail = false;
+            const okCode = await runBehaveForTestRun(uri, 8, mockConfigService, () => {}, cts.token);
+            assert.strictEqual(okCode, 0);
+            assert.strictEqual(spawnCount, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Race protection: cancellation during async setup skips spawning and leaves zero stranded reservations', async () => {
+        const uri = vscode.Uri.file('/workspace/features/cancel_setup.feature');
+        let resolveActivation!: () => void;
+        getExtensionMock = (name: string) => {
+            if (name === 'ms-python.python') {
+                return {
+                    id: name,
+                    isActive: false,
+                    activate: () => new Promise<void>(r => { resolveActivation = r; }),
+                    exports: {
+                        settings: {
+                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                        }
+                    }
+                };
+            }
+            return undefined;
+        };
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        let spawnCount = 0;
+        cp.spawn = () => {
+            spawnCount++;
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => child.emit('close', 0), 5);
+            return child;
+        };
+
+        const cts = new vscode.CancellationTokenSource();
+        try {
+            const runPromise = runBehaveForTestRun(uri, 15, mockConfigService, () => {}, cts.token);
+            assert.strictEqual(activeExecutions.size, 1, 'Reservation must be held synchronously during async setup');
+
+            // Cancel while pythonExt.activate() is still pending
+            cts.cancel();
+            resolveActivation();
+
+            const exitCode = await runPromise;
+            assert.strictEqual(exitCode, null);
+            assert.strictEqual(spawnCount, 0, 'Must not spawn child process when cancelled during setup');
+            assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after setup cancellation');
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Race protection: independent runs across separate workspace roots run concurrently while duplicates in same root are blocked', async () => {
+        const uriA = vscode.Uri.file('/workspace-a/features/login.feature');
+        const uriB = vscode.Uri.file('/workspace-b/features/login.feature');
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) => {
+            if (u.fsPath.includes('workspace-a')) {
+                return { uri: vscode.Uri.file('/workspace-a'), name: 'workspace-a', index: 0 };
+            }
+            return { uri: vscode.Uri.file('/workspace-b'), name: 'workspace-b', index: 1 };
+        };
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const spawnedChildren: any[] = [];
+        cp.spawn = () => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            spawnedChildren.push(child);
+            return child;
+        };
+
+        const cts = new vscode.CancellationTokenSource();
+        const dupOutputs: string[] = [];
+        try {
+            // Start root A and root B concurrently, plus a duplicate for root A
+            const pA = runBehaveForTestRun(uriA, undefined, mockConfigService, () => {}, cts.token);
+            const pADup = runBehaveForTestRun(uriA, undefined, mockConfigService, t => dupOutputs.push(t), cts.token);
+            const pB = runBehaveForTestRun(uriB, undefined, mockConfigService, () => {}, cts.token);
+
+            // Duplicate for root A resolves immediately without spawning
+            assert.strictEqual(await pADup, null);
+            assert.ok(dupOutputs.some(t => t.includes('Skipping duplicate execution')));
+
+            // Wait a tick for both independent roots to spawn
+            await new Promise(r => setTimeout(r, 15));
+            assert.strictEqual(spawnedChildren.length, 2, 'Separate workspace roots must be allowed to execute concurrently');
+            assert.strictEqual(activeExecutions.size, 2);
+
+            // Finish both independent processes cleanly
+            spawnedChildren[0].emit('close', 0);
+            spawnedChildren[1].emit('close', 0);
+
+            const [codeA, codeB] = await Promise.all([pA, pB]);
+            assert.strictEqual(codeA, 0);
+            assert.strictEqual(codeB, 0);
+            assert.strictEqual(activeExecutions.size, 0, 'All reservations must be released after completion');
+        } finally {
+            cts.dispose();
             cp.spawn = originalSpawn;
         }
     });

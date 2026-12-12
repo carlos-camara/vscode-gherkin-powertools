@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { GherkinTestController, extractLineFromId, getCanonicalId } from '../../testController';
 import { ConfigurationService } from '../../configuration';
+import { activeExecutions, clearAllExecutionReservations } from '../../execution';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { computeExecutionCounts, isTerminalRunStatus, isTerminalScenarioStatus, isTerminalStepStatus } from '../../executionInspector/models';
 
@@ -970,6 +971,96 @@ Feature: Debug Feature
             cp.spawn = originalSpawn;
             lcController.dispose();
             store.dispose();
+        }
+    });
+
+    test('Concurrency integration: simultaneous native TestRun requests for same target spawn one process, while separate roots run concurrently', async () => {
+        clearAllExecutionReservations();
+        const rootA = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-root-a-'));
+        const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-root-b-'));
+        const featA = vscode.Uri.file(path.join(rootA, 'auth.feature'));
+        const featB = vscode.Uri.file(path.join(rootB, 'auth.feature'));
+        fs.writeFileSync(featA.fsPath, 'Feature: Root A\n  Scenario: Login A\n    Given ok\n');
+        fs.writeFileSync(featB.fsPath, 'Feature: Root B\n  Scenario: Login B\n    Given ok\n');
+
+        const prevGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) => {
+            if (u.fsPath.startsWith(rootA)) {
+                return { uri: vscode.Uri.file(rootA), name: 'root-a', index: 0 };
+            }
+            return { uri: vscode.Uri.file(rootB), name: 'root-b', index: 1 };
+        };
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-conc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const concController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const spawned: Array<{ cwd: string; child: any }> = [];
+        cp.spawn = (_exe: string, _args: string[], opts: any) => {
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            spawned.push({ cwd: opts?.cwd || '', child });
+            return child;
+        };
+
+        const warnings: string[] = [];
+        const originalWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        try {
+            const priv = concController as any;
+            const fileItemA = priv.getOrCreateFile(featA);
+            const fileItemB = priv.getOrCreateFile(featB);
+            await priv.parseTestsInFileContents(fileItemA);
+            await priv.parseTestsInFileContents(fileItemB);
+
+            const ctsA1 = new vscode.CancellationTokenSource();
+            const ctsA2 = new vscode.CancellationTokenSource();
+            const ctsB = new vscode.CancellationTokenSource();
+
+            // Launch two simultaneous runs for Root A and one concurrent run for Root B
+            const runA1 = priv.runHandler(new vscode.TestRunRequest([fileItemA]), ctsA1.token, 'run');
+            const runA2 = priv.runHandler(new vscode.TestRunRequest([fileItemA]), ctsA2.token, 'run');
+            const runB = priv.runHandler(new vscode.TestRunRequest([fileItemB]), ctsB.token, 'run');
+
+            // Duplicate request for Root A resolves immediately with a warning and no extra run in store
+            await runA2;
+            assert.strictEqual(warnings.length, 1);
+
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(spawned.length, 2, 'Only 2 processes should spawn (1 for Root A, 1 for Root B; duplicate Root A blocked)');
+            assert.strictEqual(store.getAllRuns().length, 2, 'Store should track exactly 2 runs (one per root), never the blocked duplicate');
+
+            // Complete both independent runs cleanly
+            for (const entry of spawned) {
+                const name = entry.cwd.startsWith(rootA) ? 'Login A' : 'Login B';
+                entry.child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"${name}"}}\n`));
+                entry.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                entry.child.emit('close', 0);
+            }
+
+            await Promise.all([runA1, runB]);
+            ctsA1.dispose();
+            ctsA2.dispose();
+            ctsB.dispose();
+
+            assert.strictEqual(activeExecutions.size, 0, 'No reservations may remain stranded after completion');
+            assert.strictEqual(store.getAllRuns().every(r => r.status === 'passed'), true);
+        } finally {
+            (vscode.window as any).showWarningMessage = originalWarn;
+            (vscode.workspace as any).getWorkspaceFolder = prevGetWorkspaceFolder;
+            cp.spawn = originalSpawn;
+            concController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+            try { fs.rmSync(rootA, { recursive: true, force: true }); } catch { /* ignore */ }
+            try { fs.rmSync(rootB, { recursive: true, force: true }); } catch { /* ignore */ }
         }
     });
 });

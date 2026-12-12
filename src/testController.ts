@@ -4,7 +4,7 @@ import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
 import { ConfigurationService } from './configuration';
-import { runBehaveForTestRun } from './execution';
+import { ExecutionReservation, runBehaveForTestRun, tryReserveExecution } from './execution';
 import * as path from 'path';
 import { WorkspaceEventBus } from './eventBus';
 import { ExecutionResultStore } from './executionInspector/store';
@@ -813,13 +813,69 @@ export class GherkinTestController {
             return;
         }
 
+        // Expand grouped Examples nodes into their individual rows when running so only
+        // the selected Examples table executes (Behave treats the Examples header line as
+        // the whole Scenario Outline).
+        const executionItems: vscode.TestItem[] = [];
+        for (const item of itemsToRun) {
+            if (mode === 'run' && item.id.includes('#examples:') && item.children.size > 0) {
+                item.children.forEach(child => executionItems.push(child));
+            } else {
+                executionItems.push(item);
+            }
+        }
+
+        const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
+            let line = extractLineFromId(item.id);
+            if (line === undefined && item.id.includes('#examples:') && item.parent) {
+                line = extractLineFromId(item.parent.id);
+            }
+            return line;
+        };
+
+        // Synchronously reserve scoped execution slots BEFORE any async work or store run creation
+        // so simultaneous requests for the same target cannot race into duplicate processes while
+        // independent targets / separate workspace roots still run concurrently.
+        const itemReservations = new Map<vscode.TestItem, ExecutionReservation>();
+        let effectiveExecutionItems: vscode.TestItem[] = executionItems;
+        if (mode === 'run') {
+            const reservedItems: vscode.TestItem[] = [];
+            let runnableWithUriCount = 0;
+            for (const item of executionItems) {
+                if (!item.uri) {
+                    continue;
+                }
+                runnableWithUriCount++;
+                const targetLine = resolveTargetLine(item);
+                const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+                const reservation = tryReserveExecution(item.uri, targetLine, 'testrun', itemFolder);
+                if (reservation) {
+                    itemReservations.set(item, reservation);
+                    reservedItems.push(item);
+                }
+            }
+            if (runnableWithUriCount > 0 && reservedItems.length === 0) {
+                vscode.window.showWarningMessage('This test is already running.');
+                run?.end();
+                return;
+            }
+            effectiveExecutionItems = reservedItems;
+        }
+
+        const releaseAllReservations = () => {
+            for (const reservation of itemReservations.values()) {
+                reservation.release();
+            }
+            itemReservations.clear();
+        };
+
         // Initialize shared ExecutionResultStore tracking for this run (no second engine!)
         const store = this.executionStore;
-        const firstUri = itemsToRun.find(i => i.uri)?.uri;
+        const firstUri = effectiveExecutionItems.find(i => i.uri)?.uri ?? itemsToRun.find(i => i.uri)?.uri;
         const folder = firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : vscode.workspace.workspaceFolders?.[0];
         const runId = store ? `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}` : undefined;
         const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
-        const leafItems = store ? this.collectExecutableLeafItems(itemsToRun) : [];
+        const leafItems = store ? this.collectExecutableLeafItems(effectiveExecutionItems) : [];
         let runFinalized = false;
         let nativeRunEnded = false;
         let processedAnyScenario = false;
@@ -960,27 +1016,13 @@ export class GherkinTestController {
             return undefined;
         };
 
-        // Expand grouped Examples nodes into their individual rows when running so only
-        // the selected Examples table executes (Behave treats the Examples header line as
-        // the whole Scenario Outline).
-        const executionItems: vscode.TestItem[] = [];
-        for (const item of itemsToRun) {
-            if (mode === 'run' && item.id.includes('#examples:') && item.children.size > 0) {
-                item.children.forEach(child => executionItems.push(child));
-            } else {
-                executionItems.push(item);
-            }
-        }
-
         try {
-            for (const item of executionItems) {
+            for (const item of effectiveExecutionItems) {
                 if (token.isCancellationRequested || runFinalized) break;
                 if (!item.uri) continue;
 
-                let line = extractLineFromId(item.id);
-                if (line === undefined && item.id.includes('#examples:') && item.parent) {
-                    line = extractLineFromId(item.parent.id);
-                }
+                const line = resolveTargetLine(item);
+                const itemReservation = itemReservations.get(item);
                 if (!runFinalized) {
                     run?.started(item);
                 }
@@ -1037,26 +1079,28 @@ export class GherkinTestController {
                     let currentScenarioErrorMessage: string | undefined;
                     const processedItems = new Set<vscode.TestItem>();
 
-                    const exitCode = await runBehaveForTestRun(
-                        item.uri,
-                        line,
-                        this.configService,
-                        (text) => {
-                            capturedOutput += text;
-                            if (!nativeRunEnded) {
-                                run.appendOutput(text, undefined, currentScenarioItem || item);
-                            }
-                            if (store && runId) {
-                                store.applyEvent({
-                                    type: 'output_appended',
-                                    runId,
-                                    scenarioId: normalizer?.getActiveScenarioId(),
-                                    text
-                                });
-                            }
-                        },
-                        token,
-                        (event) => {
+                    let exitCode: number | null = null;
+                    try {
+                        exitCode = await runBehaveForTestRun(
+                            item.uri,
+                            line,
+                            this.configService,
+                            (text) => {
+                                capturedOutput += text;
+                                if (!nativeRunEnded) {
+                                    run.appendOutput(text, undefined, currentScenarioItem || item);
+                                }
+                                if (store && runId) {
+                                    store.applyEvent({
+                                        type: 'output_appended',
+                                        runId,
+                                        scenarioId: normalizer?.getActiveScenarioId(),
+                                        text
+                                    });
+                                }
+                            },
+                            token,
+                            (event) => {
                             if (store && normalizer) {
                                 const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
                                 for (const nEvent of normalized) {
@@ -1203,8 +1247,15 @@ export class GherkinTestController {
                                     }
                                 }
                             }
-                        }
+                        },
+                        itemReservation
                     );
+                    } finally {
+                        if (itemReservation) {
+                            itemReservation.release();
+                            itemReservations.delete(item);
+                        }
+                    }
 
                     // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
                     if (token.isCancellationRequested || runFinalized) {
@@ -1299,7 +1350,7 @@ export class GherkinTestController {
                                     }
                                 });
                             }
-                            if (executionItems.length === 1) {
+                            if (effectiveExecutionItems.length === 1) {
                                 finalizeRun('errored', errMessage);
                             } else {
                                 // Multi-file run: scope the error strictly to this target's scenarios
@@ -1343,6 +1394,7 @@ export class GherkinTestController {
             }
         } finally {
             cancelDisposable.dispose();
+            releaseAllReservations();
             if (token.isCancellationRequested) {
                 finalizeRun('cancelled');
             } else if (!processedAnyScenario && featureProcessErrors.length > 0) {
