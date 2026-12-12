@@ -57,6 +57,7 @@ export class ExecutionResultStore implements vscode.Disposable {
     private readonly runsById = new Map<string, ExecutionRun>();
     private readonly runOrder: string[] = []; // newest first
     private readonly scenarioIndexByRun = new Map<string, Map<string, ScenarioExecution>>();
+    private readonly scenarioByTestItemId = new Map<string, Map<string, ScenarioExecution>>();
     private sequenceCounter = 0;
 
     private selection: ExecutionSelectionState = {
@@ -114,12 +115,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                     selection: event.selection ? Object.freeze({ ...event.selection }) : undefined,
                     sourceSnapshots: frozenSnapshots,
                     startTime: event.timestamp,
-                    totalSelected: Math.max(0, event.totalSelected),
+                    totalSelected: Number.isFinite(event.totalSelected) && event.totalSelected > 0
+                        ? Math.floor(event.totalSelected)
+                        : 0,
                     scenarios: [],
                     output: ''
                 };
                 this.runsById.set(run.id, run);
                 this.scenarioIndexByRun.set(run.id, new Map());
+                this.scenarioByTestItemId.set(run.id, new Map());
                 this.runOrder.unshift(run.id);
 
                 // Automatically focus the newly started run on Overview unless the user is actively viewing another active run
@@ -158,8 +162,14 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return;
                 }
                 const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
+                const itemIdMap = this.scenarioByTestItemId.get(run.id)!;
                 if (scenarioMap.has(event.scenario.id)) {
                     return; // Duplicate enqueue ignored
+                }
+                if (event.scenario.testItemId && itemIdMap.has(event.scenario.testItemId)) {
+                    // Alias alternate ID to existing leaf entry so outline rows / scenarios are counted once
+                    scenarioMap.set(event.scenario.id, itemIdMap.get(event.scenario.testItemId)!);
+                    return;
                 }
                 const scenario: ScenarioExecution = {
                     id: event.scenario.id,
@@ -192,8 +202,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                 };
                 run.scenarios.push(scenario);
                 scenarioMap.set(scenario.id, scenario);
-                if (run.scenarios.length > run.totalSelected) {
-                    run.totalSelected = run.scenarios.length;
+                if (scenario.testItemId) {
+                    itemIdMap.set(scenario.testItemId, scenario);
                 }
                 this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                 return;
@@ -837,6 +847,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             if (run && isTerminalRunStatus(run.status)) {
                 this.runsById.delete(id);
                 this.scenarioIndexByRun.delete(id);
+                this.scenarioByTestItemId.delete(id);
                 this.runOrder.splice(i, 1);
                 removedCount++;
             }
@@ -872,6 +883,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.disposed = true;
         this.runsById.clear();
         this.scenarioIndexByRun.clear();
+        this.scenarioByTestItemId.clear();
         this.runOrder.length = 0;
         this._onDidChange.dispose();
         this._onDidChangeSelection.dispose();
@@ -1045,9 +1057,17 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
     ): ScenarioExecution {
         const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
+        const itemIdMap = this.scenarioByTestItemId.get(run.id)!;
         const existing = scenarioMap.get(seed.id);
         if (existing) {
             return existing;
+        }
+        if (seed.testItemId) {
+            const byItemId = itemIdMap.get(seed.testItemId);
+            if (byItemId) {
+                scenarioMap.set(seed.id, byItemId);
+                return byItemId;
+            }
         }
         const scenario: ScenarioExecution = {
             id: seed.id,
@@ -1080,8 +1100,8 @@ export class ExecutionResultStore implements vscode.Disposable {
         };
         run.scenarios.push(scenario);
         scenarioMap.set(scenario.id, scenario);
-        if (run.scenarios.length > run.totalSelected) {
-            run.totalSelected = run.scenarios.length;
+        if (scenario.testItemId) {
+            itemIdMap.set(scenario.testItemId, scenario);
         }
         return scenario;
     }
@@ -1099,6 +1119,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (completedSeen > this.maxCompletedRuns) {
                     this.runsById.delete(id);
                     this.scenarioIndexByRun.delete(id);
+                    this.scenarioByTestItemId.delete(id);
                     this.runOrder.splice(i, 1);
                     i--;
                     if (this.selection.runId === id) {

@@ -34,6 +34,7 @@ import {
     extractExceptionType,
     extractStackTraceLocations,
     formatExecutionSummaryMarkdown,
+    getExecutableLeafScenarios,
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
@@ -401,12 +402,13 @@ export function buildInspectorSnapshot(
                 : store.getPreviousCompletedRun(selectedRun.id);
         const comparisonDelta = computeRunComparisonDelta(selectedRun, baselineRun);
 
+        const leafScenarios = getExecutableLeafScenarios(selectedRun);
         // Read-only freshness probe of recorded source files: never mutates stored historical
         // metadata and never re-parses edited files to reconstruct past results.
         const sourceFreshnessByUri: Record<string, ScenarioSourceFreshness> = {};
         let hasStaleSources = false;
         let hasDeletedSources = false;
-        for (const sc of selectedRun.scenarios) {
+        for (const sc of leafScenarios) {
             if (!sc.featureUri) {
                 continue;
             }
@@ -491,7 +493,7 @@ export function buildInspectorSnapshot(
             comparisonDelta,
             comparableRuns,
             outlineResultsByScenarioId,
-            scenarios: selectedRun.scenarios.map(sc => {
+            scenarios: leafScenarios.map(sc => {
                 const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
                 const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
                     ? sourceFreshnessByUri[canonicalKey]
@@ -3457,12 +3459,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     function renderUnifiedToolbar(run) {
         const runs = snapshot.runs || [];
         const activeTab = snapshot.selection.tab || 'overview';
-        const failCount = run ? (run.counts.failed + run.counts.errored) : 0;
+        const failCount = run ? run.counts.failedTotal : 0;
 
         const tabDef = [
-            { id: 'overview', label: 'Overview', badge: run ? String(run.counts.totalSelected) : '' },
-            { id: 'timeline', label: 'Timeline', badge: run ? String(run.scenarios.length) : '' },
-            { id: 'failures', label: 'Failures', badge: String(failCount), isFail: failCount > 0 }
+            { id: 'overview', label: 'Overview', badge: run ? String(run.counts.total) : '', title: run ? (run.counts.discovered !== run.counts.selected ? ('Overview: ' + run.counts.discovered + ' discovered / ' + run.counts.selected + ' selected') : ('Overview: ' + run.counts.total + ' executable cases')) : '' },
+            { id: 'timeline', label: 'Timeline', badge: run ? String(run.counts.discovered) : '', title: run ? ('Timeline: ' + run.counts.discovered + ' recorded scenario' + (run.counts.discovered === 1 ? '' : 's')) : '' },
+            { id: 'failures', label: 'Failures', badge: String(failCount), isFail: failCount > 0, title: 'Failures: ' + failCount + ' failed or errored' }
         ];
 
         const statusPill = run
@@ -3478,7 +3480,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 ? '<div class="run-picker-menu" role="listbox" aria-label="Execution history">' +
                     runs.map((r, idx) => {
                         const isSel = r.id === run.id;
-                        const rFail = r.counts.failed + r.counts.errored;
+                        const rFail = r.counts.failedTotal;
                         const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
                         return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + esc(r.id) + '">' +
@@ -3493,6 +3495,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                                     r.counts.passed + ' passed' +
                                     (rFail > 0 ? ' · <span style="color:var(--ei-failed);font-weight:600;">' + rFail + ' failed</span>' : '') +
                                     (r.counts.skipped > 0 ? ' · ' + r.counts.skipped + ' skipped' : '') +
+                                    (r.counts.notExecuted > 0 ? ' · ' + r.counts.notExecuted + ' not executed' : '') +
+                                    (r.counts.unknown > 0 ? ' · ' + r.counts.unknown + ' unknown' : '') +
+                                    (r.counts.cancelled > 0 ? ' · ' + r.counts.cancelled + ' cancelled' : '') +
                                     ' · ' + esc(fmtMs(r.durationMs)) +
                                     ' · ' + esc(new Date(r.startTime).toLocaleTimeString()) +
                                 '</div>' +
@@ -3524,7 +3529,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             '<nav class="bar-center" aria-label="Inspector sections">' +
                 '<div class="segmented-control" role="tablist">' +
                     tabDef.map(t =>
-                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '">' +
+                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
                             '<span>' + esc(t.label) + '</span>' +
                             (t.badge ? '<span class="seg-badge' + (t.isFail ? ' has-failures' : '') + '">' + esc(t.badge) + '</span>' : '') +
                         '</button>'
@@ -3558,20 +3563,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const c = run.counts;
         const perf = run.performance;
         const delta = run.comparisonDelta;
-        const failedTotal = c.failed + c.errored;
-        const executed = c.passed + failedTotal;
-        const passRateNum = executed > 0 ? Math.round((c.passed / executed) * 1000) / 10 : null;
-        const totalForRing = Math.max(1, c.totalSelected);
+        const failedTotal = c.failedTotal;
+        const passRateNum = typeof c.passRatePercent === 'number' ? c.passRatePercent : null;
+        const totalForRing = Math.max(1, c.total);
 
-        // Dual-arc multi-segment donut ring (Passed emerald + Failed crimson + Skipped muted)
+        // Multi-segment donut ring reconciled with progress bar & canonical status taxonomy
         const radius = 39;
         const circ = 2 * Math.PI * radius;
         const passArc = (c.passed / totalForRing) * circ;
         const failArc = (failedTotal / totalForRing) * circ;
-        const skipArc = ((c.skipped + c.cancelled) / totalForRing) * circ;
+        const skipArc = ((c.skipped + c.notExecuted + c.unknown + c.cancelled) / totalForRing) * circ;
         const runArc = (c.running / totalForRing) * circ;
 
-        const totalForBar = Math.max(1, c.totalSelected);
+        const totalForBar = Math.max(1, c.total);
         const pct = (n) => ((n / totalForBar) * 100).toFixed(2) + '%';
 
         let bannerHtml = '';
@@ -3675,9 +3679,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         const secondaryResultFilterHtml = c.skipped > 0
             ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'skipped' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'skipped' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="skipped" title="Filter Execution Map by skipped scenarios">' + c.skipped + ' skipped</button>'
-            : (c.pending > 0
-                ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'pending' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'pending' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="pending" title="Filter Execution Map by pending scenarios">' + c.pending + ' pending</button>'
-                : '');
+            : (c.unknown > 0
+                ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'unknown' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'unknown' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="unknown" title="Filter Execution Map by unknown outcome scenarios">' + c.unknown + ' unknown</button>'
+                : (c.notExecuted > 0
+                    ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'not_executed' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'not_executed' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="not_executed" title="Filter Execution Map by not executed scenarios">' + c.notExecuted + ' not executed</button>'
+                    : (c.cancelled > 0
+                        ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'cancelled' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'cancelled' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="cancelled" title="Filter Execution Map by cancelled scenarios">' + c.cancelled + ' cancelled</button>'
+                        : (c.pending > 0
+                            ? '<button type="button" class="kpi-mini-filter' + (ui.mapFilter === 'pending' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'pending' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="pending" title="Filter Execution Map by pending scenarios">' + c.pending + ' pending</button>'
+                            : ''))));
 
         const heroBentoHtml = '<section class="hero-bento" aria-label="Run overview">' +
             '<div class="hero-card tone-' + esc(run.status) + '">' +
@@ -3702,7 +3712,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '<div class="hero-meta">' +
                         '<span>' + esc(run.framework) + (run.mode === 'debug' ? ' · Debug' : '') + '</span>' +
                         (run.workspaceName ? '<span>· ' + esc(run.workspaceName) + '</span>' : '') +
-                        '<span>· <strong>' + c.completed + '/' + c.totalSelected + '</strong> (' + c.progressPercent + '%)</span>' +
+                        '<span title="Completed ' + c.completed + ' of ' + c.total + ' · Executed ' + c.executed + ' · Discovered ' + c.discovered + ' · Selected ' + c.selected + '">· <strong>' + c.completed + '/' + c.total + '</strong> (' + c.progressPercent + '%) · ' + c.executed + ' executed' + (c.discovered !== c.selected ? ' · ' + c.discovered + ' discovered / ' + c.selected + ' selected' : '') + '</span>' +
                     '</div>' +
                     '<div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(c.progressPercent) + '">' +
                         '<div class="progress-seg-passed" style="width:' + pct(c.passed) + '"></div>' +
@@ -3977,16 +3987,39 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             });
         }
 
+        // Execution Map chip counts strictly reflect the discovered leaf scenarios scope
+        // so All always equals the exact sum of every status chip; unreported selected cases
+        // are surfaced explicitly in the header badge when c.unreportedSelected > 0.
+        const mapCounts = {
+            passed: 0,
+            failed: 0,
+            running: 0,
+            pending: 0,
+            skipped: 0,
+            not_executed: 0,
+            unknown: 0,
+            cancelled: 0
+        };
+        for (const sc of run.scenarios) {
+            if (sc.status === 'passed') { mapCounts.passed++; }
+            else if (isFail(sc.status)) { mapCounts.failed++; }
+            else if (sc.status === 'running') { mapCounts.running++; }
+            else if (sc.status === 'pending') { mapCounts.pending++; }
+            else if (sc.status === 'skipped') { mapCounts.skipped++; }
+            else if (sc.status === 'not_executed') { mapCounts.not_executed++; }
+            else if (sc.status === 'cancelled') { mapCounts.cancelled++; }
+            else { mapCounts.unknown++; }
+        }
         const rawFilterDefs = [
             { id: 'all', label: 'All', count: run.scenarios.length, dot: '' },
-            { id: 'passed', label: 'Passed', count: c.passed, dot: 'passed' },
-            { id: 'failed', label: 'Failed', count: failedTotal, dot: 'failed' },
-            { id: 'running', label: 'Running', count: c.running, dot: 'running' },
-            { id: 'pending', label: 'Pending', count: c.pending, dot: 'pending' },
-            { id: 'skipped', label: 'Skipped', count: c.skipped, dot: 'skipped' },
-            { id: 'not_executed', label: 'Not Executed', count: c.notExecuted || 0, dot: 'skipped' },
-            { id: 'unknown', label: 'Unknown', count: c.unknown || 0, dot: 'cancelled' },
-            { id: 'cancelled', label: 'Cancelled', count: c.cancelled, dot: 'cancelled' }
+            { id: 'passed', label: 'Passed', count: mapCounts.passed, dot: 'passed' },
+            { id: 'failed', label: 'Failed', count: mapCounts.failed, dot: 'failed' },
+            { id: 'running', label: 'Running', count: mapCounts.running, dot: 'running' },
+            { id: 'pending', label: 'Pending', count: mapCounts.pending, dot: 'pending' },
+            { id: 'skipped', label: 'Skipped', count: mapCounts.skipped, dot: 'skipped' },
+            { id: 'not_executed', label: 'Not Executed', count: mapCounts.not_executed, dot: 'skipped' },
+            { id: 'unknown', label: 'Unknown', count: mapCounts.unknown, dot: 'cancelled' },
+            { id: 'cancelled', label: 'Cancelled', count: mapCounts.cancelled, dot: 'cancelled' }
         ];
         const filterChips = rawFilterDefs.filter(ch =>
             ch.id === 'all' ||
@@ -4003,9 +4036,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '<span style="font-size:11px;color:var(--ei-muted);margin-right:3px;">Tags</span>' +
                 tags.slice(0, maxInlineTags).map(t => {
                     const isTagActive = activeTag === t.tag;
-                    const dotCls = t.failed > 0 ? 'has-fail' : (t.passed > 0 ? '' : 'neutral');
-                    const metric = t.failed > 0 ? (t.passed + '/' + t.total) : String(t.total);
-                    return '<button type="button" class="tag-pill tag-chip-btn' + (t.failed > 0 ? ' has-fail' : '') + (isTagActive ? ' active' : '') + '" aria-pressed="' + (isTagActive ? 'true' : 'false') + '" data-action="toggle-map-tag" data-tag="' + esc(t.tag) + '" title="' + esc(t.tag + ': ' + t.passed + ' passed, ' + t.failed + ' failed, ' + t.skipped + ' skipped (click to filter)') + '">' +
+                    const tFailed = typeof t.failedTotal === 'number' ? t.failedTotal : (t.failed + (t.errored || 0));
+                    const dotCls = tFailed > 0 ? 'has-fail' : (t.passed > 0 ? '' : 'neutral');
+                    const metric = tFailed > 0 ? (t.passed + '/' + t.total) : String(t.total);
+                    const tagTitleBits = [t.passed + ' passed', tFailed + ' failed', t.skipped + ' skipped'];
+                    if (t.notExecuted > 0) { tagTitleBits.push(t.notExecuted + ' not executed'); }
+                    if (t.unknown > 0) { tagTitleBits.push(t.unknown + ' unknown'); }
+                    if (t.cancelled > 0) { tagTitleBits.push(t.cancelled + ' cancelled'); }
+                    return '<button type="button" class="tag-pill tag-chip-btn' + (tFailed > 0 ? ' has-fail' : '') + (isTagActive ? ' active' : '') + '" aria-pressed="' + (isTagActive ? 'true' : 'false') + '" data-action="toggle-map-tag" data-tag="' + esc(t.tag) + '" title="' + esc(t.tag + ': ' + tagTitleBits.join(', ') + ' (click to filter)') + '">' +
                         '<span class="tag-dot ' + dotCls + '" aria-hidden="true"></span>' +
                         '<span>' + esc(t.tag) + '</span>' +
                         '<span class="tag-metric">' + esc(metric) + '</span>' +
@@ -4019,7 +4057,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         const mapCountBadge = (ui.mapFilter !== 'all' || q || activeTag)
             ? sortedFiltered.length + ' of ' + run.scenarios.length + ' shown'
-            : c.totalSelected + ' case' + (c.totalSelected === 1 ? '' : 's');
+            : (c.unreportedSelected > 0
+                ? (run.scenarios.length + ' discovered · ' + c.unreportedSelected + ' unreported of ' + c.selected + ' selected')
+                : (c.total + ' case' + (c.total === 1 ? '' : 's')));
         const mapCollapsed = Boolean(ui.collapsedSections.map);
 
         const mapSection = '<section class="section-card' + (mapCollapsed ? ' collapsed' : '') + '" aria-label="Execution map">' +
@@ -4134,7 +4174,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 (!featCollapsed
                     ? '<div class="feature-list">' +
                         visibleFeatures.map(f => {
-                            const fFail = f.failed + f.errored;
+                            const fFail = typeof f.failedTotal === 'number' ? f.failedTotal : (f.failed + f.errored);
+                            const fNonExec = f.skipped + (f.notExecuted || 0) + (f.unknown || 0) + (f.cancelled || 0);
                             const fTot = Math.max(1, f.total);
                             const isActiveFeat = canFilterFeatures && ui.mapSearch === f.featureName;
                             const dotCls = fFail > 0 ? 'has-fail' : (f.passed > 0 ? '' : 'neutral');
@@ -4169,12 +4210,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                                         (f.passed > 0 ? '<span class="feature-stat-pill passed">' + f.passed + ' ✓</span>' : '') +
                                         (fFail > 0 ? '<span class="feature-stat-pill failed">' + fFail + ' ✗</span>' : '') +
                                         (f.skipped > 0 ? '<span class="feature-stat-pill skipped">' + f.skipped + ' –</span>' : '') +
+                                        (f.notExecuted > 0 ? '<span class="feature-stat-pill skipped" title="Not executed">' + f.notExecuted + ' ○</span>' : '') +
+                                        (f.unknown > 0 ? '<span class="feature-stat-pill skipped" title="Unknown outcome">' + f.unknown + ' ?</span>' : '') +
+                                        (f.cancelled > 0 ? '<span class="feature-stat-pill skipped" title="Cancelled">' + f.cancelled + ' ⊘</span>' : '') +
                                     '</span>' +
                                     '<span class="feature-rate-wrap">' +
                                         '<span class="feature-bar">' +
                                             '<span class="progress-seg-passed" style="width:' + ((f.passed / fTot) * 100).toFixed(1) + '%"></span>' +
                                             '<span class="progress-seg-failed" style="width:' + ((fFail / fTot) * 100).toFixed(1) + '%"></span>' +
-                                            '<span class="progress-seg-skipped" style="width:' + ((f.skipped / fTot) * 100).toFixed(1) + '%"></span>' +
+                                            '<span class="progress-seg-skipped" style="width:' + ((fNonExec / fTot) * 100).toFixed(1) + '%"></span>' +
                                         '</span>' +
                                         '<span style="font-variant-numeric:tabular-nums;color:var(--ei-muted);font-size:11.5px;min-width:36px;text-align:right;">' + (f.passRatePercent !== undefined ? f.passRatePercent + '%' : '—') + '</span>' +
                                     '</span>' +
@@ -4581,7 +4625,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     : '<span class="search-kbd">/</span>') +
             '</span>' +
             '<select class="run-select" style="min-width:96px;max-width:128px;" data-action="timeline-status-filter" aria-label="Filter scenario status">' +
-                ['all', 'passed', 'failed', 'running', 'skipped', 'pending'].map(st =>
+                ['all', 'passed', 'failed', 'running', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].map(st =>
                     '<option value="' + st + '"' + (ui.timelineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
                 ).join('') +
             '</select>' +
@@ -4617,7 +4661,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const failedSteps = steps.filter(s => isFail(s.status)).length;
         const skippedSteps = steps.filter(s => s.status === 'skipped').length;
         const notExecutedSteps = steps.filter(s => s.status === 'not_executed').length;
-        const executedSteps = steps.filter(s => s.status !== 'pending' && s.status !== 'skipped' && s.status !== 'not_executed').length;
+        const unknownSteps = steps.filter(s => s.status === 'unknown').length;
+        const cancelledSteps = steps.filter(s => s.status === 'cancelled').length;
+        const executedSteps = passedSteps + failedSteps;
         const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
 
@@ -4631,7 +4677,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         }
 
         const stepCountSummary = steps.length > 0
-            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped' + (notExecutedSteps > 0 ? ', ' + notExecutedSteps + ' not executed' : ''))
+            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped' + (notExecutedSteps > 0 ? ', ' + notExecutedSteps + ' not executed' : '') + (unknownSteps > 0 ? ', ' + unknownSteps + ' unknown' : '') + (cancelledSteps > 0 ? ', ' + cancelledSteps + ' cancelled' : ''))
             : (selected.status === 'skipped'
                 ? 'Skipped before running steps'
                 : (selected.status === 'not_executed'
@@ -4889,12 +4935,28 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     }
 
     function renderFailures(run) {
+        const c = run.counts;
         const allFailed = run.scenarios.filter(s => isFail(s.status));
         if (allFailed.length === 0 && !run.processError) {
+            let emptyHeading = 'Zero Failures in Run #' + run.sequenceNumber;
+            let emptyDesc = 'Every executed scenario passed cleanly.';
+            if (c.total === 0) {
+                emptyHeading = 'No Test Cases Selected in Run #' + run.sequenceNumber;
+                emptyDesc = 'No executable scenarios or Scenario Outline rows were selected or discovered in this run.';
+            } else if (c.executed === 0) {
+                emptyHeading = 'No Failures — 0 Executed in Run #' + run.sequenceNumber;
+                emptyDesc = 'No scenarios executed to a pass/fail outcome (' + c.completed + '/' + c.total + ' completed as skipped, not executed, cancelled, or unknown).';
+            } else if (c.unknown > 0 || c.notExecuted > 0 || c.cancelled > 0) {
+                const nonExecBits = [];
+                if (c.notExecuted > 0) { nonExecBits.push(c.notExecuted + ' not executed'); }
+                if (c.unknown > 0) { nonExecBits.push(c.unknown + ' unknown'); }
+                if (c.cancelled > 0) { nonExecBits.push(c.cancelled + ' cancelled'); }
+                emptyDesc = 'All ' + c.executed + ' executed scenario' + (c.executed === 1 ? '' : 's') + ' passed (' + nonExecBits.join(', ') + ').';
+            }
             return '<div class="empty-state">' +
-                '<div style="font-size:28px;color:var(--ei-passed);">✓</div>' +
-                '<h2>Zero Failures in Run #' + run.sequenceNumber + '</h2>' +
-                '<p>Every executed scenario passed cleanly.</p>' +
+                '<div style="font-size:28px;color:' + (c.executed > 0 && c.unknown === 0 ? 'var(--ei-passed)' : 'var(--ei-muted)') + ';">' + (c.executed > 0 && c.unknown === 0 ? '✓' : '○') + '</div>' +
+                '<h2>' + esc(emptyHeading) + '</h2>' +
+                '<p>' + esc(emptyDesc) + '</p>' +
             '</div>';
         }
 
@@ -5383,10 +5445,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         let html = '';
 
         if (kind === 'results') {
+            const breakdownBits = [
+                '<strong>' + c.passed + ' passed</strong>',
+                '<strong>' + c.failedTotal + ' failed</strong>'
+            ];
+            if (c.skipped > 0) { breakdownBits.push('<strong>' + c.skipped + ' skipped</strong>'); }
+            if (c.notExecuted > 0) { breakdownBits.push('<strong>' + c.notExecuted + ' not executed</strong>'); }
+            if (c.unknown > 0) { breakdownBits.push('<strong>' + c.unknown + ' unknown</strong>'); }
+            if (c.cancelled > 0) { breakdownBits.push('<strong>' + c.cancelled + ' cancelled</strong>'); }
+            if (c.pending > 0) { breakdownBits.push('<strong>' + c.pending + ' pending</strong>'); }
             html = '<div class="popover-title"><span style="color:var(--ei-passed);">' + svgIcon('check', 12) + '</span><span>Execution Results</span></div>' +
-                '<div class="popover-body">Summary of executable test cases selected in this run (<strong>' + c.completed + '/' + c.totalSelected + '</strong> completed).</div>' +
+                '<div class="popover-body">Executable leaf summary: <strong>' + c.executed + ' executed</strong> · <strong>' + c.discovered + ' discovered</strong> · <strong>' + c.selected + ' selected</strong> (<strong>' + c.completed + '/' + c.total + '</strong> completed).</div>' +
                 '<ul class="popover-list">' +
-                    '<li><strong>' + c.passed + ' passed</strong> · <strong>' + failedTotal + ' failed</strong>' + (c.skipped > 0 ? ' · <strong>' + c.skipped + ' skipped</strong>' : '') + (c.pending > 0 ? ' · <strong>' + c.pending + ' pending</strong>' : '') + '</li>' +
+                    '<li>' + breakdownBits.join(' · ') + '</li>' +
                     '<li>Click <strong>passed</strong>, <strong>failed</strong>' + (c.skipped > 0 ? ', or <strong>skipped</strong>' : '') + ' inside this card to filter the Execution Map below.</li>' +
                 '</ul>';
         } else if (kind === 'wallclock') {

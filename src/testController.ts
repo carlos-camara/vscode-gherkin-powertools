@@ -24,7 +24,7 @@ import {
     BehaveEventNormalizer,
     BehaveScenarioDescriptor
 } from './executionInspector/behaveAdapter';
-import { SourceFileSnapshot, stripAnsi } from './executionInspector/models';
+import { SourceFileSnapshot, isFailureStatus, normalizeStatus, stripAnsi } from './executionInspector/models';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
@@ -1424,10 +1424,28 @@ export class GherkinTestController {
             finalizeRun('cancelled');
         }
 
-        // Helper to find a child item by its line number
+        const isExecutableLeafTestItem = (node: vscode.TestItem): boolean => {
+            if (node.id.includes('#error:') || !node.id.includes('#scenario:')) {
+                return false;
+            }
+            if (node.description === 'Scenario Outline' || node.description === 'Examples' || node.description === 'Feature' || node.description === 'Rule') {
+                return false;
+            }
+            let hasRealChild = false;
+            node.children.forEach(child => {
+                if (!child.id.includes('#error:')) {
+                    hasRealChild = true;
+                }
+            });
+            return !hasRealChild;
+        };
+
+        // Helper to find an executable leaf item by its line number (never returns a Scenario Outline container)
         const findItemByLine = (parent: vscode.TestItem, line: number): vscode.TestItem | undefined => {
             const itemLine = extractLineFromId(parent.id);
-            if (itemLine === line && !parent.id.includes('#error:')) return parent;
+            if (itemLine === line && isExecutableLeafTestItem(parent)) {
+                return parent;
+            }
             for (const [_, child] of parent.children) {
                 const found = findItemByLine(child, line);
                 if (found) return found;
@@ -1435,9 +1453,11 @@ export class GherkinTestController {
             return undefined;
         };
 
-        // Helper to find a child item by its name as fallback
+        // Helper to find an executable leaf item by its name as fallback (never double-counts Scenario Outline containers)
         const findItemByName = (parent: vscode.TestItem, name: string): vscode.TestItem | undefined => {
-            if (!parent.id.includes('#error:') && parent.label.includes(name)) return parent;
+            if (isExecutableLeafTestItem(parent) && (parent.label.includes(name) || name.includes(parent.label))) {
+                return parent;
+            }
             for (const [_, child] of parent.children) {
                 const found = findItemByName(child, name);
                 if (found) return found;
@@ -1640,7 +1660,8 @@ export class GherkinTestController {
                                     }
 
                                     const rawStatus = String(event.data.status || '').trim().toLowerCase();
-                                    const isFailure = ['failed', 'error', 'errored', 'hook_error', 'undefined', 'ambiguous'].includes(rawStatus) || currentScenarioFailed;
+                                    const normalizedResultStatus = normalizeStatus(rawStatus);
+                                    const isFailure = isFailureStatus(normalizedResultStatus) || currentScenarioFailed;
                                     if (isFailure) {
                                         itemReportedFailure = true;
                                         if (event.data.error_message) {
@@ -1679,10 +1700,20 @@ export class GherkinTestController {
                                         } else {
                                             finalizeNativeItem(targetScenarioItem, 'failed', msg, currentScenarioDuration * 1000 || undefined);
                                         }
-                                    } else if (rawStatus === 'skipped' || rawStatus === 'untested' || rawStatus === 'not_executed') {
+                                    } else if (normalizedResultStatus === 'passed') {
+                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
+                                    } else if (
+                                        normalizedResultStatus === 'skipped' ||
+                                        normalizedResultStatus === 'not_executed' ||
+                                        normalizedResultStatus === 'cancelled'
+                                    ) {
                                         finalizeNativeItem(targetScenarioItem, 'skipped');
                                     } else {
-                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
+                                        // Unknown / unrecognized status: NEVER infer pass in native Testing
+                                        const unknownMsg = new vscode.TestMessage(
+                                            `Runner reported unknown scenario status "${rawStatus || 'unknown'}". Outcome could not be confirmed.`
+                                        );
+                                        finalizeNativeItem(targetScenarioItem, 'errored', unknownMsg);
                                     }
                                     this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
                                     if (targetScenarioItem === currentScenarioItem) {

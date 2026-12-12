@@ -10,11 +10,13 @@ import {
     canTransitionRunStatus,
     canTransitionScenarioStatus,
     canTransitionStepStatus,
+    classifyExecutionStatus,
     computeCumulativeStepCosts,
     computeExecutionCounts,
     computeFailureClusters,
     computeFeatureBreakdown,
     computeObservedElapsedMs,
+    computePassRatePercent,
     computePerformanceSummary,
     computeRunComparisonDelta,
     computeTagBreakdown,
@@ -26,6 +28,7 @@ import {
     formatDurationMs,
     formatExecutionSummaryMarkdown,
     formatTimingProvenanceLabel,
+    getExecutableLeafScenarios,
     getScenarioComparisonKey,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
@@ -2243,5 +2246,264 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(normPerf.timingIncomplete, false);
         assert.strictEqual(normPerf.scenarioTimingSource, 'framework');
         assert.strictEqual(normPerf.stepTimingSource, 'framework');
+    });
+
+    test('Consistent execution counters & taxonomy: outline rows counted once, duplicate events, hook failures, partial/empty runs, unknown status, and clean recovery', () => {
+        // 1. Canonical status taxonomy and pass-rate helpers
+        assert.strictEqual(classifyExecutionStatus('passed'), 'passed');
+        assert.strictEqual(classifyExecutionStatus('undefined'), 'failed');
+        assert.strictEqual(classifyExecutionStatus('ambiguous'), 'failed');
+        assert.strictEqual(classifyExecutionStatus('hook_error'), 'errored');
+        assert.strictEqual(classifyExecutionStatus('skipped'), 'skipped');
+        assert.strictEqual(classifyExecutionStatus('untested'), 'not_executed');
+        assert.strictEqual(classifyExecutionStatus('aborted'), 'cancelled');
+        assert.strictEqual(classifyExecutionStatus('mystery_status'), 'unknown');
+        assert.strictEqual(computePassRatePercent(0, 0), undefined);
+        assert.strictEqual(computePassRatePercent(2, 3), 66.7);
+
+        // 2. Duplicate events + Scenario Outline rows counted once + hook failure + unknown status
+        const normalizer = new BehaveEventNormalizer('cnt-mixed');
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'cnt-mixed',
+            name: 'Mixed Counter Audit',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/counters',
+            capabilities: BEHAVE_CAPABILITIES,
+            selection: { kind: 'partial' },
+            totalSelected: 5,
+            timestamp: 1000
+        });
+
+        // Enqueue 2 outline rows + duplicate enqueue (same id and same testItemId under alias id)
+        const row1Desc = {
+            id: 'file:///ws/counters/f.feature#scenario:10',
+            testItemId: 'item-outline-row-1',
+            featureId: 'file:///ws/counters/f.feature',
+            featureName: 'Payments',
+            featureUri: 'file:///ws/counters/f.feature',
+            scenarioId: 'file:///ws/counters/f.feature#scenario:4',
+            scenarioName: 'Charge cards',
+            exampleId: 'file:///ws/counters/f.feature#scenario:10',
+            exampleGroup: 'Valid',
+            exampleGroupIndex: 0,
+            exampleRowIndex: 0,
+            exampleLabel: 'card=visa',
+            exampleColumns: ['card'],
+            exampleValues: ['visa'],
+            isOutlineExample: true,
+            tags: ['@payments', '@outline'],
+            line: 10
+        };
+        const row2Desc = {
+            ...row1Desc,
+            id: 'file:///ws/counters/f.feature#scenario:11',
+            testItemId: 'item-outline-row-2',
+            exampleId: 'file:///ws/counters/f.feature#scenario:11',
+            exampleRowIndex: 1,
+            exampleLabel: 'card=mc',
+            exampleValues: ['mc'],
+            line: 11
+        };
+        store.applyEvent({ type: 'scenario_enqueued', runId: 'cnt-mixed', scenario: row1Desc });
+        store.applyEvent({ type: 'scenario_enqueued', runId: 'cnt-mixed', scenario: row1Desc }); // exact duplicate
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'cnt-mixed',
+            scenario: { ...row1Desc, id: 'alias-row-1' } // alias sharing same testItemId
+        });
+        store.applyEvent({ type: 'scenario_enqueued', runId: 'cnt-mixed', scenario: row2Desc });
+
+        // Row 1 passes via normalizer, with a duplicate step event and duplicate scenario_result
+        const emit = (raw: any, ts: number) => {
+            const evs = normalizer.normalize(
+                raw,
+                (line) => (line === 10 ? row1Desc : line === 11 ? row2Desc : undefined),
+                ts
+            );
+            for (const e of evs) {
+                store.applyEvent(e);
+            }
+        };
+        emit({ event: 'scenario', data: { line: 10, name: 'Charge cards -- @1.1' } }, 1010);
+        emit({ event: 'step_start', data: { line: 5, keyword: 'Given', name: 'card visa' } }, 1020);
+        emit({ event: 'step', data: { line: 5, keyword: 'Given', name: 'card visa', status: 'passed', duration: 0.05 } }, 1070);
+        // Duplicate step emission without intervening step_start must not add a 2nd step
+        emit({ event: 'step', data: { line: 5, keyword: 'Given', name: 'card visa', status: 'passed', duration: 0.05 } }, 1075);
+        emit({ event: 'scenario_result', data: { line: 10, status: 'passed' } }, 1080);
+        emit({ event: 'scenario_result', data: { line: 10, status: 'failed', error_message: 'late dup' } }, 1090);
+
+        // Row 2 fails with a hook_error
+        emit({ event: 'scenario', data: { line: 11, name: 'Charge cards -- @1.2' } }, 1100);
+        emit({ event: 'scenario_result', data: { line: 11, status: 'hook_error', error_message: 'RuntimeError: before_scenario hook crashed' } }, 1150);
+
+        // Scenario 3 reports an unknown/unrecognized status
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'cnt-mixed',
+            scenario: {
+                id: 'file:///ws/counters/f.feature#scenario:20',
+                featureId: 'file:///ws/counters/f.feature',
+                featureName: 'Payments',
+                featureUri: 'file:///ws/counters/f.feature',
+                scenarioId: 'file:///ws/counters/f.feature#scenario:20',
+                scenarioName: 'Ambiguous outcome',
+                isOutlineExample: false,
+                tags: ['@payments'],
+                line: 20
+            }
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'cnt-mixed', scenarioId: 'file:///ws/counters/f.feature#scenario:20', timestamp: 1200 });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'cnt-mixed',
+            scenarioId: 'file:///ws/counters/f.feature#scenario:20',
+            status: 'mystery_status' as any,
+            endTime: 1230
+        });
+
+        // Partial run: only 3 of 5 selected scenarios were ever discovered/reported (2 unreported selected)
+        store.applyEvent({ type: 'run_finished', runId: 'cnt-mixed', timestamp: 1300 });
+
+        const mixedRun = store.getRun('cnt-mixed')!;
+        assert.strictEqual(mixedRun.scenarios[0].steps.length, 1, 'Duplicate step event must not inflate step count');
+        const leaves = getExecutableLeafScenarios(mixedRun);
+        assert.strictEqual(leaves.length, 3, 'Outline rows and scenarios must be counted once');
+
+        const counts = computeExecutionCounts(mixedRun);
+        assert.strictEqual(counts.selected, 5);
+        assert.strictEqual(counts.discovered, 3);
+        assert.strictEqual(counts.total, 5);
+        assert.strictEqual(counts.totalSelected, 5);
+        assert.strictEqual(counts.unreportedSelected, 2);
+        assert.strictEqual(counts.passed, 1);
+        assert.strictEqual(counts.failed, 0);
+        assert.strictEqual(counts.errored, 1);
+        assert.strictEqual(counts.failedTotal, 1);
+        assert.strictEqual(counts.executed, 2, 'Only passed + failedTotal count as executed (unknown excluded)');
+        assert.strictEqual(counts.unknown, 1);
+        assert.strictEqual(counts.notExecuted, 2, 'Unreported selected cases reconcile as notExecuted on terminal run');
+        assert.strictEqual(counts.skipped, 0);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.completed, 5);
+        assert.strictEqual(counts.progressPercent, 100);
+        assert.strictEqual(counts.passRatePercent, 50);
+        assert.strictEqual(
+            counts.passed + counts.failed + counts.errored + counts.running + counts.pending + counts.skipped + counts.notExecuted + counts.unknown + counts.cancelled,
+            counts.total,
+            'Status taxonomy buckets must partition total denominator exactly'
+        );
+
+        // Feature breakdown, tag breakdown, failure clusters, and Markdown export must reconcile
+        const features = computeFeatureBreakdown(mixedRun);
+        assert.strictEqual(features.length, 1);
+        assert.strictEqual(features[0].total, 3);
+        assert.strictEqual(features[0].executed, 2);
+        assert.strictEqual(features[0].passed, 1);
+        assert.strictEqual(features[0].errored, 1);
+        assert.strictEqual(features[0].failedTotal, 1);
+        assert.strictEqual(features[0].unknown, 1);
+        assert.strictEqual(features[0].passRatePercent, 50);
+
+        const tags = computeTagBreakdown(mixedRun);
+        const payTag = tags.find(t => t.tag === '@payments')!;
+        assert.strictEqual(payTag.total, 3);
+        assert.strictEqual(payTag.executed, 2);
+        assert.strictEqual(payTag.errored, 1);
+        assert.strictEqual(payTag.failedTotal, 1);
+        assert.strictEqual(payTag.unknown, 1);
+        assert.strictEqual(payTag.skipped, 0, 'Unknown must not be conflated with skipped in tag breakdown');
+        assert.strictEqual(payTag.passRatePercent, 50);
+
+        const clusters = computeFailureClusters(mixedRun);
+        assert.strictEqual(clusters.reduce((s, c) => s + c.count, 0), counts.failedTotal);
+
+        const md = formatExecutionSummaryMarkdown(mixedRun);
+        assert.ok(md.includes('50.0%'));
+        assert.ok(md.includes('1 errored'));
+        assert.ok(md.includes('2 not executed'));
+        assert.ok(md.includes('1 unknown'));
+        assert.ok(md.includes('2 executed · 3 discovered · 5 selected'));
+
+        // 3. Dynamic discovery (discovered > selected) preserves distinct selected vs discovered
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'cnt-dyn',
+            name: 'Dynamic Discovery Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/counters',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 2000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'cnt-dyn', scenarioId: 'd1', featureId: 'f', featureName: 'Dyn', scenarioName: 'Row 1', isOutlineExample: true, timestamp: 2010 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'cnt-dyn', scenarioId: 'd1', status: 'passed', endTime: 2020 });
+        store.applyEvent({ type: 'scenario_started', runId: 'cnt-dyn', scenarioId: 'd2', featureId: 'f', featureName: 'Dyn', scenarioName: 'Row 2', isOutlineExample: true, timestamp: 2030 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'cnt-dyn', scenarioId: 'd2', status: 'passed', endTime: 2040 });
+        store.applyEvent({ type: 'run_finished', runId: 'cnt-dyn', timestamp: 2050 });
+
+        const dynCounts = computeExecutionCounts(store.getRun('cnt-dyn')!);
+        assert.strictEqual(dynCounts.selected, 1, 'Original launch selection must stay immutable');
+        assert.strictEqual(dynCounts.discovered, 2);
+        assert.strictEqual(dynCounts.total, 2);
+        assert.strictEqual(dynCounts.executed, 2);
+        assert.strictEqual(dynCounts.passRatePercent, 100);
+
+        // 4. Empty / No-tests run (0 selected, 0 discovered)
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'cnt-empty',
+            name: 'No Tests Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/counters',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 0,
+            timestamp: 3000
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'cnt-empty', timestamp: 3010 });
+
+        const emptyRun = store.getRun('cnt-empty')!;
+        const emptyCounts = computeExecutionCounts(emptyRun);
+        assert.strictEqual(emptyCounts.selected, 0);
+        assert.strictEqual(emptyCounts.discovered, 0);
+        assert.strictEqual(emptyCounts.total, 0);
+        assert.strictEqual(emptyCounts.executed, 0);
+        assert.strictEqual(emptyCounts.completed, 0);
+        assert.strictEqual(emptyCounts.progressPercent, 0);
+        assert.strictEqual(emptyCounts.passRatePercent, undefined);
+        const emptyMd = formatExecutionSummaryMarkdown(emptyRun);
+        assert.ok(emptyMd.includes('**Pass Rate:** —'));
+        assert.ok(emptyMd.includes('0 executed · 0 selected'));
+
+        // 5. Normal success run afterwards confirms zero state contamination
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'cnt-clean',
+            name: 'Clean Success Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/counters',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 4000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'cnt-clean', scenarioId: 'c1', featureId: 'f', featureName: 'Clean', scenarioName: 'One', timestamp: 4010 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'cnt-clean', scenarioId: 'c1', status: 'passed', durationMs: 40, endTime: 4050 });
+        store.applyEvent({ type: 'scenario_started', runId: 'cnt-clean', scenarioId: 'c2', featureId: 'f', featureName: 'Clean', scenarioName: 'Two', timestamp: 4060 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'cnt-clean', scenarioId: 'c2', status: 'passed', durationMs: 60, endTime: 4120 });
+        store.applyEvent({ type: 'run_finished', runId: 'cnt-clean', timestamp: 4130 });
+
+        const cleanCounts = computeExecutionCounts(store.getRun('cnt-clean')!);
+        assert.strictEqual(cleanCounts.selected, 2);
+        assert.strictEqual(cleanCounts.discovered, 2);
+        assert.strictEqual(cleanCounts.executed, 2);
+        assert.strictEqual(cleanCounts.passed, 2);
+        assert.strictEqual(cleanCounts.failedTotal, 0);
+        assert.strictEqual(cleanCounts.passRatePercent, 100);
+        assert.strictEqual(cleanCounts.progressPercent, 100);
     });
 });
