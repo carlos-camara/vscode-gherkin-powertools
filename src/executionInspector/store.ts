@@ -155,10 +155,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     featureId: event.scenario.featureId,
                     featureName: event.scenario.featureName,
                     featureUri: event.scenario.featureUri,
+                    ruleName: event.scenario.ruleName,
                     scenarioId: event.scenario.scenarioId,
                     scenarioName: event.scenario.scenarioName,
                     exampleId: event.scenario.exampleId,
+                    exampleGroup: event.scenario.exampleGroup,
                     exampleLabel: event.scenario.exampleLabel,
+                    exampleRowValues: event.scenario.exampleRowValues,
                     isOutlineExample: event.scenario.isOutlineExample,
                     tags: event.scenario.tags ? [...event.scenario.tags] : undefined,
                     line: event.scenario.line,
@@ -200,10 +203,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     featureId: event.featureId || 'unknown-feature',
                     featureName: event.featureName || 'Unknown Feature',
                     featureUri: event.featureUri,
+                    ruleName: event.ruleName,
                     scenarioId: event.scenarioId,
                     scenarioName: event.scenarioName || 'Unnamed Scenario',
                     exampleId: event.exampleId,
+                    exampleGroup: event.exampleGroup,
                     exampleLabel: event.exampleLabel,
+                    exampleRowValues: event.exampleRowValues,
                     isOutlineExample: Boolean(event.isOutlineExample),
                     tags: event.tags,
                     line: event.line
@@ -676,7 +682,12 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
         for (let i = idx + 1; i < this.runOrder.length; i++) {
             const candidate = this.runsById.get(this.runOrder[i]);
-            if (candidate && isTerminalRunStatus(candidate.status) && candidate.workspaceId === current.workspaceId) {
+            if (
+                candidate &&
+                isTerminalRunStatus(candidate.status) &&
+                candidate.workspaceId === current.workspaceId &&
+                candidate.framework.trim().toLowerCase() === current.framework.trim().toLowerCase()
+            ) {
                 return candidate;
             }
         }
@@ -947,10 +958,13 @@ export class ExecutionResultStore implements vscode.Disposable {
             featureId: string;
             featureName: string;
             featureUri?: string;
+            ruleName?: string;
             scenarioId: string;
             scenarioName: string;
             exampleId?: string;
+            exampleGroup?: string;
             exampleLabel?: string;
+            exampleRowValues?: string;
             isOutlineExample: boolean;
             tags?: string[];
             line?: number;
@@ -970,10 +984,13 @@ export class ExecutionResultStore implements vscode.Disposable {
             featureId: seed.featureId,
             featureName: seed.featureName,
             featureUri: seed.featureUri,
+            ruleName: seed.ruleName,
             scenarioId: seed.scenarioId,
             scenarioName: seed.scenarioName,
             exampleId: seed.exampleId,
+            exampleGroup: seed.exampleGroup,
             exampleLabel: seed.exampleLabel,
+            exampleRowValues: seed.exampleRowValues,
             isOutlineExample: seed.isOutlineExample,
             tags: seed.tags ? [...seed.tags] : undefined,
             line: seed.line,

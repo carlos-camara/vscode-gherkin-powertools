@@ -12,7 +12,14 @@ import {
     setSessionExecutionArgs
 } from '../../execution';
 import { ExecutionResultStore } from '../../executionInspector/store';
-import { computeExecutionCounts, isTerminalRunStatus, isTerminalScenarioStatus, isTerminalStepStatus } from '../../executionInspector/models';
+import {
+    computeExecutionCounts,
+    computeRunComparisonDelta,
+    getScenarioComparisonKey,
+    isTerminalRunStatus,
+    isTerminalScenarioStatus,
+    isTerminalStepStatus
+} from '../../executionInspector/models';
 
 suite('GherkinTestController Test Suite', () => {
     let originalGetWorkspaceFolder: any;
@@ -2360,6 +2367,197 @@ Feature: Debug Feature
             (vscode.window as any).showWarningMessage = origWarn;
             cp.spawn = originalSpawn;
             concurrentController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
+
+    test('Scenario comparison integration: same names in different files, multiple Examples blocks, duplicate rows, line-shift edits, and renames through GherkinTestController', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = vscode.Uri.file(path.join(tempDir, 'compare-ws')).fsPath;
+        fs.mkdirSync(path.join(wsRoot, 'v1'), { recursive: true });
+        fs.mkdirSync(path.join(wsRoot, 'v2'), { recursive: true });
+
+        const v1Uri = vscode.Uri.file(path.join(wsRoot, 'v1', 'auth.feature'));
+        const v2Uri = vscode.Uri.file(path.join(wsRoot, 'v2', 'auth.feature'));
+        const pricingUri = vscode.Uri.file(path.join(wsRoot, 'pricing.feature'));
+
+        fs.writeFileSync(v1Uri.fsPath, [
+            'Feature: Authentication',
+            '  Scenario: Sign in',
+            '    Given v1 login'
+        ].join('\n'));
+        fs.writeFileSync(v2Uri.fsPath, [
+            'Feature: Authentication',
+            '  Scenario: Sign in',
+            '    Given v2 login'
+        ].join('\n'));
+        fs.writeFileSync(pricingUri.fsPath, [
+            'Feature: Pricing',
+            '  Scenario: Legacy quote',
+            '    Given legacy pricing',
+            '  Scenario Outline: Tier pricing',
+            '    Given tier <tier> in <region> with <discount>',
+            '    Examples: Domestic',
+            '      | tier | region | discount |',
+            '      | gold | eu     | 10       |',
+            '      | gold | eu     | 20       |',
+            '    Examples: International',
+            '      | tier   | region | discount |',
+            '      | gold   | eu     | 10       |',
+            '      | silver | us     | 5        |',
+            '      | silver | us     | 5        |'
+        ].join('\n'));
+
+        const wsFolder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(wsRoot), name: 'compare-ws', index: 0 };
+        (vscode.workspace as any).getWorkspaceFolder = () => wsFolder;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-compare-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const cmpController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = cmpController as any;
+        const v1File = priv.getOrCreateFile(v1Uri);
+        const v2File = priv.getOrCreateFile(v2Uri);
+        const pricingFile = priv.getOrCreateFile(pricingUri);
+
+        let scenarioStatusesByFile: Record<string, Array<{ line: number; name: string; status: 'passed' | 'failed' }>> = {};
+
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const targetArg = args[args.length - 1] || '';
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                const matchedKey = Object.keys(scenarioStatusesByFile).find(k => targetArg.toLowerCase().includes(k));
+                const list = matchedKey ? scenarioStatusesByFile[matchedKey] : [];
+                let hadFailure = false;
+                for (const sc of list) {
+                    if (sc.status === 'failed') {
+                        hadFailure = true;
+                    }
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:${JSON.stringify({ event: 'scenario', data: { line: sc.line, name: sc.name } })}\n`));
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:${JSON.stringify({ event: 'scenario_result', data: { line: sc.line, status: sc.status } })}\n`));
+                }
+                child.emit('close', hadFailure ? 1 : 0);
+            }, 10);
+            return child;
+        };
+
+        const runAll = async () => {
+            await priv.parseTestsInFileContents(v1File);
+            await priv.parseTestsInFileContents(v2File);
+            await priv.parseTestsInFileContents(pricingFile);
+            const cts = new vscode.CancellationTokenSource();
+            try {
+                await priv.runHandler(new vscode.TestRunRequest([v1File, v2File, pricingFile]), cts.token, 'run');
+            } finally {
+                cts.dispose();
+            }
+            return store.getLatestRun()!;
+        };
+
+        try {
+            // Run 1: all unique scenarios pass, one duplicate silver row passes and one fails
+            scenarioStatusesByFile = {
+                'v1': [{ line: 2, name: 'Sign in', status: 'passed' }],
+                'v2': [{ line: 2, name: 'Sign in', status: 'passed' }],
+                'pricing': [
+                    { line: 2, name: 'Legacy quote', status: 'passed' },
+                    { line: 8, name: 'Tier pricing', status: 'passed' },
+                    { line: 9, name: 'Tier pricing', status: 'failed' },
+                    { line: 12, name: 'Tier pricing', status: 'passed' },
+                    { line: 13, name: 'Tier pricing', status: 'passed' },
+                    { line: 14, name: 'Tier pricing', status: 'failed' }
+                ]
+            };
+            const run1 = await runAll();
+            assert.strictEqual(run1.scenarios.length, 8);
+
+            // Edit v1/auth.feature to shift line numbers (+3 comment lines) and rename "Legacy quote" -> "Modern quote" in pricing.feature
+            fs.writeFileSync(v1Uri.fsPath, [
+                '# shift line 1',
+                '# shift line 2',
+                '# shift line 3',
+                'Feature: Authentication',
+                '  Scenario: Sign in',
+                '    Given v1 login'
+            ].join('\n'));
+            fs.writeFileSync(pricingUri.fsPath, [
+                'Feature: Pricing',
+                '  Scenario: Modern quote',
+                '    Given modern pricing',
+                '  Scenario Outline: Tier pricing',
+                '    Given tier <tier> in <region> with <discount>',
+                '    Examples: Domestic',
+                '      | tier | region | discount |',
+                '      | gold | eu     | 10       |',
+                '      | gold | eu     | 20       |',
+                '    Examples: International',
+                '      | tier   | region | discount |',
+                '      | gold   | eu     | 10       |',
+                '      | silver | us     | 5        |',
+                '      | silver | us     | 5        |'
+            ].join('\n'));
+
+            // Run 2: v1/auth.feature (now line 5!) regresses, v2/auth.feature stays passed,
+            // Domestic discount=20 (line 9) is FIXED, International gold (line 12) REGRESSES,
+            // both duplicate silver rows (lines 13 & 14) fail, Modern quote fails
+            scenarioStatusesByFile = {
+                'v1': [{ line: 5, name: 'Sign in', status: 'failed' }],
+                'v2': [{ line: 2, name: 'Sign in', status: 'passed' }],
+                'pricing': [
+                    { line: 2, name: 'Modern quote', status: 'failed' },
+                    { line: 8, name: 'Tier pricing', status: 'passed' },
+                    { line: 9, name: 'Tier pricing', status: 'passed' },
+                    { line: 12, name: 'Tier pricing', status: 'failed' },
+                    { line: 13, name: 'Tier pricing', status: 'failed' },
+                    { line: 14, name: 'Tier pricing', status: 'failed' }
+                ]
+            };
+            const run2 = await runAll();
+            const delta = computeRunComparisonDelta(run2, run1)!;
+
+            // Verify Domestic vs International and 3-column rows produced distinct comparison keys
+            const domesticRow1 = run2.scenarios.find(s => s.featureUri?.toLowerCase().includes('pricing.feature') && s.line === 8)!;
+            const domesticRow2 = run2.scenarios.find(s => s.featureUri?.toLowerCase().includes('pricing.feature') && s.line === 9)!;
+            const intlGoldRow = run2.scenarios.find(s => s.featureUri?.toLowerCase().includes('pricing.feature') && s.line === 12)!;
+            assert.strictEqual(domesticRow1.exampleGroup, 'Domestic');
+            assert.strictEqual(intlGoldRow.exampleGroup, 'International');
+            assert.notStrictEqual(getScenarioComparisonKey(domesticRow1, run2), getScenarioComparisonKey(domesticRow2, run2));
+            assert.notStrictEqual(getScenarioComparisonKey(domesticRow1, run2), getScenarioComparisonKey(intlGoldRow, run2));
+
+            // 5 unambiguous matches: v1 Sign in (line shifted 2->5!), v2 Sign in, Domestic 10, Domestic 20, International gold
+            assert.strictEqual(delta.matchedCount, 5);
+            assert.strictEqual(delta.regressionScenarioIds.length, 2, 'Only v1 Sign in and International gold should be flagged as regressions');
+            assert.ok(delta.regressionScenarioIds.some(id => id.includes('v1') && id.endsWith('#scenario:5')));
+            assert.ok(delta.regressionScenarioIds.some(id => id.includes('pricing.feature') && id.endsWith('#scenario:12')));
+            assert.strictEqual(delta.fixedScenarioIds.length, 1);
+            assert.ok(delta.fixedScenarioIds[0].endsWith('#scenario:9'));
+
+            // Duplicate silver rows (lines 13 & 14) surfaced explicitly as ambiguous without guessing
+            assert.strictEqual(delta.ambiguousScenarioIds.length, 2);
+            assert.strictEqual(delta.ambiguousMatches.length, 1);
+            assert.strictEqual(delta.ambiguousMatches[0].reason, 'duplicate_in_both');
+
+            // Renamed scenario ("Legacy quote" -> "Modern quote" at identical line 2) NOT guessed as regression
+            assert.strictEqual(delta.unmatchedScenarioIds.length, 1);
+            assert.ok(delta.unmatchedScenarioIds[0].includes('pricing.feature#scenario:2'));
+            assert.strictEqual(delta.removedPreviousScenarioIds.length, 1);
+            assert.ok(delta.removedPreviousScenarioIds[0].includes('pricing.feature#scenario:2'));
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            cmpController.dispose();
             store.dispose();
             clearAllExecutionReservations();
         }

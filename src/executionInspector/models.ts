@@ -86,10 +86,13 @@ export interface ScenarioExecution {
     featureId: string;
     featureName: string;
     featureUri?: string;
+    ruleName?: string;
     scenarioId: string;
     scenarioName: string;
     exampleId?: string;
+    exampleGroup?: string;
     exampleLabel?: string;
+    exampleRowValues?: string;
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
@@ -244,15 +247,33 @@ export interface FailureCluster {
     scenarioIds: string[];
 }
 
+export type AmbiguousComparisonReason =
+    | 'duplicate_in_current'
+    | 'duplicate_in_previous'
+    | 'duplicate_in_both';
+
+export interface AmbiguousComparisonMatch {
+    comparisonKey: string;
+    label: string;
+    currentScenarioIds: string[];
+    previousScenarioIds: string[];
+    reason: AmbiguousComparisonReason;
+}
+
 export interface RunComparisonDelta {
     previousRunId: string;
     previousSequenceNumber: number;
     previousRunName: string;
     passRateDelta?: number;
     durationDeltaMs?: number;
+    matchedCount: number;
     regressionScenarioIds: string[];
     fixedScenarioIds: string[];
     stillFailingScenarioIds: string[];
+    ambiguousScenarioIds: string[];
+    ambiguousMatches: AmbiguousComparisonMatch[];
+    unmatchedScenarioIds: string[];
+    removedPreviousScenarioIds: string[];
 }
 
 export interface ExecutionSelectionState {
@@ -285,10 +306,13 @@ export type NormalizedExecutionEvent =
               featureId: string;
               featureName: string;
               featureUri?: string;
+              ruleName?: string;
               scenarioId: string;
               scenarioName: string;
               exampleId?: string;
+              exampleGroup?: string;
               exampleLabel?: string;
+              exampleRowValues?: string;
               isOutlineExample: boolean;
               tags?: string[];
               line?: number;
@@ -302,9 +326,12 @@ export type NormalizedExecutionEvent =
           featureId?: string;
           featureName?: string;
           featureUri?: string;
+          ruleName?: string;
           scenarioName?: string;
           exampleId?: string;
+          exampleGroup?: string;
           exampleLabel?: string;
+          exampleRowValues?: string;
           isOutlineExample?: boolean;
           tags?: string[];
           line?: number;
@@ -726,11 +753,12 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
     const byFeature = new Map<string, FeatureBreakdownEntry & { measuredDurationSum: number; hasDuration: boolean }>();
 
     for (const sc of run.scenarios) {
-        const key = sc.featureId || sc.featureName || 'Feature';
+        const resourceKey = normalizeComparisonResource(sc);
+        const key = resourceKey || sc.featureId || sc.featureName || 'Feature';
         let entry = byFeature.get(key);
         if (!entry) {
             entry = {
-                featureId: key,
+                featureId: sc.featureId || key,
                 featureName: sc.featureName || 'Feature',
                 featureUri: sc.featureUri,
                 total: 0,
@@ -1134,41 +1162,177 @@ export function computeFailureClusters(run: ExecutionRun): FailureCluster[] {
     return Array.from(map.values()).sort((a, b) => b.count - a.count || a.signature.localeCompare(b.signature));
 }
 
-function getScenarioComparisonKey(sc: ScenarioExecution): string {
-    return `${sc.featureName}::${sc.scenarioName}::${sc.exampleLabel || ''}`;
+function normalizeCanonicalComparisonUri(raw: string | undefined): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (trimmed.toLowerCase().startsWith('file://')) {
+        return process.platform === 'linux' ? trimmed : trimmed.toLowerCase();
+    }
+    return trimmed;
+}
+
+function normalizeComparisonResource(
+    sc: Pick<ScenarioExecution, 'featureUri' | 'featureId' | 'featureName'>
+): string {
+    const uri = normalizeCanonicalComparisonUri(sc.featureUri);
+    if (uri) {
+        return uri;
+    }
+    const featureId = normalizeCanonicalComparisonUri(sc.featureId);
+    if (featureId) {
+        return featureId;
+    }
+    return (sc.featureName ?? '').trim();
+}
+
+function formatComparisonScenarioLabel(sc: ScenarioExecution): string {
+    const base = sc.featureName ? `${sc.featureName} > ${sc.scenarioName}` : sc.scenarioName;
+    const exParts: string[] = [];
+    if (sc.exampleGroup) {
+        exParts.push(sc.exampleGroup);
+    }
+    if (sc.exampleLabel || sc.exampleRowValues) {
+        exParts.push(sc.exampleLabel || sc.exampleRowValues || '');
+    }
+    return exParts.length > 0 ? `${base} [${exParts.join(' · ')}]` : base;
+}
+
+/**
+ * Computes the cross-run comparison identity for a scenario or Scenario Outline example row.
+ *
+ * Intentionally distinct from the within-run `ScenarioExecution.id` (which includes line numbers
+ * so every executed test case inside a single run stays uniquely addressable):
+ * - Scoped by `(project/workspaceId, framework, canonicalResource, ruleName, scenarioName, exampleGroup, exampleRowValues)`.
+ * - Excludes fragile line numbers so inserting/deleting lines above a scenario preserves cross-run matching.
+ * - Uses structured JSON array serialization so delimiter characters like `::` inside names can never collide.
+ */
+export function getScenarioComparisonKey(
+    sc: ScenarioExecution,
+    runContext?: { workspaceId?: string; framework?: string }
+): string {
+    const project = normalizeCanonicalComparisonUri(runContext?.workspaceId ?? sc.workspaceId);
+    const framework = (runContext?.framework ?? sc.framework ?? '').trim().toLowerCase();
+    const resource = normalizeComparisonResource(sc);
+    const rule = (sc.ruleName ?? '').trim();
+    const scenario = (sc.scenarioName ?? '').trim();
+    const isExample = Boolean(sc.isOutlineExample || sc.exampleGroup || sc.exampleRowValues || sc.exampleLabel);
+    const exampleKind = isExample ? 'example' : 'scenario';
+    const exampleGroup = isExample ? (sc.exampleGroup ?? '').trim() : '';
+    const exampleRow = isExample ? (sc.exampleRowValues ?? sc.exampleLabel ?? '').trim() : '';
+
+    return JSON.stringify([project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow]);
 }
 
 /**
  * Computes real in-session regressions, newly fixed cases, pass-rate delta, and duration delta
- * against the immediately preceding completed run in the same workspace (retained in memory).
+ * against a previous completed run in the same workspace and framework.
+ *
+ * Never overwrites colliding cases and never guesses across ambiguous duplicates:
+ * - Only 1-to-1 unique keys participate in regression/fix/still-failing classification.
+ * - Duplicate keys in the current run, previous run, or both are surfaced explicitly in
+ *   `ambiguousScenarioIds` and `ambiguousMatches`.
+ * - Renamed, newly added, or removed scenarios are surfaced in `unmatchedScenarioIds` /
+ *   `removedPreviousScenarioIds` rather than matched speculatively by line number.
  */
 export function computeRunComparisonDelta(current: ExecutionRun, previous: ExecutionRun | undefined): RunComparisonDelta | undefined {
-    if (!previous || previous.id === current.id || previous.workspaceId !== current.workspaceId) {
+    if (
+        !previous ||
+        previous.id === current.id ||
+        normalizeCanonicalComparisonUri(previous.workspaceId) !== normalizeCanonicalComparisonUri(current.workspaceId) ||
+        previous.framework.trim().toLowerCase() !== current.framework.trim().toLowerCase()
+    ) {
         return undefined;
     }
 
-    const prevMap = new Map<string, ScenarioExecution>();
+    const prevBuckets = new Map<string, ScenarioExecution[]>();
     for (const sc of previous.scenarios) {
-        prevMap.set(getScenarioComparisonKey(sc), sc);
+        const key = getScenarioComparisonKey(sc, previous);
+        const bucket = prevBuckets.get(key);
+        if (bucket) {
+            bucket.push(sc);
+        } else {
+            prevBuckets.set(key, [sc]);
+        }
     }
 
+    const curBuckets = new Map<string, ScenarioExecution[]>();
+    for (const sc of current.scenarios) {
+        const key = getScenarioComparisonKey(sc, current);
+        const bucket = curBuckets.get(key);
+        if (bucket) {
+            bucket.push(sc);
+        } else {
+            curBuckets.set(key, [sc]);
+        }
+    }
+
+    let matchedCount = 0;
     const regressionScenarioIds: string[] = [];
     const fixedScenarioIds: string[] = [];
     const stillFailingScenarioIds: string[] = [];
+    const ambiguousScenarioIds: string[] = [];
+    const ambiguousMatches: AmbiguousComparisonMatch[] = [];
+    const unmatchedScenarioIds: string[] = [];
+    const removedPreviousScenarioIds: string[] = [];
 
-    for (const sc of current.scenarios) {
-        const prevSc = prevMap.get(getScenarioComparisonKey(sc));
-        if (!prevSc) {
+    for (const [key, curList] of curBuckets.entries()) {
+        const prevList = prevBuckets.get(key) ?? [];
+        if (curList.length === 1 && prevList.length === 1) {
+            matchedCount++;
+            const sc = curList[0];
+            const prevSc = prevList[0];
+            const curFailed = isFailureStatus(sc.status);
+            const prevFailed = isFailureStatus(prevSc.status);
+            if (prevSc.status === 'passed' && curFailed) {
+                regressionScenarioIds.push(sc.id);
+            } else if (prevFailed && sc.status === 'passed') {
+                fixedScenarioIds.push(sc.id);
+            } else if (prevFailed && curFailed) {
+                stillFailingScenarioIds.push(sc.id);
+            }
             continue;
         }
-        const curFailed = isFailureStatus(sc.status);
-        const prevFailed = isFailureStatus(prevSc.status);
-        if (prevSc.status === 'passed' && curFailed) {
-            regressionScenarioIds.push(sc.id);
-        } else if (prevFailed && sc.status === 'passed') {
-            fixedScenarioIds.push(sc.id);
-        } else if (prevFailed && curFailed) {
-            stillFailingScenarioIds.push(sc.id);
+
+        if (curList.length > 1 || prevList.length > 1) {
+            const reason: AmbiguousComparisonReason =
+                curList.length > 1 && prevList.length > 1
+                    ? 'duplicate_in_both'
+                    : curList.length > 1
+                        ? 'duplicate_in_current'
+                        : 'duplicate_in_previous';
+            for (const sc of curList) {
+                ambiguousScenarioIds.push(sc.id);
+            }
+            ambiguousMatches.push({
+                comparisonKey: key,
+                label: formatComparisonScenarioLabel(curList[0]),
+                currentScenarioIds: curList.map(s => s.id),
+                previousScenarioIds: prevList.map(s => s.id),
+                reason
+            });
+            continue;
+        }
+
+        // curList.length === 1 && prevList.length === 0 (newly added or renamed scenario)
+        unmatchedScenarioIds.push(curList[0].id);
+    }
+
+    for (const [key, prevList] of prevBuckets.entries()) {
+        if (curBuckets.has(key)) {
+            continue;
+        }
+        if (prevList.length === 1) {
+            removedPreviousScenarioIds.push(prevList[0].id);
+        } else if (prevList.length > 1) {
+            ambiguousMatches.push({
+                comparisonKey: key,
+                label: formatComparisonScenarioLabel(prevList[0]),
+                currentScenarioIds: [],
+                previousScenarioIds: prevList.map(s => s.id),
+                reason: 'duplicate_in_previous'
+            });
         }
     }
 
@@ -1192,9 +1356,14 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         previousRunName: previous.name,
         passRateDelta,
         durationDeltaMs,
+        matchedCount,
         regressionScenarioIds,
         fixedScenarioIds,
-        stillFailingScenarioIds
+        stillFailingScenarioIds,
+        ambiguousScenarioIds,
+        ambiguousMatches,
+        unmatchedScenarioIds,
+        removedPreviousScenarioIds
     };
 }
 
@@ -1242,6 +1411,9 @@ export function formatExecutionSummaryMarkdown(
         }
         if (delta.fixedScenarioIds.length > 0) {
             deltaBits.push(`${delta.fixedScenarioIds.length} fixed`);
+        }
+        if (delta.ambiguousScenarioIds.length > 0) {
+            deltaBits.push(`${delta.ambiguousScenarioIds.length} ambiguous (not guessed)`);
         }
         if (delta.durationDeltaMs !== undefined) {
             const sign = delta.durationDeltaMs > 0 ? '+' : '-';

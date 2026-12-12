@@ -373,11 +373,19 @@ export function buildInspectorSnapshot(
         const tagBreakdown = computeTagBreakdown(selectedRun);
         const failureClusters = computeFailureClusters(selectedRun);
         const comparableRuns = allRuns
-            .filter(r => r.id !== selectedRun.id && isTerminalRunStatus(r.status) && r.workspaceId === selectedRun.workspaceId)
+            .filter(r =>
+                r.id !== selectedRun.id &&
+                isTerminalRunStatus(r.status) &&
+                r.workspaceId === selectedRun.workspaceId &&
+                r.framework.trim().toLowerCase() === selectedRun.framework.trim().toLowerCase()
+            )
             .map(r => ({ id: r.id, sequenceNumber: r.sequenceNumber, name: r.name }));
         const requestedBase = compareRunId ? store.getRun(compareRunId) : undefined;
         const baselineRun =
-            requestedBase && requestedBase.id !== selectedRun.id && requestedBase.workspaceId === selectedRun.workspaceId
+            requestedBase &&
+            requestedBase.id !== selectedRun.id &&
+            requestedBase.workspaceId === selectedRun.workspaceId &&
+            requestedBase.framework.trim().toLowerCase() === selectedRun.framework.trim().toLowerCase()
                 ? requestedBase
                 : store.getPreviousCompletedRun(selectedRun.id);
         const comparisonDelta = computeRunComparisonDelta(selectedRun, baselineRun);
@@ -825,6 +833,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 .meta-pill.historical { border-style: dashed; }
 .meta-pill.delta-good { background: color-mix(in srgb, var(--ei-passed) 12%, transparent); border-color: color-mix(in srgb, var(--ei-passed) 28%, transparent); color: var(--ei-passed); }
 .meta-pill.delta-bad { background: color-mix(in srgb, var(--ei-failed) 12%, transparent); border-color: color-mix(in srgb, var(--ei-failed) 28%, transparent); color: var(--ei-failed); }
+.meta-pill.delta-warn { background: color-mix(in srgb, var(--ei-warning) 14%, transparent); border-color: color-mix(in srgb, var(--ei-warning) 34%, transparent); color: var(--ei-warning); }
 .meta-pill.clickable { cursor: pointer; transition: filter 140ms var(--ei-ease), transform 100ms var(--ei-ease); }
 .meta-pill.clickable:hover { filter: brightness(1.12); transform: translateY(-0.5px); }
 
@@ -3321,6 +3330,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             }
             if (delta && delta.fixedScenarioIds.length > 0) {
                 pills.push('<span class="meta-pill delta-good" title="Failed in Run #' + delta.previousSequenceNumber + ' and passed here">' + svgIcon('check', 11) + ' ' + delta.fixedScenarioIds.length + ' Fixed</span>');
+            }
+            if (delta && delta.ambiguousScenarioIds && delta.ambiguousScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill delta-warn" title="' + delta.ambiguousScenarioIds.length + ' test case(s) had duplicate identities against Run #' + delta.previousSequenceNumber + ' and were not guessed">⚠ ' + delta.ambiguousScenarioIds.length + ' Ambiguous</span>');
             }
             if (delta && typeof delta.passRateDelta === 'number' && delta.passRateDelta !== 0) {
                 const up = delta.passRateDelta > 0;
