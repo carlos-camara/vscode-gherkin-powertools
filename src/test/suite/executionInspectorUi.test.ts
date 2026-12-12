@@ -723,4 +723,156 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             new Function(scriptMatch[1]);
         });
     });
+
+    test('Inspector actions gate unsupported outline row rerun, unsupported debug, deleted rerunRun without broadening, and warn on partial skips', async () => {
+        const fakeSymbolCache = { getStepDefinitions: async () => [] } as any;
+        const warnings: string[] = [];
+        const origWarn = vscode.window.showWarningMessage;
+        (vscode.window as any).showWarningMessage = async (msg: string) => { warnings.push(msg); };
+
+        // 1. Framework lacking outlineExampleGranularity and debugging gates all unsupported actions cleanly
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'limited-fw-run',
+            name: 'Limited Framework',
+            framework: 'Cucumber.js',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: {
+                ...BEHAVE_CAPABILITIES,
+                debugging: false,
+                outlineExampleGranularity: false
+            },
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        store.applyEvent({
+            type: 'scenario_started',
+            runId: 'limited-fw-run',
+            scenarioId: 'sc-row-1',
+            featureId: 'f1',
+            featureName: 'Matrix',
+            featureUri: 'file:///repo/matrix.feature',
+            scenarioName: 'Matrix Outline',
+            exampleId: 'row-1',
+            exampleLabel: 'x=1',
+            isOutlineExample: true,
+            line: 10,
+            timestamp: 1010
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'limited-fw-run',
+            scenarioId: 'sc-row-1',
+            status: 'failed',
+            endTime: 1050
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'limited-fw-run', timestamp: 1060 });
+
+        // 2. Deleted-source run + evicted-history run
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'deleted-run',
+            name: 'Deleted Feature',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 2000
+        });
+        store.applyEvent({
+            type: 'scenario_started',
+            runId: 'deleted-run',
+            scenarioId: 'sc-del',
+            featureId: 'f-del',
+            featureName: 'Gone',
+            featureUri: 'file:///repo/gone.feature',
+            scenarioName: 'Gone Scenario',
+            isOutlineExample: false,
+            line: 4,
+            timestamp: 2010
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'deleted-run',
+            scenarioId: 'sc-del',
+            status: 'failed',
+            endTime: 2040
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'deleted-run', timestamp: 2050 });
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'evicted-run',
+            name: 'Evicted Origin Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 3000
+        });
+        store.applyEvent({
+            type: 'scenario_started',
+            runId: 'evicted-run',
+            scenarioId: 'sc-e1',
+            featureId: 'f-e',
+            featureName: 'E',
+            featureUri: 'file:///repo/e.feature',
+            scenarioName: 'E1',
+            isOutlineExample: false,
+            line: 2,
+            timestamp: 3010
+        });
+        store.applyEvent({ type: 'scenario_finished', runId: 'evicted-run', scenarioId: 'sc-e1', status: 'failed', endTime: 3020 });
+        store.applyEvent({ type: 'run_finished', runId: 'evicted-run', timestamp: 3030 });
+
+        let rerunTargetCalls = 0;
+        let rerunTargetsCalls = 0;
+        let debugTargetCalls = 0;
+        const fakeRunner = {
+            async rerunTarget() { rerunTargetCalls++; return { executed: true }; },
+            async rerunTargets() {
+                rerunTargetsCalls++;
+                return { executed: true, resolvedCount: 1, skippedCount: 1 };
+            },
+            async rerunRun(runId: string) {
+                if (runId === 'deleted-run') {
+                    return { executed: false, reason: 'Source feature file no longer exists on disk (gone.feature).' };
+                }
+                return { executed: false, reason: 'Original run targets are no longer retained.' };
+            },
+            async debugTarget() { debugTargetCalls++; return { executed: true }; }
+        };
+
+        const controller = new ExecutionInspectorController(store, fakeSymbolCache, fakeRunner, 10);
+        try {
+            if (vscode.workspace.isTrusted) {
+                // Unsupported outline row rerun & failed rerun & debug -> gated, 0 runner calls
+                await controller.handleWebviewMessage({ type: 'rerunScenario', runId: 'limited-fw-run', scenarioId: 'sc-row-1' });
+                await controller.handleWebviewMessage({ type: 'rerunFailed', runId: 'limited-fw-run' });
+                await controller.handleWebviewMessage({ type: 'debugScenario', runId: 'limited-fw-run', scenarioId: 'sc-row-1' });
+                assert.strictEqual(rerunTargetCalls, 0);
+                assert.strictEqual(rerunTargetsCalls, 0);
+                assert.strictEqual(debugTargetCalls, 0);
+                assert.ok(warnings.some(w => w.includes('Outline example')));
+
+                // Deleted-source rerunRun surfaces reason directly and does NOT fall through to rerunTargets
+                warnings.length = 0;
+                await controller.handleWebviewMessage({ type: 'rerunRun', runId: 'deleted-run' });
+                assert.strictEqual(rerunTargetsCalls, 0, 'Deleted-source rerunRun must NOT fall back to rerunTargets');
+                assert.ok(warnings.some(w => w.includes('no longer exists')));
+
+                // Evicted-origin rerunRun falls back to rerunTargets and warns about skipped stale targets
+                warnings.length = 0;
+                await controller.handleWebviewMessage({ type: 'rerunRun', runId: 'evicted-run' });
+                assert.strictEqual(rerunTargetsCalls, 1);
+                assert.ok(warnings.some(w => w.includes('skipped 1')));
+            }
+        } finally {
+            (vscode.window as any).showWarningMessage = origWarn;
+            controller.dispose();
+        }
+    });
 });

@@ -806,6 +806,35 @@ export async function resolveBehaveExecutionDetails(
     return { executable, args, source };
 }
 
+/**
+ * Returns `true` when `uri` is a local `file:` URI located inside an existing
+ * workspace folder on disk, yet the `.feature` file itself no longer exists.
+ * Skips remote/virtual schemes and synthetic paths outside the workspace root.
+ */
+export function isDeletedWorkspaceFeatureFile(
+    uri: vscode.Uri,
+    workspaceFolder?: vscode.WorkspaceFolder
+): boolean {
+    if (uri.scheme !== 'file') {
+        return false;
+    }
+    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
+    if (!folder || folder.uri.scheme !== 'file') {
+        return false;
+    }
+    const folderPath = folder.uri.fsPath;
+    if (!fs.existsSync(folderPath)) {
+        return false;
+    }
+    const normFolder = process.platform === 'linux' ? folderPath : folderPath.toLowerCase();
+    const normFile = process.platform === 'linux' ? uri.fsPath : uri.fsPath.toLowerCase();
+    const rel = path.relative(normFolder, normFile);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+        return false;
+    }
+    return !fs.existsSync(uri.fsPath);
+}
+
 export async function runBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     if (!workspaceFolder) {
@@ -835,6 +864,10 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
             throw err;
         }
         if (!details) {
+            return;
+        }
+        if (isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+            vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
             return;
         }
 
@@ -961,15 +994,19 @@ export async function debugBehave(
     onEvent?: (event: any) => void,
     token?: vscode.CancellationToken,
     preSnapshottedAdditionalArgs?: readonly string[]
-) {
+): Promise<boolean> {
     if (token?.isCancellationRequested) {
-        return;
+        return false;
     }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+    if (isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+        vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
+        return false;
+    }
     const reservation = tryReserveExecution(uri, line, 'debug', workspaceFolder);
     if (!reservation) {
         vscode.window.showWarningMessage('This test is already running.');
-        return;
+        return false;
     }
 
     // Capture immutable argument snapshot synchronously at launch before any async prompt/setup
@@ -990,12 +1027,12 @@ export async function debugBehave(
             if (action === 'Install Python Extension') {
                 vscode.commands.executeCommand('extension.open', 'ms-python.python');
             }
-            return;
+            return false;
         }
 
         if (!workspaceFolder) {
             vscode.window.showErrorMessage('Open a workspace to start debugging.');
-            return;
+            return false;
         }
 
         const additionalArgs = [...launchAdditionalArgs];
@@ -1051,10 +1088,11 @@ export async function debugBehave(
         };
 
         delegatedToPromise = true;
-        return await new Promise<void>(async (resolve, reject) => {
+        return await new Promise<boolean>(async (resolve, reject) => {
             let activeSession: vscode.DebugSession | undefined;
             let isResolved = false;
             let cleanedUp = false;
+            let didLaunchSession = false;
             let startTimeout: ReturnType<typeof setTimeout> | undefined;
             let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
             let pollInterval: ReturnType<typeof setInterval> | undefined;
@@ -1120,11 +1158,11 @@ export async function debugBehave(
                 reservation.release();
             };
 
-            const cleanupAndResolve = (flushEvents: boolean = true) => {
+            const cleanupAndResolve = (flushEvents: boolean = true, launched: boolean = didLaunchSession) => {
                 cleanup(flushEvents);
                 if (!isResolved) {
                     isResolved = true;
-                    resolve();
+                    resolve(launched);
                 }
             };
 
@@ -1180,11 +1218,14 @@ export async function debugBehave(
 
             try {
                 const started = await vscode.debug.startDebugging(workspaceFolder, debugConfig);
+                if (started) {
+                    didLaunchSession = true;
+                }
                 if (!started || token?.isCancellationRequested) {
                     if (activeSession && token?.isCancellationRequested) {
                         void vscode.debug.stopDebugging(activeSession);
                     }
-                    cleanupAndResolve(!token?.isCancellationRequested);
+                    cleanupAndResolve(!token?.isCancellationRequested, Boolean(started));
                     return;
                 }
             } catch (err) {
