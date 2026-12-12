@@ -1063,4 +1063,99 @@ Feature: Debug Feature
             try { fs.rmSync(rootB, { recursive: true, force: true }); } catch { /* ignore */ }
         }
     });
+
+    test('Interpreter integration: native TestRun launches selected external Conda interpreter despite local .venv and reports invalid explicit executable cleanly', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-interp-ws-'));
+        const externalCondaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-conda-ext-'));
+        const localVenvDir = path.join(wsRoot, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin');
+        fs.mkdirSync(localVenvDir, { recursive: true });
+        const localVenvPy = path.join(localVenvDir, process.platform === 'win32' ? 'python.exe' : 'python');
+        const condaPy = path.join(externalCondaDir, process.platform === 'win32' ? 'python.exe' : 'python');
+        fs.writeFileSync(localVenvPy, '');
+        fs.writeFileSync(condaPy, '');
+
+        const featUri = vscode.Uri.file(path.join(wsRoot, 'interp.feature'));
+        fs.writeFileSync(featUri.fsPath, 'Feature: Interp\n  Scenario: Uses Conda\n    Given ok\n');
+
+        const prevGetWs = vscode.workspace.getWorkspaceFolder;
+        const prevGetExt = vscode.extensions.getExtension;
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsRoot), name: 'interp-ws', index: 0 });
+        (vscode.extensions as any).getExtension = (id: string) => id === 'ms-python.python' ? {
+            id,
+            isActive: true,
+            exports: {
+                settings: {
+                    getExecutionDetails: () => ({ execCommand: [condaPy] })
+                }
+            }
+        } : undefined;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-interp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const interpController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const launchedExecutables: string[] = [];
+        cp.spawn = (exe: string) => {
+            launchedExecutables.push(exe);
+            const EventEmitter = require('events');
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Uses Conda"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                child.emit('close', 0);
+            }, 10);
+            return child;
+        };
+
+        try {
+            const priv = interpController as any;
+            const fileItem = priv.getOrCreateFile(featUri);
+            await priv.parseTestsInFileContents(fileItem);
+
+            const cts = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            cts.dispose();
+
+            assert.deepStrictEqual(launchedExecutables, [condaPy], 'Must spawn the selected external Conda interpreter rather than local .venv');
+            assert.strictEqual(store.getLatestRun()?.status, 'passed');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // Now point selected interpreter to an invalid missing path -> must NOT spawn, must report error cleanly in Inspector
+            (vscode.extensions as any).getExtension = (id: string) => id === 'ms-python.python' ? {
+                id,
+                isActive: true,
+                exports: {
+                    settings: {
+                        getExecutionDetails: () => ({ execCommand: [path.join(externalCondaDir, 'missing_python')] })
+                    }
+                }
+            } : undefined;
+
+            const cts2 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts2.token, 'run');
+            cts2.dispose();
+
+            assert.strictEqual(launchedExecutables.length, 1, 'Invalid interpreter must not trigger cp.spawn or fall back to local .venv');
+            const errRun = store.getLatestRun()!;
+            assert.strictEqual(errRun.status, 'errored');
+            assert.ok(errRun.processError?.message.includes('does not exist'));
+            assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after invalid interpreter failure');
+        } finally {
+            (vscode.workspace as any).getWorkspaceFolder = prevGetWs;
+            (vscode.extensions as any).getExtension = prevGetExt;
+            cp.spawn = originalSpawn;
+            interpController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+            try { fs.rmSync(wsRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+            try { fs.rmSync(externalCondaDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+    });
 });
