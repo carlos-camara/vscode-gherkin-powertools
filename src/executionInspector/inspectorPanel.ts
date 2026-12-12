@@ -2380,6 +2380,22 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     min-width: 5px;
     border-radius: 999px;
 }
+.waterfall-bar.is-instant {
+    min-width: 4px;
+    width: 4px;
+    opacity: 0.5;
+}
+.timeline-hint {
+    font-size: 11.5px;
+    color: var(--ei-muted);
+    margin: -6px 0 10px;
+}
+.timeline-pos-count {
+    font-size: 11.5px;
+    color: var(--ei-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
 .waterfall-bar.passed { background: var(--ei-passed); }
 .waterfall-bar.failed, .waterfall-bar.undefined, .waterfall-bar.ambiguous { background: var(--ei-failed); }
 .waterfall-bar.errored { background: var(--ei-errored); }
@@ -2787,6 +2803,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         perfView: 'cumulative',
         timelineSearch: '',
         timelineStatusFilter: 'all',
+        timelineSort: 'order',
         selectedStepId: null,
         failureSearch: '',
         failureClusterId: 'all',
@@ -2921,6 +2938,58 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             return '<span class="' + cls + '">' + esc(m[1]) + ':</span> ' + esc(m[2]);
         }
         return esc(str);
+    }
+
+    function getFilteredTimelineScenarios(run) {
+        if (!run) { return []; }
+        const q = ui.timelineSearch.trim().toLowerCase();
+        const filtered = run.scenarios.filter(sc => {
+            if (ui.timelineStatusFilter !== 'all') {
+                if (ui.timelineStatusFilter === 'failed') {
+                    if (!isFail(sc.status)) { return false; }
+                } else if (sc.status !== ui.timelineStatusFilter) {
+                    return false;
+                }
+            }
+            if (q) {
+                const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
+                const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
+                if (!hay.includes(q)) { return false; }
+            }
+            return true;
+        });
+        if (ui.timelineSort === 'order') {
+            return filtered;
+        }
+        return filtered.slice().sort((a, b) => {
+            if (ui.timelineSort === 'slowest') {
+                return (b.durationMs !== undefined ? b.durationMs : -1) - (a.durationMs !== undefined ? a.durationMs : -1);
+            }
+            if (ui.timelineSort === 'failures') {
+                const fDiff = (isFail(a.status) ? 0 : 1) - (isFail(b.status) ? 0 : 1);
+                return fDiff !== 0 ? fDiff : ((b.durationMs || -1) - (a.durationMs || -1));
+            }
+            if (ui.timelineSort === 'name') {
+                return formatScenarioTitle(a).localeCompare(formatScenarioTitle(b));
+            }
+            return 0;
+        });
+    }
+
+    function pickBestDefaultTimelineScenario(list) {
+        if (!list || !list.length) { return null; }
+        let best = null;
+        let bestDur = -1;
+        for (const sc of list) {
+            if (sc.steps && sc.steps.length > 0) {
+                const dur = typeof sc.durationMs === 'number' ? sc.durationMs : -1;
+                if (!best || dur > bestDur) {
+                    best = sc;
+                    bestDur = dur;
+                }
+            }
+        }
+        return best || list[0];
     }
 
     function getFilteredFailures(run) {
@@ -4142,46 +4211,58 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         if (!run.scenarios.length) {
             return '<div class="section-card"><p style="color:var(--ei-muted);margin:0;">No scenarios recorded in this execution yet.</p></div>';
         }
-        const q = ui.timelineSearch.trim().toLowerCase();
-        const filtered = run.scenarios.filter(sc => {
-            if (ui.timelineStatusFilter !== 'all') {
-                if (ui.timelineStatusFilter === 'failed') {
-                    if (!isFail(sc.status)) { return false; }
-                } else if (sc.status !== ui.timelineStatusFilter) {
-                    return false;
-                }
-            }
-            if (q) {
-                const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
-                const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
-                if (!hay.includes(q)) { return false; }
-            }
-            return true;
-        });
-
-        const selected = (filtered.find(s => s.id === snapshot.selection.scenarioId)) || filtered[0] || getSelectedScenario(run, false);
+        const filtered = getFilteredTimelineScenarios(run);
+        const explicitSelected = snapshot.selection.scenarioId
+            ? filtered.find(s => s.id === snapshot.selection.scenarioId)
+            : null;
+        const selected = explicitSelected || pickBestDefaultTimelineScenario(filtered) || getSelectedScenario(run, false);
+        if (selected && !explicitSelected) {
+            snapshot.selection.scenarioId = selected.id;
+        }
         const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
+
+        let slowestScenario = null;
+        let slowestDur = 0;
+        for (const sc of run.scenarios) {
+            if (sc.steps && sc.steps.length > 0 && typeof sc.durationMs === 'number' && sc.durationMs > slowestDur) {
+                slowestDur = sc.durationMs;
+                slowestScenario = sc;
+            }
+        }
+        const showSlowestJump = Boolean(slowestScenario && (!selected || selected.id !== slowestScenario.id));
 
         const selectorBar = '<div class="timeline-controls">' +
             '<span class="search-wrap">' +
                 '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
                 '<input class="search-input" type="search" placeholder="Filter scenarios, features, or @tag..." value="' + esc(ui.timelineSearch) + '" data-action="timeline-search" aria-label="Search scenarios"/>' +
-                (!ui.timelineSearch ? '<span class="search-kbd">/</span>' : '') +
+                (ui.timelineSearch
+                    ? '<button type="button" class="search-clear-btn" data-action="clear-timeline-search" aria-label="Clear search" title="Clear search">×</button>'
+                    : '<span class="search-kbd">/</span>') +
             '</span>' +
-            '<select class="run-select" style="min-width:110px;max-width:140px;" data-action="timeline-status-filter" aria-label="Filter scenario status">' +
+            '<select class="run-select" style="min-width:96px;max-width:128px;" data-action="timeline-status-filter" aria-label="Filter scenario status">' +
                 ['all', 'passed', 'failed', 'running', 'skipped', 'pending'].map(st =>
                     '<option value="' + st + '"' + (ui.timelineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
                 ).join('') +
+            '</select>' +
+            '<select class="page-size-select" data-action="timeline-sort" aria-label="Sort timeline scenarios">' +
+                '<option value="order"' + (ui.timelineSort === 'order' ? ' selected' : '') + '>Sort: Order</option>' +
+                '<option value="slowest"' + (ui.timelineSort === 'slowest' ? ' selected' : '') + '>Sort: Slowest</option>' +
+                '<option value="failures"' + (ui.timelineSort === 'failures' ? ' selected' : '') + '>Sort: Failures</option>' +
+                '<option value="name"' + (ui.timelineSort === 'name' ? ' selected' : '') + '>Sort: Name</option>' +
             '</select>' +
             '<select class="scenario-select" data-action="select-timeline-scenario" aria-label="Select scenario">' +
                 (filtered.length === 0
                     ? '<option value="">No matching scenarios</option>'
                     : filtered.map(sc =>
                         '<option value="' + esc(sc.id) + '"' + (selected && sc.id === selected.id ? ' selected' : '') + '>' +
-                            statusSymbol(sc.status) + ' ' + esc(sc.featureName) + ' › ' + esc(formatScenarioTitle(sc)) + ' (' + esc(fmtMs(sc.durationMs)) + ')' +
+                            statusSymbol(sc.status) + ' ' + esc(sc.featureName) + ' › ' + esc(formatScenarioTitle(sc)) + ' (' + esc(fmtPerfMs(sc.durationMs)) + ')' +
                         '</option>'
                     ).join('')) +
             '</select>' +
+            (showSlowestJump
+                ? '<button class="btn compact" type="button" data-action="timeline-jump-slowest" data-scenario-id="' + esc(slowestScenario.id) + '" title="' + esc('Jump to slowest scenario: ' + formatScenarioTitle(slowestScenario) + ' (' + fmtMs(slowestDur) + ')') + '">' + svgIcon('zap', 12) + '<span>Slowest</span></button>'
+                : '') +
+            (filtered.length > 0 && selIdx >= 0 ? '<span class="timeline-pos-count">' + (selIdx + 1) + ' / ' + filtered.length + '</span>' : '') +
             '<button class="btn compact" type="button" data-action="timeline-prev"' + (selIdx <= 0 ? ' disabled' : '') + ' title="Previous scenario">' + svgIcon('chevronLeft', 12) + '<span>Prev</span></button>' +
             '<button class="btn compact" type="button" data-action="timeline-next"' + (selIdx < 0 || selIdx >= filtered.length - 1 ? ' disabled' : '') + ' title="Next scenario"><span>Next</span>' + svgIcon('chevronRight', 12) + '</button>' +
         '</div>';
@@ -4327,50 +4408,67 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         if (selectedStep) {
             ui.selectedStepId = selectedStep.id;
         }
+        const selectedStepIdx = selectedStep ? steps.findIndex(s => s.id === selectedStep.id) : -1;
+
+        const axisHtml = totalSpanMs < 4
+            ? '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtPerfMs(totalSpanMs)) + ' total</span></div>'
+            : '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div>';
 
         let runningOffset = 0;
         const rowsHtml = steps.length === 0
             ? '<div style="color:var(--ei-muted);font-size:12px;padding:8px 0;">' +
                 (run.capabilities.stepStatus ? 'No step events recorded for this scenario.' : 'Step-level execution details are not provided by this framework.') +
               '</div>'
-            : '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div>' +
+            : axisHtml +
               steps.map(st => {
                   const dur = typeof st.durationMs === 'number' ? st.durationMs : 0;
+                  const isInstant = typeof st.durationMs === 'number' && st.durationMs === 0;
                   let leftPct = 0;
                   let widthPct = 0;
                   if (hasTimestamps && typeof st.startTime === 'number') {
-                      leftPct = Math.max(0, Math.min(99, ((st.startTime - timelineStart) / totalSpanMs) * 100));
+                      leftPct = Math.max(0, Math.min(98, ((st.startTime - timelineStart) / totalSpanMs) * 100));
                       const endT = typeof st.endTime === 'number' ? st.endTime : (st.startTime + dur);
-                      widthPct = Math.max(1.2, Math.min(100 - leftPct, ((Math.max(0, endT - st.startTime)) / totalSpanMs) * 100));
+                      widthPct = isInstant ? 0 : Math.max(1.2, Math.min(100 - leftPct, ((Math.max(0, endT - st.startTime)) / totalSpanMs) * 100));
                   } else {
-                      leftPct = Math.max(0, Math.min(99, (runningOffset / totalSpanMs) * 100));
+                      leftPct = Math.max(0, Math.min(98, (runningOffset / totalSpanMs) * 100));
                       widthPct = dur > 0 ? Math.max(1.2, Math.min(100 - leftPct, (dur / totalSpanMs) * 100)) : 0;
                       runningOffset += dur;
                   }
                   const fullPlain = (st.keyword ? st.keyword + ' ' : '') + st.text;
-                  const shareStr = (typeof st.durationMs === 'number' && totalMeasuredMs > 0) ? Math.round((st.durationMs / totalMeasuredMs) * 100) + '%' : '';
+                  const shareStr = (typeof st.durationMs === 'number' && totalMeasuredMs > 0 && st.durationMs > 0) ? Math.round((st.durationMs / totalMeasuredMs) * 100) + '%' : '';
                   const isSlowest = st.id === slowestStepId && measuredSteps.length > 1 && maxStepDur > 0;
                   const isSel = selectedStep && selectedStep.id === st.id;
+                  const barStyle = isInstant
+                      ? ('left:' + leftPct.toFixed(2) + '%;')
+                      : ('left:' + leftPct.toFixed(2) + '%;width:' + widthPct.toFixed(2) + '%;');
+                  const durText = st.status === 'running' && typeof st.startTime === 'number'
+                      ? fmtMs(Math.max(0, Date.now() - st.startTime))
+                      : (st.status === 'skipped' ? 'skipped' : fmtPerfMs(st.durationMs));
                   return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + esc(st.id) + '">' +
                       '<div class="waterfall-step-label" title="' + esc(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
                           (typeof st.durationMs === 'number'
-                              ? '<div class="waterfall-bar ' + esc(st.status) + '" style="left:' + leftPct.toFixed(2) + '%;width:' + widthPct.toFixed(2) + '%;"></div>'
+                              ? '<div class="waterfall-bar ' + esc(st.status) + (isInstant ? ' is-instant' : '') + '" style="' + barStyle + '"></div>'
                               : '') +
                       '</div>' +
-                      '<div class="bar-val"' + (st.status === 'running' && typeof st.startTime === 'number' ? ' data-live-step-start="' + st.startTime + '"' : '') + '>' + esc(st.status === 'running' && typeof st.startTime === 'number' ? fmtMs(Math.max(0, Date.now() - st.startTime)) : fmtMs(st.durationMs)) + (shareStr ? ' <span style="opacity:0.65;">(' + shareStr + ')</span>' : '') + '</div>' +
+                      '<div class="bar-val"' + (st.status === 'running' && typeof st.startTime === 'number' ? ' data-live-step-start="' + st.startTime + '"' : '') + '>' + esc(durText) + (shareStr ? ' <span style="opacity:0.65;">(' + shareStr + ')</span>' : '') + '</div>' +
                   '</button>';
               }).join('');
 
         const modeNote = hasTimestamps
-            ? 'Actual execution timestamps'
-            : (measuredSteps.length > 0 ? 'Sequential duration view (exact timestamps unavailable)' : 'Timing unavailable');
+            ? 'Real step timestamps'
+            : (measuredSteps.length > 0 ? 'Sequential durations' : 'Timing unavailable');
 
         const waterfallCard = '<section class="section-card" aria-label="Step execution timeline">' +
             '<div class="section-header">' +
-                '<h3 class="section-title">Step Execution Waterfall</h3>' +
+                '<div class="map-header-left">' +
+                    '<h3 class="section-title">Step Execution Timeline</h3>' +
+                    '<span class="map-count-pill">' + steps.length + ' step' + (steps.length === 1 ? '' : 's') + '</span>' +
+                    '<span class="section-info-btn" tabindex="0" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline">' + svgIcon('info', 12) + '</span>' +
+                '</div>' +
                 '<span class="meta-pill">' + esc(modeNote) + '</span>' +
             '</div>' +
+            '<div class="timeline-hint">Each bar shows when a step ran and how long it took. Click a step or press ↑ / ↓ to inspect its code.</div>' +
             rowsHtml +
         '</section>';
 
@@ -4382,10 +4480,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 : '—';
             const gherkinLoc = selectedStep.location;
             const implLoc = selectedStep.implementationLocation;
+            const cleanStepErr = selectedStep.error ? cleanErrorText(selectedStep.error.message) : '';
 
             stepDetailCard = '<section class="section-card" aria-label="Selected step details">' +
                 '<div class="section-header">' +
-                    '<h3 class="section-title">Step Inspector</h3>' +
+                    '<div class="map-header-left">' +
+                        '<h3 class="section-title">Step Inspector</h3>' +
+                        (selectedStepIdx >= 0 ? '<span class="map-count-pill">Step ' + (selectedStepIdx + 1) + ' of ' + steps.length + '</span>' : '') +
+                    '</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
                         (gherkinLoc && run.capabilities.sourceNavigation
                             ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
@@ -4395,14 +4497,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                             : '') +
                         '<button class="btn compact" type="button" data-action="copy-text" data-label="Step text" data-text="' + esc(fullText) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
                         (selectedStep.error
-                            ? '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(selectedStep.error.message) + '">' + svgIcon('copy', 12) + '<span>Error</span></button>'
+                            ? '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanStepErr || selectedStep.error.message) + '">' + svgIcon('copy', 12) + '<span>Error</span></button>'
                             : '') +
                     '</div>' +
                 '</div>' +
                 '<div class="detail-kv">' +
                     '<div class="detail-k">Step</div><div>' + renderStepMarkup(selectedStep) + '</div>' +
                     '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
-                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + esc(sharePct) + ' of measured scenario time)</span></div>' +
+                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + esc(sharePct) + ' of measured scenario time)</span></div>' +
                     '<div class="detail-k">Gherkin Source</div><div>' +
                         (gherkinLoc
                             ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line) + '</button>'
@@ -4414,7 +4516,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                             : '<span style="color:var(--ei-muted);">Not resolved or ambiguous</span>') +
                     '</div>' +
                 '</div>' +
-                (selectedStep.error ? '<pre class="code-block">' + esc(selectedStep.error.message) + '</pre>' : '') +
+                (selectedStep.error ? '<pre class="code-block">' + esc(cleanStepErr || selectedStep.error.message) + '</pre>' : '') +
                 (selectedStep.output ? '<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:12px;">Step Output</summary><pre class="code-block">' + esc(selectedStep.output) + '</pre></details>' : '') +
             '</section>';
         }
@@ -4954,6 +5056,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '<li>Click a feature row to filter the Execution Map above.</li>' +
                     '<li>Use the file button on the right to jump directly to the <code>.feature</code> file.</li>' +
                 '</ul>';
+        } else if (kind === 'timeline') {
+            html = '<div class="popover-title"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>How to Read Step Timeline</span></div>' +
+                '<div class="popover-body">Step-by-step execution view of a single scenario from start (<strong>0ms</strong>) to finish.</div>' +
+                '<ul class="popover-list">' +
+                    '<li>Bars cascade left to right showing when each step ran and its proportional duration (<strong>&lt;1ms</strong> steps show a subtle dot).</li>' +
+                    '<li>The <strong>Slowest</strong> badge marks the step taking the largest share of scenario time.</li>' +
+                    '<li>Click any step (or use <strong>↑ / ↓</strong>) to open its <strong>Gherkin</strong> line and Python <strong>Step Code</strong> on the right.</li>' +
+                '</ul>';
         } else {
             return;
         }
@@ -5123,6 +5233,23 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 render();
                 break;
             }
+            case 'clear-timeline-search': {
+                ui.timelineSearch = '';
+                render();
+                break;
+            }
+            case 'timeline-jump-slowest': {
+                const scId = target.getAttribute('data-scenario-id');
+                if (scId) {
+                    ui.timelineSearch = '';
+                    ui.timelineStatusFilter = 'all';
+                    snapshot.selection.scenarioId = scId;
+                    ui.selectedStepId = null;
+                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'timeline' });
+                    render();
+                }
+                break;
+            }
             case 'toggle-clusters-expand': {
                 ui.clustersExpanded = !ui.clustersExpanded;
                 render();
@@ -5266,14 +5393,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             case 'timeline-prev':
             case 'timeline-next': {
                 if (!run) { break; }
-                const q = ui.timelineSearch.trim().toLowerCase();
-                const list = run.scenarios.filter(sc => {
-                    if (ui.timelineStatusFilter !== 'all') {
-                        if (ui.timelineStatusFilter === 'failed' ? !isFail(sc.status) : sc.status !== ui.timelineStatusFilter) { return false; }
-                    }
-                    if (q && !(sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '')).toLowerCase().includes(q)) { return false; }
-                    return true;
-                });
+                const list = getFilteredTimelineScenarios(run);
                 const idx = list.findIndex(s => s.id === snapshot.selection.scenarioId);
                 const nextIdx = action === 'timeline-prev' ? idx - 1 : idx + 1;
                 if (nextIdx >= 0 && nextIdx < list.length) {
@@ -5370,6 +5490,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         } else if (action === 'timeline-status-filter') {
             ui.timelineStatusFilter = target.value || 'all';
             render();
+        } else if (action === 'timeline-sort') {
+            const v = target.value || 'order';
+            if (v === 'order' || v === 'slowest' || v === 'failures' || v === 'name') {
+                ui.timelineSort = v;
+                render();
+            }
         } else if (action === 'map-page-size') {
             const sz = parseInt(target.value || '20', 10);
             const vKey = target.getAttribute('data-view') || 'list';

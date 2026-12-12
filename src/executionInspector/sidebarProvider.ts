@@ -269,12 +269,20 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const counts = run ? computeExecutionCounts(run) : undefined;
         const failureCount = counts ? counts.failed + counts.errored : 0;
 
+        const isOverviewActive = selection.tab === 'overview' && !selection.showOutput;
+        const isTimelineActive = selection.tab === 'timeline' && !selection.showOutput;
+        const isFailuresActive = selection.tab === 'failures' && !selection.showOutput;
+        const isOutputActive = Boolean(selection.showOutput);
+        const activeIconColor = new vscode.ThemeColor('textLink.foreground');
+
         this.cachedItems = [
             new ExecutionSidebarItem('Overview', {
                 id: 'analysis:overview',
-                description: selection.tab === 'overview' && !selection.showOutput ? 'Active' : undefined,
+                description: isOverviewActive ? 'Active' : undefined,
                 tooltip: 'Live execution summary, interactive execution map, and performance overview',
-                iconPath: new vscode.ThemeIcon('dashboard'),
+                iconPath: isOverviewActive
+                    ? new vscode.ThemeIcon('dashboard', activeIconColor)
+                    : new vscode.ThemeIcon('dashboard'),
                 command: {
                     command: 'gherkinPowerTools.execution.showOverview',
                     title: 'Show Execution Overview'
@@ -283,9 +291,11 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem('Execution Timeline', {
                 id: 'analysis:timeline',
-                description: selection.tab === 'timeline' && !selection.showOutput ? 'Active' : undefined,
-                tooltip: 'Step-by-step scenario execution waterfall timeline and durations',
-                iconPath: new vscode.ThemeIcon('graph-line'),
+                description: isTimelineActive ? 'Active' : undefined,
+                tooltip: 'Step-by-step scenario execution timeline and durations',
+                iconPath: isTimelineActive
+                    ? new vscode.ThemeIcon('graph-line', activeIconColor)
+                    : new vscode.ThemeIcon('graph-line'),
                 command: {
                     command: 'gherkinPowerTools.execution.showTimeline',
                     title: 'Show Execution Timeline'
@@ -294,7 +304,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem(`Failures (${failureCount})`, {
                 id: 'analysis:failures',
-                description: selection.tab === 'failures' && !selection.showOutput ? 'Active' : undefined,
+                description: isFailuresActive ? 'Active' : undefined,
                 tooltip: 'Detailed failure inspection, stack traces, and rerun/debug actions',
                 iconPath: failureCount > 0
                     ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
@@ -307,9 +317,11 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem('Execution Output', {
                 id: 'analysis:output',
-                description: selection.showOutput ? 'Open' : undefined,
+                description: isOutputActive ? 'Open' : undefined,
                 tooltip: 'Inspect captured execution logs in the Execution Inspector',
-                iconPath: new vscode.ThemeIcon('output'),
+                iconPath: isOutputActive
+                    ? new vscode.ThemeIcon('output', activeIconColor)
+                    : new vscode.ThemeIcon('output'),
                 command: {
                     command: 'gherkinPowerTools.execution.showOutput',
                     title: 'Show Execution Output'
@@ -390,12 +402,13 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         const symbol = getRunStatusSymbol(run.status);
         const label = `${symbol} Run #${run.sequenceNumber} — ${durationText}`;
 
-        const descParts: string[] = [run.name];
+        const descParts: string[] = [];
+        if (isSelected) {
+            descParts.push('Inspecting');
+        }
+        descParts.push(run.name);
         if (run.workspaceName) {
             descParts.push(run.workspaceName);
-        }
-        if (isSelected) {
-            descParts.push('• Inspecting');
         }
 
         const startedAt = new Date(run.startTime).toLocaleTimeString();
@@ -445,7 +458,7 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     private readonly _onDidChangeVisibility = new vscode.EventEmitter<boolean>();
     public readonly onDidChangeVisibility = this._onDidChangeVisibility.event;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-    private selectionSyncTimer: ReturnType<typeof setTimeout> | undefined;
+    private visibilityTimer: ReturnType<typeof setTimeout> | undefined;
     private lastVisible = false;
 
     constructor(private readonly store: ExecutionResultStore, private readonly throttleMs: number = 120) {
@@ -468,14 +481,18 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
 
         this.lastVisible = this.isVisible();
         const handleVisibilityChange = () => {
-            const next = this.isVisible();
-            if (next) {
-                this.scheduleTreeSelectionSync();
+            if (this.visibilityTimer) {
+                clearTimeout(this.visibilityTimer);
             }
-            if (next !== this.lastVisible) {
-                this.lastVisible = next;
-                this._onDidChangeVisibility.fire(next);
-            }
+            // Wait one short tick so all 3 child TreeViews settle when switching Activity Bar containers
+            this.visibilityTimer = setTimeout(() => {
+                this.visibilityTimer = undefined;
+                const next = this.isVisible();
+                if (next !== this.lastVisible) {
+                    this.lastVisible = next;
+                    this._onDidChangeVisibility.fire(next);
+                }
+            }, 30);
         };
 
         this.disposables.push(
@@ -509,33 +526,6 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         this.analysisProvider.refresh();
         this.recentProvider.refresh();
         this.updateBadge();
-        this.scheduleTreeSelectionSync();
-    }
-
-    private scheduleTreeSelectionSync(): void {
-        if (this.selectionSyncTimer) {
-            clearTimeout(this.selectionSyncTimer);
-        }
-        // Defer reveal slightly so VS Code finishes resolving refreshed TreeView children first
-        this.selectionSyncTimer = setTimeout(() => {
-            this.selectionSyncTimer = undefined;
-            this.syncTreeSelections();
-        }, 40);
-    }
-
-    private syncTreeSelections(): void {
-        if (this.analysisView.visible && typeof this.analysisView.reveal === 'function') {
-            const activeItem = this.analysisProvider.getActiveItem();
-            if (activeItem) {
-                void Promise.resolve(this.analysisView.reveal(activeItem, { select: true, focus: false })).catch(() => undefined);
-            }
-        }
-        if (this.recentView.visible && typeof this.recentView.reveal === 'function') {
-            const selectedRunItem = this.recentProvider.getSelectedItem();
-            if (selectedRunItem) {
-                void Promise.resolve(this.recentView.reveal(selectedRunItem, { select: true, focus: false })).catch(() => undefined);
-            }
-        }
     }
 
     private scheduleRefresh(): void {
@@ -576,9 +566,9 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
         }
-        if (this.selectionSyncTimer) {
-            clearTimeout(this.selectionSyncTimer);
-            this.selectionSyncTimer = undefined;
+        if (this.visibilityTimer) {
+            clearTimeout(this.visibilityTimer);
+            this.visibilityTimer = undefined;
         }
         while (this.disposables.length > 0) {
             const d = this.disposables.pop();
