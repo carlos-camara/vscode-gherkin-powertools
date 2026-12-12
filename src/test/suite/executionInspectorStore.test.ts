@@ -3,6 +3,7 @@ import {
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
     LEGAL_STEP_TRANSITIONS,
+    aggregateTimingProvenance,
     assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
     buildScenarioOutlineResults,
@@ -13,6 +14,7 @@ import {
     computeExecutionCounts,
     computeFailureClusters,
     computeFeatureBreakdown,
+    computeObservedElapsedMs,
     computePerformanceSummary,
     computeRunComparisonDelta,
     computeTagBreakdown,
@@ -23,11 +25,13 @@ import {
     extractStructuredAssertionDiff,
     formatDurationMs,
     formatExecutionSummaryMarkdown,
+    formatTimingProvenanceLabel,
     getScenarioComparisonKey,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
     isTerminalStepStatus,
     normalizeStatus,
+    sanitizeDurationMs,
     stripAnsi
 } from '../../executionInspector/models';
 import { ExecutionResultStore } from '../../executionInspector/store';
@@ -2062,5 +2066,182 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', snap, { exists: false }).state, 'deleted');
         assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', undefined, { exists: true, contentHash: 'hash-v1' }).state, 'unknown');
         assert.strictEqual(assessHistoricalSourceFreshness(undefined, undefined, undefined).state, 'unknown');
+    });
+
+    test('Timing accuracy: distinguishes framework/observed/estimated provenance, preserves 0ms vs missing, handles delayed events, clock skew, parallel overlap, and clean recovery', () => {
+        // 1. Strict finite non-negative validation: 0 is valid, negative/NaN/Infinity/undefined are rejected (never coerced to 0)
+        assert.strictEqual(sanitizeDurationMs(0), 0);
+        assert.strictEqual(sanitizeDurationMs(42.5), 42.5);
+        assert.strictEqual(sanitizeDurationMs(-1), undefined);
+        assert.strictEqual(sanitizeDurationMs(Number.NaN), undefined);
+        assert.strictEqual(sanitizeDurationMs(Number.POSITIVE_INFINITY), undefined);
+        assert.strictEqual(sanitizeDurationMs(undefined), undefined);
+
+        assert.strictEqual(computeObservedElapsedMs(1000, 1000), 0);
+        assert.strictEqual(computeObservedElapsedMs(1000, 1250), 250);
+        assert.strictEqual(computeObservedElapsedMs(5000, 4800), undefined, 'Backward clock skew must return undefined, never 0');
+        assert.strictEqual(aggregateTimingProvenance(['framework', 'framework']), 'framework');
+        assert.strictEqual(aggregateTimingProvenance(['framework', 'observed']), 'mixed');
+        assert.strictEqual(aggregateTimingProvenance(['unavailable', undefined]), 'unavailable');
+        assert.strictEqual(formatTimingProvenanceLabel('framework'), 'Framework-measured');
+        assert.strictEqual(formatTimingProvenanceLabel('observed'), 'Observed');
+        assert.strictEqual(formatTimingProvenanceLabel('estimated'), 'Estimated');
+        assert.strictEqual(formatTimingProvenanceLabel('unavailable'), 'Timing unavailable');
+
+        // 2. Zero duration + delayed event receipt via BehaveEventNormalizer
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'timing-delayed',
+            name: 'Delayed & Instant Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/timing',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        const normalizer = new BehaveEventNormalizer('timing-delayed');
+        const desc = {
+            id: 'f#scenario:2',
+            featureId: 'f#feature',
+            featureName: 'Timing',
+            featureUri: 'file:///ws/timing/t.feature',
+            scenarioId: 'f#scenario:2',
+            scenarioName: 'Instant and delayed steps',
+            isOutlineExample: false,
+            line: 2
+        };
+        const evs = [
+            ...normalizer.normalize({ event: 'scenario', data: { line: 2, name: 'Instant and delayed steps' } }, () => desc, 1000),
+            // Step 1: genuine 0ms instant step measured by framework
+            ...normalizer.normalize({ event: 'step_start', data: { line: 3, keyword: 'Given', name: 'instant step' } }, () => desc, 1000),
+            ...normalizer.normalize({ event: 'step', data: { line: 3, keyword: 'Given', name: 'instant step', status: 'passed', duration: 0 } }, () => desc, 1000),
+            // Step 2: delayed event receipt (5000ms receipt gap), framework reports exact 25ms (0.025s)
+            ...normalizer.normalize({ event: 'step_start', data: { line: 4, keyword: 'When', name: 'delayed frame step' } }, () => desc, 1000),
+            ...normalizer.normalize({ event: 'step', data: { line: 4, keyword: 'When', name: 'delayed frame step', status: 'passed', duration: 0.025 } }, () => desc, 6000),
+            // Step 3: invalid negative duration from corrupt runner payload -> must stay undefined (NOT 0ms!)
+            ...normalizer.normalize({ event: 'step_start', data: { line: 5, keyword: 'Then', name: 'corrupt duration step' } }, () => desc, 6000),
+            ...normalizer.normalize({ event: 'step', data: { line: 5, keyword: 'Then', name: 'corrupt duration step', status: 'passed', duration: -0.5 } }, () => desc, 5900),
+            ...normalizer.normalize({ event: 'scenario_result', data: { line: 2, status: 'passed' } }, () => desc, 6050)
+        ];
+        for (const ev of evs) {
+            store.applyEvent(ev);
+        }
+        store.applyEvent({ type: 'run_finished', runId: 'timing-delayed', timestamp: 6100 });
+
+        const delayedRun = store.getRun('timing-delayed')!;
+        const scDelayed = delayedRun.scenarios[0];
+        assert.strictEqual(scDelayed.steps[0].durationMs, 0, 'Genuine 0ms framework duration must be preserved as 0');
+        assert.strictEqual(scDelayed.steps[0].timingSource, 'framework');
+        assert.strictEqual(scDelayed.steps[1].durationMs, 25, 'Delayed event receipt must prefer framework 25ms over 5000ms receipt gap');
+        assert.strictEqual(scDelayed.steps[1].timingSource, 'framework');
+        assert.strictEqual(scDelayed.steps[2].durationMs, undefined, 'Negative duration + backward clock skew must stay undefined, never 0');
+        assert.strictEqual(scDelayed.steps[2].timingSource, 'unavailable');
+        assert.strictEqual(scDelayed.timingComplete, false, 'Missing executed step timing must mark scenario timingComplete=false');
+        assert.strictEqual(scDelayed.timingSource, 'observed');
+
+        // 3. Clock skew (endTime < startTime) at run, scenario, and step level + estimated step-sum fallback
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'timing-skew',
+            name: 'Clock Skew Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/timing',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 5000
+        });
+        // Scenario 1: skewed timestamps + unmeasured step -> durationMs must stay undefined (never 0)
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-skew', scenarioId: 'skew-s1', featureId: 'f', featureName: 'Skew', scenarioName: 'Unmeasured Skew', timestamp: 5000 });
+        store.applyEvent({ type: 'step_started', runId: 'timing-skew', scenarioId: 'skew-s1', stepId: 'st-skew', text: 'skewed step', timestamp: 5000 });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-skew', scenarioId: 'skew-s1', stepId: 'st-skew', text: 'skewed step', status: 'passed', startTime: 5000, endTime: 4950 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-skew', scenarioId: 'skew-s1', status: 'passed', endTime: 4900 });
+
+        // Scenario 2: skewed scenario timestamps BUT all executed steps have valid framework durations -> falls back to 'estimated' sum (100ms)
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-skew', scenarioId: 'skew-s2', featureId: 'f', featureName: 'Skew', scenarioName: 'Estimated From Steps', timestamp: 5000 });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-skew', scenarioId: 'skew-s2', stepId: 'st-e1', text: 'step A', status: 'passed', durationMs: 30, timingSource: 'framework' });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-skew', scenarioId: 'skew-s2', stepId: 'st-e2', text: 'step B', status: 'passed', durationMs: 70, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-skew', scenarioId: 'skew-s2', status: 'passed', endTime: 4800 });
+
+        // Run finishes before startTime (backward clock step)
+        store.applyEvent({ type: 'run_finished', runId: 'timing-skew', timestamp: 4500 });
+
+        const skewRun = store.getRun('timing-skew')!;
+        assert.strictEqual(skewRun.durationMs, undefined, 'Clock-skewed run wall-clock must be undefined, never 0');
+        assert.strictEqual(skewRun.wallClockTimingSource, 'unavailable');
+        assert.strictEqual(skewRun.scenarios[0].durationMs, undefined, 'Clock-skewed scenario without step timings must remain undefined');
+        assert.strictEqual(skewRun.scenarios[0].timingSource, 'unavailable');
+        assert.strictEqual(skewRun.scenarios[0].steps[0].durationMs, undefined);
+        assert.strictEqual(skewRun.scenarios[0].steps[0].timingSource, 'unavailable');
+        assert.strictEqual(skewRun.scenarios[1].durationMs, 100, 'Skewed scenario with measured steps falls back to estimated sum');
+        assert.strictEqual(skewRun.scenarios[1].timingSource, 'estimated');
+
+        const skewPerf = computePerformanceSummary(skewRun);
+        assert.strictEqual(skewPerf.wallClockDurationMs, undefined);
+        assert.strictEqual(skewPerf.wallClockTimingSource, 'unavailable');
+        assert.strictEqual(skewPerf.scenarioTimingSource, 'estimated');
+        assert.strictEqual(skewPerf.timingIncomplete, true);
+
+        // 4. Parallel execution: overlapping scenarios MUST NOT sum into wall-clock duration
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'timing-parallel',
+            name: 'Parallel Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/timing',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-parallel', scenarioId: 'par-1', featureId: 'f', featureName: 'Parallel', scenarioName: 'Worker 1', timestamp: 1000 });
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-parallel', scenarioId: 'par-2', featureId: 'f', featureName: 'Parallel', scenarioName: 'Worker 2', timestamp: 1000 });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-parallel', scenarioId: 'par-1', stepId: 'p1-s', text: 'w1', status: 'passed', durationMs: 2000, timingSource: 'framework' });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-parallel', scenarioId: 'par-2', stepId: 'p2-s', text: 'w2', status: 'passed', durationMs: 2000, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-parallel', scenarioId: 'par-1', status: 'passed', durationMs: 2000, timingSource: 'framework', endTime: 3000 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-parallel', scenarioId: 'par-2', status: 'passed', durationMs: 2000, timingSource: 'framework', endTime: 3000 });
+        store.applyEvent({ type: 'run_finished', runId: 'timing-parallel', timestamp: 3000 });
+
+        const parRun = store.getRun('timing-parallel')!;
+        const parPerf = computePerformanceSummary(parRun);
+        assert.strictEqual(parPerf.wallClockDurationMs, 2000, 'Parallel run wall-clock must stay 2000ms, never summed to 4000ms');
+        assert.strictEqual(parPerf.accumulatedScenarioDurationMs, 4000);
+        assert.strictEqual(parPerf.hasParallelOverlap, true);
+        assert.strictEqual(parPerf.wallClockTimingSource, 'observed');
+        assert.strictEqual(parPerf.scenarioTimingSource, 'framework');
+        assert.strictEqual(parPerf.stepTimingSource, 'framework');
+        const parMd = formatExecutionSummaryMarkdown(parRun);
+        assert.ok(parMd.includes('(Observed)'), 'Markdown wall-clock must label timing provenance');
+        assert.ok(parMd.includes('**Accumulated Scenarios (Parallel):** 4.00s'));
+        assert.ok(parMd.includes('(Framework-measured)'));
+
+        // 5. Normal sequential success case afterwards confirms clean state & no false parallel flag
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'timing-normal',
+            name: 'Normal Sequential Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/timing',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 10000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-normal', scenarioId: 'n1', featureId: 'f', featureName: 'Normal', scenarioName: 'First', timestamp: 10000 });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-normal', scenarioId: 'n1', stepId: 'n1-s', text: 'first', status: 'passed', durationMs: 120, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-normal', scenarioId: 'n1', status: 'passed', durationMs: 120, timingSource: 'framework', endTime: 10120 });
+        store.applyEvent({ type: 'scenario_started', runId: 'timing-normal', scenarioId: 'n2', featureId: 'f', featureName: 'Normal', scenarioName: 'Second', timestamp: 10130 });
+        store.applyEvent({ type: 'step_finished', runId: 'timing-normal', scenarioId: 'n2', stepId: 'n2-s', text: 'second', status: 'passed', durationMs: 180, timingSource: 'framework' });
+        store.applyEvent({ type: 'scenario_finished', runId: 'timing-normal', scenarioId: 'n2', status: 'passed', durationMs: 180, timingSource: 'framework', endTime: 10310 });
+        store.applyEvent({ type: 'run_finished', runId: 'timing-normal', timestamp: 10350 });
+
+        const normPerf = computePerformanceSummary(store.getRun('timing-normal')!);
+        assert.strictEqual(normPerf.wallClockDurationMs, 350);
+        assert.strictEqual(normPerf.accumulatedScenarioDurationMs, 300);
+        assert.strictEqual(normPerf.hasParallelOverlap, false);
+        assert.strictEqual(normPerf.timingIncomplete, false);
+        assert.strictEqual(normPerf.scenarioTimingSource, 'framework');
+        assert.strictEqual(normPerf.stepTimingSource, 'framework');
     });
 });

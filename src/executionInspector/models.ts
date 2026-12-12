@@ -60,6 +60,9 @@ export interface ExecutionError {
     isHookOrProcessError?: boolean;
 }
 
+export type TimingProvenance = 'framework' | 'observed' | 'estimated' | 'unavailable';
+export type AggregateTimingProvenance = TimingProvenance | 'mixed';
+
 export interface StepExecution {
     id: string;
     index: number;
@@ -69,6 +72,7 @@ export interface StepExecution {
     startTime?: number;
     endTime?: number;
     durationMs?: number;
+    timingSource?: TimingProvenance;
     location?: SourceLocationRef;
     implementationLocation?: SourceLocationRef;
     error?: ExecutionError;
@@ -105,6 +109,7 @@ export interface ScenarioExecution {
     startTime?: number;
     endTime?: number;
     durationMs?: number;
+    timingSource?: TimingProvenance;
     steps: StepExecution[];
     error?: ExecutionError;
     skipReason?: string;
@@ -164,6 +169,7 @@ export interface ExecutionRun {
     startTime: number;
     endTime?: number;
     durationMs?: number;
+    wallClockTimingSource?: TimingProvenance;
     totalSelected: number;
     scenarios: ScenarioExecution[];
     output: string;
@@ -191,6 +197,11 @@ export interface PerformanceSummary {
     hasTimingData: boolean;
     timingIncomplete: boolean;
     wallClockDurationMs?: number;
+    wallClockTimingSource: TimingProvenance;
+    scenarioTimingSource: AggregateTimingProvenance;
+    stepTimingSource: AggregateTimingProvenance;
+    accumulatedScenarioDurationMs?: number;
+    hasParallelOverlap: boolean;
     averageScenarioDurationMs?: number;
     medianScenarioDurationMs?: number;
     p95ScenarioDurationMs?: number;
@@ -476,6 +487,7 @@ export type NormalizedExecutionEvent =
           text: string;
           status: ExecutionStatus;
           durationMs?: number;
+          timingSource?: TimingProvenance;
           startTime?: number;
           endTime?: number;
           location?: SourceLocationRef;
@@ -491,6 +503,7 @@ export type NormalizedExecutionEvent =
           scenarioId: string;
           status: ExecutionStatus;
           durationMs?: number;
+          timingSource?: TimingProvenance;
           endTime?: number;
           error?: ExecutionError;
           skipReason?: string;
@@ -737,19 +750,90 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
 }
 
 /**
+ * Validates that a duration value is a finite, non-negative number.
+ * Returns `undefined` for `undefined`, `null`, `NaN`, `Infinity`, or negative values
+ * so invalid or skewed timings never silently collapse to `0`.
+ */
+export function sanitizeDurationMs(value: number | undefined | null): number | undefined {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        return undefined;
+    }
+    return value;
+}
+
+/**
+ * Computes an observed elapsed duration from two timestamps, returning `undefined`
+ * on missing values, non-finite numbers, or backward clock skew (`endTime < startTime`).
+ */
+export function computeObservedElapsedMs(
+    startTime: number | undefined,
+    endTime: number | undefined
+): number | undefined {
+    if (
+        typeof startTime !== 'number' ||
+        typeof endTime !== 'number' ||
+        !Number.isFinite(startTime) ||
+        !Number.isFinite(endTime) ||
+        endTime < startTime
+    ) {
+        return undefined;
+    }
+    return endTime - startTime;
+}
+
+export function aggregateTimingProvenance(
+    sources: ReadonlyArray<TimingProvenance | undefined>
+): AggregateTimingProvenance {
+    const distinct = new Set<TimingProvenance>();
+    for (const s of sources) {
+        if (s && s !== 'unavailable') {
+            distinct.add(s);
+        }
+    }
+    if (distinct.size === 0) {
+        return 'unavailable';
+    }
+    if (distinct.size === 1) {
+        return Array.from(distinct)[0];
+    }
+    return 'mixed';
+}
+
+export function formatTimingProvenanceLabel(provenance: AggregateTimingProvenance | undefined): string {
+    switch (provenance) {
+        case 'framework':
+            return 'Framework-measured';
+        case 'observed':
+            return 'Observed';
+        case 'estimated':
+            return 'Estimated';
+        case 'mixed':
+            return 'Mixed';
+        default:
+            return 'Timing unavailable';
+    }
+}
+
+/**
  * Computes slowest scenarios, slowest steps, and average scenario duration
- * without conflating wall-clock run duration with summed scenario durations.
+ * without conflating wall-clock run duration with summed scenario durations
+ * (preserving parallel overlap detection and explicit timing provenance).
  */
 export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): PerformanceSummary {
     const measuredScenarioList: PerformanceSummary['slowestScenarios'] = [];
     const measuredStepList: PerformanceSummary['slowestSteps'] = [];
+    const scenarioProvenances: TimingProvenance[] = [];
+    const stepProvenances: TimingProvenance[] = [];
+    const timedIntervals: Array<{ start: number; end: number }> = [];
     let totalSteps = 0;
     let totalScenarioDurationMs = 0;
     let timingIncomplete = false;
 
     for (const scenario of run.scenarios) {
-        if (typeof scenario.durationMs === 'number' && Number.isFinite(scenario.durationMs) && scenario.durationMs >= 0) {
-            totalScenarioDurationMs += scenario.durationMs;
+        const validScDur = sanitizeDurationMs(scenario.durationMs);
+        if (validScDur !== undefined) {
+            totalScenarioDurationMs += validScDur;
+            scenarioProvenances.push(scenario.timingSource ?? 'observed');
             measuredScenarioList.push({
                 scenarioId: scenario.id,
                 scenarioName: scenario.scenarioName,
@@ -758,8 +842,17 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                 line: scenario.line,
                 exampleLabel: scenario.exampleLabel,
                 status: scenario.status,
-                durationMs: scenario.durationMs
+                durationMs: validScDur
             });
+            if (
+                typeof scenario.startTime === 'number' &&
+                typeof scenario.endTime === 'number' &&
+                Number.isFinite(scenario.startTime) &&
+                Number.isFinite(scenario.endTime) &&
+                scenario.endTime > scenario.startTime
+            ) {
+                timedIntervals.push({ start: scenario.startTime, end: scenario.endTime });
+            }
         } else if (
             isTerminalScenarioStatus(scenario.status) &&
             scenario.status !== 'skipped' &&
@@ -783,7 +876,9 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
 
         for (const step of scenario.steps) {
             totalSteps++;
-            if (typeof step.durationMs === 'number' && Number.isFinite(step.durationMs) && step.durationMs >= 0) {
+            const validStDur = sanitizeDurationMs(step.durationMs);
+            if (validStDur !== undefined) {
+                stepProvenances.push(step.timingSource ?? 'framework');
                 measuredStepList.push({
                     scenarioId: scenario.id,
                     scenarioName: scenario.scenarioName,
@@ -791,7 +886,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                     stepId: step.id,
                     stepText: step.keyword ? `${step.keyword.trim()} ${step.text}` : step.text,
                     status: step.status,
-                    durationMs: step.durationMs,
+                    durationMs: validStDur,
                     location: step.location,
                     implementationLocation: step.implementationLocation
                 });
@@ -812,9 +907,38 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
 
     const measuredScenarios = measuredScenarioList.length;
     const measuredSteps = measuredStepList.length;
-    const wallClockDurationMs = typeof run.durationMs === 'number' && Number.isFinite(run.durationMs)
-        ? run.durationMs
-        : undefined;
+    const wallClockDurationMs = sanitizeDurationMs(run.durationMs);
+    const wallClockTimingSource: TimingProvenance =
+        wallClockDurationMs !== undefined
+            ? (run.wallClockTimingSource ?? 'observed')
+            : 'unavailable';
+
+    const accumulatedScenarioDurationMs = measuredScenarios > 0 ? Math.round(totalScenarioDurationMs) : undefined;
+
+    // Detect parallel scenario execution via overlapping monotonic intervals or accumulated > wall-clock
+    let hasParallelOverlap = false;
+    if (timedIntervals.length > 1) {
+        timedIntervals.sort((a, b) => a.start - b.start || a.end - b.end);
+        let maxEnd = timedIntervals[0].end;
+        for (let i = 1; i < timedIntervals.length; i++) {
+            if (timedIntervals[i].start < maxEnd) {
+                hasParallelOverlap = true;
+                break;
+            }
+            if (timedIntervals[i].end > maxEnd) {
+                maxEnd = timedIntervals[i].end;
+            }
+        }
+    }
+    if (
+        !hasParallelOverlap &&
+        wallClockDurationMs !== undefined &&
+        accumulatedScenarioDurationMs !== undefined &&
+        measuredScenarios > 1 &&
+        accumulatedScenarioDurationMs > wallClockDurationMs + 5
+    ) {
+        hasParallelOverlap = true;
+    }
 
     const hasTimingData = measuredScenarios > 0 || measuredSteps > 0 || wallClockDurationMs !== undefined;
 
@@ -844,6 +968,11 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
         hasTimingData,
         timingIncomplete: hasTimingData && (timingIncomplete || (run.scenarios.length > 0 && measuredScenarios < run.scenarios.length)),
         wallClockDurationMs,
+        wallClockTimingSource,
+        scenarioTimingSource: aggregateTimingProvenance(scenarioProvenances),
+        stepTimingSource: aggregateTimingProvenance(stepProvenances),
+        accumulatedScenarioDurationMs,
+        hasParallelOverlap,
         averageScenarioDurationMs: measuredScenarios > 0 ? Math.round(totalScenarioDurationMs / measuredScenarios) : undefined,
         medianScenarioDurationMs: percentile(ascDurations, 50),
         p95ScenarioDurationMs: percentile(ascDurations, 95),
@@ -1973,7 +2102,7 @@ export function formatExecutionSummaryMarkdown(
         '',
         `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${run.framework} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
-        `- **Wall-Clock Duration:** ${formatDurationMs(run.durationMs)}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)}` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
+        `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
 
     if (delta) {

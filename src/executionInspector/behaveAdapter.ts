@@ -5,11 +5,14 @@ import {
     ExecutionError,
     NormalizedExecutionEvent,
     SourceLocationRef,
+    TimingProvenance,
+    computeObservedElapsedMs,
     createDefaultCapabilities,
     extractExceptionType,
     extractStructuredAssertionDiff,
     isFailureStatus,
-    normalizeStatus
+    normalizeStatus,
+    sanitizeDurationMs
 } from './models';
 
 export const BEHAVE_FRAMEWORK_ID = 'Behave';
@@ -121,12 +124,14 @@ export class BehaveEventNormalizer {
         if (raw.event === 'scenario') {
             // If a previous scenario never emitted scenario_result, close it as unknown before starting the next
             if (this.currentScenarioId) {
+                const observedElapsed = computeObservedElapsedMs(this.scenarioStartTime, now);
                 events.push({
                     type: 'scenario_finished',
                     runId: this.runId,
                     scenarioId: this.currentScenarioId,
                     status: 'unknown',
-                    durationMs: this.scenarioStartTime !== undefined ? Math.max(0, now - this.scenarioStartTime) : undefined,
+                    durationMs: observedElapsed,
+                    timingSource: observedElapsed !== undefined ? 'observed' : 'unavailable',
                     endTime: now
                 });
             }
@@ -219,9 +224,7 @@ export class BehaveEventNormalizer {
                 ? data.keyword.trim()
                 : this.activeStepKeyword;
             const status = normalizeStatus(data.status);
-            const rawDurationSec = typeof data.duration === 'number' && Number.isFinite(data.duration)
-                ? Math.max(0, data.duration)
-                : undefined;
+            const rawDurationSec = sanitizeDurationMs(data.duration);
 
             const matchesActive = this.activeStepId !== undefined &&
                 (stepLine === undefined || this.activeStepLine === undefined || stepLine === this.activeStepLine);
@@ -232,9 +235,19 @@ export class BehaveEventNormalizer {
                 : `${this.currentScenarioId}#step:${stepIndex}:${stepLine ?? 'na'}`;
             const startTime = matchesActive ? this.activeStepStartTime : undefined;
             const endTime = startTime !== undefined ? now : undefined;
-            const durationMs = rawDurationSec !== undefined
-                ? Math.round(rawDurationSec * 1000)
-                : (startTime !== undefined && endTime !== undefined ? Math.max(0, endTime - startTime) : undefined);
+            const isSkippedZero = (status === 'skipped' || status === 'not_executed') && rawDurationSec === 0;
+            let durationMs: number | undefined;
+            let timingSource: TimingProvenance = 'unavailable';
+            if (rawDurationSec !== undefined && !isSkippedZero) {
+                durationMs = Math.round(rawDurationSec * 1000);
+                timingSource = 'framework';
+            } else if (!isSkippedZero && status !== 'skipped' && status !== 'not_executed') {
+                const observedElapsed = computeObservedElapsedMs(startTime, endTime);
+                if (observedElapsed !== undefined) {
+                    durationMs = Math.round(observedElapsed);
+                    timingSource = 'observed';
+                }
+            }
 
             const error = isFailureStatus(status)
                 ? this.buildExecutionError(
@@ -269,7 +282,8 @@ export class BehaveEventNormalizer {
                 keyword,
                 text: stepText,
                 status,
-                durationMs: (status === 'skipped' || status === 'not_executed') && rawDurationSec === 0 ? undefined : durationMs,
+                durationMs,
+                timingSource,
                 startTime,
                 endTime,
                 location: this.buildStepLocation(this.currentFeatureUri, stepLine),
@@ -303,9 +317,19 @@ export class BehaveEventNormalizer {
                 : undefined;
 
             const isSkippedWithoutSteps = (status === 'skipped' || status === 'not_executed') && this.stepCounter === 0;
-            const durationMs = !isSkippedWithoutSteps && this.scenarioStartTime !== undefined
-                ? Math.max(0, now - this.scenarioStartTime)
-                : undefined;
+            const frameworkScenarioSec = sanitizeDurationMs(data.duration);
+            let durationMs: number | undefined;
+            let timingSource: TimingProvenance = 'unavailable';
+            if (frameworkScenarioSec !== undefined && !(isSkippedWithoutSteps && frameworkScenarioSec === 0)) {
+                durationMs = Math.round(frameworkScenarioSec * 1000);
+                timingSource = 'framework';
+            } else if (!isSkippedWithoutSteps) {
+                const observedElapsed = computeObservedElapsedMs(this.scenarioStartTime, now);
+                if (observedElapsed !== undefined) {
+                    durationMs = Math.round(observedElapsed);
+                    timingSource = 'observed';
+                }
+            }
 
             const skipReason = typeof data.skip_reason === 'string' && data.skip_reason.trim()
                 ? data.skip_reason.trim()
@@ -317,6 +341,7 @@ export class BehaveEventNormalizer {
                 scenarioId: this.currentScenarioId,
                 status,
                 durationMs,
+                timingSource,
                 endTime: now,
                 error,
                 skipReason
@@ -329,12 +354,14 @@ export class BehaveEventNormalizer {
 
         if (raw.event === 'eof') {
             if (this.currentScenarioId) {
+                const observedElapsed = computeObservedElapsedMs(this.scenarioStartTime, now);
                 events.push({
                     type: 'scenario_finished',
                     runId: this.runId,
                     scenarioId: this.currentScenarioId,
                     status: 'unknown',
-                    durationMs: this.scenarioStartTime !== undefined ? Math.max(0, now - this.scenarioStartTime) : undefined,
+                    durationMs: observedElapsed,
+                    timingSource: observedElapsed !== undefined ? 'observed' : 'unavailable',
                     endTime: now
                 });
                 this.resetActiveScenario();
