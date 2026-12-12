@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
     runBehave,
@@ -9,11 +12,15 @@ import {
     clearAllExecutionReservations,
     resolveBehaveExecutionDetails,
     runBehaveForTestRun,
-    activeExecutions
+    activeExecutions,
+    InvalidExecutionExecutableError
 } from '../../execution';
 import { ConfigurationService } from '../../configuration';
 
 suite('Execution Test Suite', () => {
+    let tempRoot: string;
+    let fakePythonPath: string;
+    let fakeBehavePath: string;
     let originalShowInputBox: any;
     let originalExecuteTask: any;
     let executeTaskCalledWith: vscode.Task | undefined;
@@ -37,6 +44,14 @@ suite('Execution Test Suite', () => {
     } as unknown as ConfigurationService;
 
     setup(() => {
+        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-exec-test-'));
+        const binDir = path.join(tempRoot, 'custom_env');
+        fs.mkdirSync(binDir, { recursive: true });
+        fakePythonPath = path.join(binDir, process.platform === 'win32' ? 'python.exe' : 'python');
+        fakeBehavePath = path.join(binDir, process.platform === 'win32' ? 'behave.exe' : 'behave');
+        fs.writeFileSync(fakePythonPath, '');
+        fs.writeFileSync(fakeBehavePath, '');
+
         executeTaskCalledWith = undefined;
 
         originalShowInputBox = vscode.window.showInputBox;
@@ -59,7 +74,7 @@ suite('Execution Test Suite', () => {
                     isActive: true, 
                     exports: {
                         settings: {
-                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                            getExecutionDetails: () => ({ execCommand: [fakePythonPath] })
                         }
                     }
                 }; 
@@ -75,7 +90,7 @@ suite('Execution Test Suite', () => {
             // instead of waiting for debug termination events that never fire in tests.
             return false;
         };
-        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file('/workspace'), name: 'workspace', index: 0 });
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(tempRoot), name: 'workspace', index: 0 });
         (vscode.workspace as any).asRelativePath = () => 'features/test.feature';
         
         clearAllExecutionReservations();
@@ -90,13 +105,19 @@ suite('Execution Test Suite', () => {
         (vscode.workspace as any).asRelativePath = originalAsRelativePath;
         clearMemoryArgs();
         clearAllExecutionReservations();
+        try {
+            fs.rmSync(tempRoot, { recursive: true, force: true });
+        } catch {
+            // ignore
+        }
     });
 
     test('resolveBehaveExecutionDetails uses Python extension active interpreter', async () => {
-        const uri = vscode.Uri.file('/workspace/features/test.feature');
+        const uri = vscode.Uri.file(path.join(tempRoot, 'features', 'test.feature'));
         const details = await resolveBehaveExecutionDetails(uri, undefined, mockConfigService);
         assert.ok(details);
-        assert.strictEqual(details.executable, '/custom/python');
+        assert.strictEqual(details.executable, fakePythonPath);
+        assert.strictEqual(details.source, 'pythonExtension');
         assert.deepStrictEqual(details.args, ['-m', 'behave', '--no-capture', './features/test.feature']);
     });
 
@@ -121,25 +142,46 @@ suite('Execution Test Suite', () => {
         assert.deepStrictEqual(details.args, ['run', 'behave', '--no-capture', './features/test.feature:42']);
     });
 
-    test('resolveBehaveExecutionDetails overrides executable if localExecutable is present', async () => {
-        const localExecutableConfigService = {
+    test('resolveBehaveExecutionDetails overrides executable if localExecutable is present (behave binary and python interpreter)', async () => {
+        const localBehaveConfigService = {
             getConfiguration: () => ({
                 behave: {
                     execution: {
                         executable: 'behave',
                         arguments: []
                     },
-                    localExecutable: '/home/user/.venv/bin/behave',
+                    localExecutable: fakeBehavePath,
                     additionalArguments: ['--no-capture']
                 }
             })
         } as unknown as ConfigurationService;
-        
-        const uri = vscode.Uri.file('/workspace/features/test.feature');
-        const details = await resolveBehaveExecutionDetails(uri, 42, localExecutableConfigService);
-        assert.ok(details);
-        assert.strictEqual(details.executable, '/home/user/.venv/bin/behave');
-        assert.deepStrictEqual(details.args, ['-m', 'behave', '--no-capture', './features/test.feature:42']);
+
+        const uri = vscode.Uri.file(path.join(tempRoot, 'features', 'test.feature'));
+        const behaveDetails = await resolveBehaveExecutionDetails(uri, 42, localBehaveConfigService);
+        assert.ok(behaveDetails);
+        assert.strictEqual(behaveDetails.executable, fakeBehavePath);
+        assert.strictEqual(behaveDetails.source, 'localExecutable');
+        // Direct behave binary must NOT inherit spurious "-m behave" args
+        assert.deepStrictEqual(behaveDetails.args, ['--no-capture', './features/test.feature:42']);
+
+        const localPythonConfigService = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: {
+                        executable: 'behave',
+                        arguments: []
+                    },
+                    localExecutable: fakePythonPath,
+                    additionalArguments: ['--no-capture']
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        const pythonDetails = await resolveBehaveExecutionDetails(uri, 42, localPythonConfigService);
+        assert.ok(pythonDetails);
+        assert.strictEqual(pythonDetails.executable, fakePythonPath);
+        assert.strictEqual(pythonDetails.source, 'localExecutable');
+        assert.deepStrictEqual(pythonDetails.args, ['-m', 'behave', '--no-capture', './features/test.feature:42']);
     });
 
     test('resolveBehaveExecutionDetails handles shell injection characters securely as distinct arguments', async () => {
@@ -180,7 +222,7 @@ suite('Execution Test Suite', () => {
         assert.strictEqual(executeTaskCalledWith.name, 'Behave Feature');
         
         const execution = executeTaskCalledWith.execution as vscode.ProcessExecution;
-        assert.strictEqual(execution.process, '/custom/python');
+        assert.strictEqual(execution.process, fakePythonPath);
         assert.deepStrictEqual(execution.args, ['-m', 'behave', '--no-capture', './features/test.feature']);
     });
 
@@ -603,7 +645,7 @@ suite('Execution Test Suite', () => {
                     },
                     exports: {
                         settings: {
-                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                            getExecutionDetails: () => ({ execCommand: [fakePythonPath] })
                         }
                     }
                 };
@@ -656,7 +698,7 @@ suite('Execution Test Suite', () => {
                     },
                     exports: {
                         settings: {
-                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                            getExecutionDetails: () => ({ execCommand: [fakePythonPath] })
                         }
                     }
                 };
@@ -718,7 +760,7 @@ suite('Execution Test Suite', () => {
                     activate: () => new Promise<void>(r => { resolveActivation = r; }),
                     exports: {
                         settings: {
-                            getExecutionDetails: () => ({ execCommand: ['/custom/python'] })
+                            getExecutionDetails: () => ({ execCommand: [fakePythonPath] })
                         }
                     }
                 };
@@ -810,6 +852,212 @@ suite('Execution Test Suite', () => {
         } finally {
             cts.dispose();
             cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Interpreter precedence: selected Conda interpreter outside workspace root is NOT overridden by local .venv', async () => {
+        // Create a workspace with an existing local .venv AND a separate Conda env outside workspace root
+        const wsDir = path.join(tempRoot, 'project_ws');
+        const localVenvBin = path.join(wsDir, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin');
+        const condaBin = path.join(tempRoot, 'miniconda3', 'envs', 'qa-behave', process.platform === 'win32' ? 'Scripts' : 'bin');
+        fs.mkdirSync(localVenvBin, { recursive: true });
+        fs.mkdirSync(condaBin, { recursive: true });
+        const localVenvPython = path.join(localVenvBin, process.platform === 'win32' ? 'python.exe' : 'python');
+        const condaPython = path.join(condaBin, process.platform === 'win32' ? 'python.exe' : 'python');
+        fs.writeFileSync(localVenvPython, '');
+        fs.writeFileSync(condaPython, '');
+
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsDir), name: 'project_ws', index: 0 });
+
+        // Case 1: legacy settings.getExecutionDetails returns external Conda interpreter
+        getExtensionMock = (name: string) => name === 'ms-python.python' ? {
+            id: name,
+            isActive: true,
+            exports: {
+                settings: {
+                    getExecutionDetails: () => ({ execCommand: [condaPython] })
+                }
+            }
+        } : undefined;
+
+        const uri = vscode.Uri.file(path.join(wsDir, 'features', 'login.feature'));
+        const details1 = await resolveBehaveExecutionDetails(uri, 10, mockConfigService);
+        assert.ok(details1);
+        assert.strictEqual(details1.executable, condaPython, 'External Conda interpreter must win over local .venv');
+        assert.strictEqual(details1.source, 'pythonExtension');
+        assert.deepStrictEqual(details1.args, ['-m', 'behave', '--no-capture', './features/test.feature:10']);
+
+        // Case 2: modern environments.getActiveEnvironmentPath API returns external Conda interpreter
+        getExtensionMock = (name: string) => name === 'ms-python.python' ? {
+            id: name,
+            isActive: true,
+            exports: {
+                environments: {
+                    getActiveEnvironmentPath: () => ({ id: condaPython, path: condaPython }),
+                    resolveEnvironment: async () => ({ executable: { uri: vscode.Uri.file(condaPython) } })
+                }
+            }
+        } : undefined;
+
+        const details2 = await resolveBehaveExecutionDetails(uri, 10, mockConfigService);
+        assert.ok(details2);
+        assert.strictEqual(
+            vscode.Uri.file(details2.executable).fsPath,
+            vscode.Uri.file(condaPython).fsPath,
+            'Modern environments API Conda interpreter must win over local .venv'
+        );
+        assert.strictEqual(details2.source, 'pythonExtension');
+    });
+
+    test('Interpreter precedence: Poetry command preserves executable and arguments separately and ignores local .venv', async () => {
+        const wsDir = path.join(tempRoot, 'poetry_ws');
+        const localVenvBin = path.join(wsDir, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin');
+        fs.mkdirSync(localVenvBin, { recursive: true });
+        fs.writeFileSync(path.join(localVenvBin, process.platform === 'win32' ? 'python.exe' : 'python'), '');
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsDir), name: 'poetry_ws', index: 0 });
+
+        // 1. Explicit behave.execution = poetry run behave
+        const poetryConfigService = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: 'poetry', arguments: ['run', 'behave'] },
+                    additionalArguments: ['--tags=@smoke']
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        const uri = vscode.Uri.file(path.join(wsDir, 'features', 'checkout.feature'));
+        const explicitDetails = await resolveBehaveExecutionDetails(uri, 24, poetryConfigService);
+        assert.ok(explicitDetails);
+        assert.strictEqual(explicitDetails.executable, 'poetry');
+        assert.strictEqual(explicitDetails.source, 'behaveExecution');
+        assert.deepStrictEqual(explicitDetails.args, ['run', 'behave', '--tags=@smoke', './features/test.feature:24']);
+
+        // 2. Python extension returns multi-element Poetry execCommand (executable + args preserved separately)
+        getExtensionMock = (name: string) => name === 'ms-python.python' ? {
+            id: name,
+            isActive: true,
+            exports: {
+                settings: {
+                    getExecutionDetails: () => ({ execCommand: ['poetry', 'run', 'python'] })
+                }
+            }
+        } : undefined;
+
+        const pyExtPoetry = await resolveBehaveExecutionDetails(uri, 24, mockConfigService);
+        assert.ok(pyExtPoetry);
+        assert.strictEqual(pyExtPoetry.executable, 'poetry');
+        assert.strictEqual(pyExtPoetry.source, 'pythonExtension');
+        assert.deepStrictEqual(pyExtPoetry.args, ['run', 'python', '-m', 'behave', '--no-capture', './features/test.feature:24']);
+    });
+
+    test('Interpreter precedence: executable paths with spaces remain unsplit as a single executable token', async () => {
+        const spacedDir = path.join(tempRoot, 'My Python 3.12 Env', 'bin');
+        fs.mkdirSync(spacedDir, { recursive: true });
+        const spacedPython = path.join(spacedDir, process.platform === 'win32' ? 'python.exe' : 'python');
+        fs.writeFileSync(spacedPython, '');
+
+        getExtensionMock = (name: string) => name === 'ms-python.python' ? {
+            id: name,
+            isActive: true,
+            exports: {
+                settings: {
+                    getExecutionDetails: () => ({ execCommand: [spacedPython] })
+                }
+            }
+        } : undefined;
+
+        const uri = vscode.Uri.file(path.join(tempRoot, 'features', 'spaced.feature'));
+        const details = await resolveBehaveExecutionDetails(uri, undefined, mockConfigService);
+        assert.ok(details);
+        assert.strictEqual(details.executable, spacedPython);
+        assert.strictEqual(details.executable.includes('My Python 3.12 Env'), true);
+        assert.deepStrictEqual(details.args, ['-m', 'behave', '--no-capture', './features/test.feature']);
+    });
+
+    test('Interpreter precedence: missing Python extension falls back to local .venv and then to PATH', async () => {
+        getExtensionMock = () => undefined;
+
+        const wsWithVenv = path.join(tempRoot, 'ws_with_venv');
+        const venvBin = path.join(wsWithVenv, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin');
+        fs.mkdirSync(venvBin, { recursive: true });
+        const venvPython = path.join(venvBin, process.platform === 'win32' ? 'python.exe' : 'python');
+        fs.writeFileSync(venvPython, '');
+
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsWithVenv), name: 'ws_with_venv', index: 0 });
+        const uri1 = vscode.Uri.file(path.join(wsWithVenv, 'features', 'a.feature'));
+        const venvDetails = await resolveBehaveExecutionDetails(uri1, undefined, mockConfigService);
+        assert.ok(venvDetails);
+        assert.strictEqual(vscode.Uri.file(venvDetails.executable).fsPath, vscode.Uri.file(venvPython).fsPath);
+        assert.strictEqual(venvDetails.source, 'localVenv');
+        assert.deepStrictEqual(venvDetails.args, ['-m', 'behave', '--no-capture', './features/test.feature']);
+
+        // Workspace without .venv falls back to PATH ("behave")
+        const wsNoVenv = path.join(tempRoot, 'ws_no_venv');
+        fs.mkdirSync(wsNoVenv, { recursive: true });
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsNoVenv), name: 'ws_no_venv', index: 0 });
+        const uri2 = vscode.Uri.file(path.join(wsNoVenv, 'features', 'b.feature'));
+        const pathDetails = await resolveBehaveExecutionDetails(uri2, undefined, mockConfigService);
+        assert.ok(pathDetails);
+        assert.strictEqual(pathDetails.executable, 'behave');
+        assert.strictEqual(pathDetails.source, 'pathFallback');
+        assert.deepStrictEqual(pathDetails.args, ['--no-capture', './features/test.feature']);
+    });
+
+    test('Interpreter validation: invalid explicit executable reports clear error instead of silently falling back', async () => {
+        // Create a real local .venv to prove invalid explicit selection NEVER silently falls back to it
+        const wsDir = path.join(tempRoot, 'invalid_ws');
+        const venvBin = path.join(wsDir, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin');
+        fs.mkdirSync(venvBin, { recursive: true });
+        fs.writeFileSync(path.join(venvBin, process.platform === 'win32' ? 'python.exe' : 'python'), '');
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: vscode.Uri.file(wsDir), name: 'invalid_ws', index: 0 });
+
+        const missingPath = path.join(tempRoot, 'does_not_exist', 'python');
+        const invalidLocalConfig = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: 'behave', arguments: [] },
+                    localExecutable: missingPath,
+                    additionalArguments: []
+                }
+            })
+        } as unknown as ConfigurationService;
+
+        const uri = vscode.Uri.file(path.join(wsDir, 'features', 'invalid.feature'));
+
+        // 1. Missing localExecutable throws InvalidExecutionExecutableError (never falls back to .venv or PATH)
+        await assert.rejects(
+            () => resolveBehaveExecutionDetails(uri, undefined, invalidLocalConfig),
+            (err: unknown) => err instanceof InvalidExecutionExecutableError && err.source === 'localExecutable' && err.message.includes('does not exist')
+        );
+
+        // 2. Directory passed as behave.execution.executable throws InvalidExecutionExecutableError
+        const dirExecConfig = {
+            getConfiguration: () => ({
+                behave: {
+                    execution: { executable: wsDir, arguments: ['-m', 'behave'] },
+                    additionalArguments: []
+                }
+            })
+        } as unknown as ConfigurationService;
+        await assert.rejects(
+            () => resolveBehaveExecutionDetails(uri, undefined, dirExecConfig),
+            (err: unknown) => err instanceof InvalidExecutionExecutableError && err.source === 'behaveExecution' && err.message.includes('directory')
+        );
+
+        // 3. runBehave surfaces the error via showErrorMessage, spawns nothing, and leaves zero stranded reservations
+        const errorsShown: string[] = [];
+        const origShowErr = vscode.window.showErrorMessage;
+        (vscode.window as any).showErrorMessage = async (msg: string) => { errorsShown.push(msg); };
+        try {
+            executeTaskCalledWith = undefined;
+            await runBehave(uri, undefined, invalidLocalConfig);
+            assert.strictEqual(executeTaskCalledWith, undefined, 'Invalid executable must not launch a task');
+            assert.strictEqual(errorsShown.length, 1);
+            assert.ok(errorsShown[0].includes('localExecutable'));
+            assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after invalid executable error');
+        } finally {
+            (vscode.window as any).showErrorMessage = origShowErr;
         }
     });
 });

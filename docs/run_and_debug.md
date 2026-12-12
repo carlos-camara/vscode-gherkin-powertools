@@ -176,9 +176,8 @@ No additional configuration is required, just ensure Behave is installed in the 
 
 ## Troubleshooting Execution
 
-- **"Behave executable not found":** By default, Gherkin PowerTools automatically detects local virtual environments (like `.venv`, `venv`, `env`).
-  If your environment is elsewhere, ensure it is selected in the VS Code status bar and that `behave` is installed in it.
-  If you need to manually specify a path for a non-standard setup, you can use the `gherkinPowerTools.behave.localExecutable` in your User Settings to point to the absolute path of your Behave executable (e.g., `.venv/bin/behave`).
+- **"Behave executable not found" or invalid executable error:** Gherkin PowerTools resolves the runner in strict precedence order: explicit extension setting (`localExecutable` / `behave.execution`), selected VS Code Python interpreter (including Conda or Poetry environments outside the workspace root), local `.venv`/`venv`/`env` fallback, and `PATH`.
+  If an explicit executable path or selected interpreter points to a missing file or directory, the extension reports the invalid path directly rather than silently substituting another environment.
 - **"Tests are not discovered or do not run":** Ensure your workspace is Trusted. For security reasons, the extension blocks Behave execution in Untrusted (Restricted) workspaces.
 
 - **Tests run but show no output:** Test Explorer runs automatically inject `--no-capture` and `--no-capture-stderr`. If you are using Command Palette Task runs or Debug sessions and need to see `print()` statements, add `--no-capture` to `gherkinPowerTools.behave.additionalArguments`, and verify no conflicting flag suppresses output.

@@ -210,16 +210,23 @@ Core syntax errors cannot be suppressed.
 - **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]`
 
 ### `gherkinPowerTools.behave.execution`
-- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments.
+- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments (preserved separately without shell splitting).
 - **Type:** `object` (with `executable` string and `arguments` array)
 - **Default:** `{"executable": "behave", "arguments": []}`
 - **Example:** `{"executable": "poetry", "arguments": ["run", "behave"]}`
 
 ### `gherkinPowerTools.behave.localExecutable`
-- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution`. **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
+- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution` (automatically passing `-m behave` only for Python interpreters when no custom `behave.execution.arguments` are set). **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
 - **Type:** `string`
 - **Default:** *None*
 - **Example:** `"/home/user/.venv/bin/behave"`
+
+### Interpreter Resolution Precedence
+When launching Behave, the extension resolves the executable in strict order and reports an error if an explicit path is invalid instead of silently falling back:
+1. **Explicit extension setting:** `gherkinPowerTools.behave.localExecutable`, then explicit `gherkinPowerTools.behave.execution` (when customized).
+2. **Selected Python interpreter (`ms-python.python`):** Uses the active interpreter configured in VS Code for the target workspace folder (including external Conda, Poetry, or pyenv environments outside the workspace root).
+3. **Local virtual environment fallback:** Checks `.venv`, `venv`, and `env` inside the workspace root only when no explicit setting or selected Python interpreter is present.
+4. **`PATH` fallback:** Runs `behave` from the environment `PATH`.
 
 
 ### `gherkinPowerTools.behave.additionalArguments`

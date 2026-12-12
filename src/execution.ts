@@ -139,79 +139,256 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
     );
 }
 
-interface ExecutionDetails {
+export type ExecutionResolutionSource =
+    | 'localExecutable'
+    | 'behaveExecution'
+    | 'pythonExtension'
+    | 'localVenv'
+    | 'pathFallback';
+
+export interface ExecutionDetails {
     executable: string;
     args: string[];
+    source: ExecutionResolutionSource;
 }
 
+export class InvalidExecutionExecutableError extends Error {
+    constructor(
+        public readonly source: ExecutionResolutionSource,
+        public readonly configuredExecutable: string,
+        message: string
+    ) {
+        super(message);
+        this.name = 'InvalidExecutionExecutableError';
+    }
+}
+
+function isExplicitFilesystemPath(executable: string): boolean {
+    return path.isAbsolute(executable) || /^[A-Za-z]:[\\/]/.test(executable) || executable.includes('/') || executable.includes('\\');
+}
+
+function isPythonExecutableName(executable: string): boolean {
+    const base = executable.split(/[\\/]/).pop() || executable;
+    return /^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|py)(?:\.exe)?$/i.test(base);
+}
+
+function describeResolutionSource(source: ExecutionResolutionSource): string {
+    switch (source) {
+        case 'localExecutable':
+            return 'gherkinPowerTools.behave.localExecutable';
+        case 'behaveExecution':
+            return 'gherkinPowerTools.behave.execution.executable';
+        case 'pythonExtension':
+            return 'Selected Python interpreter (ms-python.python)';
+        case 'localVenv':
+            return 'Local virtual environment';
+        case 'pathFallback':
+            return 'PATH';
+    }
+}
+
+function validateExplicitExecutable(
+    executable: string,
+    source: ExecutionResolutionSource,
+    uri: vscode.Uri
+): void {
+    const label = describeResolutionSource(source);
+    if (!executable || executable.trim().length === 0) {
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} is empty. Configure a valid Behave or Python executable.`
+        );
+    }
+    if (/[\0\r\n]/.test(executable)) {
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} contains invalid control characters.`
+        );
+    }
+
+    // Validate explicit local filesystem paths on file:// URIs instead of silently falling back
+    if (uri.scheme === 'file' && isExplicitFilesystemPath(executable)) {
+        let resolvedPath = executable;
+        if (!path.isAbsolute(resolvedPath) && !/^[A-Za-z]:[\\/]/.test(resolvedPath)) {
+            const folder = vscode.workspace.getWorkspaceFolder(uri);
+            if (folder) {
+                resolvedPath = path.resolve(folder.uri.fsPath, resolvedPath);
+            }
+        }
+        if (!fs.existsSync(resolvedPath)) {
+            throw new InvalidExecutionExecutableError(
+                source,
+                executable,
+                `${label} points to a path that does not exist: "${executable}".`
+            );
+        }
+        try {
+            if (fs.statSync(resolvedPath).isDirectory()) {
+                throw new InvalidExecutionExecutableError(
+                    source,
+                    executable,
+                    `${label} points to a directory instead of an executable file: "${executable}".`
+                );
+            }
+        } catch (err) {
+            if (err instanceof InvalidExecutionExecutableError) {
+                throw err;
+            }
+        }
+    }
+}
+
+async function resolveSelectedPythonFromExtension(resource: vscode.Uri): Promise<string[] | undefined> {
+    const pythonExt = vscode.extensions.getExtension('ms-python.python');
+    if (!pythonExt) {
+        return undefined;
+    }
+    if (!pythonExt.isActive) {
+        await pythonExt.activate();
+    }
+    const api = pythonExt.exports;
+    if (!api) {
+        return undefined;
+    }
+
+    // 1. Prefer settings.getExecutionDetails(resource) when available because it preserves
+    //    multi-element command arrays (e.g., `conda run ...`, `poetry run ...`, or paths with spaces).
+    if (api.settings && typeof api.settings.getExecutionDetails === 'function') {
+        try {
+            const details = api.settings.getExecutionDetails(resource);
+            if (details && Array.isArray(details.execCommand) && details.execCommand.length > 0) {
+                const parts = details.execCommand.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0);
+                if (parts.length > 0) {
+                    return parts;
+                }
+            }
+        } catch {
+            // Fall through to modern environments API if legacy settings API throws
+        }
+    }
+
+    // 2. Modern VS Code Python extension Environments API (`environments.getActiveEnvironmentPath`).
+    if (api.environments && typeof api.environments.getActiveEnvironmentPath === 'function') {
+        try {
+            const envRef = api.environments.getActiveEnvironmentPath(resource);
+            if (envRef) {
+                if (typeof api.environments.resolveEnvironment === 'function') {
+                    const resolved = await api.environments.resolveEnvironment(envRef);
+                    const resolvedFsPath = resolved?.executable?.uri?.fsPath || resolved?.path;
+                    if (typeof resolvedFsPath === 'string' && resolvedFsPath.trim().length > 0) {
+                        return [resolvedFsPath];
+                    }
+                }
+                if (typeof envRef.path === 'string' && envRef.path.trim().length > 0) {
+                    return [envRef.path];
+                }
+            }
+        } catch {
+            // Ignore environments API errors and allow fallback to local detection
+        }
+    }
+
+    return undefined;
+}
+
+function detectLocalWorkspaceVenvPython(workspaceFolder: vscode.WorkspaceFolder): string | undefined {
+    const commonVenvs = ['.venv', 'venv', 'env'];
+    const candidatesPerVenv = process.platform === 'win32'
+        ? [
+              (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe'),
+              (root: string, venv: string) => path.join(root, venv, 'bin', 'python')
+          ]
+        : [
+              (root: string, venv: string) => path.join(root, venv, 'bin', 'python'),
+              (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe')
+          ];
+
+    for (const venv of commonVenvs) {
+        for (const buildPath of candidatesPerVenv) {
+            const candidate = buildPath(workspaceFolder.uri.fsPath, venv);
+            if (fs.existsSync(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Resolves the Behave executable and argument vector following strict documented precedence:
+ * 1. Explicit extension setting (`behave.localExecutable`, then explicit `behave.execution`)
+ * 2. Selected Python interpreter from `ms-python.python` (resource-scoped; never overridden by local `.venv`)
+ * 3. Local workspace virtual environment auto-detection (`.venv`, `venv`, `env`)
+ * 4. `PATH` fallback (`behave`)
+ *
+ * Preserves executable and argument entries strictly separately (no shell string joining)
+ * and throws `InvalidExecutionExecutableError` if an explicit selection is invalid instead
+ * of silently substituting another interpreter.
+ */
 export async function resolveBehaveExecutionDetails(
     uri: vscode.Uri,
     line: number | undefined,
     configService: ConfigurationService
 ): Promise<ExecutionDetails | undefined> {
     const config = configService.getConfiguration(uri);
-    
+    const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+    const resourceUri = workspaceFolder?.uri ?? uri;
+
     let executable: string;
     let baseArgs: string[] = [];
-    
+    let source: ExecutionResolutionSource;
+
     const configuredExecution = config.behave.execution;
-    
-    if (configuredExecution.executable !== 'behave' || configuredExecution.arguments.length > 0) {
-        // Use the new structured config
-        executable = configuredExecution.executable;
-        baseArgs = [...configuredExecution.arguments];
-    } else {
-        const pythonExt = vscode.extensions.getExtension('ms-python.python');
-        let pythonExecParts: string[] | undefined;
-        
-        if (pythonExt) {
-            if (!pythonExt.isActive) {
-                await pythonExt.activate();
-            }
-            try {
-                const api = pythonExt.exports;
-                const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-                if (api.settings && api.settings.getExecutionDetails) {
-                    const details = api.settings.getExecutionDetails(workspaceFolder?.uri);
-                    if (details && details.execCommand && details.execCommand.length > 0) {
-                        pythonExecParts = details.execCommand;
-                    }
-                }
-            } catch (e) {
-                // Ignore python ext API errors
-            }
-        }
-        
-        const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-        if (workspaceFolder) {
-            const execPath = pythonExecParts && pythonExecParts.length > 0 ? pythonExecParts[0] : '';
-            if (!execPath || !path.isAbsolute(execPath) || !execPath.startsWith(workspaceFolder.uri.fsPath)) {
-                const commonVenvs = ['.venv', 'venv', 'env'];
-                for (const venv of commonVenvs) {
-                    const binPath = path.join(workspaceFolder.uri.fsPath, venv, 'bin', 'python');
-                    const scriptsPath = path.join(workspaceFolder.uri.fsPath, venv, 'Scripts', 'python.exe');
-                    if (fs.existsSync(binPath)) {
-                        pythonExecParts = [binPath];
-                        break;
-                    } else if (fs.existsSync(scriptsPath)) {
-                        pythonExecParts = [scriptsPath];
-                        break;
-                    }
-                }
-            }
-        }
-        
-        if (pythonExecParts && pythonExecParts.length > 0) {
-            executable = pythonExecParts[0];
-            baseArgs = [...pythonExecParts.slice(1), '-m', 'behave'];
+    const rawLocalExecutable = config.behave.localExecutable;
+    const hasLocalExecutable = rawLocalExecutable !== undefined && rawLocalExecutable.length > 0;
+    const hasExplicitStructuredExecution =
+        configuredExecution.executable !== 'behave' || configuredExecution.arguments.length > 0;
+
+    if (hasLocalExecutable) {
+        // Precedence 1A: Machine-specific explicit override (`gherkinPowerTools.behave.localExecutable`)
+        const localExe = rawLocalExecutable!.trim();
+        validateExplicitExecutable(localExe, 'localExecutable', uri);
+        executable = localExe;
+        if (configuredExecution.arguments.length > 0) {
+            baseArgs = [...configuredExecution.arguments];
+        } else if (isPythonExecutableName(localExe)) {
+            baseArgs = ['-m', 'behave'];
         } else {
-            executable = 'behave';
             baseArgs = [];
         }
-    }
+        source = 'localExecutable';
+    } else if (hasExplicitStructuredExecution) {
+        // Precedence 1B: Explicit portable setting (`gherkinPowerTools.behave.execution`)
+        const configuredExe = configuredExecution.executable.trim();
+        validateExplicitExecutable(configuredExe, 'behaveExecution', uri);
+        executable = configuredExe;
+        baseArgs = [...configuredExecution.arguments];
+        source = 'behaveExecution';
+    } else {
+        // Precedence 2: Selected Python interpreter from `ms-python.python`
+        const pythonExecParts = await resolveSelectedPythonFromExtension(resourceUri);
 
-    if (config.behave.localExecutable && config.behave.localExecutable.trim().length > 0) {
-        executable = config.behave.localExecutable.trim();
+        if (pythonExecParts && pythonExecParts.length > 0) {
+            validateExplicitExecutable(pythonExecParts[0], 'pythonExtension', uri);
+            executable = pythonExecParts[0];
+            baseArgs = [...pythonExecParts.slice(1), '-m', 'behave'];
+            source = 'pythonExtension';
+        } else {
+            // Precedence 3: Local virtual environment detection (fallback ONLY when no interpreter is selected)
+            const localVenvPython = workspaceFolder ? detectLocalWorkspaceVenvPython(workspaceFolder) : undefined;
+            if (localVenvPython) {
+                executable = localVenvPython;
+                baseArgs = ['-m', 'behave'];
+                source = 'localVenv';
+            } else {
+                // Precedence 4: PATH fallback
+                executable = 'behave';
+                baseArgs = [];
+                source = 'pathFallback';
+            }
+        }
     }
 
     let additionalArgs: string[];
@@ -220,22 +397,21 @@ export async function resolveBehaveExecutionDetails(
     } else {
         additionalArgs = [...config.behave.additionalArguments];
     }
-    
+
     additionalArgs = additionalArgs.filter(a => a.trim().length > 0);
-    
+
     let pathArg = uri.fsPath;
-    const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     if (workspaceFolder) {
         pathArg = './' + vscode.workspace.asRelativePath(uri, false);
     }
-    
+
     if (line !== undefined) {
         pathArg = `${pathArg}:${line}`;
     }
-    
+
     const args = [...baseArgs, ...additionalArgs, pathArg];
-    
-    return { executable, args };
+
+    return { executable, args, source };
 }
 
 export async function runBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
@@ -253,7 +429,16 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 
     let boundToTask = false;
     try {
-        const details = await resolveBehaveExecutionDetails(uri, line, configService);
+        let details: ExecutionDetails | undefined;
+        try {
+            details = await resolveBehaveExecutionDetails(uri, line, configService);
+        } catch (err) {
+            if (err instanceof InvalidExecutionExecutableError) {
+                vscode.window.showErrorMessage(err.message);
+                return;
+            }
+            throw err;
+        }
         if (!details) {
             return;
         }
