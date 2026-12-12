@@ -13,6 +13,8 @@ export type ExecutionStatus =
     | 'failed'
     | 'errored'
     | 'skipped'
+    | 'not_executed'
+    | 'unknown'
     | 'cancelled'
     | 'undefined'
     | 'ambiguous';
@@ -103,6 +105,17 @@ export interface ScenarioExecution {
     timingComplete: boolean;
 }
 
+export interface LateExecutionDiagnostic {
+    timestamp: number;
+    eventType: NormalizedExecutionEvent['type'];
+    scope: 'run' | 'scenario' | 'step';
+    targetId: string;
+    currentStatus: ExecutionRunStatus | ExecutionStatus;
+    attemptedStatus?: ExecutionRunStatus | ExecutionStatus;
+    reason: string;
+    error?: ExecutionError;
+}
+
 export interface ExecutionRun {
     id: string;
     sequenceNumber: number;
@@ -122,6 +135,7 @@ export interface ExecutionRun {
     output: string;
     outputTruncated?: boolean;
     processError?: ExecutionError;
+    lateDiagnostics?: LateExecutionDiagnostic[];
 }
 
 export interface ExecutionCounts {
@@ -132,6 +146,8 @@ export interface ExecutionCounts {
     running: number;
     pending: number;
     skipped: number;
+    notExecuted: number;
+    unknown: number;
     cancelled: number;
     completed: number;
     progressPercent: number;
@@ -208,6 +224,8 @@ export interface FeatureBreakdownEntry {
     failed: number;
     errored: number;
     skipped: number;
+    notExecuted: number;
+    unknown: number;
     running: number;
     pending: number;
     cancelled: number;
@@ -376,6 +394,55 @@ export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilit
     };
 }
 
+export const LEGAL_RUN_TRANSITIONS: Readonly<Record<ExecutionRunStatus, readonly ExecutionRunStatus[]>> = {
+    starting: ['running', 'passed', 'failed', 'cancelled', 'errored'],
+    running: ['passed', 'failed', 'cancelled', 'errored'],
+    passed: [],
+    failed: [],
+    cancelled: [],
+    errored: []
+};
+
+export const LEGAL_SCENARIO_TRANSITIONS: Readonly<Record<ExecutionStatus, readonly ExecutionStatus[]>> = {
+    pending: ['running', 'passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    running: ['passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    passed: [],
+    failed: [],
+    errored: [],
+    skipped: [],
+    not_executed: [],
+    unknown: [],
+    cancelled: [],
+    undefined: [],
+    ambiguous: []
+};
+
+export const LEGAL_STEP_TRANSITIONS: Readonly<Record<ExecutionStatus, readonly ExecutionStatus[]>> = {
+    pending: ['running', 'passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    running: ['passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    passed: [],
+    failed: [],
+    errored: [],
+    skipped: [],
+    not_executed: [],
+    unknown: [],
+    cancelled: [],
+    undefined: [],
+    ambiguous: []
+};
+
+export function canTransitionRunStatus(from: ExecutionRunStatus, to: ExecutionRunStatus): boolean {
+    return LEGAL_RUN_TRANSITIONS[from].includes(to);
+}
+
+export function canTransitionScenarioStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
+    return LEGAL_SCENARIO_TRANSITIONS[from].includes(to);
+}
+
+export function canTransitionStepStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
+    return LEGAL_STEP_TRANSITIONS[from].includes(to);
+}
+
 export function normalizeStatus(rawStatus: string | undefined | null): ExecutionStatus {
     const normalized = String(rawStatus ?? '').trim().toLowerCase();
     switch (normalized) {
@@ -393,8 +460,13 @@ export function normalizeStatus(rawStatus: string | undefined | null): Execution
             return 'errored';
         case 'skipped':
         case 'skip':
-        case 'untested':
             return 'skipped';
+        case 'not_executed':
+        case 'not-executed':
+        case 'not executed':
+        case 'untested':
+        case 'unreached':
+            return 'not_executed';
         case 'cancelled':
         case 'canceled':
         case 'aborted':
@@ -410,8 +482,10 @@ export function normalizeStatus(rawStatus: string | undefined | null): Execution
         case 'pending':
         case 'queued':
         case 'enqueued':
-        default:
             return 'pending';
+        case 'unknown':
+        default:
+            return 'unknown';
     }
 }
 
@@ -423,6 +497,10 @@ export function isTerminalScenarioStatus(status: ExecutionStatus): boolean {
     return status !== 'pending' && status !== 'running';
 }
 
+export function isTerminalStepStatus(status: ExecutionStatus): boolean {
+    return status !== 'pending' && status !== 'running';
+}
+
 export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
     return status !== 'starting' && status !== 'running';
 }
@@ -430,7 +508,8 @@ export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
 /**
  * Computes internally consistent execution counters for a run.
  * Distinguishes selected executable cases from dynamically reported cases,
- * ensuring `completed <= totalSelected` and `progressPercent` stays in `[0, 100]`.
+ * explicitly separates `skipped`, `notExecuted`, and `unknown`, and ensures
+ * `completed <= totalSelected` with zero active counts on terminal runs.
  */
 export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
     let passed = 0;
@@ -439,6 +518,8 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
     let running = 0;
     let pending = 0;
     let skipped = 0;
+    let notExecuted = 0;
+    let unknown = 0;
     let cancelled = 0;
 
     for (const scenario of run.scenarios) {
@@ -460,29 +541,38 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
             case 'skipped':
                 skipped++;
                 break;
+            case 'not_executed':
+                notExecuted++;
+                break;
+            case 'unknown':
+                unknown++;
+                break;
             case 'cancelled':
                 cancelled++;
                 break;
             case 'pending':
-            default:
                 pending++;
+                break;
+            default:
+                unknown++;
                 break;
         }
     }
 
     const totalSelected = Math.max(run.totalSelected, run.scenarios.length);
-    const accounted = passed + failed + errored + running + pending + skipped + cancelled;
+    const accounted = passed + failed + errored + running + pending + skipped + notExecuted + unknown + cancelled;
     if (accounted < totalSelected) {
+        const deficit = totalSelected - accounted;
         if (run.status === 'cancelled') {
-            cancelled += totalSelected - accounted;
+            cancelled += deficit;
         } else if (isTerminalRunStatus(run.status)) {
-            skipped += totalSelected - accounted;
+            notExecuted += deficit;
         } else {
-            pending += totalSelected - accounted;
+            pending += deficit;
         }
     }
 
-    const completed = passed + failed + errored + skipped + cancelled;
+    const completed = passed + failed + errored + skipped + notExecuted + unknown + cancelled;
     const progressPercent = totalSelected > 0
         ? Math.min(100, Math.round((completed / totalSelected) * 1000) / 10)
         : 0;
@@ -495,6 +585,8 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
         running,
         pending,
         skipped,
+        notExecuted,
+        unknown,
         cancelled,
         completed,
         progressPercent
@@ -525,11 +617,24 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                 status: scenario.status,
                 durationMs: scenario.durationMs
             });
-        } else if (isTerminalScenarioStatus(scenario.status) && scenario.status !== 'skipped' && scenario.status !== 'cancelled') {
+        } else if (
+            isTerminalScenarioStatus(scenario.status) &&
+            scenario.status !== 'skipped' &&
+            scenario.status !== 'not_executed' &&
+            scenario.status !== 'unknown' &&
+            scenario.status !== 'cancelled'
+        ) {
             timingIncomplete = true;
         }
 
-        if (!scenario.timingComplete && isTerminalScenarioStatus(scenario.status) && scenario.status !== 'skipped' && scenario.status !== 'cancelled') {
+        if (
+            !scenario.timingComplete &&
+            isTerminalScenarioStatus(scenario.status) &&
+            scenario.status !== 'skipped' &&
+            scenario.status !== 'not_executed' &&
+            scenario.status !== 'unknown' &&
+            scenario.status !== 'cancelled'
+        ) {
             timingIncomplete = true;
         }
 
@@ -547,7 +652,13 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                     location: step.location,
                     implementationLocation: step.implementationLocation
                 });
-            } else if (isTerminalScenarioStatus(step.status) && step.status !== 'skipped') {
+            } else if (
+                isTerminalStepStatus(step.status) &&
+                step.status !== 'skipped' &&
+                step.status !== 'not_executed' &&
+                step.status !== 'unknown' &&
+                step.status !== 'cancelled'
+            ) {
                 timingIncomplete = true;
             }
         }
@@ -627,6 +738,8 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
                 failed: 0,
                 errored: 0,
                 skipped: 0,
+                notExecuted: 0,
+                unknown: 0,
                 running: 0,
                 pending: 0,
                 cancelled: 0,
@@ -659,14 +772,23 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
             case 'skipped':
                 entry.skipped++;
                 break;
+            case 'not_executed':
+                entry.notExecuted++;
+                break;
+            case 'unknown':
+                entry.unknown++;
+                break;
             case 'running':
                 entry.running++;
                 break;
             case 'cancelled':
                 entry.cancelled++;
                 break;
-            default:
+            case 'pending':
                 entry.pending++;
+                break;
+            default:
+                entry.unknown++;
                 break;
         }
 
@@ -688,6 +810,8 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
             failed: entry.failed,
             errored: entry.errored,
             skipped: entry.skipped,
+            notExecuted: entry.notExecuted,
+            unknown: entry.unknown,
             running: entry.running,
             pending: entry.pending,
             cancelled: entry.cancelled,
@@ -832,7 +956,7 @@ export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
                 entry.passed++;
             } else if (isFailureStatus(sc.status)) {
                 entry.failed++;
-            } else if (sc.status === 'skipped' || sc.status === 'cancelled') {
+            } else if (sc.status === 'skipped' || sc.status === 'not_executed' || sc.status === 'cancelled') {
                 entry.skipped++;
             }
             if (typeof sc.durationMs === 'number' && Number.isFinite(sc.durationMs) && sc.durationMs >= 0) {
@@ -1087,11 +1211,27 @@ export function formatExecutionSummaryMarkdown(
     const clusters = computeFailureClusters(run);
     const executed = counts.passed + counts.failed + counts.errored;
     const passRate = executed > 0 ? `${((counts.passed / executed) * 100).toFixed(1)}%` : '—';
+    const countParts: string[] = [
+        `${counts.passed} passed`,
+        `${counts.failed + counts.errored} failed`,
+        `${counts.skipped} skipped`
+    ];
+    if (counts.notExecuted > 0) {
+        countParts.push(`${counts.notExecuted} not executed`);
+    }
+    if (counts.unknown > 0) {
+        countParts.push(`${counts.unknown} unknown`);
+    }
+    if (counts.cancelled > 0) {
+        countParts.push(`${counts.cancelled} cancelled`);
+    }
+    countParts.push(`${counts.totalSelected} selected`);
+
     const lines: string[] = [
         `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${run.name})`,
         '',
         `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${run.framework} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
-        `- **Pass Rate:** ${passRate} (${counts.passed} passed, ${counts.failed + counts.errored} failed, ${counts.skipped} skipped, ${counts.totalSelected} selected)`,
+        `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(run.durationMs)}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
 

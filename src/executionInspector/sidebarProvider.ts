@@ -201,11 +201,43 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
         }
 
+        if (counts.notExecuted > 0) {
+            items.push(
+                new ExecutionSidebarItem('Not Executed', {
+                    description: String(counts.notExecuted),
+                    iconPath: new vscode.ThemeIcon('circle-outline')
+                })
+            );
+        }
+
+        if (counts.unknown > 0) {
+            items.push(
+                new ExecutionSidebarItem('Unknown', {
+                    description: String(counts.unknown),
+                    iconPath: new vscode.ThemeIcon('question', new vscode.ThemeColor('testing.iconQueued'))
+                })
+            );
+        }
+
         if (counts.cancelled > 0) {
             items.push(
                 new ExecutionSidebarItem('Cancelled', {
                     description: String(counts.cancelled),
                     iconPath: new vscode.ThemeIcon('circle-slash')
+                })
+            );
+        }
+
+        if (run.lateDiagnostics && run.lateDiagnostics.length > 0) {
+            items.push(
+                new ExecutionSidebarItem('Late Diagnostics', {
+                    description: String(run.lateDiagnostics.length),
+                    tooltip: `${run.lateDiagnostics.length} late/out-of-order event(s) recorded after terminal transition without overriding authoritative outcome.`,
+                    iconPath: new vscode.ThemeIcon('info'),
+                    command: {
+                        command: 'gherkinPowerTools.execution.showOutput',
+                        title: 'Show Execution Output & Late Diagnostics'
+                    }
                 })
             );
         }

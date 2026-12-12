@@ -1,5 +1,11 @@
 import * as assert from 'assert';
 import {
+    LEGAL_RUN_TRANSITIONS,
+    LEGAL_SCENARIO_TRANSITIONS,
+    LEGAL_STEP_TRANSITIONS,
+    canTransitionRunStatus,
+    canTransitionScenarioStatus,
+    canTransitionStepStatus,
     computeCumulativeStepCosts,
     computeExecutionCounts,
     computeFailureClusters,
@@ -14,6 +20,9 @@ import {
     extractStructuredAssertionDiff,
     formatDurationMs,
     formatExecutionSummaryMarkdown,
+    isTerminalRunStatus,
+    isTerminalScenarioStatus,
+    isTerminalStepStatus,
     normalizeStatus,
     stripAnsi
 } from '../../executionInspector/models';
@@ -31,15 +40,21 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         store.dispose();
     });
 
-    test('Normalizes framework statuses accurately across variants', () => {
+    test('Normalizes framework statuses accurately across variants and distinguishes skipped, not_executed, and unknown', () => {
         assert.strictEqual(normalizeStatus('passed'), 'passed');
         assert.strictEqual(normalizeStatus('FAIL'), 'failed');
         assert.strictEqual(normalizeStatus('hook_error'), 'errored');
-        assert.strictEqual(normalizeStatus('untested'), 'skipped');
+        assert.strictEqual(normalizeStatus('skipped'), 'skipped');
+        assert.strictEqual(normalizeStatus('untested'), 'not_executed');
+        assert.strictEqual(normalizeStatus('not_executed'), 'not_executed');
+        assert.strictEqual(normalizeStatus('unreached'), 'not_executed');
         assert.strictEqual(normalizeStatus('canceled'), 'cancelled');
         assert.strictEqual(normalizeStatus('undefined'), 'undefined');
         assert.strictEqual(normalizeStatus('ambiguous'), 'ambiguous');
         assert.strictEqual(normalizeStatus('queued'), 'pending');
+        assert.strictEqual(normalizeStatus('unrecognized_custom_state'), 'unknown');
+        assert.strictEqual(normalizeStatus(''), 'unknown');
+        assert.strictEqual(normalizeStatus(undefined), 'unknown');
     });
 
     test('Formats duration and distinguishes unavailable timing from zero', () => {
@@ -797,8 +812,11 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         const counts = computeExecutionCounts(run);
         assert.strictEqual(counts.passed, 1);
         assert.strictEqual(counts.errored, 1);
-        assert.strictEqual(counts.skipped, 1);
+        assert.strictEqual(counts.notExecuted, 1);
+        assert.strictEqual(counts.skipped, 0);
         assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.completed, 3);
     });
 
     test('Preserves runner-reported skipReason on skipped scenarios', () => {
@@ -836,5 +854,406 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         const sc = store.getRun('skip-reason-run')!.scenarios[0];
         assert.strictEqual(sc.status, 'skipped');
         assert.strictEqual(sc.skipReason, 'Disabled in CI without sandbox token');
+    });
+
+    test('Enforces legal state transition tables with strictly immutable terminal states', () => {
+        // Non-terminal run transitions
+        assert.strictEqual(canTransitionRunStatus('starting', 'running'), true);
+        assert.strictEqual(canTransitionRunStatus('running', 'passed'), true);
+        assert.strictEqual(canTransitionRunStatus('running', 'cancelled'), true);
+        assert.strictEqual(canTransitionRunStatus('running', 'errored'), true);
+        // Terminal runs have zero legal outgoing transitions
+        for (const terminal of ['passed', 'failed', 'cancelled', 'errored'] as const) {
+            assert.strictEqual(LEGAL_RUN_TRANSITIONS[terminal].length, 0);
+            assert.strictEqual(canTransitionRunStatus(terminal, 'errored'), false);
+            assert.strictEqual(canTransitionRunStatus(terminal, 'passed'), false);
+        }
+        // Terminal scenarios and steps have zero legal outgoing transitions
+        for (const terminal of ['passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'] as const) {
+            assert.strictEqual(LEGAL_SCENARIO_TRANSITIONS[terminal].length, 0);
+            assert.strictEqual(LEGAL_STEP_TRANSITIONS[terminal].length, 0);
+            assert.strictEqual(canTransitionScenarioStatus(terminal, 'running'), false);
+            assert.strictEqual(canTransitionStepStatus(terminal, 'failed'), false);
+        }
+        assert.strictEqual(canTransitionScenarioStatus('pending', 'running'), true);
+        assert.strictEqual(canTransitionScenarioStatus('pending', 'not_executed'), true);
+        assert.strictEqual(canTransitionStepStatus('running', 'unknown'), true);
+    });
+
+    test('Cancel then late error preserves cancelled status, leaves zero active children, and records late diagnostics', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'cancel-then-err',
+            name: 'Cancel Race Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://race',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'cancel-then-err',
+            scenario: { id: 'sc-1', featureId: 'f1', featureName: 'F1', scenarioId: 'sc-1', scenarioName: 'S1', isOutlineExample: false }
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'cancel-then-err',
+            scenario: { id: 'sc-2', featureId: 'f1', featureName: 'F1', scenarioId: 'sc-2', scenarioName: 'S2', isOutlineExample: false }
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'cancel-then-err', scenarioId: 'sc-1', timestamp: 1050 });
+        store.applyEvent({
+            type: 'step_started',
+            runId: 'cancel-then-err',
+            scenarioId: 'sc-1',
+            stepId: 'st-1',
+            keyword: 'When',
+            text: 'long operation runs',
+            timestamp: 1060
+        });
+
+        // Authoritative cancellation occurs first
+        store.applyEvent({ type: 'run_cancelled', runId: 'cancel-then-err', timestamp: 1200 });
+
+        // Late error and late step/scenario finishes arrive after cancellation
+        store.applyEvent({
+            type: 'run_errored',
+            runId: 'cancel-then-err',
+            error: { message: 'Process terminated with exit code 1 after SIGKILL', isHookOrProcessError: true },
+            timestamp: 1250
+        });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'cancel-then-err',
+            scenarioId: 'sc-1',
+            stepId: 'st-1',
+            text: 'long operation runs',
+            status: 'errored',
+            endTime: 1255,
+            error: { message: 'BrokenPipeError' }
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'cancel-then-err',
+            scenarioId: 'sc-1',
+            status: 'failed',
+            endTime: 1260
+        });
+
+        const run = store.getRun('cancel-then-err')!;
+        assert.strictEqual(run.status, 'cancelled', 'Late run_errored must never override authoritative cancelled status');
+        assert.strictEqual(run.endTime, 1200, 'Authoritative cancellation endTime must be preserved');
+        assert.strictEqual(run.durationMs, 200);
+        assert.strictEqual(run.processError, undefined, 'Late error must not overwrite processError on a cancelled run');
+
+        // Zero active children
+        assert.strictEqual(run.scenarios.every(s => isTerminalScenarioStatus(s.status)), true);
+        assert.strictEqual(run.scenarios[0].status, 'cancelled');
+        assert.strictEqual(run.scenarios[0].steps[0].status, 'cancelled');
+        assert.strictEqual(run.scenarios[1].status, 'cancelled');
+
+        // Counts reconcile cleanly
+        const counts = computeExecutionCounts(run);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.cancelled, 2);
+        assert.strictEqual(counts.completed, 2);
+        assert.strictEqual(counts.totalSelected, 2);
+
+        // Late diagnostics captured separately
+        assert.ok(run.lateDiagnostics && run.lateDiagnostics.length === 3);
+        assert.strictEqual(run.lateDiagnostics![0].eventType, 'run_errored');
+        assert.strictEqual(run.lateDiagnostics![0].currentStatus, 'cancelled');
+        assert.strictEqual(run.lateDiagnostics![0].attemptedStatus, 'errored');
+        assert.ok(run.lateDiagnostics![0].error?.message.includes('exit code 1'));
+    });
+
+    test('Duplicate and conflicting finish events remain idempotent and preserve first authoritative outcome', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'dup-finish',
+            name: 'Duplicate Finish Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://dup',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 2000
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'dup-finish',
+            scenario: { id: 'sc-dup', featureId: 'f1', featureName: 'F1', scenarioId: 'sc-dup', scenarioName: 'Dup', isOutlineExample: false }
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'dup-finish', scenarioId: 'sc-dup', timestamp: 2010 });
+        store.applyEvent({
+            type: 'step_started',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            stepId: 'st-1',
+            text: 'step one',
+            timestamp: 2020
+        });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            stepId: 'st-1',
+            text: 'step one',
+            status: 'passed',
+            durationMs: 30,
+            endTime: 2050
+        });
+        // Identical duplicate step_finished -> silent idempotent no-op
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            stepId: 'st-1',
+            text: 'step one',
+            status: 'passed',
+            durationMs: 30,
+            endTime: 2055
+        });
+        // Conflicting duplicate step_finished -> rejected & recorded
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            stepId: 'st-1',
+            text: 'step one',
+            status: 'failed',
+            durationMs: 99,
+            endTime: 2060,
+            error: { message: 'Late spurious failure' }
+        });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            status: 'passed',
+            durationMs: 60,
+            endTime: 2070
+        });
+        // Conflicting duplicate scenario_finished -> rejected & recorded
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'dup-finish',
+            scenarioId: 'sc-dup',
+            status: 'failed',
+            endTime: 2080,
+            error: { message: 'Duplicate conflict' }
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'dup-finish', timestamp: 2100 });
+        // Identical duplicate run_finished -> silent idempotent no-op
+        store.applyEvent({ type: 'run_finished', runId: 'dup-finish', timestamp: 2200 });
+        // Conflicting duplicate run_finished -> rejected & recorded
+        store.applyEvent({ type: 'run_finished', runId: 'dup-finish', status: 'failed', timestamp: 2300 });
+
+        const run = store.getRun('dup-finish')!;
+        assert.strictEqual(run.status, 'passed');
+        assert.strictEqual(run.endTime, 2100);
+        assert.strictEqual(run.scenarios[0].status, 'passed');
+        assert.strictEqual(run.scenarios[0].durationMs, 60);
+        assert.strictEqual(run.scenarios[0].steps[0].status, 'passed');
+        assert.strictEqual(run.scenarios[0].steps[0].durationMs, 30);
+        assert.strictEqual(run.lateDiagnostics?.length, 3);
+    });
+
+    test('Process death mid-step finalizes active step/scenario as errored and pending siblings as not_executed', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'mid-step-crash',
+            name: 'Crash Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://crash',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 3,
+            timestamp: 3000
+        });
+        for (const id of ['sc-1', 'sc-2', 'sc-3']) {
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'mid-step-crash',
+                scenario: { id, featureId: 'f1', featureName: 'F1', scenarioId: id, scenarioName: id, isOutlineExample: false }
+            });
+        }
+        // Scenario 1 passes cleanly
+        store.applyEvent({ type: 'scenario_started', runId: 'mid-step-crash', scenarioId: 'sc-1', timestamp: 3010 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'mid-step-crash', scenarioId: 'sc-1', status: 'passed', durationMs: 40, endTime: 3050 });
+
+        // Scenario 2 starts step 1 (passes) and step 2 (in-flight when process crashes)
+        store.applyEvent({ type: 'scenario_started', runId: 'mid-step-crash', scenarioId: 'sc-2', timestamp: 3060 });
+        store.applyEvent({ type: 'step_finished', runId: 'mid-step-crash', scenarioId: 'sc-2', stepId: 'st-1', text: 'step 1', status: 'passed', durationMs: 20 });
+        store.applyEvent({ type: 'step_started', runId: 'mid-step-crash', scenarioId: 'sc-2', stepId: 'st-2', text: 'crashing step', timestamp: 3080 });
+
+        // Process crashes abruptly
+        store.applyEvent({
+            type: 'run_errored',
+            runId: 'mid-step-crash',
+            error: { message: 'Segmentation fault (exit code 139)', isHookOrProcessError: true },
+            timestamp: 3200
+        });
+
+        const run = store.getRun('mid-step-crash')!;
+        assert.strictEqual(isTerminalRunStatus(run.status), true);
+        assert.strictEqual(run.status, 'errored');
+        assert.strictEqual(run.scenarios[0].status, 'passed');
+        assert.strictEqual(run.scenarios[1].status, 'errored');
+        assert.strictEqual(run.scenarios[1].steps[0].status, 'passed');
+        assert.strictEqual(run.scenarios[1].steps[1].status, 'errored');
+        assert.strictEqual(isTerminalStepStatus(run.scenarios[1].steps[1].status), true);
+        assert.strictEqual(run.scenarios[2].status, 'not_executed');
+
+        const counts = computeExecutionCounts(run);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.passed, 1);
+        assert.strictEqual(counts.errored, 1);
+        assert.strictEqual(counts.notExecuted, 1);
+        assert.strictEqual(counts.skipped, 0);
+        assert.strictEqual(counts.completed, 3);
+        assert.strictEqual(counts.totalSelected, 3);
+    });
+
+    test('Distinguishes explicit skipped, unreached pending examples (not_executed), and unfinished running scenarios (unknown)', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'distinct-states',
+            name: 'Outline & Skip Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://states',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 4,
+            timestamp: 4000
+        });
+        for (const [id, label] of [['ex-1', 'v=1'], ['ex-2', 'v=2'], ['ex-3', 'v=3'], ['ex-4', 'v=4']]) {
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'distinct-states',
+                scenario: {
+                    id,
+                    featureId: 'f1',
+                    featureName: 'Outline',
+                    scenarioId: 'outline-1',
+                    scenarioName: 'Parameterized check',
+                    exampleId: id,
+                    exampleLabel: label,
+                    isOutlineExample: true
+                }
+            });
+        }
+        // ex-1 passes
+        store.applyEvent({ type: 'scenario_started', runId: 'distinct-states', scenarioId: 'ex-1', timestamp: 4010 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'distinct-states', scenarioId: 'ex-1', status: 'passed', durationMs: 25, endTime: 4035 });
+        // ex-2 explicitly skipped
+        store.applyEvent({ type: 'scenario_finished', runId: 'distinct-states', scenarioId: 'ex-2', status: 'skipped', skipReason: '@wip', endTime: 4040 });
+        // ex-3 starts running with a step, never reports scenario_result before run_finished
+        store.applyEvent({ type: 'scenario_started', runId: 'distinct-states', scenarioId: 'ex-3', timestamp: 4050 });
+        store.applyEvent({ type: 'step_started', runId: 'distinct-states', scenarioId: 'ex-3', stepId: 'st-x', text: 'in-flight', timestamp: 4055 });
+        // ex-4 remains pending (never reached)
+        store.applyEvent({ type: 'run_finished', runId: 'distinct-states', timestamp: 4100 });
+
+        const run = store.getRun('distinct-states')!;
+        assert.strictEqual(run.scenarios[0].status, 'passed');
+        assert.strictEqual(run.scenarios[1].status, 'skipped');
+        assert.strictEqual(run.scenarios[2].status, 'unknown');
+        assert.strictEqual(run.scenarios[2].steps[0].status, 'unknown');
+        assert.strictEqual(run.scenarios[3].status, 'not_executed');
+
+        const counts = computeExecutionCounts(run);
+        assert.strictEqual(counts.passed, 1);
+        assert.strictEqual(counts.skipped, 1);
+        assert.strictEqual(counts.unknown, 1);
+        assert.strictEqual(counts.notExecuted, 1);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.completed, 4);
+        assert.strictEqual(counts.totalSelected, 4);
+
+        const md = formatExecutionSummaryMarkdown(run);
+        assert.ok(md.includes('1 not executed'));
+        assert.ok(md.includes('1 unknown'));
+    });
+
+    test('Handles out-of-order events and dangling normalizer scenarios without inconsistent state', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'ooo-run',
+            name: 'Out of Order Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://ooo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 5000
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'ooo-run',
+            scenario: { id: 's1', featureId: 'f', featureName: 'F', scenarioId: 's1', scenarioName: 'S1', isOutlineExample: false }
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'ooo-run',
+            scenario: { id: 's2', featureId: 'f', featureName: 'F', scenarioId: 's2', scenarioName: 'S2', isOutlineExample: false }
+        });
+
+        // Out-of-order step_finished arrives before scenario_started on enqueued pending scenario
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'ooo-run',
+            scenarioId: 's1',
+            stepId: 'st-early',
+            text: 'early step',
+            status: 'passed',
+            durationMs: 12,
+            startTime: 5010,
+            endTime: 5022
+        });
+        assert.strictEqual(store.getRun('ooo-run')!.scenarios[0].status, 'running');
+
+        // Scenario finishes, then out-of-order step_started and scenario_started arrive late
+        store.applyEvent({ type: 'scenario_finished', runId: 'ooo-run', scenarioId: 's1', status: 'passed', durationMs: 25, endTime: 5035 });
+        store.applyEvent({ type: 'step_started', runId: 'ooo-run', scenarioId: 's1', stepId: 'st-late', text: 'late step', timestamp: 5040 });
+        store.applyEvent({ type: 'scenario_started', runId: 'ooo-run', scenarioId: 's1', timestamp: 5045 });
+
+        // Unknown scenario event recorded as diagnostic
+        store.applyEvent({ type: 'scenario_finished', runId: 'ooo-run', scenarioId: 'ghost-scenario', status: 'failed', endTime: 5050 });
+
+        // Normalizer closes dangling scenario as unknown when next scenario or eof arrives
+        const normalizer = new BehaveEventNormalizer('ooo-run');
+        const evsStart = normalizer.normalize(
+            { event: 'scenario', data: { name: 'S2', line: 20 } },
+            () => ({ id: 's2', featureId: 'f', featureName: 'F', scenarioId: 's2', scenarioName: 'S2', isOutlineExample: false, line: 20 }),
+            5060
+        );
+        const evsEof = normalizer.normalize({ event: 'eof', data: {} }, () => undefined, 5090);
+        for (const ev of [...evsStart, ...evsEof]) {
+            store.applyEvent(ev);
+        }
+
+        store.applyEvent({ type: 'run_finished', runId: 'ooo-run', timestamp: 5100 });
+        // Late scenario_enqueued after terminal run must be rejected
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'ooo-run',
+            scenario: { id: 's-late', featureId: 'f', featureName: 'F', scenarioId: 's-late', scenarioName: 'Late', isOutlineExample: false }
+        });
+
+        const run = store.getRun('ooo-run')!;
+        assert.strictEqual(run.scenarios.length, 2, 'Late enqueue after terminal run must not append a pending scenario');
+        assert.strictEqual(run.scenarios[0].status, 'passed');
+        assert.strictEqual(run.scenarios[0].steps.length, 1, 'Late step_started after terminal scenario must not add active step');
+        assert.strictEqual(run.scenarios[1].status, 'unknown', 'Normalizer eof must close dangling scenario as unknown');
+        assert.ok(run.lateDiagnostics && run.lateDiagnostics.length >= 4);
+
+        const counts = computeExecutionCounts(run);
+        assert.strictEqual(counts.running, 0);
+        assert.strictEqual(counts.pending, 0);
+        assert.strictEqual(counts.completed, 2);
     });
 });

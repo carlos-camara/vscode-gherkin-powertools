@@ -820,9 +820,87 @@ export class GherkinTestController {
         const runId = store ? `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}` : undefined;
         const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
         const leafItems = store ? this.collectExecutableLeafItems(itemsToRun) : [];
-        let runTerminatedInStore = false;
+        let runFinalized = false;
+        let nativeRunEnded = false;
         let processedAnyScenario = false;
         const featureProcessErrors: string[] = [];
+        const finalizedNativeItems = new Set<string>();
+
+        // Idempotent native TestItem finalizer: first terminal outcome per item wins
+        // and no native mutation can occur after the run has reached a terminal state.
+        const finalizeNativeItem = (
+            target: vscode.TestItem,
+            outcome: 'passed' | 'failed' | 'errored' | 'skipped',
+            message?: vscode.TestMessage | readonly vscode.TestMessage[],
+            durationMs?: number
+        ): boolean => {
+            if (!run || runFinalized || nativeRunEnded) {
+                return false;
+            }
+            if (finalizedNativeItems.has(target.id)) {
+                return false;
+            }
+            finalizedNativeItems.add(target.id);
+            switch (outcome) {
+                case 'passed':
+                    run.passed(target, durationMs);
+                    break;
+                case 'failed':
+                    run.failed(target, message ?? [], durationMs);
+                    break;
+                case 'errored':
+                    run.errored(target, message ?? [], durationMs);
+                    break;
+                case 'skipped':
+                    run.skipped(target);
+                    break;
+            }
+            return true;
+        };
+
+        // Centralized, idempotent run-level finalizer shared across cancellation,
+        // process errors, and normal completion so native TestRun and Inspector stay in lockstep.
+        const finalizeRun = (
+            outcome: 'cancelled' | 'errored' | 'finished',
+            errorMessage?: string
+        ): void => {
+            if (runFinalized) {
+                return;
+            }
+            runFinalized = true;
+            if (store && runId) {
+                const nowTs = Date.now();
+                if (outcome === 'cancelled') {
+                    store.applyEvent({
+                        type: 'run_cancelled',
+                        runId,
+                        timestamp: nowTs
+                    });
+                } else if (outcome === 'errored') {
+                    store.applyEvent({
+                        type: 'run_errored',
+                        runId,
+                        error: {
+                            message: errorMessage || 'Test execution process exited unexpectedly.',
+                            isHookOrProcessError: true
+                        },
+                        timestamp: nowTs
+                    });
+                } else {
+                    store.applyEvent({
+                        type: 'run_finished',
+                        runId,
+                        timestamp: nowTs
+                    });
+                }
+            }
+        };
+
+        // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
+        // so late process exit codes or buffered stdout frames can never override cancellation.
+        const cancelDisposable = token.onCancellationRequested(() => {
+            finalizeRun('cancelled');
+        });
 
         if (store && runId) {
             this.runOriginItems.set(runId, [...itemsToRun]);
@@ -896,14 +974,16 @@ export class GherkinTestController {
 
         try {
             for (const item of executionItems) {
-                if (token.isCancellationRequested) break;
+                if (token.isCancellationRequested || runFinalized) break;
                 if (!item.uri) continue;
 
                 let line = extractLineFromId(item.id);
                 if (line === undefined && item.id.includes('#examples:') && item.parent) {
                     line = extractLineFromId(item.parent.id);
                 }
-                run?.started(item);
+                if (!runFinalized) {
+                    run?.started(item);
+                }
                 if (mode === 'run') {
                     this.clearStepDurationDecorations(item.uri);
                 }
@@ -938,6 +1018,7 @@ export class GherkinTestController {
                         );
                     } finally {
                         this.clearActiveStepDecoration(debugUri);
+                        normalizer?.resetActiveScenario();
                     }
                 } else if (run) {
                     // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
@@ -962,7 +1043,9 @@ export class GherkinTestController {
                         this.configService,
                         (text) => {
                             capturedOutput += text;
-                            run.appendOutput(text, undefined, currentScenarioItem || item);
+                            if (!nativeRunEnded) {
+                                run.appendOutput(text, undefined, currentScenarioItem || item);
+                            }
                             if (store && runId) {
                                 store.applyEvent({
                                     type: 'output_appended',
@@ -981,14 +1064,25 @@ export class GherkinTestController {
                                 }
                             }
 
+                            // Never mutate native TestRun after cancellation or terminal finalization
+                            if (token.isCancellationRequested || runFinalized) {
+                                return;
+                            }
+
                             if (event.event === 'scenario') {
+                                // If an earlier scenario never emitted scenario_result, mark it finalized
+                                // so native TestRun stays aligned with normalizer's unknown closeout.
+                                if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                                    processedItems.add(currentScenarioItem);
+                                    finalizeNativeItem(currentScenarioItem, 'skipped');
+                                }
                                 currentScenarioFailed = false;
                                 currentScenarioDuration = 0;
                                 currentScenarioErrorFile = undefined;
                                 currentScenarioErrorLine = undefined;
                                 currentScenarioErrorMessage = undefined;
                                 currentScenarioItem = findItemByLine(item, event.data.line) || (event.data.name ? findItemByName(item, event.data.name) : undefined);
-                                if (currentScenarioItem) {
+                                if (currentScenarioItem && !finalizedNativeItems.has(currentScenarioItem.id)) {
                                     const childrenToRemove: string[] = [];
                                     currentScenarioItem.children.forEach(child => {
                                         if (child.id.includes('#error:')) {
@@ -1014,7 +1108,7 @@ export class GherkinTestController {
                                         );
                                     }
                                 }
-                                if (['failed', 'undefined', 'error'].includes(event.data.status)) {
+                                if (['failed', 'undefined', 'ambiguous', 'error', 'errored', 'hook_error'].includes(event.data.status)) {
                                     currentScenarioFailed = true;
                                     if (event.data.error_file && event.data.error_line !== undefined) {
                                         currentScenarioErrorFile = event.data.error_file;
@@ -1028,9 +1122,23 @@ export class GherkinTestController {
                                     currentScenarioDuration += event.data.duration;
                                 }
                             } else if (event.event === 'scenario_result') {
-                                if (currentScenarioItem && extractLineFromId(currentScenarioItem.id) === event.data.line) {
-                                    processedItems.add(currentScenarioItem);
-                                    
+                                const eventLine = typeof event.data?.line === 'number' ? event.data.line : undefined;
+                                const targetScenarioItem =
+                                    currentScenarioItem && (eventLine === undefined || extractLineFromId(currentScenarioItem.id) === eventLine)
+                                        ? currentScenarioItem
+                                        : (eventLine !== undefined ? findItemByLine(item, eventLine) : undefined);
+
+                                if (targetScenarioItem) {
+                                    // Idempotent guard: ignore duplicate scenario_result for already finalized items
+                                    if (finalizedNativeItems.has(targetScenarioItem.id)) {
+                                        if (targetScenarioItem === currentScenarioItem) {
+                                            this.clearActiveStepDecoration(targetScenarioItem.uri);
+                                            currentScenarioItem = undefined;
+                                        }
+                                        return;
+                                    }
+                                    processedItems.add(targetScenarioItem);
+
                                     if (event.data.context_snapshot) {
                                         const keys = Object.keys(event.data.context_snapshot);
                                         if (keys.length > 0) {
@@ -1041,30 +1149,31 @@ export class GherkinTestController {
                                                 snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${event.data.context_snapshot[key]}\r\n`;
                                             }
                                             snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
-                                            run.appendOutput(snapshotOutput, undefined, currentScenarioItem);
+                                            run.appendOutput(snapshotOutput, undefined, targetScenarioItem);
                                         }
                                     }
 
-                                    const isFailure = ['failed', 'error', 'hook_error'].includes(event.data.status) || currentScenarioFailed;
+                                    const rawStatus = String(event.data.status || '').trim().toLowerCase();
+                                    const isFailure = ['failed', 'error', 'errored', 'hook_error', 'undefined', 'ambiguous'].includes(rawStatus) || currentScenarioFailed;
                                     if (isFailure) {
                                         if (event.data.error_message) {
                                             currentScenarioErrorMessage = event.data.error_message;
                                         }
-                                        const rawMsg = currentScenarioErrorMessage || "Scenario failed";
+                                        const rawMsg = currentScenarioErrorMessage || 'Scenario failed';
                                         const msgText = rawMsg.split('\n').filter((l, index, arr) => index === 0 || l !== arr[index - 1]).join('\n');
-                                        
+
                                         const md = new vscode.MarkdownString();
                                         md.appendMarkdown(`**Execution Failed**\n\n\`\`\`python\n${msgText}\n\`\`\``);
                                         const msg = new vscode.TestMessage(md);
-                                        
+
                                         let stepItem: vscode.TestItem | undefined;
                                         if (currentScenarioErrorFile && currentScenarioErrorLine !== undefined) {
                                             const errUri = vscode.Uri.file(currentScenarioErrorFile);
                                             const pos = new vscode.Position(currentScenarioErrorLine - 1, 0);
                                             msg.location = new vscode.Location(errUri, pos);
-                                            
+
                                             // Create a child TestItem so clicking the scenario doesn't auto-open peek view
-                                            const stepId = `${currentScenarioItem.id}#error:${currentScenarioErrorLine}`;
+                                            const stepId = `${targetScenarioItem.id}#error:${currentScenarioErrorLine}`;
                                             stepItem = this.controller.createTestItem(
                                                 stepId,
                                                 `Failed at line ${currentScenarioErrorLine}`,
@@ -1072,121 +1181,180 @@ export class GherkinTestController {
                                             );
                                             stepItem.description = 'Exception';
                                             stepItem.range = new vscode.Range(pos, pos);
-                                            currentScenarioItem.children.add(stepItem);
+                                            targetScenarioItem.children.add(stepItem);
                                             run.started(stepItem);
                                             run.failed(stepItem, msg, currentScenarioDuration * 1000 || undefined);
                                         }
-                                        
+
                                         if (stepItem) {
                                             // Fail the scenario without a message to prevent auto-peek
-                                            run.failed(currentScenarioItem, [], currentScenarioDuration * 1000 || undefined);
+                                            finalizeNativeItem(targetScenarioItem, 'failed', [], currentScenarioDuration * 1000 || undefined);
                                         } else {
-                                            run.failed(currentScenarioItem, msg, currentScenarioDuration * 1000 || undefined);
+                                            finalizeNativeItem(targetScenarioItem, 'failed', msg, currentScenarioDuration * 1000 || undefined);
                                         }
-                                    } else if (event.data.status === 'skipped' || event.data.status === 'untested') {
-                                        run.skipped(currentScenarioItem);
+                                    } else if (rawStatus === 'skipped' || rawStatus === 'untested' || rawStatus === 'not_executed') {
+                                        finalizeNativeItem(targetScenarioItem, 'skipped');
                                     } else {
-                                        run.passed(currentScenarioItem, currentScenarioDuration * 1000 || undefined);
+                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
                                     }
-                                    this.clearActiveStepDecoration(currentScenarioItem.uri);
-                                    currentScenarioItem = undefined;
+                                    this.clearActiveStepDecoration(targetScenarioItem.uri);
+                                    if (targetScenarioItem === currentScenarioItem) {
+                                        currentScenarioItem = undefined;
+                                    }
                                 }
                             }
                         }
                     );
 
-                    if (exitCode !== 0 && exitCode !== null && processedItems.size === 0) {
-                        const cleanOutput = stripAnsi(capturedOutput);
-                        const md = new vscode.MarkdownString(`**Behave exited with code ${exitCode}.**\n\n\`\`\`text\n${cleanOutput}\n\`\`\``);
-                        run.failed(item, new vscode.TestMessage(md));
-                        const errMessage = cleanOutput.trim() || `Behave exited with code ${exitCode}.`;
-                        if (store && runId) {
-                            if (executionItems.length === 1) {
+                    // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
+                    if (token.isCancellationRequested || runFinalized) {
+                        this.clearActiveStepDecoration(item.uri);
+                        normalizer?.resetActiveScenario();
+                        finalizeRun('cancelled');
+                        if (exitCode !== 0 && exitCode !== null && store && runId) {
+                            const cleanLate = stripAnsi(capturedOutput).trim();
+                            // Record late process exit as diagnostic without overriding authoritative 'cancelled' status
+                            store.applyEvent({
+                                type: 'run_errored',
+                                runId,
+                                error: {
+                                    message: cleanLate || `Behave exited with code ${exitCode} after cancellation.`,
+                                    isHookOrProcessError: true
+                                },
+                                timestamp: Date.now()
+                            });
+                        }
+                        break;
+                    }
+
+                    // 2. Handle process termination mid-scenario / mid-step (scenario started but never emitted scenario_result).
+                    if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                        const crashedScenario = currentScenarioItem;
+                        const activeScenarioId = normalizer?.getActiveScenarioId() || crashedScenario.id;
+                        this.clearActiveStepDecoration(crashedScenario.uri);
+                        currentScenarioItem = undefined;
+                        normalizer?.resetActiveScenario();
+                        processedItems.add(crashedScenario);
+                        processedAnyScenario = true;
+
+                        if (exitCode !== 0 || exitCode === null) {
+                            const cleanOutput = stripAnsi(capturedOutput).trim();
+                            const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                            const errMsg = cleanOutput || `Behave process exited (${exitDetail}) while executing "${crashedScenario.label}".`;
+                            const md = new vscode.MarkdownString(`**Behave terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
+                            finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
+                            if (store && runId) {
                                 store.applyEvent({
-                                    type: 'run_errored',
+                                    type: 'scenario_finished',
                                     runId,
+                                    scenarioId: activeScenarioId,
+                                    status: 'errored',
+                                    endTime: Date.now(),
+                                    error: {
+                                        message: errMsg,
+                                        isHookOrProcessError: true
+                                    }
+                                });
+                            }
+                        } else {
+                            finalizeNativeItem(crashedScenario, 'skipped');
+                            if (store && runId) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: activeScenarioId,
+                                    status: 'unknown',
+                                    endTime: Date.now()
+                                });
+                            }
+                        }
+                    }
+
+                    // 3. Process failed before executing any scenarios in this target.
+                    if ((exitCode !== 0 || exitCode === null) && processedItems.size === 0) {
+                        const cleanOutput = stripAnsi(capturedOutput);
+                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                        const md = new vscode.MarkdownString(`**Behave exited with ${exitDesc}.**\n\n\`\`\`text\n${cleanOutput}\n\`\`\``);
+                        const testMsg = new vscode.TestMessage(md);
+                        const failedLeaves = this.collectExecutableLeafItems([item]);
+                        finalizeNativeItem(item, 'failed', testMsg);
+                        for (const leaf of failedLeaves) {
+                            if (leaf.id !== item.id) {
+                                finalizeNativeItem(leaf, 'errored', testMsg);
+                            }
+                        }
+                        const errMessage = cleanOutput.trim() || `Behave exited with ${exitDesc}.`;
+                        if (store && runId) {
+                            const nowTs = Date.now();
+                            for (const leaf of failedLeaves) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: leaf.id,
+                                    status: 'errored',
+                                    endTime: nowTs,
                                     error: {
                                         message: errMessage,
                                         isHookOrProcessError: true
-                                    },
-                                    timestamp: Date.now()
+                                    }
                                 });
-                                runTerminatedInStore = true;
+                            }
+                            if (executionItems.length === 1) {
+                                finalizeRun('errored', errMessage);
                             } else {
                                 // Multi-file run: scope the error strictly to this target's scenarios
                                 // so remaining features still run and finalize cleanly.
                                 featureProcessErrors.push(`${item.label}: ${errMessage}`);
-                                const failedLeaves = this.collectExecutableLeafItems([item]);
-                                const nowTs = Date.now();
-                                for (const leaf of failedLeaves) {
-                                    store.applyEvent({
-                                        type: 'scenario_finished',
-                                        runId,
-                                        scenarioId: leaf.id,
-                                        status: 'errored',
-                                        endTime: nowTs,
-                                        error: {
-                                            message: errMessage,
-                                            isHookOrProcessError: true
-                                        }
-                                    });
-                                }
                             }
                         }
-                    } else if (exitCode !== null) {
+                    } else {
+                        // 4. Mark any remaining unreached leaves / pending Scenario Outline examples cleanly.
                         if (processedItems.size > 0) {
                             processedAnyScenario = true;
                         }
                         const markUnprocessed = (node: vscode.TestItem) => {
-                            if (node.children.size === 0) {
-                                if (!processedItems.has(node)) {
-                                    run.skipped(node);
+                            const realChildren: vscode.TestItem[] = [];
+                            node.children.forEach(child => {
+                                if (!child.id.includes('#error:')) {
+                                    realChildren.push(child);
+                                }
+                            });
+                            if (realChildren.length === 0) {
+                                if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
+                                    finalizeNativeItem(node, 'skipped');
                                     if (store && runId && node.id.includes('#scenario:')) {
                                         store.applyEvent({
                                             type: 'scenario_finished',
                                             runId,
                                             scenarioId: node.id,
-                                            status: 'skipped',
+                                            status: 'not_executed',
                                             endTime: Date.now()
                                         });
                                     }
                                 }
                             } else {
-                                node.children.forEach(markUnprocessed);
+                                realChildren.forEach(markUnprocessed);
                             }
                         };
                         markUnprocessed(item);
                     }
+                    normalizer?.resetActiveScenario();
                 }
             }
         } finally {
-            if (store && runId && !runTerminatedInStore) {
-                if (token.isCancellationRequested) {
-                    store.applyEvent({
-                        type: 'run_cancelled',
-                        runId,
-                        timestamp: Date.now()
-                    });
-                } else if (!processedAnyScenario && featureProcessErrors.length > 0) {
-                    store.applyEvent({
-                        type: 'run_errored',
-                        runId,
-                        error: {
-                            message: featureProcessErrors.join('\n\n'),
-                            isHookOrProcessError: true
-                        },
-                        timestamp: Date.now()
-                    });
-                } else {
-                    store.applyEvent({
-                        type: 'run_finished',
-                        runId,
-                        timestamp: Date.now()
-                    });
-                }
+            cancelDisposable.dispose();
+            if (token.isCancellationRequested) {
+                finalizeRun('cancelled');
+            } else if (!processedAnyScenario && featureProcessErrors.length > 0) {
+                finalizeRun('errored', featureProcessErrors.join('\n\n'));
+            } else {
+                finalizeRun('finished');
             }
             this.clearActiveStepDecoration();
-            run?.end();
+            if (run && !nativeRunEnded) {
+                nativeRunEnded = true;
+                run.end();
+            }
         }
     }
 

@@ -214,7 +214,7 @@ flowchart LR
 
 Click the **Gherkin Execution** pulse icon in the VS Code Activity Bar to open three native collapsible views (automatically opening the shared inspector on **Overview** when an execution is available, unless dismissed for the current run):
 
-1. **Current Execution:** Live run status, framework, workspace, progress (`completed / totalSelected`), passed/failed/running/pending/skipped counts, and elapsed or final duration. When no run has executed yet, an onboarding welcome view links directly to the native Testing view.
+1. **Current Execution:** Live run status, framework, workspace, progress (`completed / totalSelected`), passed/failed/running/pending/skipped/not-executed/unknown/cancelled counts, elapsed or final duration, and a **Late Diagnostics** indicator when post-terminal events are recorded. When no run has executed yet, an onboarding welcome view links directly to the native Testing view.
 2. **Execution Analysis:** Direct synchronized navigation to **Overview**, **Execution Timeline**, **Failures (N)** (with live failure count), and **Execution Output**, with the active section clearly highlighted.
 3. **Recent Executions:** Bounded in-memory history of active and recent completed runs (retaining up to 5 completed runs by default), marking the currently inspected run with `Inspecting`. Selecting any run inspects its captured state without interrupting active executions.
 
@@ -238,7 +238,8 @@ All in-page interactions preserve your scroll position automatically, and the to
 - **Failures Tab:**
   - Automatic **Root-Cause Failure Clustering** (`N×` groups) + **Regressions** filter, **Process Error** badges for runner-level failures, cleaned runner-free error callouts with direct `ParserError` file/line jumps, shared root-cause banners, and `↑`/`↓` keyboard navigation.
   - Interactive **Step Trail**, **Expected vs Actual** diffs when reported, collapsible **Stack Trace** with clickable frames and inline **Copy Stack**, deduplicated source navigation buttons, and **Rerun / Debug** via `GherkinTestController`.
-- **Execution Output Drawer:** Collapsible, searchable, ANSI-stripped output viewer supporting **Complete Run** and always-interactive **Selected Scenario** scopes (clearly explaining when no scenario-scoped output was emitted), plus a **VS Code Output** shortcut to VS Code's native Test Results panel.
+- **Execution Output Drawer:** Collapsible, searchable, ANSI-stripped output viewer supporting **Complete Run** and always-interactive **Selected Scenario** scopes (clearly explaining when no scenario-scoped output was emitted).
+  Includes a collapsible **Late Diagnostics** log whenever late or out-of-order events arrive after a terminal transition, plus a **VS Code Output** shortcut to VS Code's native Test Results panel.
 
 ### Framework Compatibility, Privacy & Known Limitations
 

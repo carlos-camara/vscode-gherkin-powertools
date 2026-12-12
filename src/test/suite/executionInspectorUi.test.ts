@@ -661,4 +661,66 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             visibilityEmitter.dispose();
         }
     });
+
+    test('Sidebar and webview distinguish Not Executed, Unknown, and Late Diagnostics cleanly', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'diag-ui-run',
+            name: 'Diagnostic UI Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'diag-ui-run',
+            scenario: { id: 'sc-unk', featureId: 'f', featureName: 'F', scenarioId: 'sc-unk', scenarioName: 'In-flight', isOutlineExample: false }
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'diag-ui-run',
+            scenario: { id: 'sc-unreached', featureId: 'f', featureName: 'F', scenarioId: 'sc-unreached', scenarioName: 'Unreached', isOutlineExample: false }
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'diag-ui-run', scenarioId: 'sc-unk', timestamp: 1010 });
+        store.applyEvent({ type: 'run_finished', runId: 'diag-ui-run', timestamp: 1050 });
+        // Trigger a late error diagnostic after terminal run
+        store.applyEvent({
+            type: 'run_errored',
+            runId: 'diag-ui-run',
+            error: { message: 'Late cleanup error', isHookOrProcessError: true },
+            timestamp: 1080
+        });
+
+        const current = new CurrentExecutionTreeProvider(store);
+        try {
+            const items = current.getChildren();
+            assert.ok(items.some(i => i.label === 'Not Executed' && i.description === '1'));
+            assert.ok(items.some(i => i.label === 'Unknown' && i.description === '1'));
+            assert.ok(items.some(i => i.label === 'Late Diagnostics' && i.description === '1'));
+        } finally {
+            current.dispose();
+        }
+
+        const snap = buildInspectorSnapshot(store);
+        assert.strictEqual(snap.selectedRun?.counts.notExecuted, 1);
+        assert.strictEqual(snap.selectedRun?.counts.unknown, 1);
+        assert.strictEqual(snap.selectedRun?.lateDiagnostics?.length, 1);
+
+        const html = getExecutionInspectorHtml({
+            nonce: 'diag-nonce-42',
+            cspSource: 'vscode-webview://unit-test',
+            initialSnapshot: snap
+        });
+        assert.ok(html.includes('Not Executed'));
+        assert.ok(html.includes('Late Diagnostics'));
+        const scriptMatch = html.match(/<script nonce="diag-nonce-42">([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch && scriptMatch[1]);
+        assert.doesNotThrow(() => {
+            // eslint-disable-next-line no-new-func
+            new Function(scriptMatch[1]);
+        });
+    });
 });

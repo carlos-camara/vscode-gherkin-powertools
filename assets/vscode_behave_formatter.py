@@ -29,10 +29,10 @@ class VSCodeFormatter(Formatter):
         if getattr(self, 'current_scenario', None):
             if self._scenario_executed_step and self._step_queue:
                 for remaining_step in self._step_queue:
-                    status_obj = getattr(remaining_step, 'status', 'skipped')
+                    status_obj = getattr(remaining_step, 'status', 'untested')
                     status_name = status_obj.name if hasattr(status_obj, 'name') else str(status_obj)
-                    if status_name in ('untested', 'skipped'):
-                        status_name = 'skipped'
+                    if status_name == 'untested':
+                        status_name = 'not_executed'
                     self._emit("step", {
                         "keyword": getattr(remaining_step, 'keyword', '').strip(),
                         "name": getattr(remaining_step, 'name', ''),

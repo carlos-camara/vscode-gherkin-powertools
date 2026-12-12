@@ -11,6 +11,7 @@ import {
     FailureCluster,
     FeatureBreakdownEntry,
     InspectorTab,
+    LateExecutionDiagnostic,
     PerformanceSummary,
     RunComparisonDelta,
     ScenarioExecution,
@@ -117,6 +118,7 @@ export interface InspectorRunDetail {
     output: string;
     outputTruncated?: boolean;
     processError?: InspectorErrorView;
+    lateDiagnostics?: LateExecutionDiagnostic[];
 }
 
 export interface InspectorSnapshot {
@@ -423,7 +425,8 @@ export function buildInspectorSnapshot(
             })),
             output: stripAnsi(selectedRun.output),
             outputTruncated: selectedRun.outputTruncated,
-            processError: enrichErrorForView(selectedRun.processError, workspaceRootPath)
+            processError: enrichErrorForView(selectedRun.processError, workspaceRootPath),
+            lateDiagnostics: selectedRun.lateDiagnostics ? [...selectedRun.lateDiagnostics] : undefined
         };
     }
 
@@ -817,6 +820,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 .meta-pill.status-errored { background: color-mix(in srgb, var(--ei-errored) 13%, transparent); border-color: color-mix(in srgb, var(--ei-errored) 32%, transparent); color: var(--ei-errored); }
 .meta-pill.status-running, .meta-pill.status-starting { background: color-mix(in srgb, var(--ei-running) 13%, transparent); border-color: color-mix(in srgb, var(--ei-running) 32%, transparent); color: var(--ei-running); }
 .meta-pill.status-cancelled { background: color-mix(in srgb, var(--ei-warning) 13%, transparent); border-color: color-mix(in srgb, var(--ei-warning) 32%, transparent); color: var(--ei-warning); }
+.meta-pill.status-not_executed { background: color-mix(in srgb, var(--ei-muted) 11%, transparent); border-color: color-mix(in srgb, var(--ei-muted) 26%, transparent); color: var(--ei-muted); border-style: dashed; }
+.meta-pill.status-unknown { background: color-mix(in srgb, var(--ei-warning) 11%, transparent); border-color: color-mix(in srgb, var(--ei-warning) 28%, transparent); color: var(--ei-warning); }
 .meta-pill.historical { border-style: dashed; }
 .meta-pill.delta-good { background: color-mix(in srgb, var(--ei-passed) 12%, transparent); border-color: color-mix(in srgb, var(--ei-passed) 28%, transparent); color: var(--ei-passed); }
 .meta-pill.delta-bad { background: color-mix(in srgb, var(--ei-failed) 12%, transparent); border-color: color-mix(in srgb, var(--ei-failed) 28%, transparent); color: var(--ei-failed); }
@@ -2847,6 +2852,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             case 'running':
             case 'starting': return '●';
             case 'skipped': return '–';
+            case 'not_executed': return '◦';
+            case 'unknown': return '◌';
             case 'cancelled': return '⊘';
             case 'undefined': return '?';
             case 'ambiguous': return '≈';
@@ -2857,6 +2864,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     function statusLabel(status) {
         if (!status) { return 'Unknown'; }
         if (status === 'errored') { return 'Error'; }
+        if (status === 'not_executed') { return 'Not Executed'; }
         return status.charAt(0).toUpperCase() + status.slice(1);
     }
 
@@ -3392,7 +3400,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '<div class="progress-seg-failed" style="width:' + pct(c.failed) + '"></div>' +
                         '<div class="progress-seg-errored" style="width:' + pct(c.errored) + '"></div>' +
                         '<div class="progress-seg-running" style="width:' + pct(c.running) + '"></div>' +
-                        '<div class="progress-seg-skipped" style="width:' + pct(c.skipped) + '"></div>' +
+                        '<div class="progress-seg-skipped" style="width:' + pct(c.skipped + (c.notExecuted || 0) + (c.unknown || 0)) + '"></div>' +
                         '<div class="progress-seg-cancelled" style="width:' + pct(c.cancelled) + '"></div>' +
                     '</div>' +
                     liveRunningStripHtml +
@@ -3659,6 +3667,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             { id: 'running', label: 'Running', count: c.running, dot: 'running' },
             { id: 'pending', label: 'Pending', count: c.pending, dot: 'pending' },
             { id: 'skipped', label: 'Skipped', count: c.skipped, dot: 'skipped' },
+            { id: 'not_executed', label: 'Not Executed', count: c.notExecuted || 0, dot: 'skipped' },
+            { id: 'unknown', label: 'Unknown', count: c.unknown || 0, dot: 'cancelled' },
             { id: 'cancelled', label: 'Cancelled', count: c.cancelled, dot: 'cancelled' }
         ];
         const filterChips = rawFilterDefs.filter(ch =>
@@ -4285,7 +4295,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const passedSteps = steps.filter(s => s.status === 'passed').length;
         const failedSteps = steps.filter(s => isFail(s.status)).length;
         const skippedSteps = steps.filter(s => s.status === 'skipped').length;
-        const executedSteps = steps.filter(s => s.status !== 'pending' && s.status !== 'skipped').length;
+        const notExecutedSteps = steps.filter(s => s.status === 'not_executed').length;
+        const executedSteps = steps.filter(s => s.status !== 'pending' && s.status !== 'skipped' && s.status !== 'not_executed').length;
         const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
 
@@ -4299,12 +4310,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         }
 
         const stepCountSummary = steps.length > 0
-            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped')
+            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped' + (notExecutedSteps > 0 ? ', ' + notExecutedSteps + ' not executed' : ''))
             : (selected.status === 'skipped'
                 ? 'Skipped before running steps'
-                : (selected.status === 'cancelled'
-                    ? 'Cancelled before execution'
-                    : (selected.status === 'pending' ? (run.isActive ? 'Queued in active execution' : 'Not executed in this run') : 'No steps recorded')));
+                : (selected.status === 'not_executed'
+                    ? 'Not executed in this run'
+                    : (selected.status === 'unknown'
+                        ? 'Outcome unknown — run ended before reporting result'
+                        : (selected.status === 'cancelled'
+                            ? 'Cancelled before execution'
+                            : (selected.status === 'pending' ? (run.isActive ? 'Queued in active execution' : 'Not executed in this run') : 'No steps recorded')))));
 
         const summaryHtml = '<section class="section-card">' +
             '<div class="section-header" style="margin-bottom:6px;">' +
@@ -4346,6 +4361,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 emptyDesc = selected.skipReason
                     ? 'Reported skip reason from test runner:'
                     : 'No steps were executed. Scenarios are typically skipped by a tag filter (--tags or default_tags in behave.ini), a lifecycle hook calling scenario.skip(), or an excluded feature.';
+            } else if (selected.status === 'not_executed') {
+                emptyHeading = 'Scenario Not Executed';
+                emptyDesc = 'This scenario was selected for execution, but the run ended before reaching it (for example, filtered out or an earlier feature exited early).';
+            } else if (selected.status === 'unknown') {
+                emptyHeading = 'Outcome Unknown';
+                emptyDesc = 'This scenario started executing, but the test runner terminated without reporting a final result.';
             } else if (selected.status === 'pending') {
                 emptyHeading = run.isActive ? 'Waiting to Execute' : 'Scenario Not Executed';
                 emptyDesc = run.isActive
@@ -4453,7 +4474,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                       : ('left:' + leftPct.toFixed(2) + '%;width:' + widthPct.toFixed(2) + '%;');
                   const durText = st.status === 'running' && typeof st.startTime === 'number'
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
-                      : (st.status === 'skipped' ? 'skipped' : fmtPerfMs(st.durationMs));
+                      : (st.status === 'skipped' ? 'skipped' : (st.status === 'not_executed' ? 'not executed' : (st.status === 'unknown' ? 'unknown' : fmtPerfMs(st.durationMs))));
                   return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + esc(st.id) + '">' +
                       '<div class="waterfall-step-label" title="' + esc(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
@@ -4709,7 +4730,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const stepSeqHtml = selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
-                    const note = st.status === 'skipped' ? 'Not executed' : fmtMs(st.durationMs);
+                    const note = st.status === 'skipped' ? 'Skipped' : (st.status === 'not_executed' ? 'Not executed' : (st.status === 'unknown' ? 'Unknown' : fmtMs(st.durationMs)));
                     return '<button type="button" class="step-seq-row ' + esc(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + esc(selected.id) + '" data-step-id="' + esc(st.id) + '">' +
                         '<span>' + renderStepMarkup(st) + '</span>' +
                         '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(note) + '</span>' +
@@ -4791,9 +4812,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because the error occurred before its steps executed. Switch to "Complete Run" to inspect the full runner log.'
                 : (selectedScenario.status === 'skipped'
                     ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was skipped.'
-                    : (selectedScenario.status === 'pending'
-                        ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it has not executed.'
-                        : 'No stdout/stderr output was emitted while running "' + formatScenarioTitle(selectedScenario) + '". Switch to "Complete Run" to view the full runner output.')))
+                    : (selectedScenario.status === 'not_executed'
+                        ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was never executed before the run ended.'
+                        : (selectedScenario.status === 'unknown'
+                            ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" and its terminal outcome could not be confirmed.'
+                            : (selectedScenario.status === 'pending'
+                                ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it has not executed.'
+                                : 'No stdout/stderr output was emitted while running "' + formatScenarioTitle(selectedScenario) + '". Switch to "Complete Run" to view the full runner output.')))))
             : 'Select a scenario to inspect its captured output.';
 
         const rawText = !run
@@ -4809,6 +4834,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const scenarioTitleHint = selectedScenario
             ? ('View output captured during "' + formatScenarioTitle(selectedScenario) + '"')
             : 'No scenario selected in this run';
+
+        const lateDiags = (run && Array.isArray(run.lateDiagnostics)) ? run.lateDiagnostics : [];
+        const lateDiagsHtml = lateDiags.length > 0
+            ? '<details style="border-top:1px solid var(--ei-hairline);padding:6px 12px;background:var(--ei-surface-2);font-size:11.5px;">' +
+                '<summary style="cursor:pointer;color:var(--ei-warning);font-weight:600;">Late Diagnostics (' + lateDiags.length + ') — recorded after terminal state without overriding outcome</summary>' +
+                '<ul style="margin:6px 0 2px;padding-left:18px;color:var(--ei-muted);font-family:var(--ei-mono);font-size:11px;">' +
+                    lateDiags.map(d => '<li>' + esc('[' + d.eventType + '] ' + d.reason + (d.error && d.error.message ? ' — ' + d.error.message : '')) + '</li>').join('') +
+                '</ul>' +
+              '</details>'
+            : '';
 
         return '<section class="output-drawer" aria-label="Execution output">' +
             '<div class="output-drawer-header">' +
@@ -4827,6 +4862,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '</div>' +
             '</div>' +
             '<pre class="output-pre">' + esc(displayText) + '</pre>' +
+            lateDiagsHtml +
         '</section>';
     }
 
