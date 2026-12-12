@@ -1004,7 +1004,10 @@ Feature: Debug Feature
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         const spawned: Array<{ cwd: string; child: any }> = [];
-        cp.spawn = (_exe: string, _args: string[], opts: any) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -1104,7 +1107,10 @@ Feature: Debug Feature
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         const launchedExecutables: string[] = [];
-        cp.spawn = (exe: string) => {
+        cp.spawn = (exe: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(exe, args, opts);
+            }
             launchedExecutables.push(exe);
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
