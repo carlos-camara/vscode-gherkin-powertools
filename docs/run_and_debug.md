@@ -163,7 +163,10 @@ You can also pass persistent arguments (like passing userdata to the environment
 ```
 
 ### Edit Behave Arguments
-If you need to adjust Behave arguments on the fly (e.g., adding `--tags=@wip`), use the **Edit Behave Args** button in the Test Explorer toolbar. You can choose **Just for this session** (applies to subsequent runs until changed) or **Save to Workspace** (persists to `gherkinPowerTools.behave.additionalArguments`), then launch your test run normally.
+If you need to adjust Behave arguments on the fly (e.g., adding `--tags=@wip`), use the **Edit Behave Args** button in the Test Explorer toolbar.
+You can choose **Just for this session** (scoped strictly in memory to the current workspace folder and framework, snapshotted at launch, and cleared automatically if the folder is removed).
+You can also choose **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` and clears that folder's session override) or **Reset to Workspace Settings** when an override is active.
+Arguments containing secret-like values (such as `api_key=...`, `token=...`, or `password=...`) are kept in volatile session memory only and are never written to Workspace Settings.
 
 ---
 

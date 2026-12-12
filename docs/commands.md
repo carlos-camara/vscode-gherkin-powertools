@@ -171,7 +171,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Testing Sidebar (Title Menu).
 - **Required context**: Active Testing view.
 - **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
-- **Result**: Prompts whether to save the arguments to workspace settings (**Save to Workspace**, updating `gherkinPowerTools.behave.additionalArguments`) or apply them for subsequent runs in the current session (**Just for this session**). Does not automatically trigger a test run.
+- **Result**: Prompts to save non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` (**Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
 - **Related setting**: `gherkinPowerTools.behave.additionalArguments`
 - **Default shortcut**: None.
 
