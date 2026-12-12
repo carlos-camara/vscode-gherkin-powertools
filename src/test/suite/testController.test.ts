@@ -1333,4 +1333,265 @@ Feature: Debug Feature
             clearAllExecutionReservations();
         }
     });
+
+    test('Runner failure integration: ENOENT, EACCES, non-zero exit without events, formatter import failure, and exit 0 without events never infer pass', async () => {
+        clearAllExecutionReservations();
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'runner_startup_failures.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Runner Failures',
+            '  Scenario: Scenario Alpha',
+            '    Given step alpha',
+            '  Scenario: Scenario Beta',
+            '    Given step beta'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-fail-start-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const failController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = failController as any;
+        const fileItem = priv.getOrCreateFile(featureUri);
+        await priv.parseTestsInFileContents(fileItem);
+
+        let endCount = 0;
+        let nativeOutcomes: Array<{ label: string; outcome: string }> = [];
+        const origCreate = priv.controller.createTestRun;
+        priv.controller.createTestRun = (req: any) => {
+            const run = origCreate.call(priv.controller, req);
+            run.passed = (it: vscode.TestItem) => { nativeOutcomes.push({ label: it.label, outcome: 'passed' }); };
+            run.failed = (it: vscode.TestItem) => { nativeOutcomes.push({ label: it.label, outcome: 'failed' }); };
+            run.errored = (it: vscode.TestItem) => { nativeOutcomes.push({ label: it.label, outcome: 'errored' }); };
+            run.skipped = (it: vscode.TestItem) => { nativeOutcomes.push({ label: it.label, outcome: 'skipped' }); };
+            run.end = () => { endCount++; };
+            return run;
+        };
+
+        const runOnceWithSpawn = async (setupChild: (child: any) => void) => {
+            endCount = 0;
+            nativeOutcomes = [];
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.kill = () => {};
+                setTimeout(() => setupChild(child), 10);
+                return child;
+            };
+            const cts = new vscode.CancellationTokenSource();
+            try {
+                await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            } finally {
+                cts.dispose();
+            }
+        };
+
+        try {
+            // 1. ENOENT (missing executable)
+            await runOnceWithSpawn(child => {
+                child.emit('error', Object.assign(new Error('spawn behave ENOENT'), { code: 'ENOENT' }));
+            });
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(nativeOutcomes.some(o => o.outcome === 'passed'), false);
+            let latest = store.getLatestRun()!;
+            assert.strictEqual(latest.status, 'errored');
+            assert.ok(latest.processError?.message.includes('ENOENT'), 'ENOENT must produce actionable missing-executable error');
+            assert.strictEqual(latest.scenarios.every(s => s.status === 'errored'), true);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 2. EACCES (permission denied)
+            await runOnceWithSpawn(child => {
+                child.emit('error', Object.assign(new Error('spawn /opt/py EACCES'), { code: 'EACCES' }));
+            });
+            assert.strictEqual(endCount, 1);
+            latest = store.getLatestRun()!;
+            assert.strictEqual(latest.status, 'errored');
+            assert.ok(latest.processError?.message.includes('Permission denied') && latest.processError?.message.includes('EACCES'));
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 3. Non-zero exit without events
+            await runOnceWithSpawn(child => {
+                child.stderr.emit('data', Buffer.from('ConfigError: invalid behave.ini option\n'));
+                child.emit('close', 2);
+            });
+            assert.strictEqual(endCount, 1);
+            latest = store.getLatestRun()!;
+            assert.strictEqual(latest.status, 'errored');
+            assert.ok(latest.processError?.message.includes('code 2'));
+            assert.ok(latest.processError?.message.includes('ConfigError'));
+            assert.strictEqual(latest.scenarios.every(s => s.status === 'errored'), true);
+
+            // 4. Formatter import failure
+            await runOnceWithSpawn(child => {
+                child.stderr.emit('data', Buffer.from("Traceback (most recent call last):\nModuleNotFoundError: No module named 'vscode_behave_formatter'\n"));
+                child.emit('close', 1);
+            });
+            assert.strictEqual(endCount, 1);
+            latest = store.getLatestRun()!;
+            assert.strictEqual(latest.status, 'errored');
+            assert.ok(
+                latest.processError?.message.includes('vscode_behave_formatter') && latest.processError?.message.includes('PYTHONPATH'),
+                'Formatter import failure must map to actionable formatter guidance'
+            );
+            assert.strictEqual(latest.scenarios.every(s => s.status === 'errored'), true);
+
+            // 5. Exit 0 without ANY events -> NEVER infer pass!
+            await runOnceWithSpawn(child => {
+                child.stdout.emit('data', Buffer.from('Wrapper finished without invoking formatter\n'));
+                child.emit('close', 0);
+            });
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(nativeOutcomes.some(o => o.outcome === 'passed'), false, 'Native Testing must never infer pass from missing events');
+            assert.strictEqual(nativeOutcomes.some(o => o.outcome === 'errored'), true);
+            latest = store.getLatestRun()!;
+            assert.strictEqual(latest.status, 'errored', 'Inspector must never infer pass when exit 0 emits zero events');
+            assert.ok(latest.processError?.message.includes('without emitting any execution events'));
+            assert.strictEqual(latest.scenarios.every(s => s.status === 'unknown'), true);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            failController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
+
+    test('Runner failure integration: truncated stream and unexpected exit after partial results preserve completed scenarios and leave clean state for subsequent success', async () => {
+        clearAllExecutionReservations();
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'runner_partial_failures.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Partial Evidence Preservation',
+            '  Scenario: Passes before crash',
+            '    Given ok step',
+            '  Scenario: Never completes',
+            '    Given unreached step'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-partial-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const partialController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = partialController as any;
+        const fileItem = priv.getOrCreateFile(featureUri);
+        await priv.parseTestsInFileContents(fileItem);
+
+        const nativeByLabel = new Map<string, string>();
+        let endCount = 0;
+        const origCreate = priv.controller.createTestRun;
+        priv.controller.createTestRun = (req: any) => {
+            const run = origCreate.call(priv.controller, req);
+            run.passed = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'passed'); };
+            run.failed = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'failed'); };
+            run.errored = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'errored'); };
+            run.skipped = (it: vscode.TestItem) => { nativeByLabel.set(it.label, 'skipped'); };
+            run.end = () => { endCount++; };
+            return run;
+        };
+
+        const runOnce = async (setupChild: (child: any) => void) => {
+            nativeByLabel.clear();
+            endCount = 0;
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.kill = () => {};
+                setTimeout(() => setupChild(child), 10);
+                return child;
+            };
+            const cts = new vscode.CancellationTokenSource();
+            try {
+                await priv.runHandler(new vscode.TestRunRequest([fileItem]), cts.token, 'run');
+            } finally {
+                cts.dispose();
+            }
+        };
+
+        try {
+            // 1. Truncated stream after Scenario 1 passes -> preserve Scenario 1 as passed, mark Scenario 2 not_executed, run errored
+            await runOnce(child => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Passes before crash"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step","data":{"line":3,"keyword":"Given","name":"ok step","status":"passed","duration":0.01}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                // Stream gets truncated mid-JSON frame without newline
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Never'));
+                child.emit('close', 0);
+            });
+
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(nativeByLabel.get('Passes before crash'), 'passed', 'Partial passed scenario must be preserved in native Testing');
+            assert.strictEqual(nativeByLabel.get('Never completes'), 'skipped');
+            let run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'errored', 'Truncated event stream must end coherently as errored, never passed');
+            assert.ok(run.processError?.message.includes('truncated'));
+            assert.strictEqual(run.scenarios[0].status, 'passed', 'Partial passed scenario must be preserved in Inspector');
+            assert.strictEqual(run.scenarios[1].status, 'not_executed');
+            let counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.passed, 1);
+            assert.strictEqual(counts.notExecuted, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 2. Unexpected non-zero exit after Scenario 1 passes (no scenario reported failure) -> preserve Scenario 1, run errored
+            await runOnce(child => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Passes before crash"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                child.stderr.emit('data', Buffer.from('RuntimeError: after_scenario hook crashed\n'));
+                child.emit('close', 2);
+            });
+
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(nativeByLabel.get('Passes before crash'), 'passed');
+            assert.strictEqual(nativeByLabel.get('Never completes'), 'skipped');
+            run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'errored', 'Unexpected non-zero exit after partial passes must end as errored');
+            assert.ok(run.processError?.message.includes('code 2'));
+            assert.ok(run.processError?.message.includes('after_scenario'));
+            assert.strictEqual(run.scenarios[0].status, 'passed');
+            assert.strictEqual(run.scenarios[1].status, 'not_executed');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 3. Normal success immediately afterwards confirms failure paths leave no inconsistent state
+            await runOnce(child => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Passes before crash"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Never completes"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"passed"}}\n'));
+                child.emit('close', 0);
+            });
+
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(nativeByLabel.get('Passes before crash'), 'passed');
+            assert.strictEqual(nativeByLabel.get('Never completes'), 'passed');
+            run = store.getLatestRun()!;
+            assert.strictEqual(run.status, 'passed');
+            assert.strictEqual(run.processError, undefined);
+            counts = computeExecutionCounts(run);
+            assert.strictEqual(counts.passed, 2);
+            assert.strictEqual(counts.failed, 0);
+            assert.strictEqual(counts.errored, 0);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            partialController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });

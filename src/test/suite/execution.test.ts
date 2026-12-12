@@ -16,6 +16,9 @@ import {
     tryReserveExecution,
     terminateOwnedProcessTree,
     disposeAllActiveExecutions,
+    classifySpawnError,
+    classifyRunnerOutputFailure,
+    ProcessFailureDiagnostic,
     InvalidExecutionExecutableError
 } from '../../execution';
 import { ConfigurationService } from '../../configuration';
@@ -1408,6 +1411,149 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(debugStopped, true, 'Owned debug session must be stopped on dispose');
         } finally {
             (vscode.debug as any).stopDebugging = origStopDebugging;
+        }
+    });
+
+    test('Startup failure classification: maps ENOENT, EACCES/EPERM, formatter import failure, missing behave, and task launch errors', async () => {
+        const enoent = classifySpawnError(Object.assign(new Error('spawn behave ENOENT'), { code: 'ENOENT' }), 'behave');
+        assert.strictEqual(enoent.kind, 'missing_executable');
+        assert.strictEqual(enoent.code, 'ENOENT');
+        assert.ok(enoent.message.includes('behave') && enoent.message.includes('ENOENT'));
+
+        const eacces = classifySpawnError(Object.assign(new Error('spawn /opt/python EACCES'), { code: 'EACCES' }), '/opt/python');
+        assert.strictEqual(eacces.kind, 'permission_denied');
+        assert.strictEqual(eacces.code, 'EACCES');
+        assert.ok(eacces.message.includes('Permission denied') && eacces.message.includes('/opt/python'));
+
+        const eperm = classifySpawnError(Object.assign(new Error('spawn /opt/python EPERM'), { code: 'EPERM' }), '/opt/python');
+        assert.strictEqual(eperm.kind, 'permission_denied');
+        assert.strictEqual(eperm.code, 'EPERM');
+
+        const fmtErr = classifyRunnerOutputFailure(
+            "Traceback (most recent call last):\nModuleNotFoundError: No module named 'vscode_behave_formatter'",
+            1
+        );
+        assert.strictEqual(fmtErr?.kind, 'formatter_import_failure');
+        assert.ok(fmtErr?.message.includes('vscode_behave_formatter') && fmtErr?.message.includes('PYTHONPATH'));
+
+        const noBehave = classifyRunnerOutputFailure("python: No module named 'behave'", 1, '/venv/bin/python');
+        assert.strictEqual(noBehave?.kind, 'missing_behave');
+        assert.ok(noBehave?.message.includes('pip install behave'));
+
+        const unexpected = classifyRunnerOutputFailure('', 2);
+        assert.strictEqual(unexpected?.kind, 'unexpected_exit');
+        assert.ok(unexpected?.message.includes('code 2'));
+
+        assert.strictEqual(classifyRunnerOutputFailure('All good', 0), undefined);
+
+        // Task launch error (runBehave) maps permission denial to actionable message and releases reservation
+        const errorsShown: string[] = [];
+        const origShowErr = vscode.window.showErrorMessage;
+        (vscode.window as any).showErrorMessage = async (msg: string) => { errorsShown.push(msg); };
+        (vscode.tasks as any).executeTask = async () => {
+            throw Object.assign(new Error('spawn EACCES'), { code: 'EACCES' });
+        };
+
+        try {
+            const uri = vscode.Uri.file('/workspace/features/task_eacces.feature');
+            await runBehave(uri, 4, mockConfigService);
+            assert.strictEqual(errorsShown.length, 1);
+            assert.ok(errorsShown[0].includes('Permission denied') && errorsShown[0].includes('EACCES'));
+            assert.strictEqual(activeExecutions.size, 0, 'Task spawn error must release reservation');
+        } finally {
+            (vscode.window as any).showErrorMessage = origShowErr;
+        }
+    });
+
+    test('Runner stream hardening: surfaces EACCES, malformed mid-stream event, truncated EOF frame, and signal termination diagnostics', async () => {
+        const uri = vscode.Uri.file('/workspace/features/stream_hardening.feature');
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        // 1. EACCES spawn error surfaces permission_denied diagnostic and actionable output
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                child.emit('error', Object.assign(new Error('spawn python EACCES'), { code: 'EACCES' }));
+            }, 10);
+            return child;
+        };
+
+        const cts1 = new vscode.CancellationTokenSource();
+        const eaccesDiags: ProcessFailureDiagnostic[] = [];
+        const eaccesOutputs: string[] = [];
+        try {
+            const code = await runBehaveForTestRun(
+                uri,
+                undefined,
+                mockConfigService,
+                t => eaccesOutputs.push(t),
+                cts1.token,
+                undefined,
+                undefined,
+                d => eaccesDiags.push(d)
+            );
+            assert.strictEqual(code, null);
+            assert.strictEqual(eaccesDiags.length, 1);
+            assert.strictEqual(eaccesDiags[0].kind, 'permission_denied');
+            assert.ok(eaccesOutputs.some(t => t.includes('Permission denied') && t.includes('EACCES')));
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cts1.dispose();
+            cp.spawn = originalSpawn;
+        }
+
+        // 2. Malformed mid-stream JSON, invalid schema event, truncated trailing EOF frame, and signal exit
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Valid"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{not valid json}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"missing_event_key":true}\n'));
+                // Truncated event without trailing newline before process killed by signal
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"pas'));
+                child.emit('close', null, 'SIGKILL');
+            }, 10);
+            return child;
+        };
+
+        const cts2 = new vscode.CancellationTokenSource();
+        const streamDiags: ProcessFailureDiagnostic[] = [];
+        const validEvents: any[] = [];
+        try {
+            const code = await runBehaveForTestRun(
+                uri,
+                undefined,
+                mockConfigService,
+                () => {},
+                cts2.token,
+                ev => validEvents.push(ev),
+                undefined,
+                d => streamDiags.push(d)
+            );
+            assert.strictEqual(code, null);
+            assert.strictEqual(validEvents.length, 1, 'Valid event before stream corruption must still be delivered');
+            assert.strictEqual(validEvents[0].event, 'scenario');
+            assert.ok(streamDiags.some(d => d.kind === 'malformed_event'), 'Malformed mid-stream JSON/schema must be reported');
+            assert.ok(streamDiags.some(d => d.kind === 'truncated_stream'), 'Truncated trailing frame at EOF must be reported');
+            assert.ok(streamDiags.some(d => d.kind === 'unexpected_exit' && d.message.includes('SIGKILL')), 'Signal termination must be reported');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cts2.dispose();
+            cp.spawn = originalSpawn;
         }
     });
 });
