@@ -289,10 +289,12 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?:
     const seen = new Set<string>();
     for (const loc of rawLocations) {
         try {
-            const resolvedPath = path.isAbsolute(loc.filePath)
+            const isWinAbs = /^[A-Za-z]:[\\/]/.test(loc.filePath);
+            const isAbs = isWinAbs || path.isAbsolute(loc.filePath);
+            const resolvedPath = isAbs
                 ? loc.filePath
                 : (workspaceRootPath ? path.resolve(workspaceRootPath, loc.filePath) : loc.filePath);
-            if (!path.isAbsolute(resolvedPath)) {
+            if (!isAbs && !path.isAbsolute(resolvedPath)) {
                 continue;
             }
             const uri = vscode.Uri.file(resolvedPath).toString();
@@ -305,7 +307,7 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?:
                 filePath: resolvedPath,
                 uri,
                 line: loc.line,
-                displayPath: path.basename(resolvedPath)
+                displayPath: resolvedPath.split(/[\\/]/).pop() || path.basename(resolvedPath)
             });
         } catch {
             // Skip invalid path references
