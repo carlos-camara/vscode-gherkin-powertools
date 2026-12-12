@@ -2795,6 +2795,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         featureSort: 'default',
         collapsedSections: { map: false, failed: false, features: false, perf: false },
         tagsExpanded: false,
+        siblingsExpanded: false,
         mapPage: 1,
         mapPageSize: { list: 20, grid: 200, features: 5 },
         featurePage: 1,
@@ -3105,15 +3106,24 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     function renderSiblingStrip(run, sc, targetTab) {
         const siblings = getOutlineSiblings(run, sc);
         if (siblings.length <= 1) { return ''; }
+        const maxInline = ui.siblingsExpanded ? siblings.length : 10;
+        let visible = siblings.slice(0, maxInline);
+        if (!ui.siblingsExpanded && !visible.some(s => s.id === sc.id)) {
+            visible = visible.slice(0, maxInline - 1).concat([sc]);
+        }
+        const hiddenCount = Math.max(0, siblings.length - visible.length);
         return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
             '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">Outline Examples (' + siblings.length + '):</span>' +
-            siblings.map(sib =>
+            visible.map(sib =>
                 '<button type="button" class="sibling-pill ' + esc(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
                     'data-action="' + (targetTab === 'failures' && isFail(sib.status) ? 'open-failure-scenario' : 'open-timeline-scenario') + '" ' +
                     'data-scenario-id="' + esc(sib.id) + '" title="' + esc(formatScenarioTitle(sib) + ' · ' + statusLabel(sib.status)) + '">' +
                     statusSymbol(sib.status) + ' ' + esc(sib.exampleLabel || 'Row') +
                 '</button>'
             ).join('') +
+            (hiddenCount > 0
+                ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">+' + hiddenCount + ' more</button>'
+                : (siblings.length > 10 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : '')) +
         '</div>';
     }
 
@@ -5124,6 +5134,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     ui.regressionsOnly = false;
                     ui.mapTagFilter = '';
                     ui.tagsExpanded = false;
+                    ui.siblingsExpanded = false;
                     ui.mapPage = 1;
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
@@ -5202,6 +5213,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             }
             case 'toggle-tags-expand': {
                 ui.tagsExpanded = !ui.tagsExpanded;
+                render();
+                break;
+            }
+            case 'toggle-siblings-expand': {
+                ui.siblingsExpanded = !ui.siblingsExpanded;
                 render();
                 break;
             }

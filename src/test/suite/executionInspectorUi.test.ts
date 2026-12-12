@@ -495,4 +495,170 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             visibilityEmitter.dispose();
         }
     });
+
+    test('Sidebar highlights active views cleanly without using TreeView.reveal focus traps', () => {
+        const sidebarSourcePath = path.resolve(__dirname, '../../../src/executionInspector/sidebarProvider.ts');
+        const sidebarSource = fs.readFileSync(sidebarSourcePath, 'utf8');
+        assert.ok(
+            !/\.reveal\s*\(/.test(sidebarSource),
+            'sidebarProvider.ts must never call TreeView.reveal() so Activity Bar switching is never trapped'
+        );
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'highlight-run',
+            name: '67 test cases',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            workspaceName: 'repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'highlight-run', status: 'passed', timestamp: 1500 });
+        store.selectTab('timeline');
+
+        const analysis = new ExecutionAnalysisTreeProvider(store);
+        const recent = new RecentExecutionsTreeProvider(store);
+        try {
+            const analysisItems = analysis.getChildren();
+            const timelineItem = analysisItems.find(i => i.id === 'analysis:timeline');
+            const overviewItem = analysisItems.find(i => i.id === 'analysis:overview');
+            assert.ok(timelineItem, 'Timeline sidebar entry must exist');
+            assert.strictEqual(timelineItem!.description, 'Active');
+            assert.ok(timelineItem!.iconPath instanceof vscode.ThemeIcon);
+            assert.strictEqual(
+                ((timelineItem!.iconPath as vscode.ThemeIcon).color as unknown as { id?: string })?.id,
+                'textLink.foreground'
+            );
+            assert.strictEqual(overviewItem?.description, undefined);
+
+            const recentItems = recent.getChildren();
+            assert.strictEqual(recentItems.length, 1);
+            assert.ok(
+                String(recentItems[0].description).startsWith('Inspecting'),
+                `Expected leading "Inspecting" marker in Recent Executions description, got: ${recentItems[0].description}`
+            );
+        } finally {
+            analysis.dispose();
+            recent.dispose();
+        }
+    });
+
+    test('Generated Execution Inspector webview includes latest Overview, Timeline, Failures, Output, and Outline controls', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'ux-run',
+            name: 'UX Parity Suite',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'ux-run', status: 'passed', timestamp: 1200 });
+
+        const html = getExecutionInspectorHtml({
+            nonce: 'ux-nonce-999',
+            cspSource: 'vscode-webview://unit-test',
+            initialSnapshot: buildInspectorSnapshot(store)
+        });
+
+        // Overview controls & hover/focus popovers
+        assert.ok(html.includes('set-failed-summary-view'), 'Overview must support By Cause | Scenarios toggle');
+        assert.ok(
+            html.includes('formatErrorSnippetHtml') && html.includes('Feature Parse Error (Before Steps Executed)'),
+            'Overview/Failures must visually distinguish parse/runner errors from assertions'
+        );
+        assert.ok(html.includes('rerun-run'), 'Overview must support full-run Rerun action');
+        assert.ok(html.includes('Now Running'), 'Overview must render live Now Running strip');
+        for (const popoverKey of ['results', 'wallclock', 'latency', 'bottleneck', 'errors', 'perf', 'features', 'timeline']) {
+            assert.ok(html.includes(`data-hover-insight="${popoverKey}"`), `Missing insight popover for "${popoverKey}"`);
+        }
+
+        // Step Execution Timeline controls & capped Outline Examples
+        assert.ok(html.includes('Step Execution Timeline'), 'Timeline card must use clear Step Execution Timeline title');
+        assert.ok(html.includes('pickBestDefaultTimelineScenario'), 'Timeline must default smartly to slowest scenario with steps');
+        assert.ok(html.includes('timeline-sort'), 'Timeline must expose scenario sort selector');
+        assert.ok(html.includes('timeline-jump-slowest'), 'Timeline must expose one-click Slowest jump');
+        assert.ok(html.includes('is-instant'), 'Timeline must visibly mark <1ms instant steps');
+        assert.ok(html.includes('toggle-siblings-expand'), 'Outline Examples strip must cap rows with +N more / Show less toggle');
+        assert.ok(html.includes('siblingsExpanded'), 'Outline Examples strip must track expand/collapse state');
+
+        // Failures & Output Drawer controls
+        assert.ok(html.includes('errLocDuplicatesGherkin'), 'Failures header must deduplicate error location button matching Gherkin line');
+        assert.ok(html.includes('VS Code Output'), 'Output drawer must clearly label the VS Code Test Results shortcut');
+        assert.ok(html.includes('No scenario-scoped output was captured'), 'Selected Scenario output scope must explain empty state clearly');
+
+        // Verify generated script parses cleanly as valid JavaScript
+        const scriptMatch = html.match(/<script nonce="ux-nonce-999">([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch && scriptMatch[1], 'Generated HTML must contain nonce script');
+        assert.doesNotThrow(() => {
+            // eslint-disable-next-line no-new-func
+            new Function(scriptMatch[1]);
+        }, 'Generated inline script must remain syntactically valid JavaScript');
+    });
+
+    test('Dismissing the inspector panel does not forcibly reopen it on the same run, but resets on a new run', () => {
+        const visibilityEmitter = new vscode.EventEmitter<boolean>();
+        let visible = true;
+        const fakeSidebarVisibility = {
+            isVisible: () => visible,
+            onDidChangeVisibility: visibilityEmitter.event
+        };
+        const fakeSymbolCache = { async getStepDefinitions() { return []; } } as any;
+        const fakeRunner = {
+            async rerunTarget() { return { executed: true }; },
+            async debugTarget() { return { executed: true }; }
+        };
+
+        const controller = new ExecutionInspectorController(store, fakeSymbolCache, fakeRunner, 10, fakeSidebarVisibility);
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'dismiss-run-1',
+                name: 'Run 1',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'dismiss-run-1', status: 'passed', timestamp: 1100 });
+
+            // First sidebar open auto-opens inspector
+            visibilityEmitter.fire(true);
+            assert.strictEqual(controller.isOpen(), true);
+
+            // Simulate user closing the tab explicitly via panel disposal
+            (controller as any).panel?.dispose();
+            assert.strictEqual(controller.isOpen(), false);
+
+            // Toggling sidebar again for the same run respects dismissal
+            visibilityEmitter.fire(false);
+            visibilityEmitter.fire(true);
+            assert.strictEqual(controller.isOpen(), false, 'Should not forcibly reopen inspector after user dismissed it for this run');
+
+            // Starting a new run resets dismissal so clicking the sidebar opens Overview again
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'dismiss-run-2',
+                name: 'Run 2',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 2000
+            });
+            visibilityEmitter.fire(true);
+            assert.strictEqual(controller.isOpen(), true, 'New run should allow sidebar activation to open Overview again');
+        } finally {
+            controller.dispose();
+            visibilityEmitter.dispose();
+        }
+    });
 });

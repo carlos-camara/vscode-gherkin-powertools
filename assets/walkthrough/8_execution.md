@@ -86,6 +86,6 @@ If you need a strictly local machine-specific override (e.g., an absolute path t
 
 Click the **Gherkin Execution** pulse icon in the VS Code Activity Bar to open the live execution analytics sidebar and shared **Gherkin Execution Inspector** editor tab:
 
-- **Overview:** Pass-rate gauge, in-session comparison deltas, adaptive paginated Execution Map (`List | Grid | Features`) with `@tag` filters, Feature Breakdown, Failed Scenarios with inline **Source / Rerun / Debug**, and **Performance & Bottlenecks** with one-click jumps to Python step code and `.feature` scenarios.
-- **Timeline:** Horizontal step-execution waterfall, Scenario Outline sibling switcher, and Step Inspector.
-- **Failures & Output:** Root-cause failure clustering, step trail, Expected vs Actual diffs, collapsible stack traces, batch **Rerun All Failed**, and ANSI-safe Execution Output drawer.
+- **Overview:** Pass-rate gauge, live "Now Running" strip, hover/focus metric insights, adaptive paginated Execution Map (`List | Grid | Features`) with `@tag` filters, Feature Breakdown, Failed Scenarios (`By Cause | Scenarios`) with inline **Source / Rerun / Debug**, and **Performance & Bottlenecks** with one-click jumps to Python step code and `.feature` scenarios.
+- **Timeline:** **Step Execution Timeline** defaulting to the slowest executed scenario, `Sort` and `Slowest` jump controls, `<1ms` instant markers, capped **Outline Examples** switcher (`+N more`), and Step Inspector.
+- **Failures & Output:** Root-cause failure clustering, direct `ParserError` file/line jumps, step trail, Expected vs Actual diffs, collapsible stack traces, batch **Rerun All Failed**, and ANSI-safe Execution Output drawer with a **VS Code Output** shortcut.

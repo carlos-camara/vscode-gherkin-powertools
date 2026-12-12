@@ -98,9 +98,11 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 
 ### 4. Gherkin Execution Inspector (*Execution Intelligence*)
 *Don't just run your tests. Understand them.* Click the dedicated **Gherkin Execution** icon in the VS Code Activity Bar to monitor live runs and recent session history alongside a shared **Gherkin Execution Inspector** editor tab:
-- **Overview & Interactive Execution Map:** Live pass-rate gauge, in-session comparison deltas, P50/P95 latencies, adaptive **List / Grid / Features** execution map with sorting, pagination, and `@tag` filters (scaling smoothly to 1,000+ test cases), per-feature health breakdown, and **Performance & Bottlenecks** charts with one-click jumps to Python step code and `.feature` scenarios.
-- **Step-by-Step Timeline:** Interactive horizontal step waterfall with slowest-step highlighting, Scenario Outline sibling switcher, and one-click navigation to Gherkin steps and Python step implementations.
-- **Failure Inspector & Execution Output:** Automatic root-cause failure clustering, concise exception headlines, highlighted step trails, collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, ANSI-safe output drawer, Markdown summary export, and one-click **Rerun** / **Debug** powered by the single native `TestController`.
+- **Overview & Interactive Execution Map:** Live pass-rate gauge, active "Now Running" strip, in-session comparison deltas, and hover/focus metric insights (`P50`/`P95` latencies, wall-clock overhead, top bottleneck).
+  Includes an adaptive **List / Grid / Features** execution map with sorting, pagination, and `@tag` filters (scaling smoothly to 1,000+ test cases), per-feature breakdown, and **Performance & Bottlenecks** charts with one-click jumps to Python step code and `.feature` scenarios.
+- **Step Execution Timeline:** Smart default to the slowest executed scenario, `Sort` and `Slowest` quick-jump controls, horizontal duration bars with `<1ms` instant markers and slowest-step highlighting, capped **Outline Examples** switcher (`+N more`), enriched skipped/pending states, and one-click navigation to Gherkin steps and Python step implementations.
+- **Failure Inspector & Execution Output:** Automatic root-cause failure clustering (`By Cause | Scenarios`), cleaned runner-free error callouts with direct `ParserError` file/line jumps, and highlighted step trails.
+  Also includes collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, an ANSI-safe output drawer, Markdown summary export, and one-click **Rerun / Rerun Failed / Debug** powered by the single native `TestController`.
 
 ---
 
