@@ -13,6 +13,7 @@ const CONFIG = {
         'extension/dist/extension.js',
         'extension/readme.md',
         'extension/assets/logo-transparent.png',
+        'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
         'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',

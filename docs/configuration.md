@@ -237,6 +237,11 @@ Core syntax errors cannot be suppressed.
 - **Type:** `number` (50–60000)
 - **Default:** `1000`
 
+### `gherkinPowerTools.execution.autoOpenInspector`
+- **Purpose:** Automatically open the **Gherkin Execution Inspector** editor tab when a test run starts from the Test Explorer. Disabled by default so test runs remain non-intrusive unless opted in.
+- **Type:** `boolean`
+- **Default:** `false`
+
 ### `gherkinPowerTools.inlayHints.enabled`
 - **Purpose:** Show inline Python parameter name inlay hints next to matched step arguments in `.feature` files (automatically skips `<placeholder>` tokens in Scenario Outlines).
 - **Type:** `boolean`

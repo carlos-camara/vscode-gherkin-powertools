@@ -53,6 +53,11 @@ export async function showCommandCenter() {
             description: 'Debug scenario at cursor',
             commandId: GherkinPowerToolsCommands.debugScenario.id
         },
+        {
+            label: '$(pulse) Open Execution Inspector',
+            description: 'Monitor live runs, step timelines, and failures',
+            commandId: GherkinPowerToolsCommands.openExecutionInspector.id
+        },
 
         // Step Definitions
         {

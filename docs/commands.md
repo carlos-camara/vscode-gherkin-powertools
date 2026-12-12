@@ -9,7 +9,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: None from the Command Palette (default keyboard shortcut applies when an active `.feature` editor has focus: `editorLangId == feature`).
 - **Input**: None.
-- **Result**: Opens a unified QuickPick menu giving access to formatting, statistics, running tests, debugging, and workspace diagnostics.
+- **Result**: Opens a unified QuickPick menu giving access to formatting, Execution Inspector, statistics, running tests, debugging, and workspace diagnostics.
 - **Default shortcut**: <kbd>Alt+Shift+G</kbd> (<kbd>Option+Shift+G</kbd> on macOS) in `.feature` files.
 
 ---
@@ -221,3 +221,39 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
 - **Titles**: `Edit Feature...` / `Edit Scenario...`
 - **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.
+
+---
+
+## Gherkin Execution Inspector Commands
+
+These commands control the dedicated **Gherkin Execution** Activity Bar sidebar and the shared **Gherkin Execution Inspector** editor panel.
+
+### Open Execution Inspector
+- **Identifier**: `gherkinPowerTools.execution.openInspector`
+- **Where it appears**: Command Palette, Command Center, Gherkin Execution sidebar toolbar, native Testing sidebar toolbar.
+- **Result**: Opens or reveals the shared **Gherkin Execution Inspector** editor tab without starting a test execution.
+
+### Inspect Latest Execution
+- **Identifier**: `gherkinPowerTools.execution.inspectLatest`
+- **Where it appears**: Command Palette, Current Execution view toolbar.
+- **Result**: Selects the latest active or completed run and opens the Overview tab.
+
+### Inspect Test Execution
+- **Identifier**: `gherkinPowerTools.execution.inspectTestItem`
+- **Where it appears**: Native Testing view item context menu (`test/item/context`) and Command Palette.
+- **Result**: Opens the shared Execution Inspector directly on the selected scenario or Scenario Outline example row (opening Failures if failed, or Timeline otherwise).
+
+### Show Execution Overview / Timeline / Failures / Output
+- **Identifiers**: `gherkinPowerTools.execution.showOverview`, `gherkinPowerTools.execution.showTimeline`, `gherkinPowerTools.execution.showFailures`, `gherkinPowerTools.execution.showOutput`
+- **Where it appears**: Command Palette, Execution Analysis sidebar view.
+- **Result**: Opens or switches the shared Execution Inspector directly to the corresponding tab or opens the Execution Output drawer.
+
+### Clear Recent Executions
+- **Identifier**: `gherkinPowerTools.execution.clearHistory`
+- **Where it appears**: Command Palette, Recent Executions view toolbar.
+- **Result**: Clears completed runs from in-memory history without removing or interrupting active executions.
+
+### Refresh Execution Views
+- **Identifier**: `gherkinPowerTools.execution.refreshSidebar`
+- **Where it appears**: Command Palette, Current Execution & Recent Executions view toolbars.
+- **Result**: Immediately refreshes all Gherkin Execution sidebar views.
