@@ -796,6 +796,8 @@ export class GherkinTestController {
         const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
         const leafItems = store ? this.collectExecutableLeafItems(itemsToRun) : [];
         let runTerminatedInStore = false;
+        let processedAnyScenario = false;
+        const featureProcessErrors: string[] = [];
 
         if (store && runId) {
             store.applyEvent({
@@ -1066,19 +1068,44 @@ export class GherkinTestController {
                         const cleanOutput = stripAnsi(capturedOutput);
                         const md = new vscode.MarkdownString(`**Behave exited with code ${exitCode}.**\n\n\`\`\`text\n${cleanOutput}\n\`\`\``);
                         run.failed(item, new vscode.TestMessage(md));
+                        const errMessage = cleanOutput.trim() || `Behave exited with code ${exitCode}.`;
                         if (store && runId) {
-                            store.applyEvent({
-                                type: 'run_errored',
-                                runId,
-                                error: {
-                                    message: cleanOutput.trim() || `Behave exited with code ${exitCode}.`,
-                                    isHookOrProcessError: true
-                                },
-                                timestamp: Date.now()
-                            });
-                            runTerminatedInStore = true;
+                            if (executionItems.length === 1) {
+                                store.applyEvent({
+                                    type: 'run_errored',
+                                    runId,
+                                    error: {
+                                        message: errMessage,
+                                        isHookOrProcessError: true
+                                    },
+                                    timestamp: Date.now()
+                                });
+                                runTerminatedInStore = true;
+                            } else {
+                                // Multi-file run: scope the error strictly to this target's scenarios
+                                // so remaining features still run and finalize cleanly.
+                                featureProcessErrors.push(`${item.label}: ${errMessage}`);
+                                const failedLeaves = this.collectExecutableLeafItems([item]);
+                                const nowTs = Date.now();
+                                for (const leaf of failedLeaves) {
+                                    store.applyEvent({
+                                        type: 'scenario_finished',
+                                        runId,
+                                        scenarioId: leaf.id,
+                                        status: 'errored',
+                                        endTime: nowTs,
+                                        error: {
+                                            message: errMessage,
+                                            isHookOrProcessError: true
+                                        }
+                                    });
+                                }
+                            }
                         }
                     } else if (exitCode !== null) {
+                        if (processedItems.size > 0) {
+                            processedAnyScenario = true;
+                        }
                         const markUnprocessed = (node: vscode.TestItem) => {
                             if (node.children.size === 0) {
                                 if (!processedItems.has(node)) {
@@ -1107,6 +1134,16 @@ export class GherkinTestController {
                     store.applyEvent({
                         type: 'run_cancelled',
                         runId,
+                        timestamp: Date.now()
+                    });
+                } else if (!processedAnyScenario && featureProcessErrors.length > 0) {
+                    store.applyEvent({
+                        type: 'run_errored',
+                        runId,
+                        error: {
+                            message: featureProcessErrors.join('\n\n'),
+                            isHookOrProcessError: true
+                        },
                         timestamp: Date.now()
                     });
                 } else {

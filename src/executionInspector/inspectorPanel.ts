@@ -2335,7 +2335,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
     function statusLabel(status) {
         if (!status) { return 'Unknown'; }
+        if (status === 'errored') { return 'Error'; }
         return status.charAt(0).toUpperCase() + status.slice(1);
+    }
+
+    function runStatusLabel(status) {
+        if (status === 'errored') { return 'Process Error'; }
+        return statusLabel(status);
     }
 
     function isFail(status) {
@@ -2533,14 +2539,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         ];
 
         const statusPill = run
-            ? '<span class="meta-pill status-' + esc(run.status) + '" aria-label="Execution status: ' + esc(statusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(statusLabel(run.status)) + '</span>'
+            ? '<span class="meta-pill status-' + esc(run.status) + '" title="' + esc(run.status === 'errored' ? 'Test runner process exited with an error before completing scenarios' : ('Execution status: ' + runStatusLabel(run.status))) + '" aria-label="Execution status: ' + esc(runStatusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(runStatusLabel(run.status)) + '</span>'
             : '';
 
         const outPressed = snapshot.selection.showOutput ? 'true' : 'false';
 
         let pickerHtml = '<span style="font-weight:600;font-size:13px;letter-spacing:-0.01em;">Execution Inspector</span>';
         if (runs.length > 0 && run) {
-            const triggerTitle = 'Run #' + run.sequenceNumber + ' · ' + run.name + ' (' + statusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')';
+            const triggerTitle = 'Run #' + run.sequenceNumber + ' · ' + run.name + ' (' + runStatusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')';
             const menuItemsHtml = ui.runPickerOpen
                 ? '<div class="run-picker-menu" role="listbox" aria-label="Execution history">' +
                     runs.map((r, idx) => {

@@ -756,4 +756,48 @@ suite('Execution Inspector Store & Models Test Suite', () => {
             'AssertionError'
         );
     });
+
+    test('Multi-feature run with a single errored feature finishes as failed with zero pending scenarios', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'multi-feat',
+            name: '3 test cases',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'ws://multi',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 3,
+            timestamp: 1000
+        });
+        for (const [id, feat, name] of [
+            ['s1', 'Good Feature', 'Passes'],
+            ['s2', 'Broken Feature', 'Syntax error target'],
+            ['s3', 'Skipped Feature', 'Unreached']
+        ]) {
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'multi-feat',
+                scenario: { id, featureId: feat, featureName: feat, scenarioId: id, scenarioName: name, isOutlineExample: false }
+            });
+        }
+
+        store.applyEvent({ type: 'scenario_finished', runId: 'multi-feat', scenarioId: 's1', status: 'passed', durationMs: 25, endTime: 1050 });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'multi-feat',
+            scenarioId: 's2',
+            status: 'errored',
+            endTime: 1090,
+            error: { message: 'ParserError: malformed feature', isHookOrProcessError: true }
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'multi-feat', timestamp: 1120 });
+
+        const run = store.getRun('multi-feat')!;
+        assert.strictEqual(run.status, 'failed');
+        const counts = computeExecutionCounts(run);
+        assert.strictEqual(counts.passed, 1);
+        assert.strictEqual(counts.errored, 1);
+        assert.strictEqual(counts.skipped, 1);
+        assert.strictEqual(counts.pending, 0);
+    });
 });

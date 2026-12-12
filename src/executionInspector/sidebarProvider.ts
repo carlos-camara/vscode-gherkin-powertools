@@ -83,7 +83,7 @@ function formatRunStatusLabel(status: ExecutionRunStatus): string {
         case 'failed':
             return 'Failed';
         case 'errored':
-            return 'Errored';
+            return 'Process Error';
         case 'cancelled':
             return 'Cancelled';
     }
