@@ -98,13 +98,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.scenarioIndexByRun.set(run.id, new Map());
                 this.runOrder.unshift(run.id);
 
-                // Automatically focus the newly started run unless the user is actively viewing another active run
+                // Automatically focus the newly started run on Overview unless the user is actively viewing another active run
                 const currentSelected = this.selection.runId ? this.runsById.get(this.selection.runId) : undefined;
                 if (!currentSelected || isTerminalRunStatus(currentSelected.status)) {
                     this.selection = {
                         ...this.selection,
                         runId: run.id,
-                        scenarioId: undefined
+                        tab: 'overview',
+                        scenarioId: undefined,
+                        showOutput: false
                     };
                     this._onDidChangeSelection.fire({ ...this.selection });
                 }

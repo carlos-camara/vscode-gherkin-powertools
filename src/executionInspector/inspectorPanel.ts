@@ -1191,18 +1191,18 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     align-items: center;
     gap: 6px;
     max-width: 100%;
-    padding: 4px 9px;
+    padding: 3.5px 9px;
     border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--ei-failed) 28%, transparent);
-    background: color-mix(in srgb, var(--ei-failed) 7%, transparent);
+    border: 1px solid var(--ei-hairline);
+    background: var(--ei-bg);
     color: var(--ei-fg);
     font-size: 11px;
     cursor: pointer;
     transition: background 120ms var(--ei-ease), border-color 120ms var(--ei-ease);
 }
 .root-cause-chip:hover {
-    background: color-mix(in srgb, var(--ei-failed) 14%, transparent);
-    border-color: color-mix(in srgb, var(--ei-failed) 48%, transparent);
+    background: var(--ei-hover);
+    border-color: var(--ei-hairline-strong);
 }
 .root-cause-count {
     font-weight: 650;
@@ -1210,6 +1210,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
 }
+.root-cause-count.is-error { color: var(--ei-amber); }
 .root-cause-sig {
     font-family: var(--ei-mono);
     font-size: 10.5px;
@@ -2122,7 +2123,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     gap: 12px;
     padding: 11px 13px;
     border-radius: 11px;
-    border: 1px solid color-mix(in srgb, var(--ei-failed) 28%, var(--ei-hairline));
+    border: 1px solid var(--ei-hairline);
     background: var(--ei-bg);
     margin-bottom: 8px;
     transition: background 120ms var(--ei-ease), border-color 120ms var(--ei-ease);
@@ -2130,7 +2131,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .failure-summary-card:last-child { margin-bottom: 0; }
 .failure-summary-card:hover {
     background: var(--ei-hover);
-    border-color: color-mix(in srgb, var(--ei-failed) 46%, var(--ei-hairline));
+    border-color: var(--ei-hairline-strong);
 }
 .failure-card-main {
     flex: 1 1 auto;
@@ -2149,8 +2150,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     width: 22px;
     height: 22px;
     border-radius: 6.5px;
-    background: color-mix(in srgb, var(--ei-failed) 15%, transparent);
-    border: 1px solid color-mix(in srgb, var(--ei-failed) 36%, transparent);
+    background: color-mix(in srgb, var(--ei-failed) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ei-failed) 28%, transparent);
     color: var(--ei-failed);
     display: inline-flex;
     align-items: center;
@@ -2159,6 +2160,33 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-weight: 700;
     flex-shrink: 0;
     margin-top: 1px;
+}
+.failure-card-badge.is-error {
+    background: color-mix(in srgb, var(--ei-amber) 14%, transparent);
+    border-color: color-mix(in srgb, var(--ei-amber) 34%, transparent);
+    color: var(--ei-amber);
+}
+.cause-count-badge {
+    min-width: 30px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--ei-failed) 11%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ei-failed) 26%, transparent);
+    color: var(--ei-failed);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    margin-top: 1px;
+}
+.cause-count-badge.is-error {
+    background: color-mix(in srgb, var(--ei-amber) 13%, transparent);
+    border-color: color-mix(in srgb, var(--ei-amber) 32%, transparent);
+    color: var(--ei-amber);
 }
 .failure-card-body {
     flex: 1 1 auto;
@@ -2190,25 +2218,39 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     display: block;
     width: fit-content;
     max-width: 100%;
-    margin-top: 7px;
+    margin-top: 6px;
     padding: 5px 10px;
     border-radius: 7px;
-    background: color-mix(in srgb, var(--ei-failed) 8.5%, transparent);
-    border: 1px solid color-mix(in srgb, var(--ei-failed) 20%, transparent);
+    background: var(--ei-code-bg);
+    border: 1px solid var(--ei-hairline);
+    border-left: 2.5px solid var(--ei-failed);
     font-family: var(--ei-mono);
     font-size: 11.5px;
     line-height: 1.45;
-    color: var(--ei-failed);
+    color: var(--ei-fg);
     white-space: normal;
     overflow-wrap: anywhere;
     word-break: break-word;
 }
+.failure-err-snippet.is-error {
+    border-left-color: var(--ei-amber);
+}
+.err-prefix-fail { color: var(--ei-failed); font-weight: 600; }
+.err-prefix-error { color: var(--ei-amber); font-weight: 600; }
 .failure-card-actions {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
     flex-shrink: 0;
+}
+.failure-card-actions .btn {
+    opacity: 0.78;
+    transition: opacity 120ms var(--ei-ease), background 120ms var(--ei-ease), border-color 120ms var(--ei-ease);
+}
+.failure-summary-card:hover .failure-card-actions .btn,
+.failure-summary-card:focus-within .failure-card-actions .btn {
+    opacity: 1;
 }
 .failure-step-counts {
     font-size: 10.5px;
@@ -2733,6 +2775,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         mapPageSize: { list: 20, grid: 200, features: 5 },
         featurePage: 1,
         failedSummaryPage: 1,
+        failedSummaryView: 'auto',
         perfView: 'cumulative',
         timelineSearch: '',
         timelineStatusFilter: 'all',
@@ -2860,6 +2903,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             return err.exceptionType + ': ' + headline;
         }
         return headline;
+    }
+
+    function formatErrorSnippetHtml(errText, isInfraError) {
+        const str = String(errText || '');
+        const m = str.match(/^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure)|ASSERT FAILED)\\s*:\\s*(.*)$/);
+        if (m) {
+            const cls = isInfraError ? 'err-prefix-error' : 'err-prefix-fail';
+            return '<span class="' + cls + '">' + esc(m[1]) + ':</span> ' + esc(m[2]);
+        }
+        return esc(str);
     }
 
     function getFilteredFailures(run) {
@@ -3740,26 +3793,169 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             const clusters = run.failureClusters || [];
             const clusterCount = clusters.length;
             const failedCollapsed = Boolean(ui.collapsedSections.failed);
-            const clusterBadge = failedScenarios.length > 1 && clusterCount > 0
-                ? '<button type="button" class="map-count-pill" style="cursor:pointer;" data-action="select-tab" data-tab="failures" title="Inspect grouped root causes in Failures tab">' + (clusterCount === 1 ? '1 shared root cause' : clusterCount + ' root causes') + '</button>'
-                : '';
-            const rootCauseRowHtml = (!failedCollapsed && clusterCount > 0 && (clusterCount > 1 || failedScenarios.length > 1))
-                ? '<div class="root-cause-row" role="group" aria-label="Filter by failure root cause">' +
-                    clusters.slice(0, 5).map(cl => {
-                        const firstScId = (cl.scenarioIds && cl.scenarioIds[0]) || '';
-                        return '<button type="button" class="root-cause-chip" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="' + esc('Open Failures filtered by: ' + cl.signature) + '">' +
-                            '<span class="root-cause-count">' + cl.count + '×</span>' +
-                            '<span class="root-cause-sig">' + esc(cl.signature) + '</span>' +
-                        '</button>';
+            const canGroupByCause = clusterCount > 0 && failedScenarios.length > clusterCount;
+            const activeFailView = ui.failedSummaryView === 'auto'
+                ? (canGroupByCause ? 'grouped' : 'scenarios')
+                : (ui.failedSummaryView === 'grouped' && clusterCount === 0 ? 'scenarios' : ui.failedSummaryView);
+
+            const isClusterInfra = (cl, scList) => {
+                if (cl.exceptionType && /ParserError|SyntaxError|ImportError/i.test(cl.exceptionType)) { return true; }
+                return scList.length > 0 && scList.every(s => s.status === 'errored');
+            };
+
+            let failBodyHtml = '';
+            if (!failedCollapsed) {
+                if (activeFailView === 'grouped') {
+                    const scById = new Map(failedScenarios.map(s => [s.id, s]));
+                    const grpPageSize = 6;
+                    const grpTotalPages = Math.max(1, Math.ceil(clusters.length / grpPageSize));
+                    const grpPage = Math.max(1, Math.min(grpTotalPages, ui.failedSummaryPage));
+                    ui.failedSummaryPage = grpPage;
+                    const grpStart = (grpPage - 1) * grpPageSize;
+                    const visibleClusters = clusters.slice(grpStart, grpStart + grpPageSize);
+
+                    failBodyHtml = visibleClusters.map(cl => {
+                        const memberScenarios = (cl.scenarioIds || []).map(id => scById.get(id)).filter(Boolean);
+                        const firstSc = memberScenarios[0];
+                        const isInfra = isClusterInfra(cl, memberScenarios);
+                        const distinctFeats = Array.from(new Set(memberScenarios.map(s => s.featureName).filter(Boolean)));
+                        const previewNames = memberScenarios.slice(0, 2).map(s => formatScenarioTitle(s));
+                        const moreCount = Math.max(0, memberScenarios.length - previewNames.length);
+                        const affectedSummary = previewNames.join(' · ') + (moreCount > 0 ? ' +' + moreCount + ' more' : '');
+                        const firstFailedStep = firstSc && firstSc.steps ? firstSc.steps.find(st => isFail(st.status)) : null;
+                        const firstErr = (firstFailedStep && firstFailedStep.error) || (firstSc && firstSc.error);
+                        const errLoc = firstErr && firstErr.location ? firstErr.location : null;
+                        const srcUri = (errLoc && errLoc.uri) || (firstSc && firstSc.featureUri) || (firstFailedStep && firstFailedStep.location && firstFailedStep.location.uri);
+                        const srcLine = (errLoc && errLoc.line) || (firstFailedStep && firstFailedStep.location && firstFailedStep.location.line) || (firstSc && firstSc.line) || 1;
+                        const srcLabel = errLoc && errLoc.displayPath ? (errLoc.displayPath + ':' + srcLine) : 'Source';
+                        const firstScId = firstSc ? firstSc.id : '';
+
+                        return '<div class="failure-summary-card" role="group" aria-label="Failure group: ' + esc(cl.signature) + '">' +
+                            '<button type="button" class="failure-card-main" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '">' +
+                                '<span class="cause-count-badge' + (isInfra ? ' is-error' : '') + '" aria-hidden="true">' + cl.count + '×</span>' +
+                                '<span class="failure-card-body">' +
+                                    '<div class="failure-err-snippet' + (isInfra ? ' is-error' : '') + '" style="margin-top:0;" title="' + esc(cl.sampleMessage || cl.signature) + '">' + formatErrorSnippetHtml(cl.sampleMessage || cl.signature, isInfra) + '</div>' +
+                                    '<div class="failure-card-meta" style="margin-top:5px;">' +
+                                        (distinctFeats.length > 0 ? '<span>' + esc(distinctFeats.slice(0, 2).join(', ') + (distinctFeats.length > 2 ? ' +' + (distinctFeats.length - 2) : '')) + '</span>' : '') +
+                                        (affectedSummary ? '<span style="opacity:0.85;">· ' + esc(affectedSummary) + '</span>' : '') +
+                                    '</div>' +
+                                '</span>' +
+                            '</button>' +
+                            '<div class="failure-card-actions">' +
+                                (srcUri && run.capabilities.sourceNavigation
+                                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open source at ' + esc(srcLabel) + '">' + svgIcon('file', 12) + '<span>' + esc(srcLabel) + '</span></button>'
+                                    : '') +
+                                '<button type="button" class="btn compact" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="Inspect all ' + cl.count + ' scenarios in Failures"><span>Inspect</span>' + svgIcon('chevronRight', 12) + '</button>' +
+                            '</div>' +
+                        '</div>';
                     }).join('') +
+                    renderPaginationBar({
+                        page: grpPage,
+                        totalPages: grpTotalPages,
+                        startIdx: grpStart,
+                        endIdx: grpStart + visibleClusters.length,
+                        totalItems: clusters.length,
+                        unitLabel: 'root causes',
+                        pageAction: 'failed-summary-page',
+                        pageSize: grpPageSize
+                    });
+                } else {
+                    const scById = new Map(failedScenarios.map(s => [s.id, s]));
+                    const rootCauseRowHtml = (clusterCount > 0 && (clusterCount > 1 || failedScenarios.length > 1))
+                        ? '<div class="root-cause-row" role="group" aria-label="Filter by failure root cause">' +
+                            clusters.slice(0, 5).map(cl => {
+                                const firstScId = (cl.scenarioIds && cl.scenarioIds[0]) || '';
+                                const members = (cl.scenarioIds || []).map(id => scById.get(id)).filter(Boolean);
+                                const isInfra = isClusterInfra(cl, members);
+                                return '<button type="button" class="root-cause-chip" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="' + esc('Open Failures filtered by: ' + cl.signature) + '">' +
+                                    '<span class="root-cause-count' + (isInfra ? ' is-error' : '') + '">' + cl.count + '×</span>' +
+                                    '<span class="root-cause-sig">' + esc(cl.signature) + '</span>' +
+                                '</button>';
+                            }).join('') +
+                          '</div>'
+                        : '';
+                    const failPageSize = 5;
+                    const failTotalPages = Math.max(1, Math.ceil(failedScenarios.length / failPageSize));
+                    const failPage = Math.max(1, Math.min(failTotalPages, ui.failedSummaryPage));
+                    ui.failedSummaryPage = failPage;
+                    const failStart = (failPage - 1) * failPageSize;
+                    const visibleFailures = failedScenarios.slice(failStart, failStart + failPageSize);
+
+                    failBodyHtml = rootCauseRowHtml +
+                        visibleFailures.map(sc => {
+                            const failedStep = sc.steps.find(st => isFail(st.status));
+                            const errLine = extractErrorHeadline(sc);
+                            const isInfra = sc.status === 'errored';
+                            const isReg = regressionSet.has(sc.id);
+                            const passedCount = sc.steps.filter(st => st.status === 'passed').length;
+                            const failedCount = sc.steps.filter(st => isFail(st.status)).length;
+                            const skippedCount = sc.steps.filter(st => st.status === 'skipped').length;
+                            const stepPillsHtml = sc.steps.length > 0
+                                ? '<span class="feature-counts">' +
+                                    (passedCount > 0 ? '<span class="feature-stat-pill passed">' + passedCount + ' ✓</span>' : '') +
+                                    (failedCount > 0 ? '<span class="feature-stat-pill failed">' + failedCount + ' ✗</span>' : '') +
+                                    (skippedCount > 0 ? '<span class="feature-stat-pill skipped">' + skippedCount + ' skipped</span>' : '') +
+                                  '</span>'
+                                : '';
+
+                            const canRerunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && sc.featureUri && (!sc.isOutlineExample || run.capabilities.outlineExampleGranularity));
+                            const canDebugSc = Boolean(canRerunSc && run.capabilities.debugging);
+                            const errLoc = (failedStep && failedStep.error && failedStep.error.location) || (sc.error && sc.error.location);
+                            const srcUri = (errLoc && errLoc.uri) || sc.featureUri || (failedStep && failedStep.location && failedStep.location.uri);
+                            const srcLine = (errLoc && errLoc.line) || (failedStep && failedStep.location && failedStep.location.line) || sc.line || 1;
+
+                            return '<div class="failure-summary-card" role="group" aria-label="Failed scenario: ' + esc(formatScenarioTitle(sc)) + '">' +
+                                '<button type="button" class="failure-card-main" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
+                                    '<span class="failure-card-badge' + (isInfra ? ' is-error' : '') + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
+                                    '<span class="failure-card-body">' +
+                                        '<div class="failure-card-title-row">' +
+                                            '<span>' + esc(formatScenarioTitle(sc)) + '</span>' +
+                                            (isReg ? '<span class="meta-pill delta-bad" style="padding:0 6px;font-size:10px;">Regression</span>' : '') +
+                                            stepPillsHtml +
+                                        '</div>' +
+                                        '<div class="failure-card-meta">' +
+                                            '<span>' + esc(sc.featureName) + '</span>' +
+                                            (failedStep
+                                                ? '<span class="failure-card-step">' + (failedStep.keyword ? '<span class="kw">' + esc(failedStep.keyword) + '</span>' : '') + esc(failedStep.text) + '</span>'
+                                                : '') +
+                                        '</div>' +
+                                        '<div class="failure-err-snippet' + (isInfra ? ' is-error' : '') + '" title="' + esc(errLine) + '">' + formatErrorSnippetHtml(errLine, isInfra) + '</div>' +
+                                    '</span>' +
+                                '</button>' +
+                                '<div class="failure-card-actions">' +
+                                    (sc.durationMs !== undefined ? '<span class="bar-val" style="margin-right:4px;">' + esc(fmtMs(sc.durationMs)) + '</span>' : '') +
+                                    (srcUri && run.capabilities.sourceNavigation
+                                        ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open failing line in source">' + svgIcon('file', 12) + '<span>Source</span></button>'
+                                        : '') +
+                                    (canRerunSc
+                                        ? '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(sc.id) + '" title="Rerun this scenario">' + svgIcon('play', 11) + '<span>Rerun</span></button>'
+                                        : '') +
+                                    (canDebugSc
+                                        ? '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(sc.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
+                                        : '') +
+                                    '<button type="button" class="btn compact" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '" title="Inspect failure details" aria-label="Inspect failure details">' + svgIcon('chevronRight', 13) + '</button>' +
+                                '</div>' +
+                            '</div>';
+                        }).join('') +
+                        renderPaginationBar({
+                            page: failPage,
+                            totalPages: failTotalPages,
+                            startIdx: failStart,
+                            endIdx: failStart + visibleFailures.length,
+                            totalItems: failedScenarios.length,
+                            unitLabel: 'failures',
+                            pageAction: 'failed-summary-page',
+                            pageSize: failPageSize
+                        });
+                }
+            }
+
+            const failViewSwitchHtml = (!failedCollapsed && clusterCount > 0 && failedScenarios.length > 1)
+                ? '<div class="mini-seg" role="group" aria-label="Failed scenarios view">' +
+                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'grouped' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="grouped">By Cause (' + clusterCount + ')</button>' +
+                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'scenarios' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="scenarios">Scenarios (' + failedScenarios.length + ')</button>' +
                   '</div>'
                 : '';
-            const failPageSize = 5;
-            const failTotalPages = Math.max(1, Math.ceil(failedScenarios.length / failPageSize));
-            const failPage = Math.max(1, Math.min(failTotalPages, ui.failedSummaryPage));
-            ui.failedSummaryPage = failPage;
-            const failStart = (failPage - 1) * failPageSize;
-            const visibleFailures = failedScenarios.slice(failStart, failStart + failPageSize);
 
             failSummarySection = '<section class="section-card' + (failedCollapsed ? ' collapsed' : '') + '" aria-label="Failed scenarios summary">' +
                 '<div class="section-header">' +
@@ -3768,77 +3964,17 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                             '<span class="section-collapse-chev" aria-hidden="true">' + svgIcon('chevronDown', 12) + '</span>' +
                             '<h3 class="section-title">Failed Scenarios</h3>' +
                         '</button>' +
-                        '<span class="map-count-pill" style="color:var(--ei-failed);border-color:color-mix(in srgb, var(--ei-failed) 32%, transparent);background:color-mix(in srgb, var(--ei-failed) 10%, transparent);">' + failedScenarios.length + '</span>' +
-                        clusterBadge +
+                        '<span class="map-count-pill">' + failedScenarios.length + '</span>' +
+                        (clusterCount > 0 && failedScenarios.length > 1
+                            ? '<span class="map-count-pill">' + (clusterCount === 1 ? '1 root cause' : clusterCount + ' root causes') + '</span>'
+                            : '') +
                     '</div>' +
-                    '<button type="button" class="map-reset-btn" data-action="select-tab" data-tab="failures" style="display:inline-flex;align-items:center;gap:2px;"><span>Open Failures</span>' + svgIcon('chevronRight', 12) + '</button>' +
+                    '<div class="section-header-right">' +
+                        failViewSwitchHtml +
+                        '<button type="button" class="map-reset-btn" data-action="select-tab" data-tab="failures" style="display:inline-flex;align-items:center;gap:2px;"><span>Open Failures</span>' + svgIcon('chevronRight', 12) + '</button>' +
+                    '</div>' +
                 '</div>' +
-                (!failedCollapsed
-                    ? rootCauseRowHtml +
-                      visibleFailures.map(sc => {
-                          const failedStep = sc.steps.find(st => isFail(st.status));
-                          const errLine = extractErrorHeadline(sc);
-                          const isReg = regressionSet.has(sc.id);
-                          const passedCount = sc.steps.filter(st => st.status === 'passed').length;
-                          const failedCount = sc.steps.filter(st => isFail(st.status)).length;
-                          const skippedCount = sc.steps.filter(st => st.status === 'skipped').length;
-                          const stepPillsHtml = sc.steps.length > 0
-                              ? '<span class="feature-counts">' +
-                                  (passedCount > 0 ? '<span class="feature-stat-pill passed">' + passedCount + ' ✓</span>' : '') +
-                                  (failedCount > 0 ? '<span class="feature-stat-pill failed">' + failedCount + ' ✗</span>' : '') +
-                                  (skippedCount > 0 ? '<span class="feature-stat-pill skipped">' + skippedCount + ' skipped</span>' : '') +
-                                '</span>'
-                              : '';
-
-                          const canRerunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && sc.featureUri && (!sc.isOutlineExample || run.capabilities.outlineExampleGranularity));
-                          const canDebugSc = Boolean(canRerunSc && run.capabilities.debugging);
-                          const srcUri = sc.featureUri || (failedStep && failedStep.location && failedStep.location.uri);
-                          const srcLine = (failedStep && failedStep.location && failedStep.location.line) || sc.line || 1;
-
-                          return '<div class="failure-summary-card" role="group" aria-label="Failed scenario: ' + esc(formatScenarioTitle(sc)) + '">' +
-                              '<button type="button" class="failure-card-main" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
-                                  '<span class="failure-card-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
-                                  '<span class="failure-card-body">' +
-                                      '<div class="failure-card-title-row">' +
-                                          '<span>' + esc(formatScenarioTitle(sc)) + '</span>' +
-                                          (isReg ? '<span class="meta-pill delta-bad" style="padding:0 6px;font-size:10px;">Regression</span>' : '') +
-                                          stepPillsHtml +
-                                      '</div>' +
-                                      '<div class="failure-card-meta">' +
-                                          '<span>' + esc(sc.featureName) + '</span>' +
-                                          (failedStep
-                                              ? '<span class="failure-card-step">' + (failedStep.keyword ? '<span class="kw">' + esc(failedStep.keyword) + '</span>' : '') + esc(failedStep.text) + '</span>'
-                                              : '') +
-                                      '</div>' +
-                                      '<div class="failure-err-snippet" title="' + esc(errLine) + '">' + esc(errLine) + '</div>' +
-                                  '</span>' +
-                              '</button>' +
-                              '<div class="failure-card-actions">' +
-                                  (sc.durationMs !== undefined ? '<span class="bar-val" style="margin-right:4px;">' + esc(fmtMs(sc.durationMs)) + '</span>' : '') +
-                                  (srcUri && run.capabilities.sourceNavigation
-                                      ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open failing line in Gherkin feature">' + svgIcon('file', 12) + '<span>Source</span></button>'
-                                      : '') +
-                                  (canRerunSc
-                                      ? '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(sc.id) + '" title="Rerun this scenario">' + svgIcon('play', 11) + '<span>Rerun</span></button>'
-                                      : '') +
-                                  (canDebugSc
-                                      ? '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(sc.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
-                                      : '') +
-                                  '<button type="button" class="btn compact" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '" title="Inspect failure details" aria-label="Inspect failure details">' + svgIcon('chevronRight', 13) + '</button>' +
-                              '</div>' +
-                          '</div>';
-                      }).join('') +
-                      renderPaginationBar({
-                          page: failPage,
-                          totalPages: failTotalPages,
-                          startIdx: failStart,
-                          endIdx: failStart + visibleFailures.length,
-                          totalItems: failedScenarios.length,
-                          unitLabel: 'failures',
-                          pageAction: 'failed-summary-page',
-                          pageSize: failPageSize
-                      })
-                    : '') +
+                failBodyHtml +
             '</section>';
         }
 
@@ -4851,6 +4987,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     ui.mapPage = 1;
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
+                    ui.failedSummaryView = 'auto';
                     vscode.postMessage({ type: 'selectRun', runId });
                 }
                 render();
@@ -5016,6 +5153,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 if (mode === 'list' || mode === 'grid' || mode === 'features') {
                     ui.mapViewMode = mode;
                     ui.mapPage = 1;
+                    render();
+                }
+                break;
+            }
+            case 'set-failed-summary-view': {
+                const mode = target.getAttribute('data-view');
+                if (mode === 'grouped' || mode === 'scenarios') {
+                    ui.failedSummaryView = mode;
+                    ui.failedSummaryPage = 1;
                     render();
                 }
                 break;
@@ -5353,6 +5499,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private updateTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly throttleMs: number;
     private compareRunId: string | undefined;
+    private dismissedRunId: string | undefined;
     private disposed = false;
 
     constructor(
@@ -5369,7 +5516,16 @@ export class ExecutionInspectorController implements vscode.Disposable {
         );
         if (this.sidebarVisibility) {
             this.disposables.push(
-                this.sidebarVisibility.onDidChangeVisibility(() => this.pushUpdateImmediate())
+                this.sidebarVisibility.onDidChangeVisibility((visible) => {
+                    if (visible && !this.panel) {
+                        const activeRunKey = this.store.getSelectedRun()?.id ?? '__empty__';
+                        if (this.dismissedRunId !== activeRunKey) {
+                            this.open({ tab: this.store.getSelection().tab || 'overview' });
+                            return;
+                        }
+                    }
+                    this.pushUpdateImmediate();
+                })
             );
         }
     }
@@ -5384,6 +5540,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        this.dismissedRunId = undefined;
         if (options?.runId !== undefined) {
             this.store.selectRun(options.runId, options.scenarioId);
         } else if (options?.scenarioId !== undefined) {
@@ -5425,6 +5582,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
         this.panelDisposables.push(
             panel.onDidDispose(() => {
+                if (!this.disposed) {
+                    this.dismissedRunId = this.store.getSelectedRun()?.id ?? '__empty__';
+                }
                 this.cleanupPanel();
             }),
             panel.webview.onDidReceiveMessage((raw) => {

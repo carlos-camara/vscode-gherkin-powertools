@@ -430,4 +430,62 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         assert.ok(assertCluster, 'Assertion failure cluster should exist');
         assert.ok(!assertCluster!.signature.startsWith('AssertionError: ASSERT FAILED:'), 'Should not double-prefix AssertionError before ASSERT FAILED');
     });
+
+    test('Opening the Gherkin Execution sidebar defaults to Overview and resets tab on new executions', () => {
+        const visibilityEmitter = new vscode.EventEmitter<boolean>();
+        let visible = false;
+        const fakeSidebarVisibility = {
+            isVisible: () => visible,
+            onDidChangeVisibility: visibilityEmitter.event
+        };
+        const fakeSymbolCache = { async getStepDefinitions() { return []; } } as any;
+        const fakeRunner = {
+            async rerunTarget() { return { executed: true }; },
+            async debugTarget() { return { executed: true }; }
+        };
+
+        const controller = new ExecutionInspectorController(store, fakeSymbolCache, fakeRunner, 10, fakeSidebarVisibility);
+        try {
+            // Start run 1 and navigate to Failures
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'run-1',
+                name: 'Run 1',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'run-1', timestamp: 1100 });
+            store.selectTab('failures');
+            assert.strictEqual(store.getSelection().tab, 'failures');
+
+            // New execution resets active tab back to Overview by default
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'run-2',
+                name: 'Run 2',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 2000
+            });
+            assert.strictEqual(store.getSelection().runId, 'run-2');
+            assert.strictEqual(store.getSelection().tab, 'overview');
+            assert.strictEqual(controller.isOpen(), false, 'Starting a run must not auto-open inspector by default');
+
+            // Clicking the Gherkin Execution Activity Bar icon opens Overview automatically
+            visible = true;
+            visibilityEmitter.fire(true);
+            assert.strictEqual(controller.isOpen(), true);
+            assert.strictEqual(store.getSelection().tab, 'overview');
+        } finally {
+            controller.dispose();
+            visibilityEmitter.dispose();
+        }
+    });
 });

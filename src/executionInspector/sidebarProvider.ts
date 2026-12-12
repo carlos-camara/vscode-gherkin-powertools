@@ -231,6 +231,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
 export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<ExecutionSidebarItem>, vscode.Disposable {
     private readonly _onDidChangeTreeData = new vscode.EventEmitter<ExecutionSidebarItem | undefined | void>();
     public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+    private cachedItems: ExecutionSidebarItem[] = [];
 
     constructor(private readonly store: ExecutionResultStore) {}
 
@@ -242,6 +243,23 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         return element;
     }
 
+    public getParent(): undefined {
+        return undefined;
+    }
+
+    public getActiveItem(): ExecutionSidebarItem | undefined {
+        if (this.cachedItems.length === 0) {
+            this.getChildren();
+        }
+        const selection = this.store.getSelection();
+        const targetId = selection.showOutput
+            ? 'analysis:output'
+            : (selection.tab === 'timeline'
+                ? 'analysis:timeline'
+                : (selection.tab === 'failures' ? 'analysis:failures' : 'analysis:overview'));
+        return this.cachedItems.find(item => item.id === targetId) ?? this.cachedItems[0];
+    }
+
     public getChildren(element?: ExecutionSidebarItem): ExecutionSidebarItem[] {
         if (element) {
             return [];
@@ -251,8 +269,9 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const counts = run ? computeExecutionCounts(run) : undefined;
         const failureCount = counts ? counts.failed + counts.errored : 0;
 
-        return [
+        this.cachedItems = [
             new ExecutionSidebarItem('Overview', {
+                id: 'analysis:overview',
                 description: selection.tab === 'overview' && !selection.showOutput ? 'Active' : undefined,
                 tooltip: 'Live execution summary, interactive execution map, and performance overview',
                 iconPath: new vscode.ThemeIcon('dashboard'),
@@ -263,6 +282,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
                 contextValue: 'analysisOverview'
             }),
             new ExecutionSidebarItem('Execution Timeline', {
+                id: 'analysis:timeline',
                 description: selection.tab === 'timeline' && !selection.showOutput ? 'Active' : undefined,
                 tooltip: 'Step-by-step scenario execution waterfall timeline and durations',
                 iconPath: new vscode.ThemeIcon('graph-line'),
@@ -273,6 +293,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
                 contextValue: 'analysisTimeline'
             }),
             new ExecutionSidebarItem(`Failures (${failureCount})`, {
+                id: 'analysis:failures',
                 description: selection.tab === 'failures' && !selection.showOutput ? 'Active' : undefined,
                 tooltip: 'Detailed failure inspection, stack traces, and rerun/debug actions',
                 iconPath: failureCount > 0
@@ -285,6 +306,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
                 contextValue: 'analysisFailures'
             }),
             new ExecutionSidebarItem('Execution Output', {
+                id: 'analysis:output',
                 description: selection.showOutput ? 'Open' : undefined,
                 tooltip: 'Inspect captured execution logs in the Execution Inspector',
                 iconPath: new vscode.ThemeIcon('output'),
@@ -295,6 +317,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
                 contextValue: 'analysisOutput'
             })
         ];
+        return this.cachedItems;
     }
 
     public dispose(): void {
@@ -424,6 +447,9 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         this.lastVisible = this.isVisible();
         const handleVisibilityChange = () => {
             const next = this.isVisible();
+            if (next) {
+                this.syncAnalysisSelection();
+            }
             if (next !== this.lastVisible) {
                 this.lastVisible = next;
                 this._onDidChangeVisibility.fire(next);
@@ -461,6 +487,18 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         this.analysisProvider.refresh();
         this.recentProvider.refresh();
         this.updateBadge();
+        this.syncAnalysisSelection();
+    }
+
+    private syncAnalysisSelection(): void {
+        if (!this.analysisView.visible || typeof this.analysisView.reveal !== 'function') {
+            return;
+        }
+        const activeItem = this.analysisProvider.getActiveItem();
+        if (!activeItem) {
+            return;
+        }
+        void Promise.resolve(this.analysisView.reveal(activeItem, { select: true, focus: false })).catch(() => undefined);
     }
 
     private scheduleRefresh(): void {
