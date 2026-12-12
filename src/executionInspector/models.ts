@@ -119,6 +119,14 @@ export interface LateExecutionDiagnostic {
     error?: ExecutionError;
 }
 
+export type RunSelectionKind = 'full' | 'partial';
+
+export interface RunSelectionMetadata {
+    kind: RunSelectionKind;
+    filterSummary?: string;
+    environmentId?: string;
+}
+
 export interface ExecutionRun {
     id: string;
     sequenceNumber: number;
@@ -130,6 +138,7 @@ export interface ExecutionRun {
     projectName?: string;
     status: ExecutionRunStatus;
     capabilities: ExecutionCapabilities;
+    selection?: RunSelectionMetadata;
     startTime: number;
     endTime?: number;
     durationMs?: number;
@@ -260,16 +269,47 @@ export interface AmbiguousComparisonMatch {
     reason: AmbiguousComparisonReason;
 }
 
+export type RunComparability = 'full' | 'partial' | 'non_comparable';
+
+export type ComparisonIncompatibilityReason =
+    | 'different_workspace'
+    | 'different_framework'
+    | 'different_mode'
+    | 'different_environment'
+    | 'no_common_cases'
+    | 'zero_baseline'
+    | 'partial_selection'
+    | 'scope_changed'
+    | 'ambiguous_identities';
+
 export interface RunComparisonDelta {
     previousRunId: string;
     previousSequenceNumber: number;
     previousRunName: string;
+    comparability: RunComparability;
+    comparabilityReasons: ComparisonIncompatibilityReason[];
     passRateDelta?: number;
+    passRateDenominator: number;
+    commonCurrentPassed: number;
+    commonPreviousPassed: number;
     durationDeltaMs?: number;
+    wallClockCurrentMs?: number;
+    wallClockPreviousMs?: number;
+    wallClockDeltaMs?: number;
+    commonAccumulatedCurrentMs?: number;
+    commonAccumulatedPreviousMs?: number;
+    commonAccumulatedDurationDeltaMs?: number;
+    commonMeasuredDurationCount: number;
+    commonTimingIncomplete: boolean;
     matchedCount: number;
+    commonScenarioIds: string[];
     regressionScenarioIds: string[];
     fixedScenarioIds: string[];
     stillFailingScenarioIds: string[];
+    addedScenarioIds: string[];
+    removedScenarioIds: string[];
+    notSelectedScenarioIds: string[];
+    unknownScenarioIds: string[];
     ambiguousScenarioIds: string[];
     ambiguousMatches: AmbiguousComparisonMatch[];
     unmatchedScenarioIds: string[];
@@ -294,6 +334,7 @@ export type NormalizedExecutionEvent =
           workspaceName?: string;
           projectName?: string;
           capabilities: ExecutionCapabilities;
+          selection?: RunSelectionMetadata;
           totalSelected: number;
           timestamp: number;
       }
@@ -1225,16 +1266,31 @@ export function getScenarioComparisonKey(
     return JSON.stringify([project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow]);
 }
 
+function isDefinitiveOutcomeStatus(status: ExecutionStatus): boolean {
+    return status === 'passed' || isFailureStatus(status);
+}
+
+function isValidMeasuredDuration(durationMs: number | undefined): durationMs is number {
+    return typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
+}
+
+function normalizeEnvironmentId(envId: string | undefined): string {
+    return (envId ?? '').trim().toLowerCase();
+}
+
 /**
- * Computes real in-session regressions, newly fixed cases, pass-rate delta, and duration delta
- * against a previous completed run in the same workspace and framework.
+ * Computes real in-session comparison metrics against a previous completed run in the same
+ * workspace and framework, classifying runs as `full`, `partial`, or `non_comparable`.
  *
- * Never overwrites colliding cases and never guesses across ambiguous duplicates:
- * - Only 1-to-1 unique keys participate in regression/fix/still-failing classification.
- * - Duplicate keys in the current run, previous run, or both are surfaced explicitly in
- *   `ambiguousScenarioIds` and `ambiguousMatches`.
- * - Renamed, newly added, or removed scenarios are surfaced in `unmatchedScenarioIds` /
- *   `removedPreviousScenarioIds` rather than matched speculatively by line number.
+ * Key accuracy guarantees:
+ * - Never overwrites colliding cases and never guesses across ambiguous duplicates.
+ * - Compares pass-rate and accumulated timing strictly across unambiguously matched common cases
+ *   with explicit denominators.
+ * - Separates `added`, `removed`, `notSelected`, and `unknown` cases cleanly.
+ * - Suppresses wall-clock duration deltas on `partial` or `non_comparable` comparisons so smaller
+ *   selections (e.g., smoke vs full suite) never appear as false performance improvements.
+ * - Suppresses misleading pass-rate/regression percentages when baseline is zero, non-comparable,
+ *   or environments/modes differ.
  */
 export function computeRunComparisonDelta(current: ExecutionRun, previous: ExecutionRun | undefined): RunComparisonDelta | undefined {
     if (
@@ -1268,29 +1324,46 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         }
     }
 
-    let matchedCount = 0;
+    const incompatibilityReasons: ComparisonIncompatibilityReason[] = [];
+    const differentMode = current.mode !== previous.mode;
+    if (differentMode) {
+        incompatibilityReasons.push('different_mode');
+    }
+    const curEnv = normalizeEnvironmentId(current.selection?.environmentId);
+    const prevEnv = normalizeEnvironmentId(previous.selection?.environmentId);
+    const differentEnvironment = Boolean(curEnv && prevEnv && curEnv !== prevEnv);
+    if (differentEnvironment) {
+        incompatibilityReasons.push('different_environment');
+    }
+
+    const commonPairs: Array<{ cur: ScenarioExecution; prev: ScenarioExecution }> = [];
+    const commonScenarioIds: string[] = [];
     const regressionScenarioIds: string[] = [];
     const fixedScenarioIds: string[] = [];
     const stillFailingScenarioIds: string[] = [];
+    const unknownScenarioIds: string[] = [];
     const ambiguousScenarioIds: string[] = [];
     const ambiguousMatches: AmbiguousComparisonMatch[] = [];
-    const unmatchedScenarioIds: string[] = [];
-    const removedPreviousScenarioIds: string[] = [];
+    const addedScenarioIds: string[] = [];
+    const prevOnlyUniqueIds: string[] = [];
+    const commonNotExecutedIds: string[] = [];
 
     for (const [key, curList] of curBuckets.entries()) {
         const prevList = prevBuckets.get(key) ?? [];
         if (curList.length === 1 && prevList.length === 1) {
-            matchedCount++;
             const sc = curList[0];
             const prevSc = prevList[0];
-            const curFailed = isFailureStatus(sc.status);
-            const prevFailed = isFailureStatus(prevSc.status);
-            if (prevSc.status === 'passed' && curFailed) {
-                regressionScenarioIds.push(sc.id);
-            } else if (prevFailed && sc.status === 'passed') {
-                fixedScenarioIds.push(sc.id);
-            } else if (prevFailed && curFailed) {
-                stillFailingScenarioIds.push(sc.id);
+            commonPairs.push({ cur: sc, prev: prevSc });
+            commonScenarioIds.push(sc.id);
+
+            const curDefinitive = isDefinitiveOutcomeStatus(sc.status);
+            const prevDefinitive = isDefinitiveOutcomeStatus(prevSc.status);
+            if (!curDefinitive || !prevDefinitive) {
+                if (sc.status === 'not_executed' || sc.status === 'pending') {
+                    commonNotExecutedIds.push(sc.id);
+                } else {
+                    unknownScenarioIds.push(sc.id);
+                }
             }
             continue;
         }
@@ -1316,7 +1389,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         }
 
         // curList.length === 1 && prevList.length === 0 (newly added or renamed scenario)
-        unmatchedScenarioIds.push(curList[0].id);
+        addedScenarioIds.push(curList[0].id);
     }
 
     for (const [key, prevList] of prevBuckets.entries()) {
@@ -1324,7 +1397,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
             continue;
         }
         if (prevList.length === 1) {
-            removedPreviousScenarioIds.push(prevList[0].id);
+            prevOnlyUniqueIds.push(prevList[0].id);
         } else if (prevList.length > 1) {
             ambiguousMatches.push({
                 comparisonKey: key,
@@ -1336,34 +1409,161 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         }
     }
 
-    const curCounts = computeExecutionCounts(current);
+    // Separate previous-only scenarios into "not selected" (partial/subset selection such as smoke vs full)
+    // versus genuinely "removed" (full suite runs or renames where scope was not simply narrowed).
+    const isNarrowedSubsetSelection =
+        current.selection?.kind === 'partial' ||
+        (
+            current.selection?.kind !== 'full' &&
+            addedScenarioIds.length === 0 &&
+            prevOnlyUniqueIds.length > 0 &&
+            current.scenarios.length < previous.scenarios.length
+        );
+    const removedScenarioIds: string[] = isNarrowedSubsetSelection ? [] : [...prevOnlyUniqueIds];
+    const notSelectedScenarioIds: string[] = isNarrowedSubsetSelection
+        ? [...prevOnlyUniqueIds, ...commonNotExecutedIds]
+        : [...commonNotExecutedIds];
+
+    const matchedCount = commonPairs.length;
     const prevCounts = computeExecutionCounts(previous);
-    const curExec = curCounts.passed + curCounts.failed + curCounts.errored;
-    const prevExec = prevCounts.passed + prevCounts.failed + prevCounts.errored;
+    const prevExecutedCount = prevCounts.passed + prevCounts.failed + prevCounts.errored;
+    const isZeroBaseline = previous.scenarios.length === 0 || prevExecutedCount === 0;
+
+    if (isZeroBaseline) {
+        incompatibilityReasons.push('zero_baseline');
+    }
+    if (matchedCount === 0) {
+        incompatibilityReasons.push('no_common_cases');
+    }
+
+    const isNonComparable = differentMode || differentEnvironment || isZeroBaseline || matchedCount === 0;
+
+    const partialReasons: ComparisonIncompatibilityReason[] = [];
+    if (!isNonComparable) {
+        if (
+            current.selection?.kind === 'partial' ||
+            previous.selection?.kind === 'partial' ||
+            notSelectedScenarioIds.length > 0
+        ) {
+            partialReasons.push('partial_selection');
+        }
+        if (addedScenarioIds.length > 0 || removedScenarioIds.length > 0) {
+            partialReasons.push('scope_changed');
+        }
+        if (ambiguousMatches.length > 0) {
+            partialReasons.push('ambiguous_identities');
+        }
+    }
+
+    const comparability: RunComparability = isNonComparable
+        ? 'non_comparable'
+        : partialReasons.length > 0
+            ? 'partial'
+            : 'full';
+
+    const comparabilityReasons: ComparisonIncompatibilityReason[] = isNonComparable
+        ? incompatibilityReasons
+        : partialReasons;
+
+    // Classify common-case regressions/fixes and common-case pass-rate strictly when comparable
+    let passRateDenominator = 0;
+    let commonCurrentPassed = 0;
+    let commonPreviousPassed = 0;
+    let commonMeasuredDurationCount = 0;
+    let commonAccCurSum = 0;
+    let commonAccPrevSum = 0;
+
+    if (!isNonComparable) {
+        for (const { cur, prev } of commonPairs) {
+            const curDefinitive = isDefinitiveOutcomeStatus(cur.status);
+            const prevDefinitive = isDefinitiveOutcomeStatus(prev.status);
+            if (curDefinitive && prevDefinitive) {
+                passRateDenominator++;
+                if (cur.status === 'passed') {
+                    commonCurrentPassed++;
+                }
+                if (prev.status === 'passed') {
+                    commonPreviousPassed++;
+                }
+                const curFailed = isFailureStatus(cur.status);
+                const prevFailed = isFailureStatus(prev.status);
+                if (prev.status === 'passed' && curFailed) {
+                    regressionScenarioIds.push(cur.id);
+                } else if (prevFailed && cur.status === 'passed') {
+                    fixedScenarioIds.push(cur.id);
+                } else if (prevFailed && curFailed) {
+                    stillFailingScenarioIds.push(cur.id);
+                }
+            }
+
+            if (isValidMeasuredDuration(cur.durationMs) && isValidMeasuredDuration(prev.durationMs)) {
+                commonMeasuredDurationCount++;
+                commonAccCurSum += cur.durationMs;
+                commonAccPrevSum += prev.durationMs;
+            }
+        }
+    }
+
     const passRateDelta =
-        curExec > 0 && prevExec > 0
-            ? Math.round(((curCounts.passed / curExec) * 100 - (prevCounts.passed / prevExec) * 100) * 10) / 10
+        !isNonComparable && passRateDenominator > 0
+            ? Math.round(
+                  ((commonCurrentPassed / passRateDenominator) * 100 -
+                      (commonPreviousPassed / passRateDenominator) * 100) *
+                      10
+              ) / 10
             : undefined;
 
-    const durationDeltaMs =
-        typeof current.durationMs === 'number' && typeof previous.durationMs === 'number'
-            ? Math.round(current.durationMs - previous.durationMs)
+    const wallClockCurrentMs = isValidMeasuredDuration(current.durationMs) ? Math.round(current.durationMs) : undefined;
+    const wallClockPreviousMs = isValidMeasuredDuration(previous.durationMs) ? Math.round(previous.durationMs) : undefined;
+    // Wall-clock duration delta is ONLY reported for full comparable runs so a smaller
+    // selection (e.g. smoke vs full suite) never produces a misleading "faster" claim.
+    const wallClockDeltaMs =
+        comparability === 'full' && wallClockCurrentMs !== undefined && wallClockPreviousMs !== undefined
+            ? Math.round(wallClockCurrentMs - wallClockPreviousMs)
             : undefined;
+
+    const commonAccumulatedCurrentMs =
+        !isNonComparable && commonMeasuredDurationCount > 0 ? Math.round(commonAccCurSum) : undefined;
+    const commonAccumulatedPreviousMs =
+        !isNonComparable && commonMeasuredDurationCount > 0 ? Math.round(commonAccPrevSum) : undefined;
+    const commonAccumulatedDurationDeltaMs =
+        commonAccumulatedCurrentMs !== undefined && commonAccumulatedPreviousMs !== undefined
+            ? Math.round(commonAccumulatedCurrentMs - commonAccumulatedPreviousMs)
+            : undefined;
+    const commonTimingIncomplete = matchedCount > 0 && commonMeasuredDurationCount < matchedCount;
 
     return {
         previousRunId: previous.id,
         previousSequenceNumber: previous.sequenceNumber,
         previousRunName: previous.name,
+        comparability,
+        comparabilityReasons,
         passRateDelta,
-        durationDeltaMs,
+        passRateDenominator,
+        commonCurrentPassed,
+        commonPreviousPassed,
+        durationDeltaMs: wallClockDeltaMs,
+        wallClockCurrentMs,
+        wallClockPreviousMs,
+        wallClockDeltaMs,
+        commonAccumulatedCurrentMs,
+        commonAccumulatedPreviousMs,
+        commonAccumulatedDurationDeltaMs,
+        commonMeasuredDurationCount,
+        commonTimingIncomplete,
         matchedCount,
+        commonScenarioIds,
         regressionScenarioIds,
         fixedScenarioIds,
         stillFailingScenarioIds,
+        addedScenarioIds,
+        removedScenarioIds,
+        notSelectedScenarioIds,
+        unknownScenarioIds,
         ambiguousScenarioIds,
         ambiguousMatches,
-        unmatchedScenarioIds,
-        removedPreviousScenarioIds
+        unmatchedScenarioIds: [...addedScenarioIds],
+        removedPreviousScenarioIds: [...prevOnlyUniqueIds]
     };
 }
 
@@ -1401,23 +1601,49 @@ export function formatExecutionSummaryMarkdown(
         '',
         `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${run.framework} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
-        `- **Wall-Clock Duration:** ${formatDurationMs(run.durationMs)}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
+        `- **Wall-Clock Duration:** ${formatDurationMs(run.durationMs)}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)}` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
 
     if (delta) {
         const deltaBits: string[] = [];
+        if (delta.comparability === 'non_comparable') {
+            deltaBits.push(`non-comparable (${delta.comparabilityReasons.join(', ') || 'incompatible'})`);
+        } else if (delta.comparability === 'partial') {
+            deltaBits.push(`partial (${delta.matchedCount} common)`);
+        }
         if (delta.regressionScenarioIds.length > 0) {
             deltaBits.push(`${delta.regressionScenarioIds.length} new regression(s)`);
         }
         if (delta.fixedScenarioIds.length > 0) {
             deltaBits.push(`${delta.fixedScenarioIds.length} fixed`);
         }
+        if (delta.passRateDelta !== undefined && delta.passRateDelta !== 0 && delta.passRateDenominator > 0) {
+            const sign = delta.passRateDelta > 0 ? '+' : '';
+            deltaBits.push(`${sign}${delta.passRateDelta}% over ${delta.passRateDenominator} common`);
+        }
+        if (delta.addedScenarioIds.length > 0) {
+            deltaBits.push(`+${delta.addedScenarioIds.length} added`);
+        }
+        if (delta.removedScenarioIds.length > 0) {
+            deltaBits.push(`-${delta.removedScenarioIds.length} removed`);
+        }
+        if (delta.notSelectedScenarioIds.length > 0) {
+            deltaBits.push(`${delta.notSelectedScenarioIds.length} not selected`);
+        }
+        if (delta.unknownScenarioIds.length > 0) {
+            deltaBits.push(`${delta.unknownScenarioIds.length} unknown`);
+        }
         if (delta.ambiguousScenarioIds.length > 0) {
             deltaBits.push(`${delta.ambiguousScenarioIds.length} ambiguous (not guessed)`);
         }
-        if (delta.durationDeltaMs !== undefined) {
-            const sign = delta.durationDeltaMs > 0 ? '+' : '-';
-            deltaBits.push(`duration ${sign}${formatDurationMs(Math.abs(delta.durationDeltaMs))}`);
+        if (delta.wallClockDeltaMs !== undefined) {
+            const sign = delta.wallClockDeltaMs >= 0 ? '+' : '-';
+            deltaBits.push(`wall-clock ${sign}${formatDurationMs(Math.abs(delta.wallClockDeltaMs))}`);
+        } else if (delta.commonAccumulatedDurationDeltaMs !== undefined && delta.commonMeasuredDurationCount > 0) {
+            const sign = delta.commonAccumulatedDurationDeltaMs >= 0 ? '+' : '-';
+            deltaBits.push(
+                `common accumulated ${sign}${formatDurationMs(Math.abs(delta.commonAccumulatedDurationDeltaMs))} (${delta.commonMeasuredDurationCount}/${delta.matchedCount} measured)`
+            );
         }
         if (deltaBits.length > 0) {
             lines.push(`- **vs Run #${delta.previousSequenceNumber}:** ${deltaBits.join(' · ')}`);

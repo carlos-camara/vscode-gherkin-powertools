@@ -9,6 +9,7 @@ import {
     ExecutionReservation,
     ProcessFailureDiagnostic,
     classifyRunnerOutputFailure,
+    containsSensitiveExecutionArg,
     isDeletedWorkspaceFeatureFile,
     runBehaveForTestRun,
     snapshotExecutionAdditionalArgs,
@@ -1276,6 +1277,21 @@ export class GherkinTestController {
                 if (oldestKey === undefined) { break; }
                 this.runOriginItems.delete(oldestKey);
             }
+            const firstItemArgs = effectiveExecutionItems.length > 0
+                ? (launchAdditionalArgsByItem.get(effectiveExecutionItems[0]) ?? [])
+                : [];
+            const hasSelectionFilterArg = firstItemArgs.some(arg =>
+                /^(-t|--tags|-n|--name|--include|--exclude|--stage)(=|$)/i.test(arg.trim())
+            );
+            const isFullWorkspaceRun =
+                (!request.include || request.include.length === 0) &&
+                excludedIds.size === 0 &&
+                !hasSelectionFilterArg;
+            const safeFilterSummary = hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
+                ? firstItemArgs.join(' ')
+                : undefined;
+            const firstCfg = firstUri ? this.configService.getConfiguration(firstUri) : undefined;
+            const configuredEnvId = (firstCfg?.behave?.localExecutable || firstCfg?.behave?.execution?.executable || '').trim() || undefined;
             store.applyEvent({
                 type: 'run_started',
                 runId,
@@ -1286,6 +1302,11 @@ export class GherkinTestController {
                 workspaceName: folder?.name,
                 projectName: folder?.name,
                 capabilities: BEHAVE_CAPABILITIES,
+                selection: {
+                    kind: isFullWorkspaceRun ? 'full' : 'partial',
+                    filterSummary: safeFilterSummary,
+                    environmentId: configuredEnvId
+                },
                 totalSelected: leafItems.length,
                 timestamp: Date.now()
             });

@@ -2562,4 +2562,120 @@ Feature: Debug Feature
             clearAllExecutionReservations();
         }
     });
+
+    test('Comparison accuracy integration: GherkinTestController records full vs partial selection metadata and suppresses misleading wall-clock speedup on smoke subset', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = vscode.Uri.file(path.join(tempDir, 'acc-ws')).fsPath;
+        fs.mkdirSync(wsRoot, { recursive: true });
+        const suiteUri = vscode.Uri.file(path.join(wsRoot, 'suite.feature'));
+        fs.writeFileSync(suiteUri.fsPath, [
+            'Feature: Core Suite',
+            '  @smoke',
+            '  Scenario: Fast Smoke',
+            '    Given smoke check',
+            '  Scenario: Heavy Batch',
+            '    Given batch job',
+            '  Scenario: Broken Report',
+            '    Given failing report'
+        ].join('\n'));
+
+        const wsFolder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(wsRoot), name: 'acc-ws', index: 0 };
+        (vscode.workspace as any).getWorkspaceFolder = () => wsFolder;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-acc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const accController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = accController as any;
+        const fileItem = priv.getOrCreateFile(suiteUri);
+        await priv.parseTestsInFileContents(fileItem);
+        const smokeScenarioItem = priv.findItemByLineRecursive(fileItem, 3) as vscode.TestItem;
+        assert.ok(smokeScenarioItem);
+
+        let nextRunResults: Array<{ line: number; name: string; status: 'passed' | 'failed'; stepDurationSec: number }> = [];
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                let hadFailure = false;
+                for (const sc of nextRunResults) {
+                    if (sc.status === 'failed') { hadFailure = true; }
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:${JSON.stringify({ event: 'scenario', data: { line: sc.line, name: sc.name } })}\n`));
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:${JSON.stringify({ event: 'step', data: { line: sc.line + 1, keyword: 'Given', name: 'step', status: sc.status, duration: sc.stepDurationSec } })}\n`));
+                    child.stdout.emit('data', Buffer.from(`##VSCODE_BEHAVE_EVENT:${JSON.stringify({ event: 'scenario_result', data: { line: sc.line, status: sc.status } })}\n`));
+                }
+                child.emit('close', hadFailure ? 1 : 0);
+            }, 10);
+            return child;
+        };
+
+        try {
+            // 1. Full workspace run (request.include omitted) -> selection.kind === 'full'
+            nextRunResults = [
+                { line: 3, name: 'Fast Smoke', status: 'passed', stepDurationSec: 0.05 },
+                { line: 5, name: 'Heavy Batch', status: 'passed', stepDurationSec: 0.4 },
+                { line: 7, name: 'Broken Report', status: 'failed', stepDurationSec: 0.3 }
+            ];
+            const ctsFull1 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest(), ctsFull1.token, 'run');
+            ctsFull1.dispose();
+            const fullRun1 = store.getLatestRun()!;
+            assert.strictEqual(fullRun1.selection?.kind, 'full');
+
+            // 2. Partial smoke run (single scenario selected) -> selection.kind === 'partial'
+            nextRunResults = [
+                { line: 3, name: 'Fast Smoke', status: 'passed', stepDurationSec: 0.08 }
+            ];
+            const ctsPartial = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([smokeScenarioItem]), ctsPartial.token, 'run');
+            ctsPartial.dispose();
+            const partialRun = store.getLatestRun()!;
+            assert.strictEqual(partialRun.selection?.kind, 'partial');
+
+            const partialDelta = computeRunComparisonDelta(partialRun, fullRun1)!;
+            assert.strictEqual(partialDelta.comparability, 'partial');
+            assert.ok(partialDelta.comparabilityReasons.includes('partial_selection'));
+            assert.strictEqual(partialDelta.wallClockDeltaMs, undefined, 'Smaller smoke selection must never report a misleading wall-clock speedup');
+            assert.strictEqual(partialDelta.passRateDenominator, 1);
+            assert.strictEqual(partialDelta.passRateDelta, 0, 'Common smoke test passed in both runs (0% delta, not fake +33.3%)');
+            assert.strictEqual(partialDelta.notSelectedScenarioIds.length, 2);
+            assert.strictEqual(partialDelta.removedScenarioIds.length, 0);
+
+            // 3. Second full run -> full comparability with explicit wall-clock and common accumulated timing
+            nextRunResults = [
+                { line: 3, name: 'Fast Smoke', status: 'passed', stepDurationSec: 0.05 },
+                { line: 5, name: 'Heavy Batch', status: 'passed', stepDurationSec: 0.35 },
+                { line: 7, name: 'Broken Report', status: 'passed', stepDurationSec: 0.25 }
+            ];
+            const ctsFull2 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest(), ctsFull2.token, 'run');
+            ctsFull2.dispose();
+            const fullRun2 = store.getLatestRun()!;
+            assert.strictEqual(fullRun2.selection?.kind, 'full');
+
+            const fullDelta = computeRunComparisonDelta(fullRun2, fullRun1)!;
+            assert.strictEqual(fullDelta.comparability, 'full');
+            assert.strictEqual(fullDelta.matchedCount, 3);
+            assert.strictEqual(fullDelta.passRateDenominator, 3);
+            assert.strictEqual(fullDelta.fixedScenarioIds.length, 1);
+            assert.strictEqual(typeof fullDelta.wallClockDeltaMs, 'number');
+            assert.strictEqual(fullDelta.commonMeasuredDurationCount, 3);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            accController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });
