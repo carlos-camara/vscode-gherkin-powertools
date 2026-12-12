@@ -134,7 +134,7 @@ export async function activate(context: vscode.ExtensionContext) {
     const executionSidebar = new GherkinExecutionSidebar(executionStore);
     context.subscriptions.push(executionSidebar);
 
-    const executionInspector = new ExecutionInspectorController(executionStore, symbolCache, testController);
+    const executionInspector = new ExecutionInspectorController(executionStore, symbolCache, testController, 100, executionSidebar);
     context.subscriptions.push(executionInspector);
 
     const featureCache = new FeatureCache();

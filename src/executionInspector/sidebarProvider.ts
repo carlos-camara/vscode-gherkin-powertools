@@ -398,7 +398,10 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     private readonly analysisView: vscode.TreeView<ExecutionSidebarItem>;
     private readonly recentView: vscode.TreeView<ExecutionSidebarItem>;
     private readonly disposables: vscode.Disposable[] = [];
+    private readonly _onDidChangeVisibility = new vscode.EventEmitter<boolean>();
+    public readonly onDidChangeVisibility = this._onDidChangeVisibility.event;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    private lastVisible = false;
 
     constructor(private readonly store: ExecutionResultStore, private readonly throttleMs: number = 120) {
         this.currentProvider = new CurrentExecutionTreeProvider(store);
@@ -418,18 +421,35 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             showCollapseAll: false
         });
 
+        this.lastVisible = this.isVisible();
+        const handleVisibilityChange = () => {
+            const next = this.isVisible();
+            if (next !== this.lastVisible) {
+                this.lastVisible = next;
+                this._onDidChangeVisibility.fire(next);
+            }
+        };
+
         this.disposables.push(
+            this._onDidChangeVisibility,
             this.currentProvider,
             this.analysisProvider,
             this.recentProvider,
             this.currentView,
             this.analysisView,
             this.recentView,
+            this.currentView.onDidChangeVisibility(handleVisibilityChange),
+            this.analysisView.onDidChangeVisibility(handleVisibilityChange),
+            this.recentView.onDidChangeVisibility(handleVisibilityChange),
             store.onDidChange(() => this.scheduleRefresh()),
             store.onDidChangeSelection(() => this.refreshImmediate())
         );
 
         this.updateBadge();
+    }
+
+    public isVisible(): boolean {
+        return this.currentView.visible || this.analysisView.visible || this.recentView.visible;
     }
 
     public refreshImmediate(): void {

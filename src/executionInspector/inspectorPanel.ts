@@ -44,6 +44,11 @@ export interface ExecutionTargetRunner {
     debugTarget(uri: vscode.Uri, line?: number): Promise<{ executed: boolean; reason?: string }>;
 }
 
+export interface ExecutionSidebarVisibilitySource {
+    isVisible(): boolean;
+    readonly onDidChangeVisibility: vscode.Event<boolean>;
+}
+
 export interface InspectorRunSummary {
     id: string;
     sequenceNumber: number;
@@ -117,6 +122,7 @@ export interface InspectorSnapshot {
     selection: ExecutionSelectionState;
     isWorkspaceTrusted: boolean;
     hasWorkspaceFolders: boolean;
+    isExecutionSidebarVisible: boolean;
 }
 
 export type InspectorWebviewMessage =
@@ -135,6 +141,7 @@ export type InspectorWebviewMessage =
     | { type: 'debugScenario'; runId: string; scenarioId: string }
     | { type: 'exportMarkdown'; runId: string }
     | { type: 'openTestingView' }
+    | { type: 'openExecutionSidebar' }
     | { type: 'openNativeOutput' };
 
 const VALID_TABS = new Set<InspectorTab>(['overview', 'timeline', 'failures']);
@@ -156,6 +163,7 @@ export function validateInspectorMessage(raw: unknown): InspectorWebviewMessage 
     switch (msg.type) {
         case 'ready':
         case 'openTestingView':
+        case 'openExecutionSidebar':
         case 'openNativeOutput':
             return { type: msg.type };
 
@@ -299,7 +307,11 @@ function enrichErrorForView(err: ExecutionError | undefined): InspectorErrorView
  * Projects the framework-independent `ExecutionResultStore` into a clean,
  * serializable snapshot consumed by the Execution Inspector webview.
  */
-export function buildInspectorSnapshot(store: ExecutionResultStore, compareRunId?: string): InspectorSnapshot {
+export function buildInspectorSnapshot(
+    store: ExecutionResultStore,
+    compareRunId?: string,
+    isExecutionSidebarVisible: boolean = true
+): InspectorSnapshot {
     const allRuns = store.getAllRuns();
     const latestId = allRuns[0]?.id;
     const selectedRun = store.getSelectedRun();
@@ -391,7 +403,8 @@ export function buildInspectorSnapshot(store: ExecutionResultStore, compareRunId
             runId: selectedRun?.id
         },
         isWorkspaceTrusted: vscode.workspace.isTrusted,
-        hasWorkspaceFolders: Boolean(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0)
+        hasWorkspaceFolders: Boolean(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0),
+        isExecutionSidebarVisible
     };
 }
 
@@ -1002,15 +1015,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .result-stat-btn {
     flex: 1 1 0;
     background: transparent;
-    border: none;
-    padding: 2px 4px;
-    margin: -2px -4px;
-    border-radius: 6px;
+    border: 1px solid transparent;
+    padding: 3px 6px;
+    margin: -3px -4px;
+    border-radius: 7px;
     text-align: left;
     cursor: pointer;
-    transition: background 120ms var(--ei-ease);
+    transition: background 120ms var(--ei-ease), border-color 120ms var(--ei-ease);
 }
 .result-stat-btn:hover { background: var(--ei-hover); }
+.result-stat-btn.active {
+    background: color-mix(in srgb, var(--ei-focus) 13%, transparent);
+    border-color: color-mix(in srgb, var(--ei-focus) 42%, transparent);
+}
 .result-stat-num {
     display: block;
     font-size: 21px;
@@ -2607,7 +2624,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             '<div class="bar-right">' +
                 (run ? '<button class="btn icon-pill" type="button" data-action="export-markdown" data-run-id="' + esc(run.id) + '" title="Copy Markdown summary for PRs or chat" aria-label="Copy Markdown summary">' + svgIcon('copy', 13) + '<span class="btn-label">Summary</span></button>' : '') +
                 '<button class="btn icon-pill" type="button" data-action="toggle-output" aria-pressed="' + outPressed + '" title="Toggle execution output drawer" aria-label="Toggle execution output">' + svgIcon('terminal', 13) + '<span class="btn-label">Output</span></button>' +
-                '<button class="btn icon-pill" type="button" data-action="open-testing-view" title="Focus native VS Code Testing sidebar" aria-label="Open Testing view">' + svgIcon('beaker', 13) + '<span class="btn-label">Testing</span></button>' +
+                (snapshot.isExecutionSidebarVisible === false
+                    ? '<button class="btn icon-pill" type="button" data-action="open-execution-sidebar" title="Return to Gherkin Execution analysis sidebar" aria-label="Return to Gherkin Execution sidebar">' + svgIcon('pulse', 13) + '<span class="btn-label">Execution</span></button>'
+                    : '<button class="btn icon-pill" type="button" data-action="open-testing-view" title="Switch sidebar to native VS Code Testing view" aria-label="Open Testing view">' + svgIcon('beaker', 13) + '<span class="btn-label">Testing</span></button>') +
             '</div>' +
         '</header>';
     }
@@ -2737,12 +2756,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '<div class="insight-tile">' +
                     '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('check', 12) + '</span><span>Results</span></span>' + (c.skipped > 0 ? '<span style="font-weight:500;">' + c.skipped + ' skipped</span>' : '') + '</div>' +
                     '<div class="results-split">' +
-                        '<button type="button" class="result-stat-btn" data-action="map-filter" data-filter="passed" title="Filter Execution Map to passed scenarios">' +
+                        '<button type="button" class="result-stat-btn' + (ui.mapFilter === 'passed' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'passed' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="passed" title="' + (ui.mapFilter === 'passed' ? 'Clear passed filter' : 'Filter Execution Map to passed scenarios') + '">' +
                             '<span class="result-stat-num" style="color:var(--ei-passed);">' + c.passed + '</span>' +
                             '<span class="result-stat-cap">passed</span>' +
                         '</button>' +
                         '<span class="results-divider" aria-hidden="true"></span>' +
-                        '<button type="button" class="result-stat-btn" data-action="' + (failedTotal > 0 ? 'select-tab' : 'map-filter') + '" data-tab="failures" data-filter="failed" title="' + (failedTotal > 0 ? 'Inspect failed scenarios' : 'No failures') + '">' +
+                        '<button type="button" class="result-stat-btn' + (ui.mapFilter === 'failed' ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === 'failed' ? 'true' : 'false') + '" data-action="toggle-map-filter" data-filter="failed" title="' + (ui.mapFilter === 'failed' ? 'Clear failed filter' : 'Filter Execution Map to failed scenarios') + '">' +
                             '<span class="result-stat-num" style="color:' + (failedTotal > 0 ? 'var(--ei-failed)' : 'var(--ei-muted)') + ';">' + failedTotal + '</span>' +
                             '<span class="result-stat-cap">failed</span>' +
                         '</button>' +
@@ -4039,6 +4058,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             case 'open-testing-view':
                 vscode.postMessage({ type: 'openTestingView' });
                 break;
+            case 'open-execution-sidebar':
+                vscode.postMessage({ type: 'openExecutionSidebar' });
+                break;
             case 'open-native-output':
                 vscode.postMessage({ type: 'openNativeOutput' });
                 break;
@@ -4062,6 +4084,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 ui.mapPage = 1;
                 render();
                 break;
+            case 'toggle-map-filter': {
+                const nextFilter = target.getAttribute('data-filter') || 'all';
+                ui.mapFilter = (ui.mapFilter === nextFilter) ? 'all' : nextFilter;
+                ui.mapPage = 1;
+                render();
+                break;
+            }
             case 'set-map-view': {
                 const mode = target.getAttribute('data-view');
                 if (mode === 'list' || mode === 'grid' || mode === 'features') {
@@ -4380,13 +4409,19 @@ export class ExecutionInspectorController implements vscode.Disposable {
         private readonly store: ExecutionResultStore,
         private readonly symbolCache: SymbolCache,
         private readonly runner: ExecutionTargetRunner,
-        throttleMs: number = 100
+        throttleMs: number = 100,
+        private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource
     ) {
         this.throttleMs = throttleMs;
         this.disposables.push(
             this.store.onDidChange(() => this.scheduleUpdate()),
             this.store.onDidChangeSelection(() => this.pushUpdateImmediate())
         );
+        if (this.sidebarVisibility) {
+            this.disposables.push(
+                this.sidebarVisibility.onDidChangeVisibility(() => this.pushUpdateImmediate())
+            );
+        }
     }
 
     public open(options?: {
@@ -4431,7 +4466,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
         this.panel = panel;
         const nonce = crypto.randomBytes(16).toString('hex');
         const cspSource = panel.webview.cspSource || '';
-        const initialSnapshot = buildInspectorSnapshot(this.store, this.compareRunId);
+        const initialSnapshot = buildInspectorSnapshot(
+            this.store,
+            this.compareRunId,
+            this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
+        );
         panel.webview.html = getExecutionInspectorHtml({ nonce, cspSource, initialSnapshot });
 
         this.panelDisposables.push(
@@ -4507,7 +4546,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
             clearTimeout(this.updateTimer);
             this.updateTimer = undefined;
         }
-        const payload = buildInspectorSnapshot(this.store, this.compareRunId);
+        const payload = buildInspectorSnapshot(
+            this.store,
+            this.compareRunId,
+            this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
+        );
         void this.panel.webview.postMessage({ type: 'snapshot', payload });
     }
 
@@ -4546,6 +4589,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
             case 'openTestingView':
                 await vscode.commands.executeCommand('workbench.view.testing.focus');
+                return;
+
+            case 'openExecutionSidebar':
+                await vscode.commands.executeCommand('workbench.view.extension.gherkinExecution');
                 return;
 
             case 'openNativeOutput':

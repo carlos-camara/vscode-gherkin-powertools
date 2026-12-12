@@ -190,6 +190,7 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
 
     test('validateInspectorMessage accepts valid payloads and blocks malicious or malformed messages', () => {
         assert.deepStrictEqual(validateInspectorMessage({ type: 'ready' }), { type: 'ready' });
+        assert.deepStrictEqual(validateInspectorMessage({ type: 'openExecutionSidebar' }), { type: 'openExecutionSidebar' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'selectCompareRun', compareRunId: 'r0' }), { type: 'selectCompareRun', compareRunId: 'r0' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'rerunFailed', runId: 'r1' }), { type: 'rerunFailed', runId: 'r1' });
         assert.deepStrictEqual(validateInspectorMessage({ type: 'exportMarkdown', runId: 'r1' }), { type: 'exportMarkdown', runId: 'r1' });
