@@ -22,6 +22,7 @@ import {
     runBehaveForTestRun,
     activeExecutions,
     tryReserveExecution,
+    hasOverlappingExecution,
     terminateOwnedProcessTree,
     disposeAllActiveExecutions,
     classifySpawnError,
@@ -1893,6 +1894,170 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(activeExecutions.size, 0);
         } finally {
             (vscode.window as any).showWarningMessage = origWarn;
+        }
+    });
+
+    test('Concurrent execution policy: blocks same-project file/line overlap while allowing disjoint targets and separate roots', () => {
+        const rootA = vscode.Uri.file(path.join(tempRoot, 'policy-root-a')).fsPath;
+        const rootB = vscode.Uri.file(path.join(tempRoot, 'policy-root-b')).fsPath;
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootA), name: 'policy-root-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootB), name: 'policy-root-b', index: 1 };
+
+        const authA = vscode.Uri.file(path.join(rootA, 'features', 'login.feature'));
+        const billingA = vscode.Uri.file(path.join(rootA, 'features', 'billing.feature'));
+        const authB = vscode.Uri.file(path.join(rootB, 'features', 'login.feature'));
+
+        // 1. File-level run in Root A blocks both exact duplicate AND overlapping scenario-level line in the same file
+        const fileResA = tryReserveExecution(authA, undefined, 'testrun', folderA);
+        assert.ok(fileResA, 'Initial file-level reservation should succeed');
+        assert.strictEqual(hasOverlappingExecution(authA, undefined, folderA), true);
+        assert.strictEqual(hasOverlappingExecution(authA, 10, folderA), true);
+        assert.strictEqual(tryReserveExecution(authA, undefined, 'testrun', folderA), undefined, 'Exact duplicate must be blocked');
+        assert.strictEqual(tryReserveExecution(authA, 10, 'testrun', folderA), undefined, 'Scenario line overlapping active file run in same root must be blocked');
+
+        // 2. Disjoint feature in same root AND identical filename in separate root remain concurrent
+        const billingResA = tryReserveExecution(billingA, undefined, 'testrun', folderA);
+        const fileResB = tryReserveExecution(authB, undefined, 'testrun', folderB);
+        assert.ok(billingResA, 'Disjoint feature file in the same root must be allowed concurrently');
+        assert.ok(fileResB, 'Identical relative filename in a separate root must be allowed concurrently');
+
+        fileResA.release();
+        billingResA.release();
+        fileResB.release();
+        assert.strictEqual(activeExecutions.size, 0);
+
+        // 3. Reverse direction: active scenario-level line blocks file-level run on the same file,
+        //    while a disjoint scenario line on the same file is allowed concurrently
+        const line2Res = tryReserveExecution(authA, 2, 'testrun', folderA);
+        assert.ok(line2Res);
+        assert.strictEqual(tryReserveExecution(authA, undefined, 'testrun', folderA), undefined, 'File-level run overlapping active scenario line must be blocked');
+        const line10Res = tryReserveExecution(authA, 10, 'testrun', folderA);
+        assert.ok(line10Res, 'Disjoint scenario lines within the same file must be allowed concurrently');
+        const line2RootB = tryReserveExecution(authB, 2, 'testrun', folderB);
+        assert.ok(line2RootB, 'Identical filename and line in a separate root must be allowed concurrently');
+
+        line2Res.release();
+        // File-level run is still blocked while line 10 remains active
+        assert.strictEqual(tryReserveExecution(authA, undefined, 'testrun', folderA), undefined);
+        line10Res.release();
+        line2RootB.release();
+
+        // Once all overlapping reservations release, file-level run succeeds again
+        const freshFileRes = tryReserveExecution(authA, undefined, 'testrun', folderA);
+        assert.ok(freshFileRes);
+        freshFileRes.release();
+        assert.strictEqual(activeExecutions.size, 0);
+    });
+
+    test('Concurrent debug session isolation: two roots with identical relative feature path never hijack or cross-cancel each other', async () => {
+        const rootA = vscode.Uri.file(path.join(tempRoot, 'dbg-root-a')).fsPath;
+        const rootB = vscode.Uri.file(path.join(tempRoot, 'dbg-root-b')).fsPath;
+        fs.mkdirSync(path.join(rootA, 'features'), { recursive: true });
+        fs.mkdirSync(path.join(rootB, 'features'), { recursive: true });
+        const uriA = vscode.Uri.file(path.join(rootA, 'features', 'login.feature'));
+        const uriB = vscode.Uri.file(path.join(rootB, 'features', 'login.feature'));
+        fs.writeFileSync(uriA.fsPath, 'Feature: Auth\n  Scenario: Login\n    Given ok\n');
+        fs.writeFileSync(uriB.fsPath, 'Feature: Auth\n  Scenario: Login\n    Given ok\n');
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootA), name: 'dbg-root-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(rootB), name: 'dbg-root-b', index: 1 };
+
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+            u.fsPath.toLowerCase().startsWith(rootA.toLowerCase()) ? folderA : folderB;
+        (vscode.workspace as any).asRelativePath = () => 'features/login.feature';
+
+        const origOnStart = vscode.debug.onDidStartDebugSession;
+        const origOnTerminate = vscode.debug.onDidTerminateDebugSession;
+        const origStopDebugging = vscode.debug.stopDebugging;
+
+        const startListeners = new Set<(s: vscode.DebugSession) => void>();
+        const terminateListeners = new Set<(s: vscode.DebugSession) => void>();
+        const startedSessions: vscode.DebugSession[] = [];
+        const stoppedSessionIds: string[] = [];
+
+        (vscode.debug as any).onDidStartDebugSession = (cb: (s: vscode.DebugSession) => void) => {
+            startListeners.add(cb);
+            return { dispose: () => startListeners.delete(cb) };
+        };
+        (vscode.debug as any).onDidTerminateDebugSession = (cb: (s: vscode.DebugSession) => void) => {
+            terminateListeners.add(cb);
+            return { dispose: () => terminateListeners.delete(cb) };
+        };
+        (vscode.debug as any).stopDebugging = async (session: vscode.DebugSession) => {
+            stoppedSessionIds.push(session.id);
+        };
+        (vscode.debug as any).startDebugging = async (folder: vscode.WorkspaceFolder | undefined, config: vscode.DebugConfiguration) => {
+            const session = {
+                id: `sess-${startedSessions.length + 1}`,
+                type: config.type,
+                name: config.name,
+                workspaceFolder: folder,
+                configuration: config,
+                customRequest: async () => ({}),
+                getDebugProtocolBreakpoint: async () => undefined
+            } as unknown as vscode.DebugSession;
+            startedSessions.push(session);
+            for (const cb of Array.from(startListeners)) {
+                cb(session);
+            }
+            return true;
+        };
+
+        const ctsA = new vscode.CancellationTokenSource();
+        const ctsB = new vscode.CancellationTokenSource();
+        let resolvedA = false;
+        let resolvedB = false;
+
+        try {
+            const promiseA = debugBehave(uriA, 2, mockConfigService, undefined, ctsA.token).then(res => {
+                resolvedA = true;
+                return res;
+            });
+            const promiseB = debugBehave(uriB, 2, mockConfigService, undefined, ctsB.token).then(res => {
+                resolvedB = true;
+                return res;
+            });
+
+            // Wait one tick for both startDebugging calls to register their correlated sessions
+            await new Promise(r => setTimeout(r, 25));
+            assert.strictEqual(startedSessions.length, 2, 'Both roots should start independent debug sessions concurrently');
+            assert.strictEqual(activeExecutions.size, 2);
+            assert.notStrictEqual(
+                startedSessions[0].configuration.__gherkinPowerToolsSessionId,
+                startedSessions[1].configuration.__gherkinPowerToolsSessionId,
+                'Each debug launch must receive a unique correlation token'
+            );
+
+            // Cancel ONLY session A while session B stays alive
+            ctsA.cancel();
+            const outcomeA = await promiseA;
+            assert.strictEqual(outcomeA, true);
+            assert.strictEqual(resolvedA, true);
+            assert.strictEqual(resolvedB, false, 'Cancelling Debug A must NOT resolve or stop Debug B');
+            assert.deepStrictEqual(stoppedSessionIds, [startedSessions[0].id], 'Only Debug A session should be stopped');
+            assert.strictEqual(activeExecutions.size, 1, 'Debug B reservation must remain intact');
+
+            // Terminating session A (late event) must still leave session B untouched
+            for (const cb of Array.from(terminateListeners)) {
+                cb(startedSessions[0]);
+            }
+            await new Promise(r => setTimeout(r, 20));
+            assert.strictEqual(resolvedB, false, 'Late termination of Debug A must not affect Debug B');
+
+            // Now terminate Debug B normally
+            for (const cb of Array.from(terminateListeners)) {
+                cb(startedSessions[1]);
+            }
+            const outcomeB = await promiseB;
+            assert.strictEqual(outcomeB, true);
+            assert.strictEqual(resolvedB, true);
+            assert.strictEqual(activeExecutions.size, 0, 'All debug reservations must be released cleanly');
+        } finally {
+            ctsA.dispose();
+            ctsB.dispose();
+            (vscode.debug as any).onDidStartDebugSession = origOnStart;
+            (vscode.debug as any).onDidTerminateDebugSession = origOnTerminate;
+            (vscode.debug as any).stopDebugging = origStopDebugging;
         }
     });
 });

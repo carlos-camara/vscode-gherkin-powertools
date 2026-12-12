@@ -24,6 +24,7 @@ import {
     BehaveScenarioDescriptor
 } from './executionInspector/behaveAdapter';
 import { stripAnsi } from './executionInspector/models';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -74,7 +75,7 @@ export class GherkinTestController {
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
-    private activeStepByUri = new Map<string, number>();
+    private activeStepByUri = new Map<string, Map<string, number>>();
     private runOriginItems = new Map<string, {
         targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
         excludedIds: ReadonlySet<string>;
@@ -301,39 +302,82 @@ export class GherkinTestController {
         }
     }
 
-    private setActiveStepDecoration(uri: vscode.Uri, oneBasedLine: number) {
-        const canonical = getCanonicalId(uri);
-        const zeroLine = Math.max(0, oneBasedLine - 1);
-        this.activeStepByUri.set(canonical, zeroLine);
-        const range = new vscode.Range(zeroLine, 0, zeroLine, 0);
+    private renderActiveStepDecorationsForCanonical(canonical: string) {
+        const activeRuns = this.activeStepByUri.get(canonical);
+        const ranges = activeRuns
+            ? Array.from(new Set(activeRuns.values())).map(zeroLine => new vscode.Range(zeroLine, 0, zeroLine, 0))
+            : [];
         for (const editor of vscode.window.visibleTextEditors) {
             if (getCanonicalId(editor.document.uri) === canonical) {
-                editor.setDecorations(this.activeStepDecoration, [range]);
-                editor.setDecorations(this.focusDecoration, []);
+                editor.setDecorations(this.activeStepDecoration, ranges);
+                if (ranges.length > 0) {
+                    editor.setDecorations(this.focusDecoration, []);
+                }
             }
         }
+    }
+
+    private setActiveStepDecoration(uri: vscode.Uri, oneBasedLine: number, runId: string = 'default') {
+        const canonical = getCanonicalId(uri);
+        const zeroLine = Math.max(0, oneBasedLine - 1);
+        let activeRuns = this.activeStepByUri.get(canonical);
+        if (!activeRuns) {
+            activeRuns = new Map<string, number>();
+            this.activeStepByUri.set(canonical, activeRuns);
+        }
+        activeRuns.set(runId, zeroLine);
+        this.renderActiveStepDecorationsForCanonical(canonical);
     }
 
     private applyActiveStepDecoration(editor: vscode.TextEditor) {
-        const zeroLine = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
-        if (zeroLine === undefined) {
+        const activeRuns = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
+        if (!activeRuns || activeRuns.size === 0) {
             return;
         }
-        editor.setDecorations(this.activeStepDecoration, [new vscode.Range(zeroLine, 0, zeroLine, 0)]);
+        const ranges = Array.from(new Set(activeRuns.values())).map(zeroLine => new vscode.Range(zeroLine, 0, zeroLine, 0));
+        editor.setDecorations(this.activeStepDecoration, ranges);
         editor.setDecorations(this.focusDecoration, []);
     }
 
-    private clearActiveStepDecoration(uri?: vscode.Uri) {
+    private clearActiveStepDecoration(uri?: vscode.Uri, runId?: string) {
         if (uri) {
-            this.activeStepByUri.delete(getCanonicalId(uri));
-        } else {
-            this.activeStepByUri.clear();
-        }
-        for (const editor of vscode.window.visibleTextEditors) {
-            if (!uri || getCanonicalId(editor.document.uri) === getCanonicalId(uri)) {
-                editor.setDecorations(this.activeStepDecoration, []);
-                editor.setDecorations(this.focusDecoration, []);
+            const canonical = getCanonicalId(uri);
+            if (runId) {
+                const activeRuns = this.activeStepByUri.get(canonical);
+                if (!activeRuns || !activeRuns.has(runId)) {
+                    return;
+                }
+                activeRuns.delete(runId);
+                if (activeRuns.size === 0) {
+                    this.activeStepByUri.delete(canonical);
+                }
+            } else {
+                this.activeStepByUri.delete(canonical);
             }
+            this.renderActiveStepDecorationsForCanonical(canonical);
+            return;
+        }
+
+        if (runId) {
+            const affectedCanonicals: string[] = [];
+            for (const [canonical, activeRuns] of Array.from(this.activeStepByUri.entries())) {
+                if (activeRuns.delete(runId)) {
+                    if (activeRuns.size === 0) {
+                        this.activeStepByUri.delete(canonical);
+                    }
+                    affectedCanonicals.push(canonical);
+                }
+            }
+            for (const canonical of affectedCanonicals) {
+                this.renderActiveStepDecorationsForCanonical(canonical);
+            }
+            return;
+        }
+
+        this.activeStepByUri.clear();
+        for (const editor of vscode.window.visibleTextEditors) {
+            editor.setDecorations(this.activeStepDecoration, []);
+            editor.setDecorations(this.focusDecoration, []);
         }
     }
 
@@ -343,7 +387,8 @@ export class GherkinTestController {
         if (!editor || editor.document.languageId !== 'feature') {
             return;
         }
-        if (this.activeStepByUri.has(getCanonicalId(editor.document.uri))) {
+        const activeRuns = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
+        if (activeRuns && activeRuns.size > 0) {
             return;
         }
         
@@ -1101,7 +1146,8 @@ export class GherkinTestController {
         const store = this.executionStore;
         const firstUri = effectiveExecutionItems.find(i => i.uri)?.uri ?? itemsToRun.find(i => i.uri)?.uri;
         const folder = firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : vscode.workspace.workspaceFolders?.[0];
-        const runId = store ? `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}` : undefined;
+        const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+        const runId = store ? invocationRunId : undefined;
         const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
         const leafItems = store ? this.collectExecutableLeafItems(effectiveExecutionItems) : [];
         let runFinalized = false;
@@ -1198,7 +1244,7 @@ export class GherkinTestController {
                 name: this.buildRunDisplayName(effectiveExecutionItems, leafItems),
                 framework: BEHAVE_FRAMEWORK_ID,
                 mode,
-                workspaceId: folder ? folder.uri.toString() : 'workspace:default',
+                workspaceId: folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'workspace:default',
                 workspaceName: folder?.name,
                 projectName: folder?.name,
                 capabilities: BEHAVE_CAPABILITIES,
@@ -1264,7 +1310,10 @@ export class GherkinTestController {
                     run?.started(item);
                 }
                 if (mode === 'run') {
-                    this.clearStepDurationDecorations(item.uri);
+                    const activeOnUri = this.activeStepByUri.get(getCanonicalId(item.uri));
+                    if (!activeOnUri || activeOnUri.size === 0) {
+                        this.clearStepDurationDecorations(item.uri);
+                    }
                 }
 
                 const resolveDescriptorForEvent = (evLine: number | undefined, evName: string | undefined): BehaveScenarioDescriptor | undefined => {
@@ -1277,9 +1326,9 @@ export class GherkinTestController {
                     const debugUri = item.uri;
                     const onDebugEvent = (event: any) => {
                         if (event.event === 'step_start' && typeof event.data?.line === 'number') {
-                            this.setActiveStepDecoration(debugUri, event.data.line);
+                            this.setActiveStepDecoration(debugUri, event.data.line, invocationRunId);
                         } else if (event.event === 'scenario_result' || event.event === 'eof') {
-                            this.clearActiveStepDecoration(debugUri);
+                            this.clearActiveStepDecoration(debugUri, invocationRunId);
                         }
                         if (store && normalizer) {
                             const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
@@ -1301,7 +1350,7 @@ export class GherkinTestController {
                             debugAbortedBeforeStart = true;
                         }
                     } finally {
-                        this.clearActiveStepDecoration(debugUri);
+                        this.clearActiveStepDecoration(debugUri, invocationRunId);
                         normalizer?.resetActiveScenario();
                     }
                 } else if (run) {
@@ -1384,11 +1433,11 @@ export class GherkinTestController {
                                 }
                             } else if (event.event === 'step_start') {
                                 if (currentScenarioItem && currentScenarioItem.uri && typeof event.data.line === 'number') {
-                                    this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line);
+                                    this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line, invocationRunId);
                                 }
                             } else if (event.event === 'step') {
                                 if (currentScenarioItem && currentScenarioItem.uri) {
-                                    this.clearActiveStepDecoration(currentScenarioItem.uri);
+                                    this.clearActiveStepDecoration(currentScenarioItem.uri, invocationRunId);
                                     if (typeof event.data.line === 'number') {
                                         this.recordStepDuration(
                                             currentScenarioItem.uri,
@@ -1422,7 +1471,7 @@ export class GherkinTestController {
                                     // Idempotent guard: ignore duplicate scenario_result for already finalized items
                                     if (finalizedNativeItems.has(targetScenarioItem.id)) {
                                         if (targetScenarioItem === currentScenarioItem) {
-                                            this.clearActiveStepDecoration(targetScenarioItem.uri);
+                                            this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
                                             currentScenarioItem = undefined;
                                         }
                                         return;
@@ -1488,7 +1537,7 @@ export class GherkinTestController {
                                     } else {
                                         finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
                                     }
-                                    this.clearActiveStepDecoration(targetScenarioItem.uri);
+                                    this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
                                     if (targetScenarioItem === currentScenarioItem) {
                                         currentScenarioItem = undefined;
                                     }
@@ -1510,7 +1559,7 @@ export class GherkinTestController {
 
                     // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
                     if (token.isCancellationRequested || runFinalized) {
-                        this.clearActiveStepDecoration(item.uri);
+                        this.clearActiveStepDecoration(item.uri, invocationRunId);
                         normalizer?.resetActiveScenario();
                         finalizeRun('cancelled');
                         if (exitCode !== 0 && exitCode !== null && store && runId) {
@@ -1572,7 +1621,7 @@ export class GherkinTestController {
                     if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
                         const crashedScenario = currentScenarioItem;
                         const activeScenarioId = normalizer?.getActiveScenarioId() || crashedScenario.id;
-                        this.clearActiveStepDecoration(crashedScenario.uri);
+                        this.clearActiveStepDecoration(crashedScenario.uri, invocationRunId);
                         currentScenarioItem = undefined;
                         normalizer?.resetActiveScenario();
                         processedItems.add(crashedScenario);
@@ -1738,7 +1787,7 @@ export class GherkinTestController {
             } else {
                 finalizeRun('finished');
             }
-            this.clearActiveStepDecoration();
+            this.clearActiveStepDecoration(undefined, invocationRunId);
             if (run && !nativeRunEnded) {
                 nativeRunEnded = true;
                 run.end();
