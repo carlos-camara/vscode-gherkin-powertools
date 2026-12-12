@@ -67,6 +67,7 @@ export class GherkinTestController {
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, number>();
     private runOriginItems = new Map<string, vscode.TestItem[]>();
+    private activeCancellationSources = new Set<vscode.CancellationTokenSource>();
 
     constructor(
         context: vscode.ExtensionContext,
@@ -204,6 +205,14 @@ export class GherkinTestController {
         }
     }
     public dispose() {
+        for (const cts of this.activeCancellationSources) {
+            try {
+                cts.cancel();
+            } finally {
+                cts.dispose();
+            }
+        }
+        this.activeCancellationSources.clear();
         this.eventBusDisposable?.dispose();
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
@@ -585,11 +594,13 @@ export class GherkinTestController {
         }
 
         const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
         try {
             const request = new vscode.TestRunRequest(resolvedItems);
             await this.runHandler(request, cts.token, 'run');
             return { executed: true, resolvedCount: resolvedItems.length, skippedCount };
         } finally {
+            this.activeCancellationSources.delete(cts);
             cts.dispose();
         }
     }
@@ -608,11 +619,13 @@ export class GherkinTestController {
             return { executed: false, reason: 'Original run targets are no longer retained.' };
         }
         const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
         try {
             const request = new vscode.TestRunRequest(items);
             await this.runHandler(request, cts.token, 'run');
             return { executed: true };
         } finally {
+            this.activeCancellationSources.delete(cts);
             cts.dispose();
         }
     }
@@ -652,11 +665,13 @@ export class GherkinTestController {
         }
 
         const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
         try {
             const request = new vscode.TestRunRequest([target]);
             await this.runHandler(request, cts.token, mode);
             return { executed: true };
         } finally {
+            this.activeCancellationSources.delete(cts);
             cts.dispose();
         }
     }
@@ -952,12 +967,6 @@ export class GherkinTestController {
             }
         };
 
-        // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
-        // so late process exit codes or buffered stdout frames can never override cancellation.
-        const cancelDisposable = token.onCancellationRequested(() => {
-            finalizeRun('cancelled');
-        });
-
         if (store && runId) {
             this.runOriginItems.set(runId, [...itemsToRun]);
             while (this.runOriginItems.size > 20) {
@@ -993,6 +1002,15 @@ export class GherkinTestController {
             if (autoOpen) {
                 void vscode.commands.executeCommand('gherkinPowerTools.execution.openInspector');
             }
+        }
+
+        // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
+        // so late process exit codes or buffered stdout frames can never override cancellation.
+        const cancelDisposable = token.onCancellationRequested(() => {
+            finalizeRun('cancelled');
+        });
+        if (token.isCancellationRequested) {
+            finalizeRun('cancelled');
         }
 
         // Helper to find a child item by its line number
@@ -1056,7 +1074,8 @@ export class GherkinTestController {
                             line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
                             debugUri,
                             line,
-                            onDebugEvent
+                            onDebugEvent,
+                            token
                         );
                     } finally {
                         this.clearActiveStepDecoration(debugUri);
@@ -1087,7 +1106,7 @@ export class GherkinTestController {
                             this.configService,
                             (text) => {
                                 capturedOutput += text;
-                                if (!nativeRunEnded) {
+                                if (!runFinalized && !nativeRunEnded) {
                                     run.appendOutput(text, undefined, currentScenarioItem || item);
                                 }
                                 if (store && runId) {

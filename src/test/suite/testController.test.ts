@@ -1158,4 +1158,179 @@ Feature: Debug Feature
             try { fs.rmSync(externalCondaDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
     });
+
+    test('Cancellation hardening integration: cancel before spawn, cancel after exit, repeated cancel during output, and controller dispose', async () => {
+        clearAllExecutionReservations();
+        const featureUri = vscode.Uri.file(path.join(tempDir, 'cancel_hardening.feature'));
+        fs.writeFileSync(featureUri.fsPath, [
+            'Feature: Cancellation Hardening',
+            '  Scenario: First scenario',
+            '    Given a step',
+            '  Scenario: Second scenario',
+            '    Given another step'
+        ].join('\n'));
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-cancel-hard-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const cancelController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = cancelController as any;
+        const fileItem = priv.getOrCreateFile(featureUri);
+        await priv.parseTestsInFileContents(fileItem);
+
+        let endCount = 0;
+        let nativeOutcomes: Array<{ id: string; outcome: string }> = [];
+        const origCreate = priv.controller.createTestRun;
+        priv.controller.createTestRun = (req: any) => {
+            const run = origCreate.call(priv.controller, req);
+            run.passed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'passed' }); };
+            run.failed = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'failed' }); };
+            run.errored = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'errored' }); };
+            run.skipped = (it: vscode.TestItem) => { nativeOutcomes.push({ id: it.id, outcome: 'skipped' }); };
+            run.end = () => { endCount++; };
+            return run;
+        };
+
+        try {
+            // 1. Cancel BEFORE spawn: zero processes spawned, native TestRun ended exactly once, zero active executions
+            let spawnCount = 0;
+            cp.spawn = () => {
+                spawnCount++;
+                throw new Error('Must not spawn on pre-cancelled run');
+            };
+            const preCancelledCts = new vscode.CancellationTokenSource();
+            preCancelledCts.cancel();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), preCancelledCts.token, 'run');
+            preCancelledCts.dispose();
+
+            assert.strictEqual(spawnCount, 0);
+            assert.strictEqual(endCount, 1, 'Pre-cancelled TestRun must still end exactly once');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 2. Normal success followed by cancel AFTER exit: passed status preserved, zero kills, ended once
+            endCount = 0;
+            nativeOutcomes = [];
+            let afterExitKillCount = 0;
+            cp.spawn = () => {
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.exitCode = null;
+                child.kill = () => { afterExitKillCount++; };
+                setTimeout(() => {
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"First scenario"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":4,"name":"Second scenario"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":4,"status":"passed"}}\n'));
+                    child.exitCode = 0;
+                    child.emit('close', 0);
+                }, 10);
+                return child;
+            };
+            const afterExitCts = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([fileItem]), afterExitCts.token, 'run');
+            // Cancel AFTER run has completed
+            afterExitCts.cancel();
+            afterExitCts.dispose();
+
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(afterExitKillCount, 0);
+            assert.strictEqual(store.getLatestRun()?.status, 'passed', 'Late cancel after exit must not overwrite passed status');
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 3. Cancel DURING output with repeated cancel signals: killed at most once, cancelled != failed, ended once
+            endCount = 0;
+            nativeOutcomes = [];
+            let midKillCount = 0;
+            let midChild: any;
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.exitCode = null;
+                child.kill = () => { midKillCount++; };
+                midChild = child;
+                return child;
+            };
+
+            const repeatListeners: Array<(e: any) => any> = [];
+            let repeatCancelled = false;
+            const repeatToken: vscode.CancellationToken = {
+                get isCancellationRequested() { return repeatCancelled; },
+                onCancellationRequested(cb: (e: any) => any) {
+                    repeatListeners.push(cb);
+                    return { dispose: () => {} };
+                }
+            };
+
+            const midRunPromise = priv.runHandler(new vscode.TestRunRequest([fileItem]), repeatToken, 'run');
+            await new Promise(r => setTimeout(r, 15));
+            assert.ok(midChild, 'Child should be running');
+
+            midChild.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"First scenario"}}\n'));
+            midChild.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"step_start","data":{"line":3,"keyword":"Given","name":"a step"}}\n'));
+
+            // Fire repeated cancellations while output is streaming
+            repeatCancelled = true;
+            for (let i = 0; i < 3; i++) {
+                for (const fn of [...repeatListeners]) { fn(undefined); }
+            }
+            await midRunPromise;
+
+            assert.strictEqual(midKillCount, 1, 'Repeated cancel must stop owned child process at most once');
+            assert.strictEqual(endCount, 1, 'Native TestRun must end exactly once on repeated cancel');
+            assert.strictEqual(nativeOutcomes.some(o => o.outcome === 'failed' || o.outcome === 'errored'), false);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            const cancelledRun = store.getLatestRun()!;
+            assert.strictEqual(cancelledRun.status, 'cancelled', 'Cancellation must remain distinguishable from failure');
+            const counts = computeExecutionCounts(cancelledRun);
+            assert.strictEqual(counts.running, 0);
+            assert.strictEqual(counts.pending, 0);
+            assert.strictEqual(counts.failed, 0);
+            assert.strictEqual(counts.errored, 0);
+
+            // 4. Controller dispose() cancels active internal CancellationTokenSource and stops owned process cleanly
+            endCount = 0;
+            let disposeKillCount = 0;
+            let disposeChild: any;
+            cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+                if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                    return originalSpawn(cmd, args, opts);
+                }
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.exitCode = null;
+                child.kill = () => { disposeKillCount++; };
+                disposeChild = child;
+                return child;
+            };
+
+            const rerunPromise = cancelController.rerunTarget(featureUri, 2);
+            await new Promise(r => setTimeout(r, 15));
+            assert.ok(disposeChild, 'rerunTarget should have spawned a child process');
+
+            cancelController.dispose();
+            await rerunPromise;
+
+            assert.strictEqual(disposeKillCount, 1, 'Controller dispose must cancel active runs and stop owned child');
+            assert.strictEqual(endCount, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+            assert.strictEqual(store.getLatestRun()?.status, 'cancelled');
+        } finally {
+            cp.spawn = originalSpawn;
+            try { cancelController.dispose(); } catch { /* already disposed in sub-case 4 */ }
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });

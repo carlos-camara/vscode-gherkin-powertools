@@ -116,17 +116,17 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (finalUri) runBehaveWithPrompt(finalUri, finalLine, configService);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.debugScenario', (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void) => {
+        vscode.commands.registerCommand('gherkinPowerTools.debugScenario', (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
             const finalLine = line !== undefined ? line : vscode.window.activeTextEditor?.selection.active.line;
-            if (finalUri) return debugBehave(finalUri, finalLine, configService, onEvent);
+            if (finalUri) return debugBehave(finalUri, finalLine, configService, onEvent, token);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void) => {
+        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (finalUri) return debugBehave(finalUri, undefined, configService, onEvent);
+            if (finalUri) return debugBehave(finalUri, undefined, configService, onEvent, token);
         }),
 
         // "Edit args & Run" button in the Testing panel toolbar

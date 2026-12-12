@@ -109,9 +109,107 @@ export function tryReserveExecution(
     };
 }
 
+export interface TerminateProcessOptions {
+    platform?: NodeJS.Platform;
+    spawnFn?: typeof cp.spawn;
+    killPidFn?: (pid: number, signal?: NodeJS.Signals | number) => void;
+}
+
+/**
+ * Stops an owned child process and its descendant process tree using a
+ * platform-appropriate mechanism (Windows `taskkill /T /F`, POSIX process-group
+ * kill `-pid` for detached children, with safe fallback to `child.kill`).
+ *
+ * Safe to invoke repeatedly and safe no-op if the process has already exited.
+ */
+export function terminateOwnedProcessTree(
+    child: Pick<cp.ChildProcess, 'pid' | 'killed' | 'exitCode' | 'signalCode' | 'kill'>,
+    options?: TerminateProcessOptions
+): boolean {
+    if (
+        (child.exitCode !== null && child.exitCode !== undefined) ||
+        (child.signalCode !== null && child.signalCode !== undefined)
+    ) {
+        return false;
+    }
+
+    const platform = options?.platform ?? process.platform;
+    const spawnFn = options?.spawnFn ?? cp.spawn;
+    const killPidFn = options?.killPidFn ?? ((pid: number, sig?: NodeJS.Signals | number) => process.kill(pid, sig));
+    const pid = child.pid;
+
+    if (platform === 'win32') {
+        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+            try {
+                const killer = spawnFn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+                    shell: false,
+                    windowsHide: true,
+                    stdio: 'ignore'
+                });
+                killer.on?.('error', () => {
+                    // Best-effort fallback handled by child.kill() below
+                });
+            } catch {
+                // Fall back to direct kill below
+            }
+        }
+        try {
+            child.kill();
+        } catch {
+            // Process may already have exited
+        }
+        return true;
+    }
+
+    // POSIX (Linux / macOS): kill the entire process group (-pid) when detached, falling back to child.kill
+    let groupKilled = false;
+    if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+        try {
+            killPidFn(-pid, 'SIGKILL');
+            groupKilled = true;
+        } catch {
+            groupKilled = false;
+        }
+    }
+    if (!groupKilled) {
+        try {
+            child.kill('SIGKILL');
+        } catch {
+            // Process may already have exited
+        }
+    }
+    return true;
+}
+
 export function clearAllExecutionReservations(): void {
     activeExecutions.clear();
     reservationTokens.clear();
+}
+
+/**
+ * Stops all currently owned active child processes, VS Code tasks, and debug
+ * sessions tracked by this extension (invoked during extension deactivation).
+ */
+export function disposeAllActiveExecutions(): void {
+    const entries = Array.from(activeExecutions.values());
+    activeExecutions.clear();
+    reservationTokens.clear();
+
+    for (const handle of entries) {
+        try {
+            if (handle && typeof handle === 'object' && 'kind' in handle) {
+                if (handle.kind === 'process') {
+                    terminateOwnedProcessTree(handle.child);
+                }
+            } else if (handle && typeof (handle as vscode.TaskExecution).terminate === 'function') {
+                (handle as vscode.TaskExecution).terminate();
+            } else if (handle && 'configuration' in handle) {
+                void vscode.debug.stopDebugging(handle as vscode.DebugSession);
+            }
+        } catch {
+            // Best-effort teardown during deactivation
+        }
+    }
 }
 
 export function registerExecutionListeners(context: vscode.ExtensionContext) {
@@ -543,8 +641,12 @@ export async function debugBehave(
     uri: vscode.Uri,
     line: number | undefined,
     configService: ConfigurationService,
-    onEvent?: (event: any) => void
+    onEvent?: (event: any) => void,
+    token?: vscode.CancellationToken
 ) {
+    if (token?.isCancellationRequested) {
+        return;
+    }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     const reservation = tryReserveExecution(uri, line, 'debug', workspaceFolder);
     if (!reservation) {
@@ -637,14 +739,16 @@ export async function debugBehave(
         return await new Promise<void>(async (resolve, reject) => {
             let activeSession: vscode.DebugSession | undefined;
             let isResolved = false;
+            let cleanedUp = false;
             let startTimeout: ReturnType<typeof setTimeout> | undefined;
             let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
             let pollInterval: ReturnType<typeof setInterval> | undefined;
             let lastByteOffset = 0;
             let lineBuffer = '';
+            let cancelDisposable: vscode.Disposable | undefined;
 
             const drainEvents = () => {
-                if (!eventsFilePath || !onEvent) { return; }
+                if (!eventsFilePath || !onEvent || cleanedUp) { return; }
                 try {
                     const stat = fs.statSync(eventsFilePath);
                     if (stat.size <= lastByteOffset) { return; }
@@ -675,9 +779,15 @@ export async function debugBehave(
                 }
             };
 
-            const cleanup = () => {
+            const cleanup = (flushEvents: boolean = true) => {
+                if (cleanedUp) {
+                    return;
+                }
+                if (flushEvents) {
+                    drainEvents();
+                }
+                cleanedUp = true;
                 if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
-                drainEvents();
                 if (eventsFilePath) {
                     try {
                         fs.rmSync(eventsFilePath, { force: true });
@@ -690,11 +800,13 @@ export async function debugBehave(
                 if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
                 startDisposable.dispose();
                 terminateDisposable.dispose();
+                cancelDisposable?.dispose();
+                cancelDisposable = undefined;
                 reservation.release();
             };
 
-            const cleanupAndResolve = () => {
-                cleanup();
+            const cleanupAndResolve = (flushEvents: boolean = true) => {
+                cleanup(flushEvents);
                 if (!isResolved) {
                     isResolved = true;
                     resolve();
@@ -714,6 +826,10 @@ export async function debugBehave(
                     reservation.bind(session);
                     if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
                     startDisposable.dispose();
+                    if (token?.isCancellationRequested) {
+                        void vscode.debug.stopDebugging(session);
+                        cleanupAndResolve(false);
+                    }
                 }
             });
 
@@ -733,14 +849,31 @@ export async function debugBehave(
                 }
             });
 
+            if (token) {
+                cancelDisposable = token.onCancellationRequested(() => {
+                    if (activeSession) {
+                        void vscode.debug.stopDebugging(activeSession);
+                    }
+                    cleanupAndResolve(false);
+                });
+            }
+
+            if (token?.isCancellationRequested) {
+                cleanupAndResolve(false);
+                return;
+            }
+
             try {
                 const started = await vscode.debug.startDebugging(workspaceFolder, debugConfig);
-                if (!started) {
-                    cleanupAndResolve();
+                if (!started || token?.isCancellationRequested) {
+                    if (activeSession && token?.isCancellationRequested) {
+                        void vscode.debug.stopDebugging(activeSession);
+                    }
+                    cleanupAndResolve(!token?.isCancellationRequested);
                     return;
                 }
             } catch (err) {
-                cleanup();
+                cleanup(false);
                 if (!isResolved) {
                     isResolved = true;
                     reject(err);
@@ -863,6 +996,7 @@ export async function runBehaveForTestRun(
             const child = cp.spawn(details!.executable, details!.args, {
                 cwd,
                 shell: false, // Security constraint: Never use shell execution
+                detached: process.platform !== 'win32', // Isolate POSIX process group for clean tree termination
                 env
             });
             reservation.bind(child);
@@ -872,8 +1006,13 @@ export async function runBehaveForTestRun(
             let stdoutBuffer = '';
             let stderrBuffer = '';
             let settled = false;
+            let exited = false;
+            let terminationRequested = false;
 
             const processLine = (rawLine: string, parseEvents: boolean) => {
+                if (settled) {
+                    return;
+                }
                 if (parseEvents && rawLine.startsWith('##VSCODE_BEHAVE_EVENT:')) {
                     if (onEvent) {
                         try {
@@ -891,9 +1030,12 @@ export async function runBehaveForTestRun(
             };
 
             const handleStdout = (data: Buffer) => {
+                if (settled) {
+                    return;
+                }
                 stdoutBuffer += data.toString('utf8');
                 let newlineIndex: number;
-                while ((newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
+                while (!settled && (newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
                     const outLine = stdoutBuffer.substring(0, newlineIndex + 1);
                     stdoutBuffer = stdoutBuffer.substring(newlineIndex + 1);
                     processLine(outLine, true);
@@ -901,54 +1043,88 @@ export async function runBehaveForTestRun(
             };
 
             const handleStderr = (data: Buffer) => {
+                if (settled) {
+                    return;
+                }
                 stderrBuffer += data.toString('utf8');
                 let newlineIndex: number;
-                while ((newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
+                while (!settled && (newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
                     const outLine = stderrBuffer.substring(0, newlineIndex + 1);
                     stderrBuffer = stderrBuffer.substring(newlineIndex + 1);
                     processLine(outLine, false);
                 }
             };
 
+            const terminateOnce = () => {
+                if (exited || terminationRequested) {
+                    return;
+                }
+                terminationRequested = true;
+                terminateOwnedProcessTree(child);
+            };
+
+            const handleClose = (code: number | null) => {
+                exited = true;
+                if (settled) {
+                    return;
+                }
+                if (!token.isCancellationRequested) {
+                    if (stdoutBuffer.length > 0) {
+                        processLine(stdoutBuffer, true);
+                        stdoutBuffer = '';
+                    }
+                    if (stderrBuffer.length > 0) {
+                        processLine(stderrBuffer, false);
+                        stderrBuffer = '';
+                    }
+                }
+                settle(token.isCancellationRequested ? null : (code ?? null));
+            };
+
+            const handleError = (err: Error) => {
+                exited = true;
+                if (settled) {
+                    return;
+                }
+                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${err.message}\r\n`);
+                settle(null);
+            };
+
             child.stdout?.on('data', handleStdout);
             child.stderr?.on('data', handleStderr);
+            child.on('close', handleClose);
+            child.on('error', handleError);
 
             const settle = (code: number | null) => {
-                if (settled) return;
+                if (settled) {
+                    return;
+                }
                 settled = true;
                 clearTimeout(timeout);
                 cancelDisposable.dispose();
+                child.stdout?.removeListener?.('data', handleStdout);
+                child.stderr?.removeListener?.('data', handleStderr);
+                child.removeListener?.('close', handleClose);
+                child.removeListener?.('error', handleError);
                 resolve(code);
             };
 
-            // Respect cancellation: kill the child process and clear pending timeout
+            // Respect cancellation idempotently: terminate owned process tree and detach immediately
             const cancelDisposable = token.onCancellationRequested(() => {
-                child.kill('SIGKILL');
+                terminateOnce();
                 settle(null);
             });
 
             // Safety timeout: 5 minutes
             const timeout = setTimeout(() => {
-                child.kill('SIGKILL');
+                terminateOnce();
                 settle(null);
             }, 5 * 60 * 1000);
 
-            child.on('close', (code) => {
-                if (stdoutBuffer.length > 0) {
-                    processLine(stdoutBuffer, true);
-                    stdoutBuffer = '';
-                }
-                if (stderrBuffer.length > 0) {
-                    processLine(stderrBuffer, false);
-                    stderrBuffer = '';
-                }
-                settle(code ?? null);
-            });
-
-            child.on('error', (err) => {
-                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${err.message}\r\n`);
+            if (token.isCancellationRequested) {
+                terminateOnce();
                 settle(null);
-            });
+            }
         });
     } finally {
         if (ownsReservation) {
