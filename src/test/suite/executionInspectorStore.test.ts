@@ -20,6 +20,7 @@ import {
     extractStructuredAssertionDiff,
     formatDurationMs,
     formatExecutionSummaryMarkdown,
+    getScenarioComparisonKey,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
     isTerminalStepStatus,
@@ -1255,5 +1256,246 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(counts.running, 0);
         assert.strictEqual(counts.pending, 0);
         assert.strictEqual(counts.completed, 2);
+    });
+
+    test('Scenario comparison identity: separates same names in different files, multiple Examples blocks, 3+ column rows, and cross-framework runs', () => {
+        const recordRun = (
+            runId: string,
+            framework: string,
+            timestamp: number,
+            items: Array<{
+                id: string;
+                featureUri: string;
+                featureName: string;
+                ruleName?: string;
+                scenarioName: string;
+                isOutlineExample?: boolean;
+                exampleGroup?: string;
+                exampleLabel?: string;
+                exampleRowValues?: string;
+                status: 'passed' | 'failed';
+            }>
+        ) => {
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: runId,
+                framework,
+                mode: 'run',
+                workspaceId: 'file:///workspace/app',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: items.length,
+                timestamp
+            });
+            for (const item of items) {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: {
+                        id: item.id,
+                        featureId: `${item.featureUri}#feature`,
+                        featureName: item.featureName,
+                        featureUri: item.featureUri,
+                        ruleName: item.ruleName,
+                        scenarioId: item.id,
+                        scenarioName: item.scenarioName,
+                        exampleId: item.isOutlineExample ? item.id : undefined,
+                        exampleGroup: item.exampleGroup,
+                        exampleLabel: item.exampleLabel,
+                        exampleRowValues: item.exampleRowValues,
+                        isOutlineExample: Boolean(item.isOutlineExample)
+                    }
+                });
+                store.applyEvent({ type: 'scenario_started', runId, scenarioId: item.id, timestamp: timestamp + 10 });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId,
+                    scenarioId: item.id,
+                    status: item.status,
+                    durationMs: 25,
+                    endTime: timestamp + 35
+                });
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: timestamp + 100 });
+        };
+
+        // Run 1 (Behave): two different files with IDENTICAL Feature/Scenario names + multi-Examples outline + 3-column preview collision
+        recordRun('id-r1', 'Behave', 1000, [
+            { id: 'file:///workspace/app/features/v1/auth.feature#scenario:2', featureUri: 'file:///workspace/app/features/v1/auth.feature', featureName: 'Auth', scenarioName: 'Login', status: 'passed' },
+            { id: 'file:///workspace/app/features/v2/auth.feature#scenario:2', featureUri: 'file:///workspace/app/features/v2/auth.feature', featureName: 'Auth', scenarioName: 'Login', status: 'passed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:8', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'Domestic', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=10', status: 'passed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:9', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'Domestic', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=20', status: 'failed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:14', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'International', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=10', status: 'passed' }
+        ]);
+
+        // Intervening run from a DIFFERENT framework in the same workspace must NOT be picked as Behave baseline
+        recordRun('id-other-fw', 'pytest-bdd', 1500, [
+            { id: 'file:///workspace/app/features/v1/auth.feature#scenario:2', featureUri: 'file:///workspace/app/features/v1/auth.feature', featureName: 'Auth', scenarioName: 'Login', status: 'failed' }
+        ]);
+
+        // Run 2 (Behave): shifted line numbers (within-run IDs changed), v1/auth regressed, v2/auth still passed,
+        // Domestic discount=20 fixed, International discount=10 regressed
+        recordRun('id-r2', 'Behave', 2000, [
+            { id: 'file:///workspace/app/features/v1/auth.feature#scenario:12', featureUri: 'file:///workspace/app/features/v1/auth.feature', featureName: 'Auth', scenarioName: 'Login', status: 'failed' },
+            { id: 'file:///workspace/app/features/v2/auth.feature#scenario:15', featureUri: 'file:///workspace/app/features/v2/auth.feature', featureName: 'Auth', scenarioName: 'Login', status: 'passed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:18', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'Domestic', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=10', status: 'passed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:19', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'Domestic', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=20', status: 'passed' },
+            { id: 'file:///workspace/app/features/pricing.feature#scenario:24', featureUri: 'file:///workspace/app/features/pricing.feature', featureName: 'Pricing', scenarioName: 'Tier quote', isOutlineExample: true, exampleGroup: 'International', exampleLabel: 'tier=gold, region=eu', exampleRowValues: 'tier=gold | region=eu | discount=10', status: 'failed' }
+        ]);
+
+        const r1 = store.getRun('id-r1')!;
+        const rOtherFw = store.getRun('id-other-fw')!;
+        const r2 = store.getRun('id-r2')!;
+
+        // Cross-framework comparison is strictly rejected and getPreviousCompletedRun skips other frameworks
+        assert.strictEqual(computeRunComparisonDelta(r2, rOtherFw), undefined);
+        assert.strictEqual(store.getPreviousCompletedRun('id-r2')?.id, 'id-r1');
+
+        // All 5 scenarios in r2 have distinct cross-run comparison keys despite identical names/previews
+        const uniqueKeys = new Set(r2.scenarios.map(s => getScenarioComparisonKey(s, r2)));
+        assert.strictEqual(uniqueKeys.size, 5, 'Every distinct resource, Examples block, and 3-column row must have a unique comparison key');
+
+        // Feature breakdown keeps same-named features in different files separate
+        const breakdown = computeFeatureBreakdown(r2);
+        assert.strictEqual(breakdown.length, 3, 'v1/auth.feature, v2/auth.feature, and pricing.feature must remain 3 distinct feature entries');
+
+        // Cross-run delta matches all 5 cleanly across line-number shifts with zero ambiguity
+        const delta = computeRunComparisonDelta(r2, r1)!;
+        assert.strictEqual(delta.matchedCount, 5);
+        assert.strictEqual(delta.ambiguousScenarioIds.length, 0);
+        assert.strictEqual(delta.ambiguousMatches.length, 0);
+        assert.strictEqual(delta.unmatchedScenarioIds.length, 0);
+        assert.strictEqual(delta.removedPreviousScenarioIds.length, 0);
+        assert.deepStrictEqual(delta.regressionScenarioIds, [
+            'file:///workspace/app/features/v1/auth.feature#scenario:12',
+            'file:///workspace/app/features/pricing.feature#scenario:24'
+        ]);
+        assert.deepStrictEqual(delta.fixedScenarioIds, [
+            'file:///workspace/app/features/pricing.feature#scenario:19'
+        ]);
+    });
+
+    test('Scenario comparison identity: surfaces duplicate rows and renamed scenarios explicitly without overwriting or guessing', () => {
+        const makeRun = (
+            runId: string,
+            timestamp: number,
+            scenarios: Array<{
+                id: string;
+                scenarioName: string;
+                isOutlineExample?: boolean;
+                exampleGroup?: string;
+                exampleLabel?: string;
+                exampleRowValues?: string;
+                status: 'passed' | 'failed';
+            }>
+        ) => {
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: runId,
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///workspace/dup',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: scenarios.length,
+                timestamp
+            });
+            for (const sc of scenarios) {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: {
+                        id: sc.id,
+                        featureId: 'file:///workspace/dup/features/orders.feature#feature',
+                        featureName: 'Orders',
+                        featureUri: 'file:///workspace/dup/features/orders.feature',
+                        scenarioId: sc.id,
+                        scenarioName: sc.scenarioName,
+                        exampleId: sc.isOutlineExample ? sc.id : undefined,
+                        exampleGroup: sc.exampleGroup,
+                        exampleLabel: sc.exampleLabel,
+                        exampleRowValues: sc.exampleRowValues,
+                        isOutlineExample: Boolean(sc.isOutlineExample)
+                    }
+                });
+                store.applyEvent({ type: 'scenario_started', runId, scenarioId: sc.id, timestamp: timestamp + 5 });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId,
+                    scenarioId: sc.id,
+                    status: sc.status,
+                    durationMs: 10,
+                    endTime: timestamp + 15
+                });
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: timestamp + 50 });
+        };
+
+        // Run 1: two IDENTICAL duplicate rows in Examples 1 (one passed, one failed) + scenario about to be renamed + stable scenario
+        makeRun('dup-r1', 1000, [
+            { id: 'orders#scenario:10', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'passed' },
+            { id: 'orders#scenario:11', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'failed' },
+            { id: 'orders#scenario:20', scenarioName: 'Legacy Checkout', status: 'passed' },
+            { id: 'orders#scenario:30', scenarioName: 'Cancel Order', status: 'passed' }
+        ]);
+
+        // Run 2: still has both duplicate rows (both failed), Legacy Checkout was RENAMED at the exact same line 20, Cancel Order regressed
+        makeRun('dup-r2', 2000, [
+            { id: 'orders#scenario:10', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'failed' },
+            { id: 'orders#scenario:11', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'failed' },
+            { id: 'orders#scenario:20', scenarioName: 'Express Checkout', status: 'failed' },
+            { id: 'orders#scenario:30', scenarioName: 'Cancel Order', status: 'failed' }
+        ]);
+
+        const r1 = store.getRun('dup-r1')!;
+        const r2 = store.getRun('dup-r2')!;
+        const delta = computeRunComparisonDelta(r2, r1)!;
+
+        // Only Cancel Order is an unambiguous 1-to-1 match and regression
+        assert.strictEqual(delta.matchedCount, 1);
+        assert.deepStrictEqual(delta.regressionScenarioIds, ['orders#scenario:30']);
+        assert.deepStrictEqual(delta.fixedScenarioIds, []);
+        assert.deepStrictEqual(delta.stillFailingScenarioIds, []);
+
+        // Duplicate rows are NOT overwritten and NOT guessed: both are surfaced explicitly as ambiguous
+        assert.deepStrictEqual(delta.ambiguousScenarioIds, ['orders#scenario:10', 'orders#scenario:11']);
+        assert.strictEqual(delta.ambiguousMatches.length, 1);
+        assert.strictEqual(delta.ambiguousMatches[0].reason, 'duplicate_in_both');
+        assert.deepStrictEqual(delta.ambiguousMatches[0].currentScenarioIds, ['orders#scenario:10', 'orders#scenario:11']);
+        assert.deepStrictEqual(delta.ambiguousMatches[0].previousScenarioIds, ['orders#scenario:10', 'orders#scenario:11']);
+
+        // Renamed scenario (even at identical line 20) is NOT guessed as a regression; surfaced as unmatched + removed
+        assert.deepStrictEqual(delta.unmatchedScenarioIds, ['orders#scenario:20']);
+        assert.deepStrictEqual(delta.removedPreviousScenarioIds, ['orders#scenario:20']);
+
+        // Markdown summary surfaces ambiguous matches explicitly
+        const md = formatExecutionSummaryMarkdown(r2, delta);
+        assert.ok(md.includes('2 ambiguous (not guessed)'));
+
+        // Run 3: deduplicated & fixed — verifies previous ambiguity leaves no lingering state and surfaces duplicate_in_previous cleanly
+        makeRun('dup-r3', 3000, [
+            { id: 'orders#scenario:10', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'passed' },
+            { id: 'orders#scenario:20', scenarioName: 'Express Checkout', status: 'passed' },
+            { id: 'orders#scenario:30', scenarioName: 'Cancel Order', status: 'passed' }
+        ]);
+        const r3 = store.getRun('dup-r3')!;
+        const delta3vs2 = computeRunComparisonDelta(r3, r2)!;
+        assert.strictEqual(delta3vs2.matchedCount, 2, 'Express Checkout and Cancel Order match cleanly 1-to-1');
+        assert.deepStrictEqual(delta3vs2.fixedScenarioIds, ['orders#scenario:20', 'orders#scenario:30']);
+        assert.deepStrictEqual(delta3vs2.ambiguousScenarioIds, ['orders#scenario:10']);
+        assert.strictEqual(delta3vs2.ambiguousMatches[0].reason, 'duplicate_in_previous');
+
+        // Run 4 vs Run 3 (normal clean success case): zero ambiguity, 100% matched
+        makeRun('dup-r4', 4000, [
+            { id: 'orders#scenario:10', scenarioName: 'Discount', isOutlineExample: true, exampleGroup: 'Examples 1', exampleLabel: 'tier=gold', exampleRowValues: 'tier=gold', status: 'passed' },
+            { id: 'orders#scenario:20', scenarioName: 'Express Checkout', status: 'passed' },
+            { id: 'orders#scenario:30', scenarioName: 'Cancel Order', status: 'passed' }
+        ]);
+        const r4 = store.getRun('dup-r4')!;
+        const delta4vs3 = computeRunComparisonDelta(r4, r3)!;
+        assert.strictEqual(delta4vs3.matchedCount, 3);
+        assert.strictEqual(delta4vs3.ambiguousScenarioIds.length, 0);
+        assert.strictEqual(delta4vs3.unmatchedScenarioIds.length, 0);
+        assert.strictEqual(delta4vs3.removedPreviousScenarioIds.length, 0);
     });
 });

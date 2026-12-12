@@ -76,6 +76,7 @@ export class GherkinTestController {
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, Map<string, number>>();
+    private exampleMetaById = new Map<string, { exampleGroup: string; exampleRowValues: string }>();
     private runOriginItems = new Map<string, {
         targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
         excludedIds: ReadonlySet<string>;
@@ -187,7 +188,9 @@ export class GherkinTestController {
             } else if (e.type === 'featureFileChanged') {
                 this.parseTestsInFileContents(this.getOrCreateFile(e.uri));
             } else if (e.type === 'featureFileDeleted') {
-                this.controller.items.delete(getCanonicalId(e.uri));
+                const deletedId = getCanonicalId(e.uri);
+                this.controller.items.delete(deletedId);
+                this.clearExampleMetadataForFile(deletedId);
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!doc.uri.fsPath.endsWith('.feature')) { return; }
@@ -226,6 +229,7 @@ export class GherkinTestController {
             }
         }
         this.activeCancellationSources.clear();
+        this.exampleMetaById.clear();
         this.eventBusDisposable?.dispose();
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
@@ -476,10 +480,20 @@ export class GherkinTestController {
         }
     }
 
+    private clearExampleMetadataForFile(fileCanonicalId: string) {
+        const prefix = `${fileCanonicalId}#`;
+        for (const key of Array.from(this.exampleMetaById.keys())) {
+            if (key.startsWith(prefix)) {
+                this.exampleMetaById.delete(key);
+            }
+        }
+    }
+
     private async parseTestsInDocumentContent(fileItem: vscode.TestItem, document: vscode.TextDocument) {
         if (!fileItem.uri) { return; }
         try {
             const { document: docAST } = await astRepository.getAST(document);
+            this.clearExampleMetadataForFile(fileItem.id);
             fileItem.children.replace([]);
             if (!docAST?.feature) { return; }
 
@@ -574,15 +588,15 @@ export class GherkinTestController {
                     : [];
                 const effectiveExampleTags = Array.from(new Set([...effectiveScenarioTags, ...examplesTags]));
 
+                const exGroupName = (examplesBlock.name && examplesBlock.name.trim())
+                    ? examplesBlock.name.trim()
+                    : `Examples ${exIdx + 1}`;
                 let rowParent: vscode.TestItem = scenarioItem;
                 if (shouldGroupExamples) {
                     const exLine: number = examplesBlock.location?.line ?? line;
-                    const exLabel = (examplesBlock.name && examplesBlock.name.trim())
-                        ? examplesBlock.name.trim()
-                        : `Examples ${exIdx + 1}`;
                     const examplesItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#examples:${exLine}`,
-                        exLabel,
+                        exGroupName,
                         uri
                     );
                     examplesItem.description = 'Examples';
@@ -600,6 +614,9 @@ export class GherkinTestController {
                     const cellValues: string[] = (row.cells || []).map((c: any) => c.value);
                     // Build a readable label using first two columns as preview
                     const preview = cellValues.slice(0, 2).map((v, i) => `${headerCells[i]}=${v}`).join(', ');
+                    const fullRowValues = cellValues
+                        .map((v, i) => `${headerCells[i] ?? `col${i + 1}`}=${v}`)
+                        .join(' | ');
                     const exampleItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#scenario:${rowLine}`,
                         preview || `Row ${rowLine}`,
@@ -611,6 +628,10 @@ export class GherkinTestController {
                         exampleItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
                     }
                     exampleItem.range = new vscode.Range(rowLine - 1, 0, rowLine - 1, 100);
+                    this.exampleMetaById.set(exampleItem.id, {
+                        exampleGroup: exGroupName,
+                        exampleRowValues: fullRowValues || `Row ${rowLine}`
+                    });
                     rowParent.children.add(exampleItem);
                 }
             }
@@ -896,21 +917,35 @@ export class GherkinTestController {
 
         let featureName = item.uri ? path.basename(item.uri.fsPath) : 'Feature';
         let featureId = item.uri ? getCanonicalId(item.uri) : item.id;
+        let ruleName: string | undefined;
         let scenarioName = item.label;
         let scenarioId = item.id;
         let exampleId: string | undefined;
+        let exampleGroup: string | undefined;
         let exampleLabel: string | undefined;
+        let exampleRowValues: string | undefined;
 
         if (isOutlineExample) {
             exampleId = item.id;
             exampleLabel = item.label;
+            const meta = this.exampleMetaById.get(item.id);
+            if (meta) {
+                exampleGroup = meta.exampleGroup;
+                exampleRowValues = meta.exampleRowValues;
+            }
         }
 
         let cursor: vscode.TestItem | undefined = item.parent;
         while (cursor) {
-            if (isOutlineExample && cursor.description === 'Scenario Outline') {
+            if (isOutlineExample && cursor.description === 'Examples') {
+                if (!exampleGroup) {
+                    exampleGroup = cursor.label;
+                }
+            } else if (isOutlineExample && cursor.description === 'Scenario Outline') {
                 scenarioName = cursor.label;
                 scenarioId = cursor.id;
+            } else if (cursor.description === 'Rule') {
+                ruleName = cursor.label;
             } else if (cursor.description === 'Feature') {
                 featureName = cursor.label;
                 featureId = cursor.id;
@@ -928,10 +963,13 @@ export class GherkinTestController {
             featureId,
             featureName,
             featureUri: item.uri?.toString(),
+            ruleName,
             scenarioId,
             scenarioName,
             exampleId,
+            exampleGroup,
             exampleLabel,
+            exampleRowValues,
             isOutlineExample,
             tags,
             line

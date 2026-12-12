@@ -39,10 +39,13 @@ export interface BehaveScenarioDescriptor {
     featureId: string;
     featureName: string;
     featureUri?: string;
+    ruleName?: string;
     scenarioId: string;
     scenarioName: string;
     exampleId?: string;
+    exampleGroup?: string;
     exampleLabel?: string;
+    exampleRowValues?: string;
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
@@ -152,9 +155,12 @@ export class BehaveEventNormalizer {
                 featureId: resolved?.featureId || featureUri || 'feature',
                 featureName: resolved?.featureName || this.currentFeatureName || 'Feature',
                 featureUri,
+                ruleName: resolved?.ruleName,
                 scenarioName: resolved?.scenarioName || name || 'Unnamed Scenario',
                 exampleId: resolved?.exampleId,
+                exampleGroup: resolved?.exampleGroup,
                 exampleLabel: resolved?.exampleLabel,
+                exampleRowValues: resolved?.exampleRowValues,
                 isOutlineExample: Boolean(resolved?.isOutlineExample),
                 tags: resolved?.tags,
                 line: resolved?.line ?? line,
