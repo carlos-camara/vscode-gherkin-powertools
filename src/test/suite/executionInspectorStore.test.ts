@@ -3,6 +3,7 @@ import {
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
     LEGAL_STEP_TRANSITIONS,
+    assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
     buildScenarioOutlineResults,
     canTransitionRunStatus,
@@ -1944,5 +1945,122 @@ suite('Execution Inspector Store & Models Test Suite', () => {
 
         const allMap = buildAllScenarioOutlineResults(run, { isWorkspaceTrusted: true });
         assert.strictEqual(Object.keys(allMap).length, 4);
+    });
+
+    test('Historical metadata preservation: freezes snapshots/arrays, blocks terminal step mutation, evaluates source freshness, and labels missing metadata Unknown', () => {
+        const externalCols = ['tier', 'amount'];
+        const externalVals = ['gold', '100'];
+        const externalTags = ['@smoke'];
+        const externalSnapshots: Record<string, any> = {
+            'file:///ws/orders.feature': {
+                uri: 'file:///ws/orders.feature',
+                canonicalUri: 'file:///ws/orders.feature',
+                contentHash: 'hash-v1',
+                byteLength: 120,
+                capturedAt: 1000
+            }
+        };
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'hist-immut-1',
+            name: 'Historical Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws',
+            capabilities: BEHAVE_CAPABILITIES,
+            sourceSnapshots: externalSnapshots,
+            totalSelected: 3,
+            timestamp: 1000
+        });
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'hist-immut-1',
+            scenario: {
+                id: 'orders#scenario:6',
+                featureId: 'file:///ws/orders.feature#feature',
+                featureName: 'Orders',
+                featureUri: 'file:///ws/orders.feature',
+                scenarioId: 'orders#scenario:2',
+                scenarioName: 'Tier Pricing',
+                exampleGroup: 'Standard',
+                exampleGroupIndex: 0,
+                exampleRowIndex: 0,
+                exampleColumns: externalCols,
+                exampleValues: externalVals,
+                isOutlineExample: true,
+                tags: externalTags,
+                line: 6
+            }
+        });
+        // Scenario with completely missing metadata -> labeled Unknown cleanly
+        store.applyEvent({
+            type: 'scenario_enqueued',
+            runId: 'hist-immut-1',
+            scenario: {
+                id: 'missing#scenario:1',
+                featureId: '',
+                featureName: '   ',
+                scenarioId: 'missing#outline',
+                scenarioName: '',
+                isOutlineExample: true
+            }
+        });
+
+        store.applyEvent({ type: 'scenario_started', runId: 'hist-immut-1', scenarioId: 'orders#scenario:6', timestamp: 1010 });
+        store.applyEvent({ type: 'step_finished', runId: 'hist-immut-1', scenarioId: 'orders#scenario:6', stepId: 'st-1', text: 'tier gold', status: 'passed', durationMs: 10 });
+
+        // Active run permits caching resolved step implementation
+        store.setStepImplementationLocation('hist-immut-1', 'orders#scenario:6', 'st-1', {
+            uri: 'file:///ws/steps/orders.py',
+            line: 12,
+            displayPath: 'orders.py'
+        });
+        store.applyEvent({ type: 'scenario_finished', runId: 'hist-immut-1', scenarioId: 'orders#scenario:6', status: 'passed', durationMs: 15, endTime: 1025 });
+        store.applyEvent({ type: 'scenario_started', runId: 'hist-immut-1', scenarioId: 'missing#scenario:1', timestamp: 1030 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'hist-immut-1', scenarioId: 'missing#scenario:1', status: 'passed', durationMs: 5, endTime: 1035 });
+        store.applyEvent({ type: 'run_finished', runId: 'hist-immut-1', timestamp: 1050 });
+
+        // Mutating caller inputs AFTER applyEvent must never affect stored historical metadata
+        externalCols.push('injected');
+        externalVals[0] = 'corrupted';
+        externalTags.push('@mutated');
+        externalSnapshots['file:///ws/orders.feature'].contentHash = 'corrupted';
+
+        // Attempting to overwrite step implementation on a TERMINAL run must be ignored
+        store.setStepImplementationLocation('hist-immut-1', 'orders#scenario:6', 'st-1', {
+            uri: 'file:///ws/steps/edited_later.py',
+            line: 99,
+            displayPath: 'edited_later.py'
+        });
+
+        const run = store.getRun('hist-immut-1')!;
+        const scRecorded = run.scenarios[0];
+        const scMissing = run.scenarios[1];
+
+        assert.deepStrictEqual(scRecorded.exampleColumns, ['tier', 'amount']);
+        assert.deepStrictEqual(scRecorded.exampleValues, ['gold', '100']);
+        assert.deepStrictEqual(scRecorded.tags, ['@smoke']);
+        assert.strictEqual(Object.isFrozen(scRecorded.exampleValues), true);
+        assert.strictEqual(Object.isFrozen(run.sourceSnapshots), true);
+        assert.strictEqual(run.sourceSnapshots?.['file:///ws/orders.feature']?.contentHash, 'hash-v1');
+        assert.strictEqual(scRecorded.steps[0].implementationLocation?.line, 12, 'Terminal historical run must ignore retroactive step location mutations');
+
+        // Missing metadata labeled explicitly as Unknown
+        assert.strictEqual(scMissing.featureName, 'Unknown Feature');
+        assert.strictEqual(scMissing.scenarioName, 'Unknown Scenario');
+        const missingOutline = buildScenarioOutlineResults(run, scMissing, { isWorkspaceTrusted: true })!;
+        assert.strictEqual(missingOutline.blocks[0].groupName, 'Unknown Examples');
+        assert.deepStrictEqual(missingOutline.blocks[0].rows[0].values, ['Unknown']);
+        assert.strictEqual(missingOutline.blocks[0].rows[0].hasMissingMetadata, true);
+        assert.strictEqual(missingOutline.blocks[0].rows[0].sourceFreshness?.state, 'unknown');
+
+        // Source freshness states: current, modified, deleted, unknown
+        const snap = run.sourceSnapshots!['file:///ws/orders.feature'];
+        assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', snap, { exists: true, contentHash: 'hash-v1' }).state, 'current');
+        assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', snap, { exists: true, contentHash: 'hash-v2' }).state, 'modified');
+        assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', snap, { exists: false }).state, 'deleted');
+        assert.strictEqual(assessHistoricalSourceFreshness('file:///ws/orders.feature', undefined, { exists: true, contentHash: 'hash-v1' }).state, 'unknown');
+        assert.strictEqual(assessHistoricalSourceFreshness(undefined, undefined, undefined).state, 'unknown');
     });
 });

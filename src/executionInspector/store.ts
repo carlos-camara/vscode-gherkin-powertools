@@ -17,6 +17,7 @@ import {
     isTerminalRunStatus,
     isTerminalScenarioStatus,
     isTerminalStepStatus,
+    normalizeCanonicalComparisonUri,
     normalizeStatus
 } from './models';
 
@@ -87,6 +88,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return; // Guard against duplicate run_started
                 }
                 this.sequenceCounter++;
+                let frozenSnapshots: Readonly<Record<string, import('./models').SourceFileSnapshot>> | undefined;
+                if (event.sourceSnapshots) {
+                    const copy: Record<string, import('./models').SourceFileSnapshot> = {};
+                    for (const [k, snap] of Object.entries(event.sourceSnapshots)) {
+                        const normKey = normalizeCanonicalComparisonUri(k) || k;
+                        copy[normKey] = Object.freeze({ ...snap });
+                    }
+                    frozenSnapshots = Object.freeze(copy);
+                }
                 const run: ExecutionRun = {
                     id: event.runId,
                     sequenceNumber: this.sequenceCounter,
@@ -98,7 +108,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                     projectName: event.projectName,
                     status: 'running',
                     capabilities: { ...event.capabilities },
-                    selection: event.selection ? { ...event.selection } : undefined,
+                    selection: event.selection ? Object.freeze({ ...event.selection }) : undefined,
+                    sourceSnapshots: frozenSnapshots,
                     startTime: event.timestamp,
                     totalSelected: Math.max(0, event.totalSelected),
                     scenarios: [],
@@ -153,12 +164,12 @@ export class ExecutionResultStore implements vscode.Disposable {
                     workspaceId: run.workspaceId,
                     workspaceName: run.workspaceName,
                     framework: run.framework,
-                    featureId: event.scenario.featureId,
-                    featureName: event.scenario.featureName,
+                    featureId: event.scenario.featureId || 'unknown-feature',
+                    featureName: (event.scenario.featureName || '').trim() || 'Unknown Feature',
                     featureUri: event.scenario.featureUri,
                     ruleName: event.scenario.ruleName,
                     scenarioId: event.scenario.scenarioId,
-                    scenarioName: event.scenario.scenarioName,
+                    scenarioName: (event.scenario.scenarioName || '').trim() || 'Unknown Scenario',
                     exampleId: event.scenario.exampleId,
                     exampleGroup: event.scenario.exampleGroup,
                     exampleGroupIndex: event.scenario.exampleGroupIndex,
@@ -166,10 +177,10 @@ export class ExecutionResultStore implements vscode.Disposable {
                     exampleRowIndex: event.scenario.exampleRowIndex,
                     exampleLabel: event.scenario.exampleLabel,
                     exampleRowValues: event.scenario.exampleRowValues,
-                    exampleColumns: event.scenario.exampleColumns ? [...event.scenario.exampleColumns] : undefined,
-                    exampleValues: event.scenario.exampleValues ? [...event.scenario.exampleValues] : undefined,
+                    exampleColumns: event.scenario.exampleColumns ? Object.freeze([...event.scenario.exampleColumns]) as string[] : undefined,
+                    exampleValues: event.scenario.exampleValues ? Object.freeze([...event.scenario.exampleValues]) as string[] : undefined,
                     isOutlineExample: event.scenario.isOutlineExample,
-                    tags: event.scenario.tags ? [...event.scenario.tags] : undefined,
+                    tags: event.scenario.tags ? Object.freeze([...event.scenario.tags]) as string[] : undefined,
                     line: event.scenario.line,
                     status: 'pending',
                     steps: [],
@@ -207,11 +218,11 @@ export class ExecutionResultStore implements vscode.Disposable {
                     id: event.scenarioId,
                     testItemId: event.testItemId,
                     featureId: event.featureId || 'unknown-feature',
-                    featureName: event.featureName || 'Unknown Feature',
+                    featureName: (event.featureName || '').trim() || 'Unknown Feature',
                     featureUri: event.featureUri,
                     ruleName: event.ruleName,
                     scenarioId: event.scenarioId,
-                    scenarioName: event.scenarioName || 'Unnamed Scenario',
+                    scenarioName: (event.scenarioName || '').trim() || 'Unknown Scenario',
                     exampleId: event.exampleId,
                     exampleGroup: event.exampleGroup,
                     exampleGroupIndex: event.exampleGroupIndex,
@@ -764,8 +775,8 @@ export class ExecutionResultStore implements vscode.Disposable {
     }
 
     /**
-     * Caches a lazily resolved step implementation location on an existing step
-     * without re-running step matching unnecessarily.
+     * Caches a lazily resolved step implementation location on a step once,
+     * never overwriting an already-recorded authoritative implementation location.
      */
     public setStepImplementationLocation(
         runId: string,
@@ -778,10 +789,10 @@ export class ExecutionResultStore implements vscode.Disposable {
             return;
         }
         const step = scenario.steps.find(s => s.id === stepId);
-        if (!step) {
-            return;
+        if (!step || step.implementationLocation) {
+            return; // Write-once: never overwrite recorded step metadata
         }
-        step.implementationLocation = location;
+        step.implementationLocation = Object.freeze({ ...location });
     }
 
     /**
@@ -999,12 +1010,12 @@ export class ExecutionResultStore implements vscode.Disposable {
             workspaceId: run.workspaceId,
             workspaceName: run.workspaceName,
             framework: run.framework,
-            featureId: seed.featureId,
-            featureName: seed.featureName,
+            featureId: seed.featureId || 'unknown-feature',
+            featureName: (seed.featureName || '').trim() || 'Unknown Feature',
             featureUri: seed.featureUri,
             ruleName: seed.ruleName,
             scenarioId: seed.scenarioId,
-            scenarioName: seed.scenarioName,
+            scenarioName: (seed.scenarioName || '').trim() || 'Unknown Scenario',
             exampleId: seed.exampleId,
             exampleGroup: seed.exampleGroup,
             exampleGroupIndex: seed.exampleGroupIndex,
@@ -1012,10 +1023,10 @@ export class ExecutionResultStore implements vscode.Disposable {
             exampleRowIndex: seed.exampleRowIndex,
             exampleLabel: seed.exampleLabel,
             exampleRowValues: seed.exampleRowValues,
-            exampleColumns: seed.exampleColumns ? [...seed.exampleColumns] : undefined,
-            exampleValues: seed.exampleValues ? [...seed.exampleValues] : undefined,
+            exampleColumns: seed.exampleColumns ? Object.freeze([...seed.exampleColumns]) as string[] : undefined,
+            exampleValues: seed.exampleValues ? Object.freeze([...seed.exampleValues]) as string[] : undefined,
             isOutlineExample: seed.isOutlineExample,
-            tags: seed.tags ? [...seed.tags] : undefined,
+            tags: seed.tags ? Object.freeze([...seed.tags]) as string[] : undefined,
             line: seed.line,
             status: 'pending',
             steps: [],

@@ -2862,4 +2862,153 @@ Feature: Debug Feature
             clearAllExecutionReservations();
         }
     });
+
+    test('Historical metadata integration: editing or deleting feature after run preserves original duplicate row values, marks stale/deleted navigation, and recovers cleanly on new run', async () => {
+        clearAllExecutionReservations();
+        const wsRoot = vscode.Uri.file(path.join(tempDir, 'hist-int-ws')).fsPath;
+        fs.mkdirSync(wsRoot, { recursive: true });
+        const historyUri = vscode.Uri.file(path.join(wsRoot, 'history.feature'));
+        const freshUri = vscode.Uri.file(path.join(wsRoot, 'fresh.feature'));
+
+        fs.writeFileSync(historyUri.fsPath, [
+            'Feature: Order History',           // 1
+            '  Scenario Outline: Order tiers',  // 2
+            '    Given tier <tier> for <amt>',  // 3
+            '    Examples: Original Block',     // 4
+            '      | tier   | amt |',           // 5
+            '      | gold   | 100 |',           // 6 (duplicate 1)
+            '      | gold   | 100 |',           // 7 (duplicate 2)
+            '      | silver | 50  |'            // 8
+        ].join('\n'));
+        fs.writeFileSync(freshUri.fsPath, [
+            'Feature: Fresh Suite',
+            '  Scenario: Healthy check',
+            '    Given ok'
+        ].join('\n'));
+
+        const wsFolder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(wsRoot), name: 'hist-int-ws', index: 0 };
+        (vscode.workspace as any).getWorkspaceFolder = () => wsFolder;
+
+        const store = new ExecutionResultStore();
+        const uniqueId = `gherkin-tests-hist-int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const mockCtx = { subscriptions: [] } as unknown as vscode.ExtensionContext;
+        const histController = new GherkinTestController(mockCtx, configService, uniqueId, store);
+
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        const priv = histController as any;
+        const historyFileItem = priv.getOrCreateFile(historyUri);
+        const freshFileItem = priv.getOrCreateFile(freshUri);
+        await priv.parseTestsInFileContents(historyFileItem);
+        await priv.parseTestsInFileContents(freshFileItem);
+
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const targetArg = args[args.length - 1] || '';
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => {};
+            setTimeout(() => {
+                if (targetArg.toLowerCase().includes('fresh.feature')) {
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Healthy check"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
+                    child.emit('close', 0);
+                    return;
+                }
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":6,"name":"Order tiers"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":6,"status":"passed"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":7,"name":"Order tiers"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":7,"status":"failed","error_message":"AssertionError: row 7 failed"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":8,"name":"Order tiers"}}\n'));
+                child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":8,"status":"passed"}}\n'));
+                child.emit('close', 1);
+            }, 10);
+            return child;
+        };
+
+        try {
+            // 1. Run 1 captures immutable source snapshot & exact duplicate row metadata
+            const cts1 = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([historyFileItem]), cts1.token, 'run');
+            cts1.dispose();
+
+            const run1 = store.getLatestRun()!;
+            assert.ok(run1.sourceSnapshots && Object.keys(run1.sourceSnapshots).length === 1, 'Run start must capture source snapshot');
+            const snapCurrent = buildInspectorSnapshot(store, undefined);
+            assert.strictEqual(snapCurrent.selectedRun?.hasStaleSources, false);
+            assert.strictEqual(snapCurrent.selectedRun?.hasDeletedSources, false);
+            assert.strictEqual(snapCurrent.selectedRun?.scenarios[0].sourceFreshness?.state, 'current');
+
+            // 2. Edit feature heavily on disk & re-parse TestController (rename feature/outline, overwrite cell values, shift lines)
+            fs.writeFileSync(historyUri.fsPath, [
+                '# Added header comment',
+                'Feature: Completely Renamed Feature',
+                '  Scenario Outline: Renamed Outline',
+                '    Given tier <tier> for <amt>',
+                '    Examples: Replaced Block',
+                '      | tier     | amt |',
+                '      | platinum | 999 |'
+            ].join('\n'));
+            await priv.parseTestsInFileContents(historyFileItem);
+
+            // Historical Run 1 MUST remain completely unchanged (never reconstructed from edited file!)
+            const snapAfterEdit = buildInspectorSnapshot(store, undefined);
+            assert.strictEqual(snapAfterEdit.selectedRun?.hasStaleSources, true, 'Edited feature must flag stale navigation');
+            assert.strictEqual(snapAfterEdit.selectedRun?.hasDeletedSources, false);
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios.length, 3);
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios[0].featureName, 'Order History');
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios[0].scenarioName, 'Order tiers');
+            assert.deepStrictEqual(snapAfterEdit.selectedRun?.scenarios[0].exampleValues, ['gold', '100']);
+            assert.deepStrictEqual(snapAfterEdit.selectedRun?.scenarios[1].exampleValues, ['gold', '100']);
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios[0].status, 'passed');
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios[1].status, 'failed');
+            assert.strictEqual(snapAfterEdit.selectedRun?.scenarios[0].sourceFreshness?.state, 'modified');
+
+            const editedRowId = snapAfterEdit.selectedRun!.scenarios[0].id;
+            const editedOutline = snapAfterEdit.selectedRun!.outlineResultsByScenarioId![editedRowId];
+            assert.strictEqual(editedOutline.blocks[0].groupName, 'Original Block');
+            assert.deepStrictEqual(editedOutline.blocks[0].rows[0].values, ['gold', '100']);
+            assert.strictEqual(editedOutline.blocks[0].rows[0].isStaleNavigation, true);
+            assert.strictEqual(editedOutline.blocks[0].rows[0].canNavigate, true);
+
+            // 3. Delete feature from disk -> historical results STILL preserved, navigation/rerun disabled cleanly
+            fs.unlinkSync(historyUri.fsPath);
+            const snapAfterDelete = buildInspectorSnapshot(store, undefined);
+            assert.strictEqual(snapAfterDelete.selectedRun?.hasDeletedSources, true, 'Deleted feature must be detected');
+            assert.strictEqual(snapAfterDelete.selectedRun?.scenarios[0].sourceFreshness?.state, 'deleted');
+            assert.deepStrictEqual(snapAfterDelete.selectedRun?.scenarios[0].exampleValues, ['gold', '100']);
+
+            const deletedOutline = snapAfterDelete.selectedRun!.outlineResultsByScenarioId![editedRowId];
+            assert.strictEqual(deletedOutline.blocks[0].rows[0].isStaleNavigation, true);
+            assert.strictEqual(deletedOutline.blocks[0].rows[0].canNavigate, false, 'Deleted source must disable navigation');
+            assert.strictEqual(deletedOutline.blocks[0].rows[0].canRerun, false, 'Deleted source must disable row rerun');
+
+            // Failed rerun path on deleted file leaves no inconsistent state
+            const failedRerun = await histController.rerunTarget(historyUri, 6);
+            assert.strictEqual(failedRerun.executed, false);
+            assert.ok(failedRerun.reason?.includes('no longer exists'));
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // 4. Normal success case on fresh.feature immediately afterwards stays healthy and unaffected
+            const ctsFresh = new vscode.CancellationTokenSource();
+            await priv.runHandler(new vscode.TestRunRequest([freshFileItem]), ctsFresh.token, 'run');
+            ctsFresh.dispose();
+            const freshSnap = buildInspectorSnapshot(store, undefined);
+            assert.strictEqual(freshSnap.selectedRun?.status, 'passed');
+            assert.strictEqual(freshSnap.selectedRun?.hasStaleSources, false);
+            assert.strictEqual(freshSnap.selectedRun?.hasDeletedSources, false);
+            assert.strictEqual(freshSnap.selectedRun?.scenarios[0].sourceFreshness?.state, 'current');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+            histController.dispose();
+            store.dispose();
+            clearAllExecutionReservations();
+        }
+    });
 });
