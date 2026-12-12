@@ -13,6 +13,9 @@ import {
     resolveBehaveExecutionDetails,
     runBehaveForTestRun,
     activeExecutions,
+    tryReserveExecution,
+    terminateOwnedProcessTree,
+    disposeAllActiveExecutions,
     InvalidExecutionExecutableError
 } from '../../execution';
 import { ConfigurationService } from '../../configuration';
@@ -814,7 +817,10 @@ suite('Execution Test Suite', () => {
         const cp = require('child_process');
         const originalSpawn = cp.spawn;
         const spawnedChildren: any[] = [];
-        cp.spawn = () => {
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
             const EventEmitter = require('events');
             const child: any = new EventEmitter();
             child.stdout = new EventEmitter();
@@ -1058,6 +1064,350 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after invalid executable error');
         } finally {
             (vscode.window as any).showErrorMessage = origShowErr;
+        }
+    });
+
+    test('Cancellation hardening: cancel before spawn skips process and debug launch with zero active executions', async () => {
+        const uri = vscode.Uri.file('/workspace/features/cancel_before_spawn.feature');
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        let spawnCount = 0;
+        cp.spawn = () => {
+            spawnCount++;
+            throw new Error('cp.spawn must not be called when token is already cancelled');
+        };
+
+        const cts = new vscode.CancellationTokenSource();
+        cts.cancel();
+
+        try {
+            const exitCode = await runBehaveForTestRun(uri, 5, mockConfigService, () => {}, cts.token);
+            assert.strictEqual(exitCode, null);
+            assert.strictEqual(spawnCount, 0);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            startDebuggingCalledWith = undefined;
+            await debugBehave(uri, 5, mockConfigService, undefined, cts.token);
+            assert.strictEqual(startDebuggingCalledWith, undefined, 'debugBehave must not launch a debug session when pre-cancelled');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Cancellation hardening: cancel during streaming output kills once, detaches listeners, and drops late chunks', async () => {
+        const uri = vscode.Uri.file('/workspace/features/cancel_during_output.feature');
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        let spawnedChild: any;
+        let killCount = 0;
+        let spawnOptions: any;
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            spawnOptions = opts;
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => { killCount++; };
+            spawnedChild = child;
+            return child;
+        };
+
+        const outputs: string[] = [];
+        const events: any[] = [];
+        const cts = new vscode.CancellationTokenSource();
+
+        try {
+            const runPromise = runBehaveForTestRun(
+                uri,
+                10,
+                mockConfigService,
+                (text: string) => outputs.push(text),
+                cts.token,
+                (ev: any) => events.push(ev)
+            );
+
+            await new Promise(r => setTimeout(r, 15));
+            assert.ok(spawnedChild, 'Child process should have spawned');
+            assert.strictEqual(spawnOptions.shell, false);
+            assert.strictEqual(spawnOptions.detached, process.platform !== 'win32');
+
+            // Emit first chunk before cancelling
+            spawnedChild.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":10,"name":"Midstream"}}\n'));
+            spawnedChild.stdout.emit('data', Buffer.from('Before cancel line\n'));
+            assert.strictEqual(events.length, 1);
+            assert.ok(outputs.some(o => o.includes('Before cancel line')));
+
+            // Cancel mid-stream
+            cts.cancel();
+            const exitCode = await runPromise;
+            assert.strictEqual(exitCode, null);
+            assert.strictEqual(killCount, 1);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // Listeners must be detached so late chunks / late close never leak
+            assert.strictEqual(spawnedChild.stdout.listenerCount('data'), 0);
+            assert.strictEqual(spawnedChild.stderr.listenerCount('data'), 0);
+            assert.strictEqual(spawnedChild.listenerCount('close'), 0);
+            assert.strictEqual(spawnedChild.listenerCount('error'), 0);
+
+            const outputCountAtCancel = outputs.length;
+            spawnedChild.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":10,"status":"failed"}}\n'));
+            spawnedChild.stderr.emit('data', Buffer.from('Late stderr after cancel\n'));
+            spawnedChild.emit('close', 1);
+
+            assert.strictEqual(events.length, 1, 'Late post-cancel events must not be delivered after listener detachment');
+            assert.strictEqual(outputs.length, outputCountAtCancel, 'Late post-cancel output must not be delivered');
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Cancellation hardening: cancel after normal process exit is a safe no-op and never kills exited child', async () => {
+        const uri = vscode.Uri.file('/workspace/features/cancel_after_exit.feature');
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        let killCount = 0;
+        let spawnedChild: any;
+        cp.spawn = () => {
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.exitCode = null;
+            child.kill = () => { killCount++; };
+            spawnedChild = child;
+            setTimeout(() => {
+                child.stdout.emit('data', Buffer.from('All scenarios passed\n'));
+                child.exitCode = 0;
+                child.emit('close', 0);
+            }, 10);
+            return child;
+        };
+
+        const cts = new vscode.CancellationTokenSource();
+        try {
+            const exitCode = await runBehaveForTestRun(uri, undefined, mockConfigService, () => {}, cts.token);
+            assert.strictEqual(exitCode, 0);
+            assert.strictEqual(activeExecutions.size, 0);
+
+            // Trigger cancellation AFTER process has already exited and settled
+            cts.cancel();
+            assert.strictEqual(killCount, 0, 'Exited child must never be killed by a late cancel');
+            assert.strictEqual(spawnedChild.listenerCount('close'), 0);
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cts.dispose();
+            cp.spawn = originalSpawn;
+        }
+    });
+
+    test('Cancellation hardening: repeated cancel signals are idempotent in runBehaveForTestRun and debugBehave', async () => {
+        const uri = vscode.Uri.file('/workspace/features/repeat_cancel.feature');
+        const cp = require('child_process');
+        const originalSpawn = cp.spawn;
+        const EventEmitter = require('events');
+
+        let killCount = 0;
+        cp.spawn = (cmd: string, args?: string[], opts?: any) => {
+            if (!Array.isArray(args) || !args.includes('vscode_behave_formatter:VSCodeFormatter')) {
+                return originalSpawn(cmd, args, opts);
+            }
+            const child: any = new EventEmitter();
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.kill = () => { killCount++; };
+            return child;
+        };
+
+        // Custom token that allows firing cancellation listeners multiple times to test idempotency
+        const listeners: Array<(e: any) => any> = [];
+        let cancelled = false;
+        const multiCancelToken: vscode.CancellationToken = {
+            get isCancellationRequested() { return cancelled; },
+            onCancellationRequested(cb: (e: any) => any) {
+                listeners.push(cb);
+                return { dispose: () => {} };
+            }
+        };
+
+        try {
+            const runPromise = runBehaveForTestRun(uri, 7, mockConfigService, () => {}, multiCancelToken);
+            await new Promise(r => setTimeout(r, 15));
+
+            cancelled = true;
+            // Fire cancellation 3 times in a row
+            for (let i = 0; i < 3; i++) {
+                for (const fn of [...listeners]) { fn(undefined); }
+            }
+
+            const exitCode = await runPromise;
+            assert.strictEqual(exitCode, null);
+            assert.strictEqual(killCount, 1, 'Repeated cancellation must terminate the child at most once');
+            assert.strictEqual(activeExecutions.size, 0);
+        } finally {
+            cp.spawn = originalSpawn;
+        }
+
+        // Now verify debugBehave cancellation stops active debug session, deletes temp events file, and releases reservation
+        const origOnDidStart = vscode.debug.onDidStartDebugSession;
+        const origOnDidTerminate = vscode.debug.onDidTerminateDebugSession;
+        const origStopDebugging = vscode.debug.stopDebugging;
+
+        let startSessionCb: ((session: vscode.DebugSession) => void) | undefined;
+        let stopCalls = 0;
+        let createdEventsFile: string | undefined;
+
+        (vscode.debug as any).onDidStartDebugSession = (cb: (s: vscode.DebugSession) => void) => {
+            startSessionCb = cb;
+            return { dispose: () => {} };
+        };
+        (vscode.debug as any).onDidTerminateDebugSession = () => ({ dispose: () => {} });
+        (vscode.debug as any).stopDebugging = async () => { stopCalls++; };
+        (vscode.debug as any).startDebugging = async (_folder: any, config: vscode.DebugConfiguration) => {
+            createdEventsFile = config.env?.VSCODE_BEHAVE_EVENTS_FILE;
+            const fakeSession = { id: 'dbg-1', name: config.name, type: 'python', configuration: config } as unknown as vscode.DebugSession;
+            startSessionCb?.(fakeSession);
+            return true;
+        };
+
+        const dbgListeners: Array<(e: any) => any> = [];
+        let dbgCancelled = false;
+        const dbgMultiToken: vscode.CancellationToken = {
+            get isCancellationRequested() { return dbgCancelled; },
+            onCancellationRequested(cb: (e: any) => any) {
+                dbgListeners.push(cb);
+                return { dispose: () => {} };
+            }
+        };
+
+        try {
+            const dbgPromise = debugBehave(uri, 12, mockConfigService, () => {}, dbgMultiToken);
+            await new Promise(r => setTimeout(r, 15));
+            assert.ok(createdEventsFile && fs.existsSync(createdEventsFile), 'Temp events file should exist during debug session');
+            assert.strictEqual(activeExecutions.size, 1);
+
+            dbgCancelled = true;
+            for (const fn of [...dbgListeners]) { fn(undefined); }
+            for (const fn of [...dbgListeners]) { fn(undefined); }
+
+            await dbgPromise;
+            assert.strictEqual(stopCalls >= 1, true, 'debugBehave cancellation must request vscode.debug.stopDebugging');
+            assert.strictEqual(fs.existsSync(createdEventsFile!), false, 'Temp events file must be removed on cancellation');
+            assert.strictEqual(activeExecutions.size, 0, 'Debug reservation must be released after cancellation');
+        } finally {
+            (vscode.debug as any).onDidStartDebugSession = origOnDidStart;
+            (vscode.debug as any).onDidTerminateDebugSession = origOnDidTerminate;
+            (vscode.debug as any).stopDebugging = origStopDebugging;
+        }
+    });
+
+    test('Process cleanup: terminateOwnedProcessTree uses platform-appropriate tree kill and skips exited processes', () => {
+        // 1. Already exited child -> safe no-op
+        let exitedKillCalled = false;
+        const exitedResult = terminateOwnedProcessTree(
+            { pid: 9999, killed: false, exitCode: 0, signalCode: null, kill: () => { exitedKillCalled = true; return true; } },
+            { platform: 'win32', spawnFn: (() => { throw new Error('Should not spawn taskkill for exited child'); }) as any }
+        );
+        assert.strictEqual(exitedResult, false);
+        assert.strictEqual(exitedKillCalled, false);
+
+        // 2. Windows process-tree kill via taskkill /pid <pid> /T /F (shell: false)
+        const spawnedKillers: Array<{ cmd: string; args: string[]; opts: any }> = [];
+        let winChildKillCalled = false;
+        const winResult = terminateOwnedProcessTree(
+            { pid: 4242, killed: false, exitCode: null, signalCode: null, kill: () => { winChildKillCalled = true; return true; } },
+            {
+                platform: 'win32',
+                spawnFn: ((cmd: string, args: string[], opts: any) => {
+                    spawnedKillers.push({ cmd, args, opts });
+                    return { on: () => {} };
+                }) as any
+            }
+        );
+        assert.strictEqual(winResult, true);
+        assert.strictEqual(spawnedKillers.length, 1);
+        assert.strictEqual(spawnedKillers[0].cmd, 'taskkill');
+        assert.deepStrictEqual(spawnedKillers[0].args, ['/pid', '4242', '/T', '/F']);
+        assert.strictEqual(spawnedKillers[0].opts.shell, false);
+        assert.strictEqual(spawnedKillers[0].opts.windowsHide, true);
+        assert.strictEqual(winChildKillCalled, true);
+
+        // 3. POSIX process-group kill via negative PID (-pid, SIGKILL)
+        const killedPids: Array<{ pid: number; sig: any }> = [];
+        let posixFallbackCalled = false;
+        const posixResult = terminateOwnedProcessTree(
+            { pid: 5151, killed: false, exitCode: null, signalCode: null, kill: () => { posixFallbackCalled = true; return true; } },
+            {
+                platform: 'linux',
+                killPidFn: (pid, sig) => { killedPids.push({ pid, sig }); }
+            }
+        );
+        assert.strictEqual(posixResult, true);
+        assert.deepStrictEqual(killedPids, [{ pid: -5151, sig: 'SIGKILL' }]);
+        assert.strictEqual(posixFallbackCalled, false);
+
+        // 4. POSIX fallback to child.kill('SIGKILL') if process-group kill throws ESRCH
+        let fallbackSignal: any;
+        const fallbackResult = terminateOwnedProcessTree(
+            { pid: 6161, killed: false, exitCode: null, signalCode: null, kill: (sig?: any) => { fallbackSignal = sig; return true; } },
+            {
+                platform: 'darwin',
+                killPidFn: () => { throw new Error('ESRCH'); }
+            }
+        );
+        assert.strictEqual(fallbackResult, true);
+        assert.strictEqual(fallbackSignal, 'SIGKILL');
+    });
+
+    test('Process cleanup: disposeAllActiveExecutions stops tracked processes, tasks, and debug sessions', () => {
+        const origStopDebugging = vscode.debug.stopDebugging;
+        let processKilled = false;
+        let taskTerminated = false;
+        let debugStopped = false;
+
+        (vscode.debug as any).stopDebugging = async () => { debugStopped = true; };
+
+        try {
+            const resProc = tryReserveExecution(vscode.Uri.file('/workspace/features/p1.feature'), 1, 'testrun')!;
+            resProc.bind({
+                pid: undefined,
+                killed: false,
+                exitCode: null,
+                signalCode: null,
+                kill: () => { processKilled = true; return true; }
+            } as any);
+
+            const resTask = tryReserveExecution(vscode.Uri.file('/workspace/features/p2.feature'), 2, 'task')!;
+            resTask.bind({
+                task: {} as vscode.Task,
+                terminate: () => { taskTerminated = true; }
+            } as vscode.TaskExecution);
+
+            const resDebug = tryReserveExecution(vscode.Uri.file('/workspace/features/p3.feature'), 3, 'debug')!;
+            resDebug.bind({
+                id: 'dbg-active',
+                name: 'Debug Behave (PowerTools)',
+                type: 'python',
+                configuration: { type: 'python', name: 'Debug Behave (PowerTools)', request: 'launch' }
+            } as unknown as vscode.DebugSession);
+
+            assert.strictEqual(activeExecutions.size, 3);
+            disposeAllActiveExecutions();
+
+            assert.strictEqual(activeExecutions.size, 0, 'All active execution entries must be cleared on dispose');
+            assert.strictEqual(processKilled, true, 'Owned child process must be terminated on dispose');
+            assert.strictEqual(taskTerminated, true, 'Owned task execution must be terminated on dispose');
+            assert.strictEqual(debugStopped, true, 'Owned debug session must be stopped on dispose');
+        } finally {
+            (vscode.debug as any).stopDebugging = origStopDebugging;
         }
     });
 });

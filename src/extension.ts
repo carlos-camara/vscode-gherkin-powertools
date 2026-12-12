@@ -23,7 +23,7 @@ import { WorkspaceGraph } from './graph';
 import { metricsLogger } from './metrics';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
-import { registerExecutionListeners } from './execution';
+import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
 import { showDiagnosticsReport } from './diagnostics';
 import { showOnboardingNotificationIfNeeded, FirstRunExperience } from './onboarding';
 import { showCommandCenter } from './commandCenter';
@@ -407,6 +407,7 @@ export async function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+    disposeAllActiveExecutions();
     discoveryService.dispose();
     featureDiscoveryService.dispose();
 }
