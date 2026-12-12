@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 import {
     CumulativeStepCost,
@@ -16,9 +17,11 @@ import {
     RunComparisonDelta,
     ScenarioExecution,
     ScenarioOutlineResultsView,
+    ScenarioSourceFreshness,
     SourceLocationRef,
     StepExecution,
     TagBreakdownEntry,
+    assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
     computeCumulativeStepCosts,
     computeExecutionCounts,
@@ -33,6 +36,7 @@ import {
     formatExecutionSummaryMarkdown,
     isFailureStatus,
     isTerminalRunStatus,
+    normalizeCanonicalComparisonUri,
     stripAnsi
 } from './models';
 import { ExecutionResultStore } from './store';
@@ -40,6 +44,7 @@ import { SymbolCache } from '../cache';
 import { dialectService } from '../dialect';
 import { isAllowedOpenFileUri, safeJsonForInlineScript } from '../statistics';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
+import { ResourceIdentity } from '../utils/resourceIdentity';
 
 export interface ExecutionTargetRunner {
     rerunTarget(uri: vscode.Uri, line?: number): Promise<{ executed: boolean; reason?: string }>;
@@ -91,6 +96,7 @@ export interface InspectorScenarioView extends Omit<ScenarioExecution, 'steps' |
     steps: InspectorStepView[];
     error?: InspectorErrorView;
     output: string;
+    sourceFreshness?: ScenarioSourceFreshness;
 }
 
 export interface InspectorRunDetail {
@@ -104,6 +110,8 @@ export interface InspectorRunDetail {
     status: ExecutionRun['status'];
     isActive: boolean;
     isHistorical: boolean;
+    hasStaleSources?: boolean;
+    hasDeletedSources?: boolean;
     capabilities: ExecutionCapabilities;
     startTime: number;
     endTime?: number;
@@ -392,8 +400,61 @@ export function buildInspectorSnapshot(
                 ? requestedBase
                 : store.getPreviousCompletedRun(selectedRun.id);
         const comparisonDelta = computeRunComparisonDelta(selectedRun, baselineRun);
+
+        // Read-only freshness probe of recorded source files: never mutates stored historical
+        // metadata and never re-parses edited files to reconstruct past results.
+        const sourceFreshnessByUri: Record<string, ScenarioSourceFreshness> = {};
+        let hasStaleSources = false;
+        let hasDeletedSources = false;
+        for (const sc of selectedRun.scenarios) {
+            if (!sc.featureUri) {
+                continue;
+            }
+            const parsedUri = isAllowedOpenFileUri(sc.featureUri);
+            const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
+            if (!canonicalKey || sourceFreshnessByUri[canonicalKey]) {
+                continue;
+            }
+            const recordedSnap =
+                selectedRun.sourceSnapshots?.[canonicalKey] ??
+                (parsedUri ? selectedRun.sourceSnapshots?.[ResourceIdentity.getCanonicalUriString(parsedUri)] : undefined);
+            let liveProbe: { exists: boolean; contentHash?: string } | undefined;
+            if (parsedUri && parsedUri.scheme === 'file') {
+                try {
+                    const docCanonical = ResourceIdentity.getCanonicalUriString(parsedUri);
+                    const openDoc = vscode.workspace.textDocuments.find(
+                        d => ResourceIdentity.getCanonicalUriString(d.uri) === docCanonical
+                    );
+                    if (openDoc && openDoc.isDirty) {
+                        liveProbe = {
+                            exists: true,
+                            contentHash: crypto.createHash('sha256').update(openDoc.getText(), 'utf8').digest('hex')
+                        };
+                    } else if (fs.existsSync(parsedUri.fsPath)) {
+                        const rawBuf = fs.readFileSync(parsedUri.fsPath);
+                        liveProbe = {
+                            exists: true,
+                            contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex')
+                        };
+                    } else {
+                        liveProbe = { exists: false };
+                    }
+                } catch {
+                    liveProbe = undefined;
+                }
+            }
+            const freshness = assessHistoricalSourceFreshness(sc.featureUri, recordedSnap, liveProbe);
+            sourceFreshnessByUri[canonicalKey] = freshness;
+            if (freshness.state === 'modified') {
+                hasStaleSources = true;
+            } else if (freshness.state === 'deleted') {
+                hasDeletedSources = true;
+            }
+        }
+
         const outlineResultsByScenarioId = buildAllScenarioOutlineResults(selectedRun, {
-            isWorkspaceTrusted: vscode.workspace.isTrusted
+            isWorkspaceTrusted: vscode.workspace.isTrusted,
+            sourceFreshnessByUri
         });
 
         let workspaceRootPath: string | undefined;
@@ -415,6 +476,8 @@ export function buildInspectorSnapshot(
             status: selectedRun.status,
             isActive,
             isHistorical: !isActive && selectedRun.id !== latestId,
+            hasStaleSources,
+            hasDeletedSources,
             capabilities: { ...selectedRun.capabilities },
             startTime: selectedRun.startTime,
             endTime: selectedRun.endTime,
@@ -428,16 +491,23 @@ export function buildInspectorSnapshot(
             comparisonDelta,
             comparableRuns,
             outlineResultsByScenarioId,
-            scenarios: selectedRun.scenarios.map(sc => ({
-                ...sc,
-                steps: sc.steps.map(st => ({
-                    ...st,
-                    output: st.output ? stripAnsi(st.output) : undefined,
-                    error: enrichErrorForView(st.error, workspaceRootPath)
-                })),
-                error: enrichErrorForView(sc.error, workspaceRootPath),
-                output: stripAnsi(sc.output)
-            })),
+            scenarios: selectedRun.scenarios.map(sc => {
+                const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
+                const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
+                    ? sourceFreshnessByUri[canonicalKey]
+                    : { state: 'unknown' as const, reason: 'Source file identity was not recorded for this execution.' };
+                return {
+                    ...sc,
+                    sourceFreshness,
+                    steps: sc.steps.map(st => ({
+                        ...st,
+                        output: st.output ? stripAnsi(st.output) : undefined,
+                        error: enrichErrorForView(st.error, workspaceRootPath)
+                    })),
+                    error: enrichErrorForView(sc.error, workspaceRootPath),
+                    output: stripAnsi(sc.output)
+                };
+            }),
             output: stripAnsi(selectedRun.output),
             outputTruncated: selectedRun.outputTruncated,
             processError: enrichErrorForView(selectedRun.processError, workspaceRootPath),
@@ -3256,9 +3326,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     const val = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
                     return '<td><span class="outline-cell-val" title="' + esc(val) + '">' + esc(val) + '</span></td>';
                 }).join('');
-                const navTitle = row.canNavigate
-                    ? ('Open exact Examples row (line ' + row.line + ')')
-                    : 'Source navigation unavailable for this row';
+                const navTitle = row.sourceFreshness && row.sourceFreshness.state === 'deleted'
+                    ? 'Source file was deleted after this execution'
+                    : (row.sourceFreshness && row.sourceFreshness.state === 'modified'
+                        ? ('Source file edited since this run — recorded line ' + row.line + ' may be stale')
+                        : (row.canNavigate
+                            ? ('Open exact Examples row (line ' + row.line + ')')
+                            : 'Source navigation unavailable for this row'));
                 const rerunTitle = row.canRerun
                     ? 'Rerun this Examples row via TestController'
                     : (!snapshot.isWorkspaceTrusted
@@ -3498,6 +3572,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button></div>';
         } else if (run.status === 'cancelled') {
             bannerHtml = '<div class="banner warning" role="status"><div><strong>Execution cancelled</strong> — completed ' + c.completed + ' of ' + c.totalSelected + ' selected test cases.</div></div>';
+        } else if (run.hasDeletedSources) {
+            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file deleted after run</strong> — historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
+        } else if (run.hasStaleSources) {
+            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file edited after run</strong> — historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
         }
 
         // In-session comparison pills + baseline picker
@@ -4563,8 +4641,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     (canDebugSc
                         ? '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
                         : '') +
+                    (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted'
+                        ? '<span class="meta-pill delta-warn" title="' + esc(selected.sourceFreshness.reason || 'Source file was deleted after this execution') + '">Deleted source</span>'
+                        : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified'
+                            ? '<span class="meta-pill delta-warn" title="' + esc(selected.sourceFreshness.reason || 'Source file was edited after this execution') + '">Stale source</span>'
+                            : '')) +
                     (selected.featureUri && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + svgIcon('file', 12) + '<span>Open Feature</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '"' + (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted' ? ' disabled title="Source feature file was deleted after this execution"' : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? ' title="Source file was edited after this run; recorded line may be stale"' : '')) + '>' + svgIcon('file', 12) + '<span>' + (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? 'Open Feature (Stale)' : 'Open Feature') + '</span></button>'
                         : '') +
                     (isFail(selected.status)
                         ? '<button class="btn compact danger" type="button" data-action="open-failure-scenario" data-scenario-id="' + esc(selected.id) + '">Inspect Failure</button>'
@@ -6171,9 +6254,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!run || !scenario || !step) {
                     return;
                 }
+                const isTerminal = isTerminalRunStatus(run.status);
+                const staleOrDeleted = isTerminal && this.isScenarioSourceStaleOrDeleted(run, scenario);
                 let loc = step.implementationLocation;
-                if (!loc && !step.isHook) {
-                    loc = await this.resolveStepImplementation(step, scenario);
+                if (!loc && !step.isHook && !staleOrDeleted) {
+                    loc = await this.resolveStepImplementation(step, scenario, isTerminal);
                     if (loc) {
                         this.store.setStepImplementationLocation(run.id, scenario.id, step.id, loc);
                         this.pushUpdateImmediate();
@@ -6181,6 +6266,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 if (loc) {
                     await this.openSourceUri(loc.uri, loc.line);
+                } else if (staleOrDeleted) {
+                    vscode.window.showInformationMessage('Source feature file changed or was deleted after this run; step implementation cannot be reconstructed from edited files.');
                 } else {
                     vscode.window.showInformationMessage('Step implementation could not be uniquely resolved.');
                 }
@@ -6194,7 +6281,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!run || !scenario || !step || step.implementationLocation || step.isHook) {
                     return;
                 }
-                const resolved = await this.resolveStepImplementation(step, scenario);
+                const isTerminal = isTerminalRunStatus(run.status);
+                if (isTerminal && this.isScenarioSourceStaleOrDeleted(run, scenario)) {
+                    return; // Never reconstruct historical step locations from modified/deleted feature files
+                }
+                const resolved = await this.resolveStepImplementation(step, scenario, isTerminal);
                 if (resolved) {
                     this.store.setStepImplementationLocation(run.id, scenario.id, step.id, resolved);
                     this.pushUpdateImmediate();
@@ -6349,9 +6440,40 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
+    private isScenarioSourceStaleOrDeleted(run: ExecutionRun, scenario: ScenarioExecution): boolean {
+        if (!scenario.featureUri || !run.sourceSnapshots) {
+            return false;
+        }
+        const canonicalKey = normalizeCanonicalComparisonUri(scenario.featureUri);
+        const recorded = run.sourceSnapshots[canonicalKey];
+        if (!recorded) {
+            return false;
+        }
+        const parsedUri = isAllowedOpenFileUri(scenario.featureUri);
+        if (!parsedUri || parsedUri.scheme !== 'file') {
+            return false;
+        }
+        try {
+            if (!fs.existsSync(parsedUri.fsPath)) {
+                return true;
+            }
+            const rawBuf = fs.readFileSync(parsedUri.fsPath);
+            const liveHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+            return Boolean(recorded.contentHash && recorded.contentHash !== liveHash);
+        } catch {
+            return false;
+        }
+    }
+
     private async openSourceUri(rawUri: string, line?: number): Promise<void> {
         const uri = isAllowedOpenFileUri(rawUri);
         if (!uri) {
+            return;
+        }
+        if (uri.scheme === 'file' && !fs.existsSync(uri.fsPath)) {
+            vscode.window.showWarningMessage(
+                `Source file no longer exists on disk (${path.basename(uri.fsPath)}). Historical execution results remain preserved.`
+            );
             return;
         }
         try {
@@ -6374,7 +6496,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
     private async resolveStepImplementation(
         step: StepExecution,
-        scenario: ScenarioExecution
+        scenario: ScenarioExecution,
+        isTerminalRun: boolean = false
     ): Promise<SourceLocationRef | undefined> {
         try {
             const semanticType = this.inferSemanticType(step.keyword);
@@ -6389,7 +6512,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 displayPath: SourceLocationPresenter.formatShort(def.uri)
             };
         } catch {
-            if (scenario.featureUri && step.location?.line) {
+            // Never re-read edited feature files to reconstruct step semantics for completed historical runs
+            if (!isTerminalRun && scenario.featureUri && step.location?.line) {
                 try {
                     const uri = isAllowedOpenFileUri(scenario.featureUri);
                     if (uri) {

@@ -24,7 +24,7 @@ import {
     BehaveEventNormalizer,
     BehaveScenarioDescriptor
 } from './executionInspector/behaveAdapter';
-import { stripAnsi } from './executionInspector/models';
+import { SourceFileSnapshot, stripAnsi } from './executionInspector/models';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
@@ -458,6 +458,40 @@ export class GherkinTestController {
         this.controller.items.add(file);
         file.canResolveChildren = true;
         return file;
+    }
+
+    private captureSourceFileSnapshot(uri: vscode.Uri): SourceFileSnapshot | undefined {
+        try {
+            const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+            const openDoc = vscode.workspace.textDocuments.find(
+                d => ResourceIdentity.getCanonicalUriString(d.uri) === canonicalUri
+            );
+            if (openDoc && openDoc.isDirty) {
+                const text = openDoc.getText();
+                return Object.freeze({
+                    uri: uri.toString(),
+                    canonicalUri,
+                    contentHash: crypto.createHash('sha256').update(text, 'utf8').digest('hex'),
+                    byteLength: Buffer.byteLength(text, 'utf8'),
+                    capturedAt: Date.now()
+                });
+            }
+            if (uri.scheme === 'file' && fs.existsSync(uri.fsPath)) {
+                const rawBuf = fs.readFileSync(uri.fsPath);
+                const stat = fs.statSync(uri.fsPath);
+                return Object.freeze({
+                    uri: uri.toString(),
+                    canonicalUri,
+                    contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex'),
+                    byteLength: stat.size,
+                    mtimeMs: stat.mtimeMs,
+                    capturedAt: Date.now()
+                });
+            }
+        } catch {
+            // Best-effort source snapshot capture; missing fingerprint surfaces as 'unknown'
+        }
+        return undefined;
     }
 
     private async parseTestsInFileContents(fileItem: vscode.TestItem) {
@@ -1335,6 +1369,16 @@ export class GherkinTestController {
                 : undefined;
             const firstCfg = firstUri ? this.configService.getConfiguration(firstUri) : undefined;
             const configuredEnvId = (firstCfg?.behave?.localExecutable || firstCfg?.behave?.execution?.executable || '').trim() || undefined;
+            const sourceSnapshots: Record<string, SourceFileSnapshot> = {};
+            for (const target of effectiveExecutionItems) {
+                if (!target.uri) { continue; }
+                const canonical = ResourceIdentity.getCanonicalUriString(target.uri);
+                if (sourceSnapshots[canonical]) { continue; }
+                const snap = this.captureSourceFileSnapshot(target.uri);
+                if (snap) {
+                    sourceSnapshots[canonical] = snap;
+                }
+            }
             store.applyEvent({
                 type: 'run_started',
                 runId,
@@ -1350,6 +1394,7 @@ export class GherkinTestController {
                     filterSummary: safeFilterSummary,
                     environmentId: configuredEnvId
                 },
+                sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
                 totalSelected: leafItems.length,
                 timestamp: Date.now()
             });

@@ -124,6 +124,22 @@ export interface LateExecutionDiagnostic {
     error?: ExecutionError;
 }
 
+export interface SourceFileSnapshot {
+    readonly uri: string;
+    readonly canonicalUri: string;
+    readonly contentHash?: string;
+    readonly byteLength?: number;
+    readonly mtimeMs?: number;
+    readonly capturedAt: number;
+}
+
+export type HistoricalSourceFreshness = 'current' | 'modified' | 'deleted' | 'unknown';
+
+export interface ScenarioSourceFreshness {
+    state: HistoricalSourceFreshness;
+    reason?: string;
+}
+
 export type RunSelectionKind = 'full' | 'partial';
 
 export interface RunSelectionMetadata {
@@ -144,6 +160,7 @@ export interface ExecutionRun {
     status: ExecutionRunStatus;
     capabilities: ExecutionCapabilities;
     selection?: RunSelectionMetadata;
+    sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
     startTime: number;
     endTime?: number;
     durationMs?: number;
@@ -335,6 +352,9 @@ export interface ScenarioOutlineRowResult {
     canNavigate: boolean;
     canRerun: boolean;
     canDebug: boolean;
+    sourceFreshness?: ScenarioSourceFreshness;
+    isStaleNavigation: boolean;
+    hasMissingMetadata: boolean;
 }
 
 export interface ScenarioOutlineExamplesBlockResult {
@@ -379,6 +399,7 @@ export type NormalizedExecutionEvent =
           projectName?: string;
           capabilities: ExecutionCapabilities;
           selection?: RunSelectionMetadata;
+          sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
           totalSelected: number;
           timestamp: number;
       }
@@ -1257,7 +1278,7 @@ export function computeFailureClusters(run: ExecutionRun): FailureCluster[] {
     return Array.from(map.values()).sort((a, b) => b.count - a.count || a.signature.localeCompare(b.signature));
 }
 
-function normalizeCanonicalComparisonUri(raw: string | undefined): string {
+export function normalizeCanonicalComparisonUri(raw: string | undefined): string {
     const trimmed = (raw ?? '').trim();
     if (!trimmed) {
         return '';
@@ -1344,17 +1365,56 @@ function getOutlineIdentityKey(sc: ScenarioExecution): string {
 }
 
 /**
+ * Evaluates whether a historical scenario's recorded source file still matches disk state,
+ * without ever mutating or reconstructing historical results from edited files.
+ */
+export function assessHistoricalSourceFreshness(
+    featureUri: string | undefined,
+    recordedSnapshot: SourceFileSnapshot | undefined,
+    liveProbe: { exists: boolean; contentHash?: string } | undefined
+): ScenarioSourceFreshness {
+    if (!featureUri || !featureUri.trim()) {
+        return {
+            state: 'unknown',
+            reason: 'Source file identity was not recorded for this execution.'
+        };
+    }
+    if (liveProbe && !liveProbe.exists) {
+        return {
+            state: 'deleted',
+            reason: 'Source feature file was deleted after this execution; historical results are preserved unchanged.'
+        };
+    }
+    if (!recordedSnapshot?.contentHash || !liveProbe?.contentHash) {
+        return {
+            state: 'unknown',
+            reason: 'Original source fingerprint is unavailable; recorded line numbers cannot be verified.'
+        };
+    }
+    if (recordedSnapshot.contentHash !== liveProbe.contentHash) {
+        return {
+            state: 'modified',
+            reason: 'Source feature file was modified after this execution; historical results are unchanged, but line navigation may be stale.'
+        };
+    }
+    return { state: 'current' };
+}
+
+/**
  * Builds a structured, framework-independent Scenario Outline Results view grouped by
  * `Examples` blocks in original source order, preserving ordered columns, escaped/long
- * cell values, duplicate rows, row status/duration, exact row line navigation, and
- * capability-gated rerun/debug actions.
+ * cell values, duplicate rows, row status/duration, exact row line navigation, stale
+ * navigation awareness, and capability-gated rerun/debug actions.
  *
  * Returns `undefined` when `selected` is not a Scenario Outline example row.
  */
 export function buildScenarioOutlineResults(
     run: ExecutionRun,
     selected: ScenarioExecution,
-    options?: { isWorkspaceTrusted?: boolean }
+    options?: {
+        isWorkspaceTrusted?: boolean;
+        sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
+    }
 ): ScenarioOutlineResultsView | undefined {
     if (!selected.isOutlineExample) {
         return undefined;
@@ -1391,24 +1451,26 @@ export function buildScenarioOutlineResults(
     let rowEncounter = 0;
 
     for (const sc of matchingRows) {
-        const groupIndex = typeof sc.exampleGroupIndex === 'number' && Number.isFinite(sc.exampleGroupIndex)
-            ? sc.exampleGroupIndex
-            : 0;
-        const groupName = (sc.exampleGroup && sc.exampleGroup.trim())
-            ? sc.exampleGroup.trim()
-            : `Examples ${groupIndex + 1}`;
-        const groupKey = `${groupIndex}::${sc.exampleGroupLine ?? 'na'}::${groupName}`;
+        const hasGroupIndex = typeof sc.exampleGroupIndex === 'number' && Number.isFinite(sc.exampleGroupIndex);
+        const groupIndex = hasGroupIndex ? sc.exampleGroupIndex! : 0;
+        const hasGroupName = Boolean(sc.exampleGroup && sc.exampleGroup.trim());
+        const groupName = hasGroupName
+            ? sc.exampleGroup!.trim()
+            : (hasGroupIndex ? `Examples ${groupIndex + 1}` : 'Unknown Examples');
+        const groupKey = `${hasGroupIndex ? groupIndex : 'unknown'}::${sc.exampleGroupLine ?? 'na'}::${groupName}`;
 
         const hasStructuredCols = Array.isArray(sc.exampleColumns) && sc.exampleColumns.length > 0;
         const hasStructuredVals = Array.isArray(sc.exampleValues) && sc.exampleValues.length > 0;
+        const fallbackText = (sc.exampleLabel || sc.exampleRowValues || '').trim();
+        const missingRowValues = !hasStructuredVals && !fallbackText;
         const rawColumns = hasStructuredCols
             ? [...sc.exampleColumns!]
             : (hasStructuredVals
                 ? sc.exampleValues!.map((_, idx) => `Column ${idx + 1}`)
-                : (sc.exampleLabel || sc.exampleRowValues ? ['Example'] : []));
+                : ['Example']);
         const rawValues = hasStructuredVals
             ? [...sc.exampleValues!]
-            : (rawColumns.length > 0 ? [sc.exampleLabel || sc.exampleRowValues || ''] : []);
+            : [fallbackText || 'Unknown'];
 
         let block = blocksByKey.get(groupKey);
         if (!block) {
@@ -1430,13 +1492,22 @@ export function buildScenarioOutlineResults(
             block.columns = [...rawColumns];
         }
 
+        const canonicalUri = normalizeCanonicalComparisonUri(sc.featureUri);
+        const sourceFreshness = canonicalUri && options?.sourceFreshnessByUri
+            ? options.sourceFreshnessByUri[canonicalUri]
+            : (!sc.featureUri ? { state: 'unknown' as const, reason: 'Source file identity was not recorded for this execution.' } : undefined);
+        const isDeletedSource = sourceFreshness?.state === 'deleted';
+        const isStaleNavigation = sourceFreshness?.state === 'modified' || isDeletedSource;
+
         const canNavigate = Boolean(
+            !isDeletedSource &&
             run.capabilities.sourceNavigation &&
             sc.featureUri &&
             typeof sc.line === 'number' &&
             sc.line > 0
         );
         const canRerun = Boolean(
+            !isDeletedSource &&
             isWorkspaceTrusted &&
             !isActive &&
             sc.featureUri &&
@@ -1477,7 +1548,10 @@ export function buildScenarioOutlineResults(
                 isSelected: sc.id === selected.id,
                 canNavigate,
                 canRerun,
-                canDebug
+                canDebug,
+                sourceFreshness,
+                isStaleNavigation,
+                hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex)
             }
         });
     }
@@ -1493,7 +1567,9 @@ export function buildScenarioOutlineResults(
                 .sort((a, c) => a.sortOrder - c.sortOrder || a.encounterOrder - c.encounterOrder)
                 .map((entry, idx) => {
                     const normalizedValues = b.columns.length > 0
-                        ? b.columns.map((_, colIdx) => entry.row.values[colIdx] ?? '')
+                        ? b.columns.map((_, colIdx) => (
+                              colIdx < entry.row.values.length ? entry.row.values[colIdx] : 'Unknown'
+                          ))
                         : entry.row.values;
                     return {
                         ...entry.row,
@@ -1519,8 +1595,8 @@ export function buildScenarioOutlineResults(
 
     return {
         outlineScenarioId: selected.scenarioId || selected.id,
-        outlineName: selected.scenarioName,
-        featureName: selected.featureName,
+        outlineName: selected.scenarioName || 'Unknown Scenario',
+        featureName: selected.featureName || 'Unknown Feature',
         featureUri: selected.featureUri,
         totalRows: matchingRows.length,
         isPartialSelection: run.selection?.kind === 'partial',
@@ -1534,7 +1610,10 @@ export function buildScenarioOutlineResults(
  */
 export function buildAllScenarioOutlineResults(
     run: ExecutionRun,
-    options?: { isWorkspaceTrusted?: boolean }
+    options?: {
+        isWorkspaceTrusted?: boolean;
+        sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
+    }
 ): Record<string, ScenarioOutlineResultsView> {
     const byOutlineKey = new Map<string, ScenarioOutlineResultsView>();
     const byScenarioId: Record<string, ScenarioOutlineResultsView> = {};
