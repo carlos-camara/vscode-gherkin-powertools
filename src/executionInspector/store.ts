@@ -108,8 +108,6 @@ export class ExecutionResultStore implements vscode.Disposable {
                     frozenSnapshots = Object.freeze(copy);
                 }
                 const normalizedWorkspaceId = (event.workspaceId || '').trim() || 'unknown-workspace';
-                const schemeMatch = normalizedWorkspaceId.match(/^([a-z][a-z0-9+.-]*):\/\//i);
-                const derivedScheme = schemeMatch ? schemeMatch[1].toLowerCase() : undefined;
                 const normalizedFramework = (event.framework || '').trim() || 'Unknown';
                 const normalizedMode = event.mode === 'debug' ? 'debug' : 'run';
                 const normalizedSelected = Number.isFinite(event.totalSelected) && event.totalSelected > 0
@@ -120,10 +118,6 @@ export class ExecutionResultStore implements vscode.Disposable {
                           framework: event.fingerprint.framework || normalizedFramework,
                           frameworkVersion: event.fingerprint.frameworkVersion,
                           project: event.fingerprint.project ?? event.projectName ?? event.workspaceName,
-                          workspaceScheme: event.fingerprint.workspaceScheme ?? derivedScheme,
-                          isRemoteRoot: event.fingerprint.isRemoteRoot,
-                          gitCommit: event.fingerprint.gitCommit,
-                          gitDirty: event.fingerprint.gitDirty,
                           profile: event.fingerprint.profile,
                           mode: normalizedMode,
                           selectionKind: event.fingerprint.selection.kind,
@@ -134,7 +128,6 @@ export class ExecutionResultStore implements vscode.Disposable {
                     : buildExecutionFingerprint({
                           framework: normalizedFramework,
                           project: event.projectName ?? event.workspaceName,
-                          workspaceScheme: derivedScheme,
                           mode: normalizedMode,
                           selectionKind: event.selection?.kind ?? 'partial',
                           selectedCount: normalizedSelected
@@ -195,10 +188,6 @@ export class ExecutionResultStore implements vscode.Disposable {
                         framework: prev.framework,
                         frameworkVersion: event.frameworkVersion,
                         project: prev.project,
-                        workspaceScheme: prev.workspaceScheme,
-                        isRemoteRoot: prev.isRemoteRoot,
-                        gitCommit: prev.gitCommit,
-                        gitDirty: prev.gitDirty,
                         profile: prev.profile,
                         mode: run.mode,
                         selectionKind: prev.selection.kind,

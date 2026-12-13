@@ -289,12 +289,9 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
 
         if (run.fingerprint) {
             const fp = run.fingerprint;
-            const fpDesc = fp.gitCommit
-                ? `${fp.id} · ${fp.gitCommit.slice(0, 7)}${fp.gitDirty === 'dirty' ? '*' : ''}`
-                : (fp.isRemoteRoot ? `${fp.id} · remote` : fp.id);
             items.push(
                 new ExecutionSidebarItem('Fingerprint', {
-                    description: fpDesc,
+                    description: fp.id,
                     tooltip: formatExecutionFingerprintSummary(fp),
                     iconPath: new vscode.ThemeIcon('tag'),
                     contextValue: 'executionFingerprint'

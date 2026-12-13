@@ -3901,12 +3901,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         (run.fingerprint
                             ? (function () {
                                 const fp = run.fingerprint;
-                                const gitBits = fp.isRemoteRoot
-                                    ? ('remote (' + (fp.workspaceScheme || 'non-file') + ', git unknown)')
-                                    : (fp.gitCommit ? (fp.gitCommit.slice(0, 7) + ' (' + fp.gitDirty + ')') : ('git unknown (' + fp.gitDirty + ')'));
-                                const fpCopy = fp.id + ' · ' + fp.framework + ' ' + (fp.frameworkVersion || '(version unknown)') + ' · project ' + (fp.project || 'Unknown') + ' · ' + gitBits + ' · profile ' + fp.profile + ' · ' + fp.selection.kind + ' (' + fp.selection.selectedCount + ' selected)' + (fp.selection.safeFilters.length > 0 ? (' · filters: ' + fp.selection.safeFilters.join(' ')) : '') + (fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '');
-                                const fpShort = fp.id + (fp.gitCommit ? (' · ' + fp.gitCommit.slice(0, 7) + (fp.gitDirty === 'dirty' ? ' (dirty)' : '')) : (fp.isRemoteRoot ? ' · remote' : ''));
-                                return '<button type="button" class="meta-pill clickable' + (fp.gitDirty === 'dirty' ? ' delta-warn' : '') + '" style="padding:0 6px;font-size:10.5px;font-family:var(--ei-mono);" data-action="copy-text" data-label="Execution fingerprint" data-text="' + esc(fpCopy) + '" title="' + esc('Click to copy execution fingerprint — ' + fpCopy) + '">' + esc(fpShort) + '</button>';
+                                const fpCopy = fp.id + ' · ' + fp.framework + ' ' + (fp.frameworkVersion || '(version unknown)') + ' · project ' + (fp.project || 'Unknown') + ' · profile ' + fp.profile + ' · ' + fp.selection.kind + ' (' + fp.selection.selectedCount + ' selected)' + (fp.selection.safeFilters.length > 0 ? (' · filters: ' + fp.selection.safeFilters.join(' ')) : '') + (fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '');
+                                return '<button type="button" class="meta-pill clickable" style="padding:0 6px;font-size:10.5px;font-family:var(--ei-mono);" data-action="copy-text" data-label="Execution fingerprint" data-text="' + esc(fpCopy) + '" title="' + esc('Click to copy execution fingerprint — ' + fpCopy) + '">' + esc(fp.id) + '</button>';
                             })()
                             : '') +
                     '</div>' +

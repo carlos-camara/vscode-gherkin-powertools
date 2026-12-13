@@ -1368,7 +1368,6 @@ export class GherkinTestController {
             const fingerprint = captureExecutionFingerprint({
                 framework: BEHAVE_FRAMEWORK_ID,
                 mode,
-                workspaceUri: folder?.uri,
                 projectName: folder?.name,
                 selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
                 selectedCount: leafItems.length,

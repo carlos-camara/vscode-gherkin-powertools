@@ -1520,14 +1520,14 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         }
     });
 
-    test('Execution fingerprint renders safely in sidebar and Inspector snapshot/HTML for dirty, remote, and sensitive-arg runs', () => {
+    test('Execution fingerprint renders safely in sidebar and Inspector snapshot/HTML for filtered and sensitive-arg runs', () => {
         const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
         const currentProvider = new CurrentExecutionTreeProvider(localStore);
         try {
             localStore.applyEvent({
                 type: 'run_started',
                 runId: 'fp-ui-1',
-                name: 'Dirty Local Run',
+                name: 'Filtered Run',
                 framework: 'Behave',
                 mode: 'run',
                 workspaceId: 'file:///repo/orders',
@@ -1540,10 +1540,6 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
                     framework: 'Behave',
                     frameworkVersion: '1.2.6',
                     project: 'orders',
-                    workspaceScheme: 'file',
-                    isRemoteRoot: false,
-                    gitCommit: 'abcdef123456',
-                    gitDirty: 'dirty',
                     profile: 'behave:run',
                     selection: {
                         kind: 'partial',
@@ -1560,13 +1556,13 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             const sidebarItems = currentProvider.getChildren();
             const fpItem = sidebarItems.find(i => i.label === 'Fingerprint');
             assert.ok(fpItem, 'Sidebar must surface Fingerprint item');
-            assert.ok(String(fpItem?.description).includes('abcdef1*'), 'Dirty commit must be clearly indicated in sidebar');
+            assert.ok(String(fpItem?.description).startsWith('efp:v1:'));
             assert.ok(String(fpItem?.tooltip).includes('Behave 1.2.6'));
             assert.ok(String(fpItem?.tooltip).includes('unsafe/arbitrary args omitted'));
 
             const snap = buildInspectorSnapshot(localStore, undefined, true);
             assert.ok(snap.selectedRun?.fingerprint?.id.startsWith('efp:v1:'));
-            assert.strictEqual(snap.selectedRun?.fingerprint?.gitDirty, 'dirty');
+            assert.strictEqual(snap.selectedRun?.fingerprint?.profile, 'behave:run');
             const html = getExecutionInspectorHtml({ nonce: 'fpUiNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
             const scriptMatch = html.match(/<script nonce="fpUiNonce">([\s\S]*?)<\/script>/);
             assert.ok(scriptMatch && scriptMatch[1]);

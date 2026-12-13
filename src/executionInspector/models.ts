@@ -160,8 +160,6 @@ export interface RunSelectionMetadata {
 
 export const EXECUTION_FINGERPRINT_VERSION = 'efp:v1';
 
-export type GitDirtyState = 'clean' | 'dirty' | 'unknown';
-
 export interface ExecutionFingerprintSelection {
     readonly kind: RunSelectionKind;
     readonly selectedCount: number;
@@ -173,8 +171,9 @@ export interface ExecutionFingerprintSelection {
 
 /**
  * Strictly allowlisted, reproducible metadata fingerprint for an execution run.
- * Never includes raw environment variables, credentials, tokens, user home paths,
- * or arbitrary command-line arguments.
+ * Captures only framework/version, safe project name, safe execution profile,
+ * and allowlisted selection metadata—never raw environment variables,
+ * credentials, tokens, user home paths, or arbitrary command-line arguments.
  */
 export interface ExecutionFingerprint {
     readonly version: typeof EXECUTION_FINGERPRINT_VERSION;
@@ -185,14 +184,6 @@ export interface ExecutionFingerprint {
     readonly frameworkVersion?: string;
     /** Safe project name (stripped of paths and credentials); `undefined` indicates explicitly unknown. */
     readonly project?: string;
-    /** Normalized workspace URI scheme (e.g. `file`, `vscode-remote`); `undefined` indicates unknown. */
-    readonly workspaceScheme?: string;
-    /** True when the workspace root is non-local (`scheme !== 'file'`), so local Git probing is skipped. */
-    readonly isRemoteRoot: boolean;
-    /** Short lowercase Git commit SHA (7-12 hex chars) on local Git repositories; `undefined` when unavailable. */
-    readonly gitCommit?: string;
-    /** Explicit Git working-tree cleanliness state (`clean` | `dirty` | `unknown`). */
-    readonly gitDirty: GitDirtyState;
     /** Safe execution profile identifier (never raw paths or secrets). */
     readonly profile: string;
     readonly selection: ExecutionFingerprintSelection;
@@ -202,10 +193,6 @@ export interface ExecutionFingerprintInput {
     framework?: string;
     frameworkVersion?: string;
     project?: string;
-    workspaceScheme?: string;
-    isRemoteRoot?: boolean;
-    gitCommit?: string;
-    gitDirty?: GitDirtyState;
     profile?: string;
     mode?: 'run' | 'debug';
     selectionKind?: RunSelectionKind;
@@ -793,8 +780,6 @@ const SAFE_STAGE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_LANG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
 const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$/;
 const SAFE_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:()-]{0,63}$/;
-const SAFE_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]{0,31}$/;
-const SAFE_GIT_COMMIT_PATTERN = /^[0-9a-f]{7,40}$/i;
 
 /**
  * Extracts strictly allowlisted Gherkin/Behave selection filters from raw
@@ -942,22 +927,6 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
         }
     }
 
-    const rawScheme = typeof input.workspaceScheme === 'string' ? input.workspaceScheme.trim().toLowerCase() : '';
-    const workspaceScheme = rawScheme && SAFE_SCHEME_PATTERN.test(rawScheme) ? rawScheme : undefined;
-    const isRemoteRoot = Boolean(input.isRemoteRoot || (workspaceScheme && workspaceScheme !== 'file'));
-
-    let gitCommit: string | undefined;
-    let gitDirty: GitDirtyState = 'unknown';
-    if (!isRemoteRoot) {
-        const rawCommit = typeof input.gitCommit === 'string' ? input.gitCommit.trim() : '';
-        if (rawCommit && SAFE_GIT_COMMIT_PATTERN.test(rawCommit)) {
-            gitCommit = rawCommit.toLowerCase().slice(0, 12);
-        }
-        if (input.gitDirty === 'clean' || input.gitDirty === 'dirty') {
-            gitDirty = input.gitDirty;
-        }
-    }
-
     const modeSuffix = input.mode === 'debug' ? 'debug' : 'run';
     const defaultProfile = `${framework.toLowerCase().replace(/[^a-z0-9._-]+/g, '-') || 'unknown'}:${modeSuffix}`;
     const profile = sanitizeSafeProfileIdentifier(input.profile, defaultProfile);
@@ -992,10 +961,6 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
         framework.toLowerCase(),
         frameworkVersion ?? '',
         project ?? '',
-        workspaceScheme ?? '',
-        isRemoteRoot ? 'remote' : 'local',
-        gitCommit ?? '',
-        gitDirty,
         profile,
         selection.kind,
         selection.selectedCount,
@@ -1009,10 +974,6 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
         framework,
         frameworkVersion,
         project,
-        workspaceScheme,
-        isRemoteRoot,
-        gitCommit,
-        gitDirty,
         profile,
         selection
     });
@@ -1025,12 +986,9 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
 export function formatExecutionFingerprintSummary(fp: ExecutionFingerprint): string {
     const fwPart = `${fp.framework} ${fp.frameworkVersion ?? '(version unknown)'}`;
     const projPart = `project ${fp.project ?? 'Unknown'}`;
-    const gitPart = fp.isRemoteRoot
-        ? `remote root (${fp.workspaceScheme ?? 'non-file'}, git unknown)`
-        : (fp.gitCommit ? `commit ${fp.gitCommit} (${fp.gitDirty})` : `git unknown (${fp.gitDirty})`);
     const selFilters = fp.selection.safeFilters.length > 0 ? ` · filters: ${fp.selection.safeFilters.join(' ')}` : '';
     const omittedPart = fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '';
-    return `${fp.id} · ${fwPart} · ${projPart} · ${gitPart} · profile ${fp.profile} · ${fp.selection.kind} (${fp.selection.selectedCount} selected)${selFilters}${omittedPart}`;
+    return `${fp.id} · ${fwPart} · ${projPart} · profile ${fp.profile} · ${fp.selection.kind} (${fp.selection.selectedCount} selected)${selFilters}${omittedPart}`;
 }
 
 export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilities>): ExecutionCapabilities {
