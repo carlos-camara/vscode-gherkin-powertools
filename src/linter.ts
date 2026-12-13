@@ -6,7 +6,7 @@ import type { Step } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
-import { RuleDiagnostic, diagnosticRegistry } from './rules';
+import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -198,6 +198,7 @@ export class GherkinLinter {
         }
 
         const diagnostics: vscode.Diagnostic[] = [];
+        const { allLines: docStringLines, bodyLines: docStringBodyLines } = this.collectDocStringLines(document);
         let hasFatalSyntaxError = false;
 
         for (const error of errors) {
@@ -234,11 +235,18 @@ export class GherkinLinter {
                             isLocallyValid = true;
                         } else if (sKeywords.some(kw => gotText.startsWith(kw + ' ') || gotText === kw)) {
                             isLocallyValid = true;
-                        } else if (gotText.trim().startsWith('|') || gotText.trim().startsWith('"""') || gotText.trim().startsWith("'''") || gotText.trim().startsWith('@') || gotText.trim().startsWith('#')) {
+                        } else if (
+                            gotText.trim().startsWith('|') ||
+                            gotText.trim().startsWith('"""') ||
+                            gotText.trim().startsWith("'''") ||
+                            gotText.trim().startsWith('```') ||
+                            gotText.trim().startsWith('@') ||
+                            gotText.trim().startsWith('#')
+                        ) {
                             isLocallyValid = true;
                         }
 
-                        if (hasFatalSyntaxError && isLocallyValid) {
+                        if (hasFatalSyntaxError && (isLocallyValid || docStringBodyLines.has(lineIndex))) {
                             continue;
                         }
 
@@ -436,12 +444,12 @@ export class GherkinLinter {
             // If the document failed to parse (e.g. because of a syntax error like 'Whe'),
             // the AST is null and we can't detect scenario-with-examples via AST.
             // Let's do a fallback text scan just for this specific semantic error.
-            this.fallbackCheckScenarioExamples(document, diagnostics, dialect);
+            this.fallbackCheckScenarioExamples(document, diagnostics, dialect, docStringLines);
         }
 
         // Always run the fallback misspelled keyword check because Gherkin's forgiving parser
         // often swallows misspelled keywords (like 'Whn') into scenario descriptions without throwing a parse error.
-        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect);
+        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
 
         // Before publishing, verify we are still the most recent request for this document,
         // and the document hasn't been modified or closed during our async parse.
@@ -467,7 +475,7 @@ export class GherkinLinter {
                 continue;
             }
 
-            const severityStr = config.rules[ruleCode];
+            const severityStr = getRuleSeverity(config.rules[ruleCode]);
             if (severityStr === 'off') {
                 continue;
             }
@@ -489,7 +497,37 @@ export class GherkinLinter {
         this.diagnosticCollection.set(document.uri, finalDiagnostics);
     }
 
-    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private collectDocStringLines(document: vscode.TextDocument): { allLines: Set<number>; bodyLines: Set<number> } {
+        const allLines = new Set<number>();
+        const bodyLines = new Set<number>();
+        let openDelimiter: '"""' | "'''" | '```' | null = null;
+
+        for (let i = 0; i < document.lineCount; i++) {
+            const trimmed = document.lineAt(i).text.trim();
+            if (openDelimiter === null) {
+                if (trimmed.startsWith('"""')) {
+                    openDelimiter = '"""';
+                    allLines.add(i);
+                } else if (trimmed.startsWith('```')) {
+                    openDelimiter = '```';
+                    allLines.add(i);
+                } else if (trimmed.startsWith("'''")) {
+                    openDelimiter = "'''";
+                    allLines.add(i);
+                }
+            } else if (trimmed === openDelimiter) {
+                allLines.add(i);
+                openDelimiter = null;
+            } else {
+                allLines.add(i);
+                bodyLines.add(i);
+            }
+        }
+
+        return { allLines, bodyLines };
+    }
+
+    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
         let currentScenarioLine = -1;
         let currentScenarioStartChar = -1;
 
@@ -499,6 +537,7 @@ export class GherkinLinter {
         const otherBlockKeywords = [...dialect.feature, ...dialect.background, ...dialect.rule].map((k: string) => k.trim());
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
 
@@ -546,29 +585,15 @@ export class GherkinLinter {
         }
     }
 
-    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
         const expectedKeywords = [...dialect.given, ...dialect.when, ...dialect.then, ...dialect.and, ...dialect.but, ...dialect.examples, ...dialect.scenario, ...dialect.scenarioOutline, ...dialect.background, ...dialect.feature, ...dialect.rule].map((k: string) => k.trim());
         const blockKeywords = dialectService.getBlockKeywords(dialect);
-        let insideDocString = false;
-        let docStringDelimiter = '';
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
             if (!trimmed || trimmed.startsWith('#')) continue;
-
-            if (trimmed.startsWith('"""') || trimmed.startsWith("'''")) {
-                const delimiter = trimmed.startsWith('"""') ? '"""' : "'''";
-                if (!insideDocString) {
-                    insideDocString = true;
-                    docStringDelimiter = delimiter;
-                } else if (trimmed.startsWith(docStringDelimiter)) {
-                    insideDocString = false;
-                }
-                continue;
-            }
-
-            if (insideDocString) continue;
 
             if (trimmed.startsWith('|') || trimmed.startsWith('@')) continue;
 

@@ -172,11 +172,23 @@
             { "$ref": "#/properties/rules/definitions/severity" },
             {
               "type": "object",
-              "required": ["severity"],
+              "minProperties": 1,
               "properties": {
                 "severity": { "$ref": "#/properties/rules/definitions/severity" },
                 "maxSteps": { "type": "integer", "minimum": 1 },
-                "maxTags": { "type": "integer", "minimum": 1 }
+                "maxTags": { "type": "integer", "minimum": 1 },
+                "maxFeatureTags": { "type": "integer", "minimum": 1 },
+                "maxScenarioTags": { "type": "integer", "minimum": 1 },
+                "params": {
+                  "type": "object",
+                  "properties": {
+                    "maxSteps": { "type": "integer", "minimum": 1 },
+                    "maxTags": { "type": "integer", "minimum": 1 },
+                    "maxFeatureTags": { "type": "integer", "minimum": 1 },
+                    "maxScenarioTags": { "type": "integer", "minimum": 1 }
+                  },
+                  "additionalProperties": true
+                }
               },
               "additionalProperties": true
             }

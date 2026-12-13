@@ -116,6 +116,7 @@ You can also view the exact **Blast Radius** of your step definitions via intera
 </div>
 
 To run your tests, simply open the **Testing** panel in the VS Code sidebar. The extension automatically detects your Scenarios and lets you run, debug, and visually track them in real-time.
+To monitor live progress, interactive execution maps, step timelines, and clustered failures, click the **Gherkin Execution** icon in the Activity Bar ([Gherkin Execution Inspector](run_and_debug.md#gherkin-execution-inspector)).
 
 ---
 

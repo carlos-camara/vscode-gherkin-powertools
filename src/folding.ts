@@ -177,7 +177,7 @@ export class GherkinFoldingRangeProvider implements vscode.FoldingRangeProvider 
 
     private findClosingDelimiterLine(document: vscode.TextDocument, openLine: number, delimiter: string): number {
         for (let i = openLine + 1; i < document.lineCount; i++) {
-            if (document.lineAt(i).text.trim().startsWith(delimiter)) {
+            if (document.lineAt(i).text.trim() === delimiter) {
                 return i;
             }
         }

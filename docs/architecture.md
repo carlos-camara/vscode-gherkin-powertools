@@ -19,6 +19,10 @@ flowchart TD
     EnvIdx --> Providers
     Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
     AST --> TestCtrl["GherkinTestController (Run and Debug)"]
+    TestCtrl --> Adapter["BehaveEventNormalizer"]
+    Adapter --> ExecStore["ExecutionResultStore (Shared In-Memory State)"]
+    ExecStore --> ExecSidebar["Gherkin Execution Activity Bar Sidebar"]
+    ExecStore --> ExecInspector["Execution Inspector Webview (Overview, Timeline, Failures)"]
     AST --> CLI["Standalone CLI (@carlos-camara/gherkin-pt via vscode-mock)"]
     AntiPattern --> CLI
 ```
@@ -392,3 +396,59 @@ To support seamless configuration across local VS Code, remote development envir
 2. **VS Code Environment:** When running inside VS Code (`src/extension.ts`), it is injected with `VsCodeConfigurationLoader`. This loader utilizes `vscode.workspace.fs.readFile`, guaranteeing that configurations can be read over the network in remote workspaces without throwing `ENOENT` errors on the extension host.
 3. **CLI Environment:** When running via the CLI (`src/cli/index.ts`), it is injected with `NodeConfigurationLoader`. This loader utilizes native `fs.promises` to read configuration files locally from disk.
 4. **Resiliency:** Both loaders safely catch missing files or syntax errors in `.gherkin-powertoolsrc.json` and return a fallback state. The service translates these fallback states into non-blocking diagnostics in the problems view instead of crashing the bootstrap sequence.
+
+## Gherkin Execution Inspector Architecture
+
+To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events directly from the existing `GherkinTestController`.
+
+```mermaid
+flowchart TD
+    TC["GherkinTestController\n(Single TestController)"] -->|"Raw Behave NDJSON"| BN["BehaveEventNormalizer\n(src/executionInspector/behaveAdapter.ts)"]
+    BN -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
+    ES -->|"Throttled updates"| SB["GherkinExecutionSidebar\n(3 Native TreeDataProviders)"]
+    ES -->|"Throttled snapshot"| IP["ExecutionInspectorController\n(Shared WebviewPanel)"]
+    SC["SymbolCache"] -.->|"Fallback step lookup"| IP
+    IP -.->|"Validated messages\n(Rerun / Debug / Open Source)"| TC
+```
+
+### Core Design Principles
+1. **Framework-Independent Presentation (`src/executionInspector/models.ts`):** All UI components and analytics helpers (`computeExecutionCounts`, `computePerformanceSummary`, `computeCumulativeStepCosts`, `computeFeatureBreakdown`, `computeTagBreakdown`, `computeFailureClusters`, `computeRunComparisonDelta`, `extractErrorHeadline`) consume normalized models.
+   Behave-specific parsing stays isolated inside `behaveAdapter.ts` and `assets/vscode_behave_formatter.py`.
+2. **Deterministic Lifecycle & Idempotent Finalization (`models.ts`, `store.ts`, `testController.ts`):** Explicit legal transition tables (`LEGAL_RUN_TRANSITIONS`, `LEGAL_SCENARIO_TRANSITIONS`, `LEGAL_STEP_TRANSITIONS`) keep every terminal outcome immutable.
+   Late errors after cancellation or duplicate/out-of-order events never override the first authoritative status and are captured separately in bounded `lateDiagnostics`.
+   Centralized finalization (`finalizeRun`, `finalizeScenarioChildren`, and idempotent native `TestRun` finalization) guarantees zero active child scenarios or steps after any terminal run while distinguishing `skipped`, `not_executed`, and `unknown`.
+   Before any async interpreter lookup or spawn begins, `tryReserveExecution` (`src/execution.ts`) synchronously reserves a scoped `(workspaceRoot, canonicalUri, line)` slot and releases it in `finally` on every failure, cancellation, or completion—preventing duplicate runs while preserving multi-root concurrency.
+   Cancellation is idempotent across `runBehaveForTestRun`, `debugBehave`, and `GherkinTestController`: owned processes are terminated with platform-appropriate process-tree cleanup (`terminateOwnedProcessTree` via `taskkill /T /F` on Windows and detached process groups `-pid` on POSIX).
+   Stream/lifecycle listeners and safety timers are detached upon settlement, and extension teardown invokes `disposeAllActiveExecutions()` alongside `GherkinTestController.dispose()` cancellation so no orphan processes or active runs survive deactivation.
+   Startup errors (`ENOENT`, `EACCES`/`EPERM`), formatter import failures (`vscode_behave_formatter`), missing Behave installations, malformed/truncated JSON event frames, and unexpected exits are mapped via `classifySpawnError` and `classifyRunnerOutputFailure` into actionable diagnostics—preserving partial scenario results and never inferring `passed` from missing events.
+   Temporary session arguments (`setSessionExecutionArgs`) are isolated in memory by `(workspaceRoot, framework)`, snapshotted synchronously at launch (`snapshotExecutionAdditionalArgs`) so mid-run edits cannot mutate in-flight commands, evicted automatically on workspace folder removal or deactivation, and never persisted to Workspace Settings when secret-like tokens are detected.
+   All execution entry points (native Test Explorer, editor commands, and Execution Inspector reruns) share consistent target resolution: `request.exclude` decomposes containers strictly into non-excluded subtrees/leaves and `rerunRun` preserves original exclusions.
+   Deleted or edited source targets are re-validated before launch without silently broadening scope, and unsupported debug or outline-row reruns are explicitly gated.
+   Concurrent runs are isolated end-to-end by unique `runId`, canonical `workspaceId`, per-run active-step editor decoration ownership, and per-launch debug session correlation tokens (`__gherkinPowerToolsSessionId`).
+   Within the same workspace root, `tryReserveExecution` (`hasOverlappingExecution`) blocks exact duplicates and overlapping file-level (`#all`) vs scenario-level (`#line`) runs on the same `.feature` file while allowing disjoint files, disjoint scenario lines, and separate workspace roots (even with identical names) to run concurrently.
+   Cross-run scenario comparisons (`getScenarioComparisonKey` and `computeRunComparisonDelta` in `models.ts`) distinguish within-run `id` from structured `(project, framework, canonicalResource, ruleName, scenarioName, exampleGroup, exampleRowValues)` identity so same-named files, multiple `Examples` blocks, 3+ column rows, and line-shift edits never collide.
+   Duplicate rows or ambiguous scenario keys are never overwritten or guessed—they are surfaced explicitly via `ambiguousScenarioIds` / `ambiguousMatches` in the Inspector and Markdown summary, while renamed scenarios stay cleanly separated in `unmatchedScenarioIds` / `removedPreviousScenarioIds`.
+   Every comparison is classified as `full`, `partial`, or `non_comparable` using recorded run `selection` metadata (`kind`, safe `filterSummary`, `environmentId`), execution mode, and baseline coverage.
+   Pass-rate and accumulated-time deltas are computed strictly over unambiguously matched common cases with explicit denominators; `added`, `removed`, `notSelected`, and `unknown` counts are surfaced separately; and wall-clock deltas or misleading percentages are suppressed on partial, different-environment, or zero-baseline runs.
+   Scenario Outline results (`buildScenarioOutlineResults` and `buildAllScenarioOutlineResults` in `models.ts`) preserve ordered `Examples` blocks, original column headers, and unescaped cell values (including escaped pipes/backslashes and long values).
+   Duplicate rows stay distinct with per-row status, duration, exact row line navigation, and capability-gated row rerun/debug in the Inspector Timeline without introducing a second execution engine.
+   Historical runs retain immutable copies of source snapshots (`SourceFileSnapshot` SHA-256 content hashes captured at run start), row columns/values, and step locations (terminal runs reject retroactive `setStepImplementationLocation` mutations).
+   When rendering history, `buildInspectorSnapshot` probes live files read-only via `assessHistoricalSourceFreshness` to surface `modified` (stale navigation) or `deleted` (disabled navigation) banners without reconstructing old results from edited files, and labels any missing metadata explicitly as `Unknown`.
+   All execution timings carry explicit provenance (`framework`, `observed`, `estimated`, `mixed`, or `unavailable`) validated with `sanitizeDurationMs` and `computeObservedElapsedMs` so negative values, `NaN`, or backward clock skew (`endTime < startTime`) stay `undefined` instead of collapsing to `0ms`.
+   Parallel scenario overlap is detected via `hasParallelOverlap` so accumulated scenario durations are never summed as wall-clock time, and every Inspector chart and Markdown summary labels its timing provenance explicitly.
+   Execution counters and statistics share a single executable leaf denominator (`getExecutableLeafScenarios`) and canonical status taxonomy (`classifyExecutionStatus`, `computePassRatePercent`, `computeExecutionCounts`).
+   Each `Scenario Outline` `Examples` row is counted once and `selected`, `discovered`, and `executed` agree identically across store, sidebar, Overview, Timeline, Failures, breakdowns, and Markdown exports.
+   `GherkinTestController` resolves Behave events strictly to executable leaf items without double-counting outline containers and never infers `passed` in native Testing for unrecognized or `unknown` statuses.
+   Failure grouping (`buildFailureSignature` and `computeFailureClusters` in `models.ts`) computes deterministic versioned fingerprints (`fp:v1:<hash>`) from reliable exception types, application source frames, and conservatively normalized headlines.
+   `normalizeVolatileFailureTokens` normalizes only known volatile tokens (UUIDs, ISO timestamps, hex addresses, and labeled/prefixed dynamic IDs) while preserving HTTP codes and assertion values.
+   Raw error records remain preserved locally in memory while secrets and home paths are redacted via `redactSensitiveFailureText` in fingerprints, signatures, and Markdown exports; ambiguous failures without reliable detail are isolated per scenario, and all UI/export labels present clusters explicitly as **similar failures** rather than proven root causes.
+   Step performance aggregation (`computeCumulativeStepCosts` and `resolveStepImplementationIdentity`) groups invocations by stable implementation identity (`impl:<canonicalUri>:<line>`, enriched with Behave's `impl_name` / `impl_pattern`) instead of rendered step text so parameterized calls roll up cleanly.
+   Each aggregate reports `callCount`, `measuredCount`, `missingDurationCount`, `totalDurationMs`, `averageDurationMs`, `medianDurationMs` (P50), `p95DurationMs`, `maxDurationMs`, `distinctVariantCount`, and `hasParallelOverlap`, while keeping `unresolved` and `ambiguous` steps strictly separated from resolved implementations.
+   Selection and navigation state (`ExecutionSelectionState` and `InspectorUiState` in `models.ts`, `store.ts`, and `inspectorPanel.ts`) tracks stable `runId`, `scenarioId`, `exampleId`, and `stepId` identifiers and remembers per-run selections across tab switches, run switches, and panel close/reopen.
+   Webview filters (`InspectorUiState`) persist in the panel controller across tab switches and reopen without silently overwriting a filtered-out `scenarioId`, evicted runs fall back gracefully to the latest retained run, and `openSourceUri` blocks deleted files, clamps out-of-range lines, and warns when historical files changed on disk.
+   Capability and metadata availability (`computeExecutionAvailability` and `sanitizeExecutionError` in `models.ts`) gates every Inspector view, sidebar item, host action, and Markdown export by declared `ExecutionCapabilities` and actual recorded data.
+   Views explicitly distinguish `unsupported`, `unknown`/`unavailable`, genuine `zero`, and `empty` states without fabricating hooks, timings, Timeline axes, Wall-Clock overhead, or expected/actual diffs.
+   Reproducibility metadata (`buildExecutionFingerprint` in `models.ts` and `captureExecutionFingerprint` in `fingerprint.ts`) attaches an immutable, strictly allowlisted execution fingerprint (`efp:v1:<16-hex>`) capturing framework/version, safe project name, safe profile ID, and allowlisted selection flags.
+   Raw environment variables, secrets, user paths, and arbitrary arguments are excluded unconditionally (`omittedUnsafeArgs`), and unknown fields remain explicitly labeled across Overview, sidebar, and Markdown exports.
+3. **Bounded In-Memory State (`src/executionInspector/store.ts`):** Retains active runs and the latest 5 completed runs per session with multi-root workspace isolation, capped output buffers, and deterministic resource disposal on deactivation—never persisting logs to disk or transmitting data off-machine.
+4. **Strict Webview Security (`src/executionInspector/inspectorPanel.ts`):** Enforces a nonce-locked `script-src` CSP, zero inline event handlers (`data-action` delegation checked by `scripts/lint-ts.js`), HTML escaping for untrusted output, allowlisted URI schemes (`isAllowedOpenFileUri`), Workspace Trust checks, and strict validation (`validateInspectorMessage`).

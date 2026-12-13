@@ -1,8 +1,19 @@
 import { WorkspaceGraph, FeatureNode, ScenarioNode, StepNode, StepDefNode } from './graph';
 import { ProjectHealthMetrics } from './statistics';
+import {
+    RuleSeverity,
+    RuleConfigValue,
+    getRuleSeverity,
+    getRuleParams,
+    resolveRuleOverride
+} from './rules';
 
-type AntiPatternSeverity = 'error' | 'warning' | 'info' | 'hint' | 'off';
+type AntiPatternSeverity = RuleSeverity;
 type AntiPatternCategory = 'Correctness' | 'Reliability' | 'Maintainability' | 'Style';
+
+function validPositiveThreshold(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? value : undefined;
+}
 
 interface RuleMetadata<T = any> {
     id: string;
@@ -41,9 +52,9 @@ class OversizedFeatureRule implements AntiPatternRule<OversizedFeatureParams> {
         defaultParams: { maxSteps: 50 }
     };
 
-    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: OversizedFeatureParams): AntiPattern[] {
+    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<OversizedFeatureParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limit = params?.maxSteps ?? this.metadata.defaultParams!.maxSteps;
+        const limit = validPositiveThreshold(params?.maxSteps) ?? this.metadata.defaultParams!.maxSteps;
         const antiPatterns: AntiPattern[] = [];
         const oversized = metrics.largestFeatures.filter(f => f.size > limit);
         if (oversized.length > 0) {
@@ -81,9 +92,9 @@ class OversizedScenarioRule implements AntiPatternRule<OversizedScenarioParams> 
         defaultParams: { maxSteps: 15 }
     };
 
-    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: OversizedScenarioParams): AntiPattern[] {
+    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<OversizedScenarioParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limit = params?.maxSteps ?? this.metadata.defaultParams!.maxSteps;
+        const limit = validPositiveThreshold(params?.maxSteps) ?? this.metadata.defaultParams!.maxSteps;
         const antiPatterns: AntiPattern[] = [];
         const oversized = metrics.largestScenarios.filter(s => s.size > limit);
         if (oversized.length > 0) {
@@ -322,7 +333,7 @@ class UndefinedStepsRule implements AntiPatternRule {
     }
 }
 
-interface ExcessiveTagsParams { maxFeatureTags: number; maxScenarioTags: number; }
+interface ExcessiveTagsParams { maxTags?: number; maxFeatureTags: number; maxScenarioTags: number; }
 class ExcessiveTagsRule implements AntiPatternRule<ExcessiveTagsParams> {
     metadata: RuleMetadata<ExcessiveTagsParams> = {
         id: 'excessive-tags',
@@ -333,10 +344,11 @@ class ExcessiveTagsRule implements AntiPatternRule<ExcessiveTagsParams> {
         defaultParams: { maxFeatureTags: 5, maxScenarioTags: 5 }
     };
 
-    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: ExcessiveTagsParams): AntiPattern[] {
+    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<ExcessiveTagsParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limitFeature = params?.maxFeatureTags ?? this.metadata.defaultParams!.maxFeatureTags;
-        const limitScenario = params?.maxScenarioTags ?? this.metadata.defaultParams!.maxScenarioTags;
+        const sharedLimit = validPositiveThreshold(params?.maxTags);
+        const limitFeature = validPositiveThreshold(params?.maxFeatureTags) ?? sharedLimit ?? this.metadata.defaultParams!.maxFeatureTags;
+        const limitScenario = validPositiveThreshold(params?.maxScenarioTags) ?? sharedLimit ?? this.metadata.defaultParams!.maxScenarioTags;
         const antiPatterns: AntiPattern[] = [];
         
         const allNodes = graph.currentGeneration.getAllNodes();
@@ -463,14 +475,9 @@ class SyntaxErrorsRule implements AntiPatternRule {
 
 type TeamProfile = 'default' | 'strict' | 'relaxed';
 
-interface AntiPatternRuleConfig {
-    severity?: AntiPatternSeverity;
-    params?: any;
-}
-
-interface AntiPatternConfiguration {
+export interface AntiPatternConfiguration {
     profile?: TeamProfile;
-    rules?: Record<string, AntiPatternRuleConfig | AntiPatternSeverity>;
+    rules?: Record<string, RuleConfigValue>;
 }
 
 export class AntiPatternEngine {
@@ -512,15 +519,17 @@ export class AntiPatternEngine {
 
         for (const rule of this.rules) {
             let severity: AntiPatternSeverity = this.resolveProfileSeverity(rule.metadata.category, profile, rule.metadata.defaultSeverity);
-            let params: any = rule.metadata.defaultParams;
+            let params: Record<string, unknown> | undefined = undefined;
 
-            const ruleOverride = rulesConfig[rule.metadata.id];
-            if (ruleOverride) {
-                if (typeof ruleOverride === 'string') {
-                    severity = ruleOverride as AntiPatternSeverity;
-                } else {
-                    if (ruleOverride.severity !== undefined) severity = ruleOverride.severity;
-                    if (ruleOverride.params !== undefined) params = { ...params, ...ruleOverride.params };
+            const ruleOverride = resolveRuleOverride(rulesConfig, rule.metadata.id);
+            if (ruleOverride !== undefined) {
+                const overrideSeverity = getRuleSeverity(ruleOverride);
+                if (overrideSeverity !== undefined) {
+                    severity = overrideSeverity;
+                }
+                const overrideParams = getRuleParams(ruleOverride);
+                if (Object.keys(overrideParams).length > 0) {
+                    params = overrideParams;
                 }
             }
 

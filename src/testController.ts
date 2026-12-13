@@ -1,11 +1,32 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
 import { ConfigurationService } from './configuration';
-import { runBehaveForTestRun } from './execution';
+import {
+    ExecutionReservation,
+    ProcessFailureDiagnostic,
+    classifyRunnerOutputFailure,
+    containsSensitiveExecutionArg,
+    isDeletedWorkspaceFeatureFile,
+    runBehaveForTestRun,
+    snapshotExecutionAdditionalArgs,
+    tryReserveExecution
+} from './execution';
 import * as path from 'path';
 import { WorkspaceEventBus } from './eventBus';
+import { ExecutionResultStore } from './executionInspector/store';
+import {
+    BEHAVE_CAPABILITIES,
+    BEHAVE_FRAMEWORK_ID,
+    BehaveEventNormalizer,
+    BehaveScenarioDescriptor
+} from './executionInspector/behaveAdapter';
+import { SourceFileSnapshot, isFailureStatus, normalizeStatus, stripAnsi } from './executionInspector/models';
+import { captureExecutionFingerprint } from './executionInspector/fingerprint';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -48,6 +69,7 @@ export function formatStepDurationBadge(
 export class GherkinTestController {
     private controller: vscode.TestController;
     private configService: ConfigurationService;
+    private executionStore?: ExecutionResultStore;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -55,10 +77,30 @@ export class GherkinTestController {
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
-    private activeStepByUri = new Map<string, number>();
+    private activeStepByUri = new Map<string, Map<string, number>>();
+    private exampleMetaById = new Map<string, {
+        exampleGroup: string;
+        exampleGroupIndex: number;
+        exampleGroupLine?: number;
+        exampleRowIndex: number;
+        exampleColumns: string[];
+        exampleValues: string[];
+        exampleRowValues: string;
+    }>();
+    private runOriginItems = new Map<string, {
+        targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
+        excludedIds: ReadonlySet<string>;
+    }>();
+    private activeCancellationSources = new Set<vscode.CancellationTokenSource>();
 
-    constructor(context: vscode.ExtensionContext, configService: ConfigurationService, testControllerId?: string) {
+    constructor(
+        context: vscode.ExtensionContext,
+        configService: ConfigurationService,
+        testControllerId?: string,
+        executionStore?: ExecutionResultStore
+    ) {
         this.configService = configService;
+        this.executionStore = executionStore;
         const cid = testControllerId || 'gherkin-tests';
         this.controller = vscode.tests.createTestController(cid, 'Gherkin / Behave');
 
@@ -127,7 +169,7 @@ export class GherkinTestController {
         this.controller.createRunProfile(
             '▶ Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.runHandler(request, token, 'run'),
+            async (request, token) => { await this.runHandler(request, token, 'run'); },
             true
         );
 
@@ -135,7 +177,7 @@ export class GherkinTestController {
         this.controller.createRunProfile(
             '🐞 Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.runHandler(request, token, 'debug'),
+            async (request, token) => { await this.runHandler(request, token, 'debug'); },
             true
         );
 
@@ -156,7 +198,9 @@ export class GherkinTestController {
             } else if (e.type === 'featureFileChanged') {
                 this.parseTestsInFileContents(this.getOrCreateFile(e.uri));
             } else if (e.type === 'featureFileDeleted') {
-                this.controller.items.delete(getCanonicalId(e.uri));
+                const deletedId = getCanonicalId(e.uri);
+                this.controller.items.delete(deletedId);
+                this.clearExampleMetadataForFile(deletedId);
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!doc.uri.fsPath.endsWith('.feature')) { return; }
@@ -187,6 +231,15 @@ export class GherkinTestController {
         }
     }
     public dispose() {
+        for (const cts of this.activeCancellationSources) {
+            try {
+                cts.cancel();
+            } finally {
+                cts.dispose();
+            }
+        }
+        this.activeCancellationSources.clear();
+        this.exampleMetaById.clear();
         this.eventBusDisposable?.dispose();
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
@@ -196,6 +249,7 @@ export class GherkinTestController {
         this.stepDurationDecoration.dispose();
         this.stepDurationsByUri.clear();
         this.activeStepByUri.clear();
+        this.runOriginItems.clear();
     }
 
     private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number, status: string) {
@@ -262,39 +316,82 @@ export class GherkinTestController {
         }
     }
 
-    private setActiveStepDecoration(uri: vscode.Uri, oneBasedLine: number) {
-        const canonical = getCanonicalId(uri);
-        const zeroLine = Math.max(0, oneBasedLine - 1);
-        this.activeStepByUri.set(canonical, zeroLine);
-        const range = new vscode.Range(zeroLine, 0, zeroLine, 0);
+    private renderActiveStepDecorationsForCanonical(canonical: string) {
+        const activeRuns = this.activeStepByUri.get(canonical);
+        const ranges = activeRuns
+            ? Array.from(new Set(activeRuns.values())).map(zeroLine => new vscode.Range(zeroLine, 0, zeroLine, 0))
+            : [];
         for (const editor of vscode.window.visibleTextEditors) {
             if (getCanonicalId(editor.document.uri) === canonical) {
-                editor.setDecorations(this.activeStepDecoration, [range]);
-                editor.setDecorations(this.focusDecoration, []);
+                editor.setDecorations(this.activeStepDecoration, ranges);
+                if (ranges.length > 0) {
+                    editor.setDecorations(this.focusDecoration, []);
+                }
             }
         }
+    }
+
+    private setActiveStepDecoration(uri: vscode.Uri, oneBasedLine: number, runId: string = 'default') {
+        const canonical = getCanonicalId(uri);
+        const zeroLine = Math.max(0, oneBasedLine - 1);
+        let activeRuns = this.activeStepByUri.get(canonical);
+        if (!activeRuns) {
+            activeRuns = new Map<string, number>();
+            this.activeStepByUri.set(canonical, activeRuns);
+        }
+        activeRuns.set(runId, zeroLine);
+        this.renderActiveStepDecorationsForCanonical(canonical);
     }
 
     private applyActiveStepDecoration(editor: vscode.TextEditor) {
-        const zeroLine = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
-        if (zeroLine === undefined) {
+        const activeRuns = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
+        if (!activeRuns || activeRuns.size === 0) {
             return;
         }
-        editor.setDecorations(this.activeStepDecoration, [new vscode.Range(zeroLine, 0, zeroLine, 0)]);
+        const ranges = Array.from(new Set(activeRuns.values())).map(zeroLine => new vscode.Range(zeroLine, 0, zeroLine, 0));
+        editor.setDecorations(this.activeStepDecoration, ranges);
         editor.setDecorations(this.focusDecoration, []);
     }
 
-    private clearActiveStepDecoration(uri?: vscode.Uri) {
+    private clearActiveStepDecoration(uri?: vscode.Uri, runId?: string) {
         if (uri) {
-            this.activeStepByUri.delete(getCanonicalId(uri));
-        } else {
-            this.activeStepByUri.clear();
-        }
-        for (const editor of vscode.window.visibleTextEditors) {
-            if (!uri || getCanonicalId(editor.document.uri) === getCanonicalId(uri)) {
-                editor.setDecorations(this.activeStepDecoration, []);
-                editor.setDecorations(this.focusDecoration, []);
+            const canonical = getCanonicalId(uri);
+            if (runId) {
+                const activeRuns = this.activeStepByUri.get(canonical);
+                if (!activeRuns || !activeRuns.has(runId)) {
+                    return;
+                }
+                activeRuns.delete(runId);
+                if (activeRuns.size === 0) {
+                    this.activeStepByUri.delete(canonical);
+                }
+            } else {
+                this.activeStepByUri.delete(canonical);
             }
+            this.renderActiveStepDecorationsForCanonical(canonical);
+            return;
+        }
+
+        if (runId) {
+            const affectedCanonicals: string[] = [];
+            for (const [canonical, activeRuns] of Array.from(this.activeStepByUri.entries())) {
+                if (activeRuns.delete(runId)) {
+                    if (activeRuns.size === 0) {
+                        this.activeStepByUri.delete(canonical);
+                    }
+                    affectedCanonicals.push(canonical);
+                }
+            }
+            for (const canonical of affectedCanonicals) {
+                this.renderActiveStepDecorationsForCanonical(canonical);
+            }
+            return;
+        }
+
+        this.activeStepByUri.clear();
+        for (const editor of vscode.window.visibleTextEditors) {
+            editor.setDecorations(this.activeStepDecoration, []);
+            editor.setDecorations(this.focusDecoration, []);
         }
     }
 
@@ -304,7 +401,8 @@ export class GherkinTestController {
         if (!editor || editor.document.languageId !== 'feature') {
             return;
         }
-        if (this.activeStepByUri.has(getCanonicalId(editor.document.uri))) {
+        const activeRuns = this.activeStepByUri.get(getCanonicalId(editor.document.uri));
+        if (activeRuns && activeRuns.size > 0) {
             return;
         }
         
@@ -363,9 +461,62 @@ export class GherkinTestController {
         return file;
     }
 
+    private captureSourceFileSnapshot(uri: vscode.Uri): SourceFileSnapshot | undefined {
+        try {
+            const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+            const openDoc = vscode.workspace.textDocuments.find(
+                d => ResourceIdentity.getCanonicalUriString(d.uri) === canonicalUri
+            );
+            if (openDoc && openDoc.isDirty) {
+                const text = openDoc.getText();
+                return Object.freeze({
+                    uri: uri.toString(),
+                    canonicalUri,
+                    contentHash: crypto.createHash('sha256').update(text, 'utf8').digest('hex'),
+                    byteLength: Buffer.byteLength(text, 'utf8'),
+                    capturedAt: Date.now()
+                });
+            }
+            if (uri.scheme === 'file' && fs.existsSync(uri.fsPath)) {
+                const rawBuf = fs.readFileSync(uri.fsPath);
+                const stat = fs.statSync(uri.fsPath);
+                return Object.freeze({
+                    uri: uri.toString(),
+                    canonicalUri,
+                    contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex'),
+                    byteLength: stat.size,
+                    mtimeMs: stat.mtimeMs,
+                    capturedAt: Date.now()
+                });
+            }
+        } catch {
+            // Best-effort source snapshot capture; missing fingerprint surfaces as 'unknown'
+        }
+        return undefined;
+    }
+
     private async parseTestsInFileContents(fileItem: vscode.TestItem) {
         if (!fileItem.uri) { return; }
         try {
+            const targetKey = getCanonicalId(fileItem.uri);
+            const openDoc = vscode.workspace.textDocuments.find(d => getCanonicalId(d.uri) === targetKey);
+            if (openDoc && openDoc.isDirty) {
+                await this.parseTestsInDocumentContent(fileItem, openDoc);
+                return;
+            }
+            if (fileItem.uri.scheme === 'file' && fs.existsSync(fileItem.uri.fsPath)) {
+                const diskText = fs.readFileSync(fileItem.uri.fsPath, 'utf8');
+                if (openDoc && openDoc.getText() === diskText) {
+                    await this.parseTestsInDocumentContent(fileItem, openDoc);
+                    return;
+                }
+                await this.parseTestsInDocumentContent(fileItem, {
+                    uri: fileItem.uri,
+                    version: Date.now(),
+                    getText: () => diskText
+                } as unknown as vscode.TextDocument);
+                return;
+            }
             const doc = await vscode.workspace.openTextDocument(fileItem.uri);
             await this.parseTestsInDocumentContent(fileItem, doc);
         } catch (e) {
@@ -373,10 +524,20 @@ export class GherkinTestController {
         }
     }
 
+    private clearExampleMetadataForFile(fileCanonicalId: string) {
+        const prefix = `${fileCanonicalId}#`;
+        for (const key of Array.from(this.exampleMetaById.keys())) {
+            if (key.startsWith(prefix)) {
+                this.exampleMetaById.delete(key);
+            }
+        }
+    }
+
     private async parseTestsInDocumentContent(fileItem: vscode.TestItem, document: vscode.TextDocument) {
         if (!fileItem.uri) { return; }
         try {
             const { document: docAST } = await astRepository.getAST(document);
+            this.clearExampleMetadataForFile(fileItem.id);
             fileItem.children.replace([]);
             if (!docAST?.feature) { return; }
 
@@ -471,15 +632,15 @@ export class GherkinTestController {
                     : [];
                 const effectiveExampleTags = Array.from(new Set([...effectiveScenarioTags, ...examplesTags]));
 
+                const exGroupName = (examplesBlock.name && examplesBlock.name.trim())
+                    ? examplesBlock.name.trim()
+                    : `Examples ${exIdx + 1}`;
+                const exLine: number = examplesBlock.location?.line ?? line;
                 let rowParent: vscode.TestItem = scenarioItem;
                 if (shouldGroupExamples) {
-                    const exLine: number = examplesBlock.location?.line ?? line;
-                    const exLabel = (examplesBlock.name && examplesBlock.name.trim())
-                        ? examplesBlock.name.trim()
-                        : `Examples ${exIdx + 1}`;
                     const examplesItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#examples:${exLine}`,
-                        exLabel,
+                        exGroupName,
                         uri
                     );
                     examplesItem.description = 'Examples';
@@ -492,11 +653,18 @@ export class GherkinTestController {
                     rowParent = examplesItem;
                 }
 
-                for (const row of tableRows) {
+                for (let rowIdx = 0; rowIdx < tableRows.length; rowIdx++) {
+                    const row = tableRows[rowIdx];
                     const rowLine = row.location.line;
-                    const cellValues: string[] = (row.cells || []).map((c: any) => c.value);
+                    const cellValues: string[] = (row.cells || []).map((c: any) => String(c.value ?? ''));
+                    const orderedColumns: string[] = headerCells.length > 0
+                        ? [...headerCells]
+                        : cellValues.map((_, i) => `col${i + 1}`);
                     // Build a readable label using first two columns as preview
-                    const preview = cellValues.slice(0, 2).map((v, i) => `${headerCells[i]}=${v}`).join(', ');
+                    const preview = cellValues.slice(0, 2).map((v, i) => `${orderedColumns[i] ?? `col${i + 1}`}=${v}`).join(', ');
+                    const fullRowValues = cellValues
+                        .map((v, i) => `${orderedColumns[i] ?? `col${i + 1}`}=${v}`)
+                        .join(' | ');
                     const exampleItem = this.controller.createTestItem(
                         `${getCanonicalId(uri)}#scenario:${rowLine}`,
                         preview || `Row ${rowLine}`,
@@ -508,33 +676,481 @@ export class GherkinTestController {
                         exampleItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
                     }
                     exampleItem.range = new vscode.Range(rowLine - 1, 0, rowLine - 1, 100);
+                    this.exampleMetaById.set(exampleItem.id, {
+                        exampleGroup: exGroupName,
+                        exampleGroupIndex: exIdx,
+                        exampleGroupLine: exLine,
+                        exampleRowIndex: rowIdx,
+                        exampleColumns: orderedColumns,
+                        exampleValues: cellValues,
+                        exampleRowValues: fullRowValues || `Row ${rowLine}`
+                    });
                     rowParent.children.add(exampleItem);
                 }
             }
         }
     }
 
+    private async resolveLiveTargetItem(
+        uri: vscode.Uri,
+        line: number | undefined,
+        refreshedFiles?: Set<string>
+    ): Promise<{ ok: true; item: vscode.TestItem } | { ok: false; reason: string }> {
+        if (isDeletedWorkspaceFeatureFile(uri)) {
+            this.controller.items.delete(getCanonicalId(uri));
+            return {
+                ok: false,
+                reason: `Source feature file no longer exists on disk (${path.basename(uri.fsPath)}).`
+            };
+        }
+
+        const canonical = getCanonicalId(uri);
+        const fileItem = this.getOrCreateFile(uri);
+        if (!refreshedFiles || !refreshedFiles.has(canonical)) {
+            await this.parseTestsInFileContents(fileItem);
+            refreshedFiles?.add(canonical);
+        }
+
+        if (line !== undefined) {
+            const exact = this.findItemByLineRecursive(fileItem, line);
+            if (!exact) {
+                return {
+                    ok: false,
+                    reason: `Exact test item at line ${line} could not be resolved (the file may have been edited). Refusing to broaden execution scope.`
+                };
+            }
+            return { ok: true, item: exact };
+        }
+
+        const leaves = this.collectExecutableLeafItems([fileItem]);
+        if (leaves.length === 0) {
+            return {
+                ok: false,
+                reason: `Feature "${fileItem.label}" contains no executable scenarios.`
+            };
+        }
+        return { ok: true, item: fileItem };
+    }
+
+    /**
+     * Reuses the existing TestController run pipeline to re-execute a specific
+     * feature, scenario, or Scenario Outline example row without duplicating execution logic.
+     */
+    public async rerunTarget(uri: vscode.Uri, line?: number): Promise<{ executed: boolean; reason?: string }> {
+        return this.executeTargetedItem(uri, line, 'run');
+    }
+
+    /**
+     * Reuses the existing TestController run pipeline to re-execute a batch of
+     * specific scenarios or Scenario Outline example rows in a single TestRun.
+     */
+    public async rerunTargets(
+        targets: Array<{ uri: vscode.Uri; line?: number }>
+    ): Promise<{ executed: boolean; resolvedCount: number; skippedCount: number; reason?: string }> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+            return { executed: false, resolvedCount: 0, skippedCount: targets.length, reason: 'Workspace is untrusted.' };
+        }
+        if (targets.length === 0) {
+            return { executed: false, resolvedCount: 0, skippedCount: 0, reason: 'No targets to rerun.' };
+        }
+
+        const resolvedItems: vscode.TestItem[] = [];
+        const seen = new Set<string>();
+        const refreshedFiles = new Set<string>();
+        let skippedCount = 0;
+        let lastFailureReason: string | undefined;
+
+        for (const t of targets) {
+            const resolved = await this.resolveLiveTargetItem(t.uri, t.line, refreshedFiles);
+            if (!resolved.ok) {
+                skippedCount++;
+                lastFailureReason = resolved.reason;
+                continue;
+            }
+            if (!seen.has(resolved.item.id)) {
+                seen.add(resolved.item.id);
+                resolvedItems.push(resolved.item);
+            }
+        }
+
+        if (resolvedItems.length === 0) {
+            return {
+                executed: false,
+                resolvedCount: 0,
+                skippedCount,
+                reason: lastFailureReason || 'None of the selected scenarios could be resolved to exact test items. Refusing to broaden execution scope.'
+            };
+        }
+
+        const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
+        try {
+            const request = new vscode.TestRunRequest(resolvedItems);
+            const ran = await this.runHandler(request, cts.token, 'run');
+            return {
+                executed: ran,
+                resolvedCount: ran ? resolvedItems.length : 0,
+                skippedCount,
+                reason: ran ? undefined : 'Target execution could not be started.'
+            };
+        } finally {
+            this.activeCancellationSources.delete(cts);
+            cts.dispose();
+        }
+    }
+
+    /**
+     * Re-executes the exact original TestItem selection (and exclusions) of a
+     * previously recorded run after re-validating every source target on disk.
+     */
+    public async rerunRun(runId: string): Promise<{ executed: boolean; reason?: string }> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+            return { executed: false, reason: 'Workspace is untrusted.' };
+        }
+        const origin = this.runOriginItems.get(runId);
+        if (!origin || origin.targets.length === 0) {
+            return { executed: false, reason: 'Original run targets are no longer retained.' };
+        }
+
+        const refreshedFiles = new Set<string>();
+        const liveItems: vscode.TestItem[] = [];
+        const seen = new Set<string>();
+        let lastFailureReason: string | undefined;
+
+        for (const t of origin.targets) {
+            const resolved = await this.resolveLiveTargetItem(t.uri, t.line, refreshedFiles);
+            if (!resolved.ok) {
+                lastFailureReason = resolved.reason;
+                continue;
+            }
+            if (!seen.has(resolved.item.id)) {
+                seen.add(resolved.item.id);
+                liveItems.push(resolved.item);
+            }
+        }
+
+        if (liveItems.length === 0) {
+            return {
+                executed: false,
+                reason: lastFailureReason || 'Original run targets are no longer available (source files may have been deleted or modified). Refusing to broaden execution scope.'
+            };
+        }
+
+        const liveExcluded: vscode.TestItem[] = [];
+        if (origin.excludedIds.size > 0) {
+            const collectExcluded = (node: vscode.TestItem) => {
+                if (origin.excludedIds.has(node.id)) {
+                    liveExcluded.push(node);
+                    return;
+                }
+                node.children.forEach(collectExcluded);
+            };
+            liveItems.forEach(collectExcluded);
+        }
+
+        const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
+        try {
+            const request = new vscode.TestRunRequest(liveItems, liveExcluded.length > 0 ? liveExcluded : undefined);
+            const ran = await this.runHandler(request, cts.token, 'run');
+            return ran
+                ? { executed: true }
+                : { executed: false, reason: 'No executable targets remained after applying exclusions.' };
+        } finally {
+            this.activeCancellationSources.delete(cts);
+            cts.dispose();
+        }
+    }
+
+    /**
+     * Reuses the existing TestController debug pipeline to debug a specific
+     * feature, scenario, or Scenario Outline example row.
+     */
+    public async debugTarget(uri: vscode.Uri, line?: number): Promise<{ executed: boolean; reason?: string }> {
+        return this.executeTargetedItem(uri, line, 'debug');
+    }
+
+    private async executeTargetedItem(
+        uri: vscode.Uri,
+        line: number | undefined,
+        mode: 'run' | 'debug'
+    ): Promise<{ executed: boolean; reason?: string }> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+            return { executed: false, reason: 'Workspace is untrusted.' };
+        }
+
+        const resolved = await this.resolveLiveTargetItem(uri, line);
+        if (!resolved.ok) {
+            return { executed: false, reason: resolved.reason };
+        }
+
+        const target = resolved.item;
+        if (mode === 'debug' && target.id.includes('#examples:')) {
+            const rowCount = this.collectExecutableLeafItems([target]).length;
+            if (rowCount !== 1) {
+                return {
+                    executed: false,
+                    reason: 'Debugging an Examples table directly is not supported; select a single Scenario Outline example row to debug.'
+                };
+            }
+        }
+
+        const cts = new vscode.CancellationTokenSource();
+        this.activeCancellationSources.add(cts);
+        try {
+            const request = new vscode.TestRunRequest([target]);
+            const ran = await this.runHandler(request, cts.token, mode);
+            return ran
+                ? { executed: true }
+                : {
+                    executed: false,
+                    reason: mode === 'debug'
+                        ? 'Debug session could not be started for the selected target.'
+                        : 'Target execution could not be started.'
+                };
+        } finally {
+            this.activeCancellationSources.delete(cts);
+            cts.dispose();
+        }
+    }
+
+    private findItemByLineRecursive(parent: vscode.TestItem, line: number): vscode.TestItem | undefined {
+        const itemLine = extractLineFromId(parent.id);
+        if (itemLine === line && !parent.id.includes('#error:')) {
+            return parent;
+        }
+        for (const [, child] of parent.children) {
+            const found = this.findItemByLineRecursive(child, line);
+            if (found) {
+                return found;
+            }
+        }
+        return undefined;
+    }
+
+    private collectExecutableLeafItems(roots: vscode.TestItem[]): vscode.TestItem[] {
+        const result: vscode.TestItem[] = [];
+        const seen = new Set<string>();
+
+        const visit = (node: vscode.TestItem) => {
+            if (node.id.includes('#error:')) {
+                return;
+            }
+            const realChildren: vscode.TestItem[] = [];
+            node.children.forEach(child => {
+                if (!child.id.includes('#error:')) {
+                    realChildren.push(child);
+                }
+            });
+
+            if (realChildren.length === 0) {
+                if (
+                    node.id.includes('#scenario:') &&
+                    node.description !== 'Scenario Outline' &&
+                    !seen.has(node.id)
+                ) {
+                    seen.add(node.id);
+                    result.push(node);
+                }
+                return;
+            }
+            for (const child of realChildren) {
+                visit(child);
+            }
+        };
+
+        for (const root of roots) {
+            visit(root);
+        }
+        return result;
+    }
+
+    private describeExecutableItem(item: vscode.TestItem): BehaveScenarioDescriptor {
+        const line = extractLineFromId(item.id);
+        const isOutlineExample = item.description === 'Example';
+
+        let featureName = item.uri ? path.basename(item.uri.fsPath) : 'Feature';
+        let featureId = item.uri ? getCanonicalId(item.uri) : item.id;
+        let ruleName: string | undefined;
+        let scenarioName = item.label;
+        let scenarioId = item.id;
+        let exampleId: string | undefined;
+        let exampleGroup: string | undefined;
+        let exampleGroupIndex: number | undefined;
+        let exampleGroupLine: number | undefined;
+        let exampleRowIndex: number | undefined;
+        let exampleLabel: string | undefined;
+        let exampleRowValues: string | undefined;
+        let exampleColumns: string[] | undefined;
+        let exampleValues: string[] | undefined;
+
+        if (isOutlineExample) {
+            exampleId = item.id;
+            exampleLabel = item.label;
+            const meta = this.exampleMetaById.get(item.id);
+            if (meta) {
+                exampleGroup = meta.exampleGroup;
+                exampleGroupIndex = meta.exampleGroupIndex;
+                exampleGroupLine = meta.exampleGroupLine;
+                exampleRowIndex = meta.exampleRowIndex;
+                exampleColumns = [...meta.exampleColumns];
+                exampleValues = [...meta.exampleValues];
+                exampleRowValues = meta.exampleRowValues;
+            }
+        }
+
+        let cursor: vscode.TestItem | undefined = item.parent;
+        while (cursor) {
+            if (isOutlineExample && cursor.description === 'Examples') {
+                if (!exampleGroup) {
+                    exampleGroup = cursor.label;
+                }
+            } else if (isOutlineExample && cursor.description === 'Scenario Outline') {
+                scenarioName = cursor.label;
+                scenarioId = cursor.id;
+            } else if (cursor.description === 'Rule') {
+                ruleName = cursor.label;
+            } else if (cursor.description === 'Feature') {
+                featureName = cursor.label;
+                featureId = cursor.id;
+            }
+            cursor = cursor.parent;
+        }
+
+        const tags = Array.isArray(item.tags) && item.tags.length > 0
+            ? item.tags.map(t => t.id)
+            : undefined;
+
+        return {
+            id: item.id,
+            testItemId: item.id,
+            featureId,
+            featureName,
+            featureUri: item.uri?.toString(),
+            ruleName,
+            scenarioId,
+            scenarioName,
+            exampleId,
+            exampleGroup,
+            exampleGroupIndex,
+            exampleGroupLine,
+            exampleRowIndex,
+            exampleLabel,
+            exampleRowValues,
+            exampleColumns,
+            exampleValues,
+            isOutlineExample,
+            tags,
+            line
+        };
+    }
+
+    private buildRunDisplayName(itemsToRun: vscode.TestItem[], leafItems: vscode.TestItem[]): string {
+        if (itemsToRun.length === 1) {
+            const single = itemsToRun[0];
+            if (single.description === 'Example' && single.parent) {
+                const outline = single.parent.description === 'Examples' && single.parent.parent
+                    ? single.parent.parent
+                    : single.parent;
+                return `${outline.label} (${single.label})`;
+            }
+            return single.label;
+        }
+        if (leafItems.length > 0) {
+            return `${leafItems.length} test cases`;
+        }
+        return itemsToRun.length > 0 ? `${itemsToRun.length} targets` : 'Workspace test run';
+    }
+
     private async runHandler(
         request: vscode.TestRunRequest,
         token: vscode.CancellationToken,
         mode: 'run' | 'debug' | 'edit'
-    ) {
+    ): Promise<boolean> {
         if (!vscode.workspace.isTrusted) {
             vscode.window.showWarningMessage("Test execution disabled in untrusted workspace.");
-            return;
+            return false;
         }
 
         const run = mode !== 'debug' ? this.controller.createTestRun(request) : undefined;
 
-        const itemsToRun: vscode.TestItem[] = [];
+        const includeRoots: vscode.TestItem[] = [];
         if (request.include) {
-            itemsToRun.push(...request.include);
+            includeRoots.push(...request.include);
         } else {
-            this.controller.items.forEach(item => itemsToRun.push(item));
+            this.controller.items.forEach(item => includeRoots.push(item));
         }
 
-        // Recursively enqueue all children so the UI shows spinners
+        const excludedIds = new Set<string>(request.exclude?.map(i => i.id) ?? []);
+        const hasExcludedDescendant = (node: vscode.TestItem): boolean => {
+            if (excludedIds.has(node.id)) {
+                return true;
+            }
+            let found = false;
+            node.children.forEach(child => {
+                if (!found && !child.id.includes('#error:') && hasExcludedDescendant(child)) {
+                    found = true;
+                }
+            });
+            return found;
+        };
+
+        // Resolve exact execution targets honoring `request.exclude` and decomposing
+        // `#examples:` tables or partially-excluded containers into exact non-excluded
+        // subtrees/leaves so excluded tests are never executed and scope is never broadened.
+        const executionItems: vscode.TestItem[] = [];
+        const seenExecutionIds = new Set<string>();
+        const collectExecutionTargets = (node: vscode.TestItem) => {
+            if (node.id.includes('#error:') || excludedIds.has(node.id)) {
+                return;
+            }
+            const realChildren: vscode.TestItem[] = [];
+            node.children.forEach(child => {
+                if (!child.id.includes('#error:')) {
+                    realChildren.push(child);
+                }
+            });
+
+            if (node.id.includes('#examples:')) {
+                for (const child of realChildren) {
+                    collectExecutionTargets(child);
+                }
+                return;
+            }
+
+            if (node.description === 'Scenario Outline') {
+                const outlineLeaves = this.collectExecutableLeafItems([node]);
+                if (outlineLeaves.length === 0) {
+                    return; // Empty Examples table(s): no executable rows
+                }
+            }
+
+            if (realChildren.length > 0 && hasExcludedDescendant(node)) {
+                for (const child of realChildren) {
+                    collectExecutionTargets(child);
+                }
+                return;
+            }
+
+            if (!seenExecutionIds.has(node.id)) {
+                seenExecutionIds.add(node.id);
+                executionItems.push(node);
+            }
+        };
+        for (const root of includeRoots) {
+            collectExecutionTargets(root);
+        }
+
+        const itemsToRun = executionItems;
+
+        // Recursively enqueue only non-excluded targets so the UI shows accurate spinners
         const enqueueItem = (item: vscode.TestItem) => {
+            if (item.id.includes('#error:') || excludedIds.has(item.id)) {
+                return;
+            }
             run?.enqueued(item);
             item.children.forEach(enqueueItem);
         };
@@ -542,22 +1158,306 @@ export class GherkinTestController {
 
         if (token.isCancellationRequested) {
             run?.end();
-            return;
+            return false;
         }
 
         if (mode === 'edit') {
-            const firstUri = itemsToRun[0]?.uri;
+            const firstUri = itemsToRun[0]?.uri ?? includeRoots[0]?.uri;
             if (firstUri) {
                 await vscode.commands.executeCommand('gherkinPowerTools.runScenarioWithArgs', firstUri, undefined);
             }
             run?.end();
-            return;
+            return true;
         }
 
-        // Helper to find a child item by its line number
+        // Filter out targets whose source feature files were deleted from disk
+        const missingFiles: string[] = [];
+        const liveExecutionItems: vscode.TestItem[] = [];
+        for (const item of executionItems) {
+            if (item.uri && isDeletedWorkspaceFeatureFile(item.uri)) {
+                this.controller.items.delete(getCanonicalId(item.uri));
+                const name = path.basename(item.uri.fsPath);
+                if (!missingFiles.includes(name)) {
+                    missingFiles.push(name);
+                }
+                continue;
+            }
+            liveExecutionItems.push(item);
+        }
+
+        if (missingFiles.length > 0 && liveExecutionItems.length === 0) {
+            vscode.window.showWarningMessage(
+                `Source feature file no longer exists on disk: ${missingFiles.join(', ')}.`
+            );
+            run?.end();
+            return false;
+        }
+
+        if (liveExecutionItems.length === 0) {
+            run?.end();
+            return false;
+        }
+
+        if (mode === 'debug' && liveExecutionItems.length > 1) {
+            vscode.window.showWarningMessage(
+                'Debugging supports a single feature, scenario, or Scenario Outline example row at a time. Select one target to debug.'
+            );
+            return false;
+        }
+
+        const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
+            return extractLineFromId(item.id);
+        };
+
+        // Synchronously reserve scoped execution slots BEFORE any async work or store run creation
+        // so simultaneous requests for the same target cannot race into duplicate processes while
+        // independent targets / separate workspace roots still run concurrently.
+        const itemReservations = new Map<vscode.TestItem, ExecutionReservation>();
+        let effectiveExecutionItems: vscode.TestItem[] = liveExecutionItems;
+        if (mode === 'run') {
+            const reservedItems: vscode.TestItem[] = [];
+            let runnableWithUriCount = 0;
+            for (const item of liveExecutionItems) {
+                if (!item.uri) {
+                    continue;
+                }
+                runnableWithUriCount++;
+                const targetLine = resolveTargetLine(item);
+                const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+                const reservation = tryReserveExecution(item.uri, targetLine, 'testrun', itemFolder);
+                if (reservation) {
+                    itemReservations.set(item, reservation);
+                    reservedItems.push(item);
+                }
+            }
+            if (runnableWithUriCount > 0 && reservedItems.length === 0) {
+                vscode.window.showWarningMessage('This test is already running.');
+                run?.end();
+                return false;
+            }
+            effectiveExecutionItems = reservedItems;
+        }
+
+        // Snapshot resource-scoped additional arguments synchronously at launch for every
+        // target so mid-run workspace setting or session edits never mutate an in-flight run.
+        const launchAdditionalArgsByItem = new Map<vscode.TestItem, readonly string[]>();
+        for (const item of effectiveExecutionItems) {
+            if (!item.uri) {
+                continue;
+            }
+            const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+            launchAdditionalArgsByItem.set(
+                item,
+                snapshotExecutionAdditionalArgs(item.uri, this.configService, 'behave', itemFolder)
+            );
+        }
+
+        const releaseAllReservations = () => {
+            for (const reservation of itemReservations.values()) {
+                reservation.release();
+            }
+            itemReservations.clear();
+        };
+
+        // Initialize shared ExecutionResultStore tracking for this run (no second engine!)
+        const store = this.executionStore;
+        const firstUri = effectiveExecutionItems.find(i => i.uri)?.uri ?? itemsToRun.find(i => i.uri)?.uri;
+        const folder = firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : vscode.workspace.workspaceFolders?.[0];
+        const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+        const runId = store ? invocationRunId : undefined;
+        const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
+        const leafItems = store ? this.collectExecutableLeafItems(effectiveExecutionItems) : [];
+        let runFinalized = false;
+        let nativeRunEnded = false;
+        const featureProcessErrors: string[] = [];
+        const finalizedNativeItems = new Set<string>();
+
+        // Idempotent native TestItem finalizer: first terminal outcome per item wins
+        // and no native mutation can occur after the run has reached a terminal state.
+        const finalizeNativeItem = (
+            target: vscode.TestItem,
+            outcome: 'passed' | 'failed' | 'errored' | 'skipped',
+            message?: vscode.TestMessage | readonly vscode.TestMessage[],
+            durationMs?: number
+        ): boolean => {
+            if (!run || runFinalized || nativeRunEnded) {
+                return false;
+            }
+            if (finalizedNativeItems.has(target.id)) {
+                return false;
+            }
+            finalizedNativeItems.add(target.id);
+            switch (outcome) {
+                case 'passed':
+                    run.passed(target, durationMs);
+                    break;
+                case 'failed':
+                    run.failed(target, message ?? [], durationMs);
+                    break;
+                case 'errored':
+                    run.errored(target, message ?? [], durationMs);
+                    break;
+                case 'skipped':
+                    run.skipped(target);
+                    break;
+            }
+            return true;
+        };
+
+        // Centralized, idempotent run-level finalizer shared across cancellation,
+        // process errors, and normal completion so native TestRun and Inspector stay in lockstep.
+        const finalizeRun = (
+            outcome: 'cancelled' | 'errored' | 'finished',
+            errorMessage?: string
+        ): void => {
+            if (runFinalized) {
+                return;
+            }
+            runFinalized = true;
+            if (store && runId) {
+                const nowTs = Date.now();
+                if (outcome === 'cancelled') {
+                    store.applyEvent({
+                        type: 'run_cancelled',
+                        runId,
+                        timestamp: nowTs
+                    });
+                } else if (outcome === 'errored') {
+                    store.applyEvent({
+                        type: 'run_errored',
+                        runId,
+                        error: {
+                            message: errorMessage || 'Test execution process exited unexpectedly.',
+                            isHookOrProcessError: true
+                        },
+                        timestamp: nowTs
+                    });
+                } else {
+                    store.applyEvent({
+                        type: 'run_finished',
+                        runId,
+                        timestamp: nowTs
+                    });
+                }
+            }
+        };
+
+        if (store && runId) {
+            const originTargets = effectiveExecutionItems
+                .filter((it): it is vscode.TestItem & { uri: vscode.Uri } => Boolean(it.uri))
+                .map(it => ({ uri: it.uri, line: resolveTargetLine(it) }));
+            this.runOriginItems.set(runId, {
+                targets: originTargets,
+                excludedIds: new Set(excludedIds)
+            });
+            while (this.runOriginItems.size > 20) {
+                const oldestKey = this.runOriginItems.keys().next().value;
+                if (oldestKey === undefined) { break; }
+                this.runOriginItems.delete(oldestKey);
+            }
+            const firstItemArgs = effectiveExecutionItems.length > 0
+                ? (launchAdditionalArgsByItem.get(effectiveExecutionItems[0]) ?? [])
+                : [];
+            const hasSelectionFilterArg = firstItemArgs.some(arg =>
+                /^(-t|--tags|-n|--name|--include|--exclude|--stage)(=|$)/i.test(arg.trim())
+            );
+            const isFullWorkspaceRun =
+                (!request.include || request.include.length === 0) &&
+                excludedIds.size === 0 &&
+                !hasSelectionFilterArg;
+            const fingerprint = captureExecutionFingerprint({
+                framework: BEHAVE_FRAMEWORK_ID,
+                mode,
+                projectName: folder?.name,
+                selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
+                selectedCount: leafItems.length,
+                additionalArgs: firstItemArgs
+            });
+            const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
+                ? fingerprint.selection.safeFilters.join(' ')
+                : (hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
+                    ? firstItemArgs.join(' ')
+                    : undefined);
+            const firstCfg = firstUri ? this.configService.getConfiguration(firstUri) : undefined;
+            const configuredEnvId = (firstCfg?.behave?.localExecutable || firstCfg?.behave?.execution?.executable || '').trim() || undefined;
+            const sourceSnapshots: Record<string, SourceFileSnapshot> = {};
+            for (const target of effectiveExecutionItems) {
+                if (!target.uri) { continue; }
+                const canonical = ResourceIdentity.getCanonicalUriString(target.uri);
+                if (sourceSnapshots[canonical]) { continue; }
+                const snap = this.captureSourceFileSnapshot(target.uri);
+                if (snap) {
+                    sourceSnapshots[canonical] = snap;
+                }
+            }
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: this.buildRunDisplayName(effectiveExecutionItems, leafItems),
+                framework: BEHAVE_FRAMEWORK_ID,
+                mode,
+                workspaceId: folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'workspace:default',
+                workspaceName: folder?.name,
+                projectName: folder?.name,
+                capabilities: BEHAVE_CAPABILITIES,
+                selection: {
+                    kind: isFullWorkspaceRun ? 'full' : 'partial',
+                    filterSummary: safeFilterSummary,
+                    environmentId: configuredEnvId
+                },
+                fingerprint,
+                sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
+                totalSelected: leafItems.length,
+                timestamp: Date.now()
+            });
+
+            for (const leaf of leafItems) {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId,
+                    scenario: this.describeExecutableItem(leaf)
+                });
+            }
+
+            const autoOpen = vscode.workspace
+                .getConfiguration('gherkinPowerTools', firstUri)
+                .get<boolean>('execution.autoOpenInspector', false);
+            if (autoOpen) {
+                void vscode.commands.executeCommand('gherkinPowerTools.execution.openInspector');
+            }
+        }
+
+        // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
+        // so late process exit codes or buffered stdout frames can never override cancellation.
+        const cancelDisposable = token.onCancellationRequested(() => {
+            finalizeRun('cancelled');
+        });
+        if (token.isCancellationRequested) {
+            finalizeRun('cancelled');
+        }
+
+        const isExecutableLeafTestItem = (node: vscode.TestItem): boolean => {
+            if (node.id.includes('#error:') || !node.id.includes('#scenario:')) {
+                return false;
+            }
+            if (node.description === 'Scenario Outline' || node.description === 'Examples' || node.description === 'Feature' || node.description === 'Rule') {
+                return false;
+            }
+            let hasRealChild = false;
+            node.children.forEach(child => {
+                if (!child.id.includes('#error:')) {
+                    hasRealChild = true;
+                }
+            });
+            return !hasRealChild;
+        };
+
+        // Helper to find an executable leaf item by its line number (never returns a Scenario Outline container)
         const findItemByLine = (parent: vscode.TestItem, line: number): vscode.TestItem | undefined => {
             const itemLine = extractLineFromId(parent.id);
-            if (itemLine === line) return parent;
+            if (itemLine === line && isExecutableLeafTestItem(parent)) {
+                return parent;
+            }
             for (const [_, child] of parent.children) {
                 const found = findItemByLine(child, line);
                 if (found) return found;
@@ -565,9 +1465,11 @@ export class GherkinTestController {
             return undefined;
         };
 
-        // Helper to find a child item by its name as fallback
+        // Helper to find an executable leaf item by its name as fallback (never double-counts Scenario Outline containers)
         const findItemByName = (parent: vscode.TestItem, name: string): vscode.TestItem | undefined => {
-            if (parent.label.includes(name)) return parent;
+            if (isExecutableLeafTestItem(parent) && (parent.label.includes(name) || name.includes(parent.label))) {
+                return parent;
+            }
             for (const [_, child] of parent.children) {
                 const found = findItemByName(child, name);
                 if (found) return found;
@@ -575,208 +1477,515 @@ export class GherkinTestController {
             return undefined;
         };
 
-        // Expand grouped Examples nodes into their individual rows when running so only
-        // the selected Examples table executes (Behave treats the Examples header line as
-        // the whole Scenario Outline).
-        const executionItems: vscode.TestItem[] = [];
-        for (const item of itemsToRun) {
-            if (mode === 'run' && item.id.includes('#examples:') && item.children.size > 0) {
-                item.children.forEach(child => executionItems.push(child));
-            } else {
-                executionItems.push(item);
-            }
-        }
+        let debugAbortedBeforeStart = false;
+        try {
+            for (const item of effectiveExecutionItems) {
+                if (token.isCancellationRequested || runFinalized) break;
+                if (!item.uri) continue;
 
-        for (const item of executionItems) {
-            if (token.isCancellationRequested) break;
-            if (!item.uri) continue;
-
-            let line = extractLineFromId(item.id);
-            if (line === undefined && item.id.includes('#examples:') && item.parent) {
-                line = extractLineFromId(item.parent.id);
-            }
-            run?.started(item);
-            if (mode === 'run') {
-                this.clearStepDurationDecorations(item.uri);
-            }
-
-            if (mode === 'debug') {
-                const debugUri = item.uri;
-                const onDebugEvent = (event: any) => {
-                    if (event.event === 'step_start' && typeof event.data?.line === 'number') {
-                        this.setActiveStepDecoration(debugUri, event.data.line);
-                    } else if (event.event === 'scenario_result' || event.event === 'eof') {
-                        this.clearActiveStepDecoration(debugUri);
-                    }
-                };
-                try {
-                    await vscode.commands.executeCommand(
-                        line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
-                        debugUri,
-                        line,
-                        onDebugEvent
-                    );
-                } finally {
-                    this.clearActiveStepDecoration(debugUri);
+                const line = resolveTargetLine(item);
+                const itemReservation = itemReservations.get(item);
+                if (!runFinalized) {
+                    run?.started(item);
                 }
-            } else if (run) {
-                // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
-                run.appendOutput(`\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`, undefined, item);
+                if (mode === 'run') {
+                    const activeOnUri = this.activeStepByUri.get(getCanonicalId(item.uri));
+                    if (!activeOnUri || activeOnUri.size === 0) {
+                        this.clearStepDurationDecorations(item.uri);
+                    }
+                }
 
-                let capturedOutput = '';
-                let currentScenarioItem: vscode.TestItem | undefined;
-                let currentScenarioFailed = false;
-                let currentScenarioDuration = 0;
-                let currentScenarioErrorFile: string | undefined;
-                let currentScenarioErrorLine: number | undefined;
-                let currentScenarioErrorMessage: string | undefined;
-                const processedItems = new Set<vscode.TestItem>();
+                const resolveDescriptorForEvent = (evLine: number | undefined, evName: string | undefined): BehaveScenarioDescriptor | undefined => {
+                    const matched = (evLine !== undefined ? findItemByLine(item, evLine) : undefined)
+                        || (evName ? findItemByName(item, evName) : undefined);
+                    return matched ? this.describeExecutableItem(matched) : undefined;
+                };
 
-                const exitCode = await runBehaveForTestRun(
-                    item.uri,
-                    line,
-                    this.configService,
-                    (text) => {
-                        capturedOutput += text;
-                        run.appendOutput(text, undefined, currentScenarioItem || item);
-                    },
-                    token,
-                    (event) => {
-                        if (event.event === 'scenario') {
-                            currentScenarioFailed = false;
-                            currentScenarioDuration = 0;
-                            currentScenarioErrorFile = undefined;
-                            currentScenarioErrorLine = undefined;
-                            currentScenarioErrorMessage = undefined;
-                            currentScenarioItem = findItemByLine(item, event.data.line) || (event.data.name ? findItemByName(item, event.data.name) : undefined);
-                            if (currentScenarioItem) {
-                                const childrenToRemove: string[] = [];
-                                currentScenarioItem.children.forEach(child => {
-                                    if (child.id.includes('#error:')) {
-                                        childrenToRemove.push(child.id);
-                                    }
-                                });
-                                childrenToRemove.forEach(id => currentScenarioItem!.children.delete(id));
-                                run.started(currentScenarioItem);
+                if (mode === 'debug') {
+                    const debugUri = item.uri;
+                    const onDebugEvent = (event: any) => {
+                        if (event.event === 'step_start' && typeof event.data?.line === 'number') {
+                            this.setActiveStepDecoration(debugUri, event.data.line, invocationRunId);
+                        } else if (event.event === 'scenario_result' || event.event === 'eof') {
+                            this.clearActiveStepDecoration(debugUri, invocationRunId);
+                        }
+                        if (store && normalizer) {
+                            const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
+                            for (const nEvent of normalized) {
+                                store.applyEvent(nEvent);
                             }
-                        } else if (event.event === 'step_start') {
-                            if (currentScenarioItem && currentScenarioItem.uri && typeof event.data.line === 'number') {
-                                this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line);
+                        }
+                    };
+                    try {
+                        const debugOutcome = await vscode.commands.executeCommand<boolean | undefined>(
+                            line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
+                            debugUri,
+                            line,
+                            onDebugEvent,
+                            token,
+                            launchAdditionalArgsByItem.get(item)
+                        );
+                        if (debugOutcome === false) {
+                            debugAbortedBeforeStart = true;
+                        }
+                    } finally {
+                        this.clearActiveStepDecoration(debugUri, invocationRunId);
+                        normalizer?.resetActiveScenario();
+                    }
+                } else if (run) {
+                    // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
+                    const headerText = `\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`;
+                    run.appendOutput(headerText, undefined, item);
+                    if (store && runId) {
+                        store.applyEvent({ type: 'output_appended', runId, text: headerText });
+                    }
+
+                    let capturedOutput = '';
+                    let currentScenarioItem: vscode.TestItem | undefined;
+                    let currentScenarioFailed = false;
+                    let currentScenarioDuration = 0;
+                    let currentScenarioErrorFile: string | undefined;
+                    let currentScenarioErrorLine: number | undefined;
+                    let currentScenarioErrorMessage: string | undefined;
+                    const processedItems = new Set<vscode.TestItem>();
+                    const itemDiagnostics: ProcessFailureDiagnostic[] = [];
+                    let itemEventsReceived = 0;
+                    let itemReportedFailure = false;
+
+                    let exitCode: number | null = null;
+                    try {
+                        exitCode = await runBehaveForTestRun(
+                            item.uri,
+                            line,
+                            this.configService,
+                            (text) => {
+                                capturedOutput += text;
+                                if (!runFinalized && !nativeRunEnded) {
+                                    run.appendOutput(text, undefined, currentScenarioItem || item);
+                                }
+                                if (store && runId) {
+                                    store.applyEvent({
+                                        type: 'output_appended',
+                                        runId,
+                                        scenarioId: normalizer?.getActiveScenarioId(),
+                                        text
+                                    });
+                                }
+                            },
+                            token,
+                            (event) => {
+                            if (event.event !== 'runner_meta') {
+                                itemEventsReceived++;
                             }
-                        } else if (event.event === 'step') {
-                            if (currentScenarioItem && currentScenarioItem.uri) {
-                                this.clearActiveStepDecoration(currentScenarioItem.uri);
-                                if (typeof event.data.line === 'number') {
-                                    this.recordStepDuration(
-                                        currentScenarioItem.uri,
-                                        event.data.line,
-                                        typeof event.data.duration === 'number' ? event.data.duration : 0,
-                                        event.data.status || 'passed'
-                                    );
+                            if (store && normalizer) {
+                                const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
+                                for (const nEvent of normalized) {
+                                    store.applyEvent(nEvent);
                                 }
                             }
-                            if (['failed', 'undefined', 'error'].includes(event.data.status)) {
-                                currentScenarioFailed = true;
-                                if (event.data.error_file && event.data.error_line !== undefined) {
-                                    currentScenarioErrorFile = event.data.error_file;
-                                    currentScenarioErrorLine = event.data.error_line;
-                                }
-                                if (event.data.error_message) {
-                                    currentScenarioErrorMessage = event.data.error_message;
-                                }
+
+                            // Never mutate native TestRun after cancellation or terminal finalization
+                            if (token.isCancellationRequested || runFinalized) {
+                                return;
                             }
-                            if (event.data.duration) {
-                                currentScenarioDuration += event.data.duration;
-                            }
-                        } else if (event.event === 'scenario_result') {
-                            if (currentScenarioItem && extractLineFromId(currentScenarioItem.id) === event.data.line) {
-                                processedItems.add(currentScenarioItem);
-                                
-                                if (event.data.context_snapshot) {
-                                    const keys = Object.keys(event.data.context_snapshot);
-                                    if (keys.length > 0) {
-                                        let snapshotOutput = '\r\n\x1b[35m--------------------------------------------------\x1b[0m\r\n';
-                                        snapshotOutput += '\x1b[35mFINAL CONTEXT STATE (Context Snapshot)\x1b[0m\r\n';
-                                        snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n';
-                                        for (const key of keys) {
-                                            snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${event.data.context_snapshot[key]}\r\n`;
+
+                            if (event.event === 'scenario') {
+                                // If an earlier scenario never emitted scenario_result, mark it finalized
+                                // so native TestRun stays aligned with normalizer's unknown closeout.
+                                if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                                    processedItems.add(currentScenarioItem);
+                                    finalizeNativeItem(currentScenarioItem, 'skipped');
+                                }
+                                currentScenarioFailed = false;
+                                currentScenarioDuration = 0;
+                                currentScenarioErrorFile = undefined;
+                                currentScenarioErrorLine = undefined;
+                                currentScenarioErrorMessage = undefined;
+                                currentScenarioItem = findItemByLine(item, event.data.line) || (event.data.name ? findItemByName(item, event.data.name) : undefined);
+                                if (currentScenarioItem && !finalizedNativeItems.has(currentScenarioItem.id)) {
+                                    const childrenToRemove: string[] = [];
+                                    currentScenarioItem.children.forEach(child => {
+                                        if (child.id.includes('#error:')) {
+                                            childrenToRemove.push(child.id);
                                         }
-                                        snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
-                                        run.appendOutput(snapshotOutput, undefined, currentScenarioItem);
+                                    });
+                                    childrenToRemove.forEach(id => currentScenarioItem!.children.delete(id));
+                                    run.started(currentScenarioItem);
+                                }
+                            } else if (event.event === 'step_start') {
+                                if (currentScenarioItem && currentScenarioItem.uri && typeof event.data.line === 'number') {
+                                    this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line, invocationRunId);
+                                }
+                            } else if (event.event === 'step') {
+                                if (currentScenarioItem && currentScenarioItem.uri) {
+                                    this.clearActiveStepDecoration(currentScenarioItem.uri, invocationRunId);
+                                    if (typeof event.data.line === 'number') {
+                                        this.recordStepDuration(
+                                            currentScenarioItem.uri,
+                                            event.data.line,
+                                            typeof event.data.duration === 'number' ? event.data.duration : 0,
+                                            event.data.status || 'passed'
+                                        );
                                     }
                                 }
-
-                                const isFailure = ['failed', 'error', 'hook_error'].includes(event.data.status) || currentScenarioFailed;
-                                if (isFailure) {
+                                if (['failed', 'undefined', 'ambiguous', 'error', 'errored', 'hook_error'].includes(event.data.status)) {
+                                    currentScenarioFailed = true;
+                                    if (event.data.error_file && event.data.error_line !== undefined) {
+                                        currentScenarioErrorFile = event.data.error_file;
+                                        currentScenarioErrorLine = event.data.error_line;
+                                    }
                                     if (event.data.error_message) {
                                         currentScenarioErrorMessage = event.data.error_message;
                                     }
-                                    const rawMsg = currentScenarioErrorMessage || "Scenario failed";
-                                    const msgText = rawMsg.split('\n').filter((line, index, arr) => index === 0 || line !== arr[index - 1]).join('\n');
-                                    
-                                    const md = new vscode.MarkdownString();
-                                    md.appendMarkdown(`**Execution Failed**\n\n\`\`\`python\n${msgText}\n\`\`\``);
-                                    const msg = new vscode.TestMessage(md);
-                                    
-                                    let stepItem: vscode.TestItem | undefined;
-                                    if (currentScenarioErrorFile && currentScenarioErrorLine !== undefined) {
-                                        const uri = vscode.Uri.file(currentScenarioErrorFile);
-                                        const pos = new vscode.Position(currentScenarioErrorLine - 1, 0);
-                                        msg.location = new vscode.Location(uri, pos);
-                                        
-                                        // Create a child TestItem so clicking the scenario doesn't auto-open peek view
-                                        const stepId = `${currentScenarioItem.id}#error:${currentScenarioErrorLine}`;
-                                        stepItem = this.controller.createTestItem(
-                                            stepId,
-                                            `Failed at line ${currentScenarioErrorLine}`,
-                                            uri
-                                        );
-                                        stepItem.description = 'Exception';
-                                        stepItem.range = new vscode.Range(pos, pos);
-                                        currentScenarioItem.children.add(stepItem);
-                                        run.started(stepItem);
-                                        run.failed(stepItem, msg, currentScenarioDuration * 1000 || undefined);
-                                    }
-                                    
-                                    if (stepItem) {
-                                        // Fail the scenario without a message to prevent auto-peek
-                                        run.failed(currentScenarioItem, [], currentScenarioDuration * 1000 || undefined);
-                                    } else {
-                                        run.failed(currentScenarioItem, msg, currentScenarioDuration * 1000 || undefined);
-                                    }
-                                } else if (event.data.status === 'skipped' || event.data.status === 'untested') {
-                                    run.skipped(currentScenarioItem);
-                                } else {
-                                    run.passed(currentScenarioItem, currentScenarioDuration * 1000 || undefined);
                                 }
-                                this.clearActiveStepDecoration(currentScenarioItem.uri);
-                                currentScenarioItem = undefined;
+                                if (event.data.duration) {
+                                    currentScenarioDuration += event.data.duration;
+                                }
+                            } else if (event.event === 'scenario_result') {
+                                const eventLine = typeof event.data?.line === 'number' ? event.data.line : undefined;
+                                const targetScenarioItem =
+                                    currentScenarioItem && (eventLine === undefined || extractLineFromId(currentScenarioItem.id) === eventLine)
+                                        ? currentScenarioItem
+                                        : (eventLine !== undefined ? findItemByLine(item, eventLine) : undefined);
+
+                                if (targetScenarioItem) {
+                                    // Idempotent guard: ignore duplicate scenario_result for already finalized items
+                                    if (finalizedNativeItems.has(targetScenarioItem.id)) {
+                                        if (targetScenarioItem === currentScenarioItem) {
+                                            this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
+                                            currentScenarioItem = undefined;
+                                        }
+                                        return;
+                                    }
+                                    processedItems.add(targetScenarioItem);
+
+                                    if (event.data.context_snapshot) {
+                                        const keys = Object.keys(event.data.context_snapshot);
+                                        if (keys.length > 0) {
+                                            let snapshotOutput = '\r\n\x1b[35m--------------------------------------------------\x1b[0m\r\n';
+                                            snapshotOutput += '\x1b[35mFINAL CONTEXT STATE (Context Snapshot)\x1b[0m\r\n';
+                                            snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n';
+                                            for (const key of keys) {
+                                                snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${event.data.context_snapshot[key]}\r\n`;
+                                            }
+                                            snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
+                                            run.appendOutput(snapshotOutput, undefined, targetScenarioItem);
+                                        }
+                                    }
+
+                                    const rawStatus = String(event.data.status || '').trim().toLowerCase();
+                                    const normalizedResultStatus = normalizeStatus(rawStatus);
+                                    const isFailure = isFailureStatus(normalizedResultStatus) || currentScenarioFailed;
+                                    if (isFailure) {
+                                        itemReportedFailure = true;
+                                        if (event.data.error_message) {
+                                            currentScenarioErrorMessage = event.data.error_message;
+                                        }
+                                        const rawMsg = currentScenarioErrorMessage || 'Scenario failed';
+                                        const msgText = rawMsg.split('\n').filter((l, index, arr) => index === 0 || l !== arr[index - 1]).join('\n');
+
+                                        const md = new vscode.MarkdownString();
+                                        md.appendMarkdown(`**Execution Failed**\n\n\`\`\`python\n${msgText}\n\`\`\``);
+                                        const msg = new vscode.TestMessage(md);
+
+                                        let stepItem: vscode.TestItem | undefined;
+                                        if (currentScenarioErrorFile && currentScenarioErrorLine !== undefined) {
+                                            const errUri = vscode.Uri.file(currentScenarioErrorFile);
+                                            const pos = new vscode.Position(currentScenarioErrorLine - 1, 0);
+                                            msg.location = new vscode.Location(errUri, pos);
+
+                                            // Create a child TestItem so clicking the scenario doesn't auto-open peek view
+                                            const stepId = `${targetScenarioItem.id}#error:${currentScenarioErrorLine}`;
+                                            stepItem = this.controller.createTestItem(
+                                                stepId,
+                                                `Failed at line ${currentScenarioErrorLine}`,
+                                                errUri
+                                            );
+                                            stepItem.description = 'Exception';
+                                            stepItem.range = new vscode.Range(pos, pos);
+                                            targetScenarioItem.children.add(stepItem);
+                                            run.started(stepItem);
+                                            run.failed(stepItem, msg, currentScenarioDuration * 1000 || undefined);
+                                        }
+
+                                        if (stepItem) {
+                                            // Fail the scenario without a message to prevent auto-peek
+                                            finalizeNativeItem(targetScenarioItem, 'failed', [], currentScenarioDuration * 1000 || undefined);
+                                        } else {
+                                            finalizeNativeItem(targetScenarioItem, 'failed', msg, currentScenarioDuration * 1000 || undefined);
+                                        }
+                                    } else if (normalizedResultStatus === 'passed') {
+                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
+                                    } else if (
+                                        normalizedResultStatus === 'skipped' ||
+                                        normalizedResultStatus === 'not_executed' ||
+                                        normalizedResultStatus === 'cancelled'
+                                    ) {
+                                        finalizeNativeItem(targetScenarioItem, 'skipped');
+                                    } else {
+                                        // Unknown / unrecognized status: NEVER infer pass in native Testing
+                                        const unknownMsg = new vscode.TestMessage(
+                                            `Runner reported unknown scenario status "${rawStatus || 'unknown'}". Outcome could not be confirmed.`
+                                        );
+                                        finalizeNativeItem(targetScenarioItem, 'errored', unknownMsg);
+                                    }
+                                    this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
+                                    if (targetScenarioItem === currentScenarioItem) {
+                                        currentScenarioItem = undefined;
+                                    }
+                                }
                             }
+                        },
+                        itemReservation,
+                        (diag) => {
+                            itemDiagnostics.push(diag);
+                        },
+                        launchAdditionalArgsByItem.get(item)
+                    );
+                    } finally {
+                        if (itemReservation) {
+                            itemReservation.release();
+                            itemReservations.delete(item);
                         }
                     }
-                );
 
-                if (exitCode !== 0 && exitCode !== null && processedItems.size === 0) {
-                    const cleanOutput = capturedOutput.replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g, '');
-                    const md = new vscode.MarkdownString(`**Behave exited with code ${exitCode}.**\n\n\`\`\`text\n${cleanOutput}\n\`\`\``);
-                    run.failed(item, new vscode.TestMessage(md));
-                } else if (exitCode !== null) {
-                    const markUnprocessed = (node: vscode.TestItem) => {
-                        if (node.children.size === 0) {
-                            if (!processedItems.has(node)) {
-                                run.skipped(node);
+                    // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
+                    if (token.isCancellationRequested || runFinalized) {
+                        this.clearActiveStepDecoration(item.uri, invocationRunId);
+                        normalizer?.resetActiveScenario();
+                        finalizeRun('cancelled');
+                        if (exitCode !== 0 && exitCode !== null && store && runId) {
+                            const cleanLate = stripAnsi(capturedOutput).trim();
+                            // Record late process exit as diagnostic without overriding authoritative 'cancelled' status
+                            store.applyEvent({
+                                type: 'run_errored',
+                                runId,
+                                error: {
+                                    message: cleanLate || `Behave exited with code ${exitCode} after cancellation.`,
+                                    isHookOrProcessError: true
+                                },
+                                timestamp: Date.now()
+                            });
+                        }
+                        break;
+                    }
+
+                    const resolveActionableFailure = (fallbackContext?: string): string => {
+                        const startupDiag = itemDiagnostics.find(d =>
+                            d.kind === 'missing_executable' ||
+                            d.kind === 'permission_denied' ||
+                            d.kind === 'spawn_error' ||
+                            d.kind === 'timeout'
+                        );
+                        if (startupDiag) {
+                            return startupDiag.message;
+                        }
+                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, exitCode);
+                        if (outputDiag && (outputDiag.kind === 'formatter_import_failure' || outputDiag.kind === 'missing_behave')) {
+                            return outputDiag.message;
+                        }
+                        const streamDiag = itemDiagnostics.find(d =>
+                            d.kind === 'truncated_stream' || d.kind === 'malformed_event'
+                        );
+                        if (streamDiag) {
+                            const clean = stripAnsi(capturedOutput).trim();
+                            return clean && !clean.includes(streamDiag.message)
+                                ? `${streamDiag.message}\n${clean}`
+                                : streamDiag.message;
+                        }
+                        if (outputDiag) {
+                            return outputDiag.message;
+                        }
+                        if (itemDiagnostics.length > 0) {
+                            return itemDiagnostics[0].message;
+                        }
+                        const clean = stripAnsi(capturedOutput).trim();
+                        if (clean) {
+                            return clean;
+                        }
+                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                        return fallbackContext
+                            ? `Behave exited (${exitDesc}) ${fallbackContext}.`
+                            : `Behave exited with ${exitDesc}.`;
+                    };
+
+                    // 2. Handle process termination mid-scenario / mid-step (scenario started but never emitted scenario_result).
+                    if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                        const crashedScenario = currentScenarioItem;
+                        const activeScenarioId = normalizer?.getActiveScenarioId() || crashedScenario.id;
+                        this.clearActiveStepDecoration(crashedScenario.uri, invocationRunId);
+                        currentScenarioItem = undefined;
+                        normalizer?.resetActiveScenario();
+                        processedItems.add(crashedScenario);
+
+                        if (exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) {
+                            itemReportedFailure = true;
+                            const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                            const errMsg = resolveActionableFailure(`while executing "${crashedScenario.label}"`);
+                            const md = new vscode.MarkdownString(`**Behave terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
+                            finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
+                            if (store && runId) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: activeScenarioId,
+                                    status: 'errored',
+                                    endTime: Date.now(),
+                                    error: {
+                                        message: errMsg,
+                                        isHookOrProcessError: true
+                                    }
+                                });
                             }
                         } else {
-                            node.children.forEach(markUnprocessed);
+                            finalizeNativeItem(crashedScenario, 'skipped');
+                            if (store && runId) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: activeScenarioId,
+                                    status: 'unknown',
+                                    endTime: Date.now()
+                                });
+                            }
+                            featureProcessErrors.push(
+                                `Behave exited with code 0 before reporting completion for "${crashedScenario.label}".`
+                            );
                         }
-                    };
-                    markUnprocessed(item);
+                    }
+
+                    const targetLeaves = this.collectExecutableLeafItems([item]);
+
+                    // 3. Process failed before executing any scenarios, or exited 0 with zero formatter events.
+                    if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
+                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                        const errMessage = resolveActionableFailure();
+                        const md = new vscode.MarkdownString(`**Behave exited with ${exitDesc}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                        const testMsg = new vscode.TestMessage(md);
+                        finalizeNativeItem(item, 'failed', testMsg);
+                        for (const leaf of targetLeaves) {
+                            if (leaf.id !== item.id) {
+                                finalizeNativeItem(leaf, 'errored', testMsg);
+                            }
+                        }
+                        if (store && runId) {
+                            const nowTs = Date.now();
+                            for (const leaf of targetLeaves) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: leaf.id,
+                                    status: 'errored',
+                                    endTime: nowTs,
+                                    error: {
+                                        message: errMessage,
+                                        isHookOrProcessError: true
+                                    }
+                                });
+                            }
+                            if (effectiveExecutionItems.length === 1) {
+                                finalizeRun('errored', errMessage);
+                            } else {
+                                // Multi-file run: scope the error strictly to this target's scenarios
+                                // so remaining features still run and finalize cleanly.
+                                featureProcessErrors.push(`${item.label}: ${errMessage}`);
+                            }
+                        }
+                    } else if (exitCode === 0 && processedItems.size === 0 && itemEventsReceived === 0 && targetLeaves.length > 0) {
+                        // Never infer pass from missing events: exit code 0 without a single formatter event
+                        // indicates the formatter did not run or stdout was swallowed/corrupted.
+                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, 0);
+                        const errMessage = outputDiag?.message
+                            || 'Behave exited with code 0 without emitting any execution events. Verify that the selected interpreter runs Behave and does not suppress the VS Code formatter ("vscode_behave_formatter").';
+                        const md = new vscode.MarkdownString(`**No execution events received from Behave.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                        const testMsg = new vscode.TestMessage(md);
+                        finalizeNativeItem(item, 'errored', testMsg);
+                        for (const leaf of targetLeaves) {
+                            if (leaf.id !== item.id) {
+                                finalizeNativeItem(leaf, 'errored', testMsg);
+                            }
+                        }
+                        if (store && runId) {
+                            const nowTs = Date.now();
+                            for (const leaf of targetLeaves) {
+                                store.applyEvent({
+                                    type: 'scenario_finished',
+                                    runId,
+                                    scenarioId: leaf.id,
+                                    status: 'unknown',
+                                    endTime: nowTs
+                                });
+                            }
+                        }
+                        featureProcessErrors.push(errMessage);
+                    } else {
+                        // 4. Preserve completed partial results and mark remaining unreached leaves cleanly.
+                        const markUnprocessed = (node: vscode.TestItem) => {
+                            const realChildren: vscode.TestItem[] = [];
+                            node.children.forEach(child => {
+                                if (!child.id.includes('#error:')) {
+                                    realChildren.push(child);
+                                }
+                            });
+                            if (realChildren.length === 0) {
+                                if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
+                                    finalizeNativeItem(node, 'skipped');
+                                    if (store && runId && node.id.includes('#scenario:')) {
+                                        store.applyEvent({
+                                            type: 'scenario_finished',
+                                            runId,
+                                            scenarioId: node.id,
+                                            status: 'not_executed',
+                                            endTime: Date.now()
+                                        });
+                                    }
+                                }
+                            } else {
+                                realChildren.forEach(markUnprocessed);
+                            }
+                        };
+                        markUnprocessed(item);
+
+                        // Detect unexpected process failure or stream corruption after partial results
+                        // so partial passes are preserved while the run itself ends coherently as errored.
+                        const hasStreamOrStartupDiagnostic = itemDiagnostics.some(d =>
+                            d.kind === 'truncated_stream' ||
+                            d.kind === 'malformed_event' ||
+                            d.kind === 'timeout' ||
+                            d.kind === 'missing_executable' ||
+                            d.kind === 'permission_denied' ||
+                            d.kind === 'spawn_error'
+                        );
+                        const hasUnexpectedExitAfterPartial =
+                            exitCode === null ||
+                            (exitCode !== 0 && !itemReportedFailure);
+                        if (hasStreamOrStartupDiagnostic || hasUnexpectedExitAfterPartial) {
+                            const partialErr = resolveActionableFailure(
+                                `after completing ${processedItems.size} scenario(s)`
+                            );
+                            featureProcessErrors.push(partialErr);
+                        }
+                    }
+                    normalizer?.resetActiveScenario();
                 }
             }
+        } finally {
+            cancelDisposable.dispose();
+            releaseAllReservations();
+            if (token.isCancellationRequested || debugAbortedBeforeStart) {
+                finalizeRun('cancelled');
+            } else if (featureProcessErrors.length > 0) {
+                finalizeRun('errored', featureProcessErrors.join('\n\n'));
+            } else {
+                finalizeRun('finished');
+            }
+            this.clearActiveStepDecoration(undefined, invocationRunId);
+            if (run && !nativeRunEnded) {
+                nativeRunEnded = true;
+                run.end();
+            }
         }
-
-        this.clearActiveStepDecoration();
-        run?.end();
+        return !debugAbortedBeforeStart;
     }
 
 }

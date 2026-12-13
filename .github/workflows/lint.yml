@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'release/*']
 
 permissions:
   contents: read
@@ -41,6 +41,12 @@ jobs:
       - name: 📋 Check Configuration Sync
         run: npm run check:config
 
+      - name: 🛡️ Check Security Policy Version
+        run: npm run check:security
+
+      - name: 🔐 Enforce Workflow Action Pinning
+        run: npm run check:workflows
+
       - name: 📦 Validate Marketplace Metadata
         run: npx vsce ls
 
@@ -49,7 +55,7 @@ jobs:
         uses: super-linter/super-linter@2da136927bd4a73596db63044b504547c62cb854
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEFAULT_BRANCH: main
+          DEFAULT_BRANCH: ${{ github.base_ref || 'main' }}
           VALIDATE_ALL_CODEBASE: false
           VALIDATE_PYTHON: true
           VALIDATE_YAML: true

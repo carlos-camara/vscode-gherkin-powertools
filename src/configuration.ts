@@ -9,13 +9,13 @@ interface Configuration {
     emptyLines: { betweenScenarios: number; };
     formatter: { enabled: boolean; };
     linter: { enabled: boolean; enabledRules: string[]; };
-    rules: Record<string, any>;
+    rules: Record<string, RuleConfigValue>;
     behave: { stepGlobs: string[]; ignoreGlobs: string[]; additionalArguments: string[]; execution: { executable: string; arguments: string[] }; localExecutable?: string; };
     featureGlobs: string[];
 }
 
 import { DEFAULT_CONFIG, DEFAULT_RULE_CONFIG } from './defaults';
-import { RULES_REGISTRY } from './rules';
+import { RULES_REGISTRY, RuleConfigValue, validateRuleConfigValue } from './rules';
 
 export { DEFAULT_CONFIG, DEFAULT_RULE_CONFIG };
 
@@ -51,7 +51,7 @@ interface ConfigError {
  * Respects precedence when baseConfig is provided (Project > Workspace > User > Default).
  * Extracted to allow CLI/testing usage without depending on VS Code API.
  */
-function validateAndMergeConfig(parsed: any, baseConfig?: Configuration): { errors: ConfigError[], config: Configuration } {
+export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration): { errors: ConfigError[], config: Configuration } {
     const errors: ConfigError[] = [];
     const config: Configuration = JSON.parse(JSON.stringify(baseConfig || DEFAULT_CONFIG));
 
@@ -188,11 +188,14 @@ function validateAndMergeConfig(parsed: any, baseConfig?: Configuration): { erro
         } else if (key === 'rules') {
             for (const subKey of Object.keys(section)) {
                 if (RULES_REGISTRY[subKey]) {
-                    const val = section[subKey];
-                    if (typeof val === 'string' && ['error', 'warning', 'info', 'hint', 'off'].includes(val)) {
-                        config.rules[subKey] = val;
+                    const validation = validateRuleConfigValue(subKey, section[subKey]);
+                    if (validation.valid && validation.normalized !== undefined) {
+                        config.rules[subKey] = validation.normalized;
                     } else {
-                        errors.push({ key: subKey, message: `"rules.${subKey}" must be one of: error, warning, info, hint, off.` });
+                        errors.push({
+                            key: subKey,
+                            message: validation.error || `"rules.${subKey}" must be a valid severity string or rule configuration object.`
+                        });
                     }
                 } else {
                     errors.push({ key: subKey, message: `Unknown rule ID in rules: "${subKey}".` });
@@ -491,30 +494,29 @@ export class ConfigurationService {
             }
         }
 
-        // Migrate anti-patterns
+        // Migrate legacy antiPatterns.rules (supports inspect override or direct get)
         const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', uri);
-        const oldAntiPatternRules = antiPatternsConfig.get<Record<string, string>>('rules');
-        if (oldAntiPatternRules && typeof oldAntiPatternRules === 'object') {
+        const oldAntiPatternRules = getOverride<Record<string, unknown>>('antiPatterns.rules')
+            ?? antiPatternsConfig.get<Record<string, unknown>>('rules');
+        if (oldAntiPatternRules && typeof oldAntiPatternRules === 'object' && !Array.isArray(oldAntiPatternRules)) {
             for (const [key, value] of Object.entries(oldAntiPatternRules)) {
                 if (RULES_REGISTRY[key]) {
-                    if (typeof value === 'string' && ['error', 'warning', 'info', 'hint', 'off'].includes(value)) {
-                        config.rules[key] = value;
-                    } else if (typeof value === 'object' && value !== null) {
-                        config.rules[key] = value;
+                    const validation = validateRuleConfigValue(key, value);
+                    if (validation.valid && validation.normalized !== undefined) {
+                        config.rules[key] = validation.normalized;
                     }
                 }
             }
         }
 
-        // Apply new unified rules
-        const vscodeRules = getOverride<Record<string, string>>('rules');
-        if (vscodeRules !== undefined && typeof vscodeRules === 'object' && vscodeRules !== null) {
+        // Apply unified rules (takes precedence over legacy antiPatterns.rules)
+        const vscodeRules = getOverride<Record<string, unknown>>('rules');
+        if (vscodeRules !== undefined && typeof vscodeRules === 'object' && vscodeRules !== null && !Array.isArray(vscodeRules)) {
             for (const [key, value] of Object.entries(vscodeRules)) {
                 if (RULES_REGISTRY[key]) {
-                    if (typeof value === 'string' && ['error', 'warning', 'info', 'hint', 'off'].includes(value)) {
-                        config.rules[key] = value;
-                    } else if (typeof value === 'object' && value !== null) {
-                        config.rules[key] = value;
+                    const validation = validateRuleConfigValue(key, value);
+                    if (validation.valid && validation.normalized !== undefined) {
+                        config.rules[key] = validation.normalized;
                     }
                 }
             }
