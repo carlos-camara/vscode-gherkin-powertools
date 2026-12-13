@@ -95,7 +95,7 @@ export function getOutputAndEventsScript(): string {
             const key = run.id + '::' + sc.id + '::' + step.id;
             if (requestedStepImpls.has(key)) { return; }
             requestedStepImpls.add(key);
-            vscode.postMessage({
+            postToHost({
                 type: 'resolveStepImpl',
                 runId: run.id,
                 scenarioId: sc.id,
@@ -395,7 +395,7 @@ export function getOutputAndEventsScript(): string {
                     ui.mapPage = 1;
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
-                    vscode.postMessage({ type: 'selectRun', runId });
+                    postToHost({ type: 'selectRun', runId });
                 }
                 render();
                 break;
@@ -411,7 +411,7 @@ export function getOutputAndEventsScript(): string {
                 const tab = target.getAttribute('data-tab');
                 if (tab) {
                     snapshot.selection.tab = tab;
-                    vscode.postMessage({ type: 'selectTab', tab });
+                    postToHost({ type: 'selectTab', tab });
                     render();
                 }
                 break;
@@ -420,7 +420,7 @@ export function getOutputAndEventsScript(): string {
                 ui.regressionsOnly = true;
                 ui.failureClusterId = 'all';
                 snapshot.selection.tab = 'failures';
-                vscode.postMessage({ type: 'selectTab', tab: 'failures' });
+                postToHost({ type: 'selectTab', tab: 'failures' });
                 render();
                 break;
             }
@@ -445,7 +445,7 @@ export function getOutputAndEventsScript(): string {
                 if (scId) {
                     snapshot.selection.scenarioId = scId;
                 }
-                vscode.postMessage({ type: 'selectTab', tab: 'failures', scenarioId: scId });
+                postToHost({ type: 'selectTab', tab: 'failures', scenarioId: scId });
                 render();
                 break;
             }
@@ -524,7 +524,7 @@ export function getOutputAndEventsScript(): string {
                     ui.timelineStatusFilter = 'all';
                     snapshot.selection.scenarioId = scId;
                     ui.selectedStepId = null;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'timeline' });
+                    postToHost({ type: 'selectScenario', scenarioId: scId, tab: 'timeline' });
                     render();
                 }
                 break;
@@ -537,38 +537,38 @@ export function getOutputAndEventsScript(): string {
             case 'toggle-output': {
                 const next = !snapshot.selection.showOutput;
                 snapshot.selection.showOutput = next;
-                vscode.postMessage({ type: 'toggleOutput', showOutput: next });
+                postToHost({ type: 'toggleOutput', showOutput: next });
                 render();
                 break;
             }
             case 'open-testing-view':
-                vscode.postMessage({ type: 'openTestingView' });
+                postToHost({ type: 'openTestingView' });
                 break;
             case 'open-execution-sidebar':
-                vscode.postMessage({ type: 'openExecutionSidebar' });
+                postToHost({ type: 'openExecutionSidebar' });
                 break;
             case 'open-native-output':
-                vscode.postMessage({ type: 'openNativeOutput' });
+                postToHost({ type: 'openNativeOutput' });
                 break;
             case 'export-markdown': {
                 const runId = target.getAttribute('data-run-id');
                 if (runId) {
                     flashCopiedButton(target);
-                    vscode.postMessage({ type: 'exportMarkdown', runId });
+                    postToHost({ type: 'exportMarkdown', runId });
                 }
                 break;
             }
             case 'rerun-failed': {
                 const runId = target.getAttribute('data-run-id');
                 if (runId) {
-                    vscode.postMessage({ type: 'rerunFailed', runId });
+                    postToHost({ type: 'rerunFailed', runId });
                 }
                 break;
             }
             case 'rerun-run': {
                 const runId = target.getAttribute('data-run-id');
                 if (runId) {
-                    vscode.postMessage({ type: 'rerunRun', runId });
+                    postToHost({ type: 'rerunRun', runId });
                 }
                 break;
             }
@@ -634,7 +634,7 @@ export function getOutputAndEventsScript(): string {
                     snapshot.selection.scenarioId = scId;
                     snapshot.selection.tab = nextTab;
                     ui.selectedStepId = null;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: nextTab });
+                    postToHost({ type: 'selectScenario', scenarioId: scId, tab: nextTab });
                     render();
                 }
                 break;
@@ -646,7 +646,7 @@ export function getOutputAndEventsScript(): string {
                     snapshot.selection.scenarioId = scId;
                     snapshot.selection.tab = 'timeline';
                     ui.selectedStepId = stepId || null;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'timeline', stepId: stepId || undefined });
+                    postToHost({ type: 'selectScenario', scenarioId: scId, tab: 'timeline', stepId: stepId || undefined });
                     render();
                 }
                 break;
@@ -656,7 +656,7 @@ export function getOutputAndEventsScript(): string {
                 if (scId) {
                     snapshot.selection.scenarioId = scId;
                     snapshot.selection.tab = 'failures';
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'failures' });
+                    postToHost({ type: 'selectScenario', scenarioId: scId, tab: 'failures' });
                     render();
                 }
                 break;
@@ -666,7 +666,7 @@ export function getOutputAndEventsScript(): string {
                 if (stepId) {
                     ui.selectedStepId = stepId;
                     if (snapshot.selection.scenarioId) {
-                        vscode.postMessage({ type: 'selectScenario', scenarioId: snapshot.selection.scenarioId, tab: 'timeline', stepId });
+                        postToHost({ type: 'selectScenario', scenarioId: snapshot.selection.scenarioId, tab: 'timeline', stepId });
                     }
                     render();
                 }
@@ -684,7 +684,7 @@ export function getOutputAndEventsScript(): string {
                 if (nextIdx >= 0 && nextIdx < list.length) {
                     snapshot.selection.scenarioId = list[nextIdx].id;
                     ui.selectedStepId = null;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: list[nextIdx].id, tab: 'timeline' });
+                    postToHost({ type: 'selectScenario', scenarioId: list[nextIdx].id, tab: 'timeline' });
                     render();
                 }
                 break;
@@ -699,7 +699,7 @@ export function getOutputAndEventsScript(): string {
                 const nextIdx = action === 'failure-prev' ? curIdx - 1 : curIdx + 1;
                 if (nextIdx >= 0 && nextIdx < failedList.length) {
                     snapshot.selection.scenarioId = failedList[nextIdx].id;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
+                    postToHost({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
                     render();
                 }
                 break;
@@ -709,7 +709,7 @@ export function getOutputAndEventsScript(): string {
                 const lineAttr = target.getAttribute('data-line');
                 const line = lineAttr ? parseInt(lineAttr, 10) : undefined;
                 if (uri) {
-                    vscode.postMessage({ type: 'openSource', uri, line: Number.isFinite(line) ? line : undefined });
+                    postToHost({ type: 'openSource', uri, line: Number.isFinite(line) ? line : undefined });
                 }
                 break;
             }
@@ -718,7 +718,7 @@ export function getOutputAndEventsScript(): string {
                 const scenarioId = target.getAttribute('data-scenario-id');
                 const stepId = target.getAttribute('data-step-id');
                 if (runId && scenarioId && stepId) {
-                    vscode.postMessage({ type: 'openStepImplementation', runId, scenarioId, stepId });
+                    postToHost({ type: 'openStepImplementation', runId, scenarioId, stepId });
                 }
                 break;
             }
@@ -726,14 +726,14 @@ export function getOutputAndEventsScript(): string {
                 const text = target.getAttribute('data-text') || '';
                 const label = target.getAttribute('data-label') || 'Text';
                 flashCopiedButton(target);
-                vscode.postMessage({ type: 'copyText', text, label });
+                postToHost({ type: 'copyText', text, label });
                 break;
             }
             case 'rerun-scenario': {
                 const runId = target.getAttribute('data-run-id');
                 const scenarioId = target.getAttribute('data-scenario-id');
                 if (runId && scenarioId) {
-                    vscode.postMessage({ type: 'rerunScenario', runId, scenarioId });
+                    postToHost({ type: 'rerunScenario', runId, scenarioId });
                 }
                 break;
             }
@@ -741,7 +741,7 @@ export function getOutputAndEventsScript(): string {
                 const runId = target.getAttribute('data-run-id');
                 const scenarioId = target.getAttribute('data-scenario-id');
                 if (runId && scenarioId) {
-                    vscode.postMessage({ type: 'debugScenario', runId, scenarioId });
+                    postToHost({ type: 'debugScenario', runId, scenarioId });
                 }
                 break;
             }
@@ -764,14 +764,14 @@ export function getOutputAndEventsScript(): string {
             ui.selectedStepId = null;
             ui.failureClusterId = 'all';
             ui.regressionsOnly = false;
-            vscode.postMessage({ type: 'selectRun', runId: target.value });
+            postToHost({ type: 'selectRun', runId: target.value });
         } else if (action === 'select-compare-run') {
-            vscode.postMessage({ type: 'selectCompareRun', compareRunId: target.value });
+            postToHost({ type: 'selectCompareRun', compareRunId: target.value });
         } else if (action === 'select-timeline-scenario') {
             if (target.value) {
                 snapshot.selection.scenarioId = target.value;
                 ui.selectedStepId = null;
-                vscode.postMessage({ type: 'selectScenario', scenarioId: target.value, tab: 'timeline' });
+                postToHost({ type: 'selectScenario', scenarioId: target.value, tab: 'timeline' });
                 render();
             }
         } else if (action === 'timeline-status-filter') {
@@ -844,7 +844,7 @@ export function getOutputAndEventsScript(): string {
                 const map = { '1': 'overview', '2': 'timeline', '3': 'failures' };
                 const nextTab = map[e.key];
                 snapshot.selection.tab = nextTab;
-                vscode.postMessage({ type: 'selectTab', tab: nextTab });
+                postToHost({ type: 'selectTab', tab: nextTab });
                 render();
                 return;
             }
@@ -866,7 +866,7 @@ export function getOutputAndEventsScript(): string {
                         : Math.max(0, curIdx - 1);
                     if (nextIdx !== curIdx) {
                         snapshot.selection.scenarioId = failedList[nextIdx].id;
-                        vscode.postMessage({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
+                        postToHost({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
                         render();
                     }
                     return;
@@ -899,7 +899,7 @@ export function getOutputAndEventsScript(): string {
             const nextIdx = e.key === 'ArrowRight' ? (idx + 1) % order.length : (idx - 1 + order.length) % order.length;
             const nextTab = order[nextIdx];
             snapshot.selection.tab = nextTab;
-            vscode.postMessage({ type: 'selectTab', tab: nextTab });
+            postToHost({ type: 'selectTab', tab: nextTab });
             render();
             const nextBtn = document.getElementById('tab-' + nextTab);
             if (nextBtn) { nextBtn.focus(); }
@@ -908,8 +908,8 @@ export function getOutputAndEventsScript(): string {
 
     window.addEventListener('message', (event) => {
         const msg = event.data;
-        if (!msg || typeof msg !== 'object') { return; }
-        if (msg.type === 'snapshot' && msg.payload) {
+        if (!msg || typeof msg !== 'object' || msg.protocolVersion !== PROTOCOL_VERSION) { return; }
+        if (msg.type === 'snapshot' && msg.payload && typeof msg.payload === 'object') {
             const prevRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             snapshot = msg.payload;
             const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
@@ -930,6 +930,6 @@ export function getOutputAndEventsScript(): string {
     });
 
     render();
-    vscode.postMessage({ type: 'ready' });
+    postToHost({ type: 'ready' });
 })();`;
 }

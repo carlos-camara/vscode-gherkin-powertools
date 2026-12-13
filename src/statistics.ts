@@ -10,6 +10,10 @@ import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rule
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
+import {
+    HEALTH_DASHBOARD_PROTOCOL_VERSION,
+    validateHealthDashboardMessage
+} from './webview/healthDashboardMessaging';
 
 export function escapeHtml(unsafe: string) {
     return unsafe
@@ -63,6 +67,110 @@ export interface ProjectHealthMetrics {
 }
 
 let currentPanel: vscode.WebviewPanel | undefined;
+let currentPanelMessageDisposable: vscode.Disposable | undefined;
+let currentPanelDisposed = true;
+
+export interface HealthDashboardMessageHostDeps {
+    metrics: ProjectHealthMetrics;
+    symbolCache: SymbolCache;
+    isPanelActive: () => boolean;
+    openFile?: (uri: vscode.Uri, line?: number) => Promise<void>;
+    batchCreateSteps?: (steps: StepNode[]) => Promise<vscode.Uri | undefined>;
+    executeCommand?: (command: string) => Thenable<unknown>;
+    isWorkspaceTrusted?: () => boolean;
+}
+
+/**
+ * Strictly validates and dispatches messages from the Project Health Dashboard
+ * webview. Rejects malformed payloads, unknown commands/rules, invalid URI schemes,
+ * and late messages targeting a disposed panel without side effects.
+ */
+export async function handleHealthDashboardMessage(
+    raw: unknown,
+    deps: HealthDashboardMessageHostDeps
+): Promise<boolean> {
+    if (!deps.isPanelActive()) {
+        return false;
+    }
+    const msg = validateHealthDashboardMessage(raw, {
+        validateUri: (rawUri) => isAllowedOpenFileUri(rawUri)?.toString()
+    });
+    if (!msg) {
+        return false;
+    }
+
+    switch (msg.command) {
+        case 'openFile': {
+            try {
+                const uri = isAllowedOpenFileUri(msg.uri);
+                if (!uri || !deps.isPanelActive()) {
+                    return false;
+                }
+                if (deps.openFile) {
+                    await deps.openFile(uri, msg.line);
+                    return true;
+                }
+                const doc = await vscode.workspace.openTextDocument(uri);
+                if (!deps.isPanelActive()) {
+                    return false;
+                }
+                const editor = await vscode.window.showTextDocument(doc, { preview: false });
+                const maxLine = Math.max(0, doc.lineCount - 1);
+                const zeroBasedLine = typeof msg.line === 'number' && msg.line > 0
+                    ? Math.min(maxLine, msg.line - 1)
+                    : 0;
+                const range = new vscode.Range(zeroBasedLine, 0, zeroBasedLine, 0);
+                editor.selection = new vscode.Selection(range.start, range.end);
+                editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+                return true;
+            } catch (e) {
+                vscode.window.showErrorMessage(`Could not open file: ${e}`);
+                return false;
+            }
+        }
+
+        case 'autoFix': {
+            const trusted = deps.isWorkspaceTrusted ? deps.isWorkspaceTrusted() : vscode.workspace.isTrusted;
+            if (!trusted) {
+                vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
+                    if (res === "Manage Workspace Trust") {
+                        vscode.commands.executeCommand("workbench.trust.manage");
+                    }
+                });
+                return false;
+            }
+            if (msg.ruleId === 'undefined-steps') {
+                if (deps.metrics.undefinedSteps && deps.metrics.undefinedSteps.length > 0) {
+                    let stepsToFix = deps.metrics.undefinedSteps;
+                    if (msg.uri && typeof msg.line === 'number') {
+                        stepsToFix = deps.metrics.undefinedSteps.filter(s => s.uri.toString() === msg.uri && s.line === msg.line);
+                        if (stepsToFix.length === 0) {
+                            vscode.window.showErrorMessage(`Could not find step to fix at ${msg.uri}:${msg.line}`);
+                            return false;
+                        }
+                    }
+                    const createSteps = deps.batchCreateSteps ?? batchCreateStepDefinitions;
+                    const targetUri = await createSteps(stepsToFix);
+                    if (targetUri && deps.isPanelActive()) {
+                        await deps.symbolCache.updateFile(targetUri);
+                        const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+                        await exec('gherkinPowerTools.showGherkinHealth');
+                    }
+                    return true;
+                }
+                vscode.window.showInformationMessage('No undefined steps to fix.');
+                return false;
+            }
+            return false;
+        }
+
+        case 'refresh': {
+            const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+            await exec('gherkinPowerTools.showGherkinHealth');
+            return true;
+        }
+    }
+}
 
 const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
 
@@ -152,10 +260,11 @@ export async function showProjectHealthDashboard(
     configService?: ConfigurationService
 ) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
-    if (currentPanel) {
+    if (currentPanel && !currentPanelDisposed) {
         currentPanel.reveal(vscode.ViewColumn.One);
     } else {
-        currentPanel = vscode.window.createWebviewPanel(
+        currentPanelDisposed = false;
+        const createdPanel = vscode.window.createWebviewPanel(
             'gherkinHealthDashboard',
             'Gherkin Health',
             vscode.ViewColumn.One,
@@ -165,12 +274,19 @@ export async function showProjectHealthDashboard(
                 localResourceRoots: vendorDir ? [vendorDir] : []
             }
         );
-        currentPanel.onDidDispose(() => {
-            currentPanel = undefined;
+        currentPanel = createdPanel;
+        createdPanel.onDidDispose(() => {
+            if (currentPanel === createdPanel) {
+                currentPanelDisposed = true;
+                currentPanel = undefined;
+            }
+            currentPanelMessageDisposable?.dispose();
+            currentPanelMessageDisposable = undefined;
         });
     }
 
     const panel = currentPanel;
+    const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
 
     panel.webview.html = getLoadingHtml();
 
@@ -215,6 +331,10 @@ export async function showProjectHealthDashboard(
             return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount };
         });
 
+        if (!isPanelActive()) {
+            return;
+        }
+
         const version = context.extension.packageJSON?.version || '1.8.7';
         const chartJsSrc = vendorDir && typeof panel.webview.asWebviewUri === 'function'
             ? panel.webview.asWebviewUri(vscode.Uri.joinPath(vendorDir, 'chart.umd.min.js')).toString()
@@ -222,57 +342,18 @@ export async function showProjectHealthDashboard(
         const cspSource = panel.webview.cspSource || '';
         panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource });
 
-        panel.webview.onDidReceiveMessage(async message => {
-            if (!message || typeof message !== 'object') {
-                return;
-            }
-            if (message.command === 'openFile') {
-                try {
-                    const uri = isAllowedOpenFileUri(message.uri);
-                    if (!uri) {
-                        return;
-                    }
-                    const doc = await vscode.workspace.openTextDocument(uri);
-                    const editor = await vscode.window.showTextDocument(doc, { preview: false });
-                    const line = typeof message.line === 'number' && message.line > 0 ? message.line - 1 : 0;
-                    const range = new vscode.Range(line, 0, line, 0);
-                    editor.selection = new vscode.Selection(range.start, range.end);
-                    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-                } catch (e) {
-                    vscode.window.showErrorMessage(`Could not open file: ${e}`);
-                }
-            } else if (message.command === 'autoFix') {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
-                        if (res === "Manage Workspace Trust") {
-                            vscode.commands.executeCommand("workbench.trust.manage");
-                        }
-                    });
-                    return;
-                }
-                if (message.ruleId === 'undefined-steps') {
-                    if (metrics.undefinedSteps && metrics.undefinedSteps.length > 0) {
-                        let stepsToFix = metrics.undefinedSteps;
-                        if (message.uri && typeof message.line === 'number') {
-                            stepsToFix = metrics.undefinedSteps.filter(s => s.uri.toString() === message.uri && s.line === message.line);
-                            if (stepsToFix.length === 0) {
-                                vscode.window.showErrorMessage(`Could not find step to fix at ${message.uri}:${message.line}`);
-                            }
-                        }
-                        const targetUri = await batchCreateStepDefinitions(stepsToFix);
-                        if (targetUri) {
-                            await symbolCache.updateFile(targetUri);
-                            vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-                        }
-                    } else {
-                        vscode.window.showInformationMessage('No undefined steps to fix.');
-                    }
-                }
-            } else if (message.command === 'refresh') {
-                vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-            }
+        currentPanelMessageDisposable?.dispose();
+        currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
+            await handleHealthDashboardMessage(message, {
+                metrics,
+                symbolCache,
+                isPanelActive
+            });
         });
     } catch (error) {
+        if (!isPanelActive()) {
+            return;
+        }
         const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
         panel.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
     }
@@ -880,9 +961,13 @@ export function getDashboardHtml(
             });
         });
 
-        function refreshDashboard() { vscode.postMessage({ command: 'refresh' }); }
-        function openFile(uri, line) { vscode.postMessage({ command: 'openFile', uri, line }); }
-        function autoFix(ruleId, uri, line) { vscode.postMessage({ command: 'autoFix', ruleId, uri, line }); }
+        const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        function postDashboardMessage(msg) {
+            vscode.postMessage(Object.assign({ protocolVersion: DASHBOARD_PROTOCOL_VERSION }, msg));
+        }
+        function refreshDashboard() { postDashboardMessage({ command: 'refresh' }); }
+        function openFile(uri, line) { postDashboardMessage({ command: 'openFile', uri, line }); }
+        function autoFix(ruleId, uri, line) { postDashboardMessage({ command: 'autoFix', ruleId, uri, line }); }
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
