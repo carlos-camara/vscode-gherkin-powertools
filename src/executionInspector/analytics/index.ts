@@ -30,7 +30,7 @@ import {
     sanitizeDurationMs
 } from './statistics';
 import {
-    buildAllScenarioOutlineResults,
+    buildDeduplicatedScenarioOutlineResults,
     computeFailureClusters,
     redactSensitiveFailureText
 } from './grouping';
@@ -394,6 +394,9 @@ export interface RunAnalyticsBundle {
     comparableRuns: ComparableRunSummary[];
     baselineRun: ExecutionRun | undefined;
     comparisonDelta: RunComparisonDelta | undefined;
+    outlineResultsByKey: Record<string, ScenarioOutlineResultsView>;
+    outlineKeyByScenarioId: Record<string, string>;
+    outlineTotalRows: number;
     outlineResultsByScenarioId: Record<string, ScenarioOutlineResultsView>;
 }
 
@@ -419,7 +422,14 @@ export function computeRunAnalytics(
     const comparableRuns = getComparableRuns(options.allRuns, run);
     const baselineRun = resolveBaselineRun(options.allRuns, run, options.compareRunId);
     const comparisonDelta = computeRunComparisonDelta(run, baselineRun);
-    const outlineResultsByScenarioId = buildAllScenarioOutlineResults(run, options.outlineOptions);
+    const dedupedOutlines = buildDeduplicatedScenarioOutlineResults(run, options.outlineOptions);
+    const outlineResultsByScenarioId: Record<string, ScenarioOutlineResultsView> = {};
+    for (const [scenarioId, key] of Object.entries(dedupedOutlines.keyByScenarioId)) {
+        const view = dedupedOutlines.byKey[key];
+        if (view) {
+            outlineResultsByScenarioId[scenarioId] = view;
+        }
+    }
 
     return {
         durationMs,
@@ -433,6 +443,9 @@ export function computeRunAnalytics(
         comparableRuns,
         baselineRun,
         comparisonDelta,
+        outlineResultsByKey: dedupedOutlines.byKey,
+        outlineKeyByScenarioId: dedupedOutlines.keyByScenarioId,
+        outlineTotalRows: dedupedOutlines.totalRows,
         outlineResultsByScenarioId
     };
 }

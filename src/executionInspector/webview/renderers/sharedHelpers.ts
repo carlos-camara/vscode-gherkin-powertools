@@ -391,8 +391,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
     function renderOutlineResultsCard(run, selected) {
         if (!selected || !selected.isOutlineExample) { return ''; }
-        const outlineMap = run.outlineResultsByScenarioId || {};
-        const view = outlineMap[selected.id];
+        const outlineKey = run.outlineKeyByScenarioId && run.outlineKeyByScenarioId[selected.id];
+        const view = (outlineKey && run.outlineResultsByKey && run.outlineResultsByKey[outlineKey])
+            || (run.outlineResultsByScenarioId && run.outlineResultsByScenarioId[selected.id]);
         if (!view || !view.blocks || view.blocks.length === 0) { return ''; }
 
         const blocksHtml = view.blocks.map(block => {

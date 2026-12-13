@@ -86,6 +86,8 @@ export class ExecutionResultStore implements vscode.Disposable {
     private readonly lastSelectionByRun = new Map<string, { scenarioId?: string; exampleId?: string; stepId?: string }>();
     private sequenceCounter = 0;
     private evictedCompletedRuns = 0;
+    private approxRetainedBytes = 0;
+    private approxRetainedRecords = 0;
 
     private selection: ExecutionSelectionState = {
         runId: undefined,
@@ -184,6 +186,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.scenarioIndexByRun.set(run.id, new Map());
                 this.scenarioByTestItemId.set(run.id, new Map());
                 this.runOrder.unshift(run.id);
+                this.approxRetainedBytes += 512;
                 this.enforceGlobalMemoryBudget(run.id);
 
                 // Automatically focus the newly started run on Overview unless the user is actively viewing another active run
@@ -447,6 +450,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                         hookKind: event.hookKind
                     };
                     scenario.steps.push(step);
+                    this.approxRetainedBytes += 128;
+                    this.approxRetainedRecords += 1;
                 }
                 this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                 return;
@@ -573,8 +578,10 @@ export class ExecutionResultStore implements vscode.Disposable {
                     const sanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));
                     if (sanitizedError) {
                         existing.error = sanitizedError;
+                        this.approxRetainedBytes += this.estimateErrorBytes(sanitizedError);
                     }
                     if (event.output) {
+                        const prevLen = existing.output?.length ?? 0;
                         const chunk = existing.output ? `\n${event.output}` : event.output;
                         const stepOut = this.appendBounded(
                             existing.output ?? '',
@@ -584,6 +591,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                             Boolean(existing.outputTruncated)
                         );
                         existing.output = stepOut.value;
+                        this.approxRetainedBytes += Math.max(0, stepOut.value.length - prevLen) * 2;
                         if (stepOut.truncated) {
                             existing.outputTruncated = true;
                             existing.outputOmittedChars = stepOut.omittedChars;
@@ -631,11 +639,14 @@ export class ExecutionResultStore implements vscode.Disposable {
                         hookKind: event.hookKind
                     };
                     scenario.steps.push(step);
+                    this.approxRetainedRecords += 1;
+                    this.approxRetainedBytes += 128 + (boundedStepOut?.value.length ?? 0) * 2 + this.estimateErrorBytes(sanitizedError);
                 }
 
                 const stepSanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));
                 if (stepSanitizedError && isFailureStatus(status) && !scenario.error) {
                     scenario.error = stepSanitizedError;
+                    this.approxRetainedBytes += this.estimateErrorBytes(stepSanitizedError);
                 }
                 const recordedStep = scenario.steps.find(s => s.id === event.stepId);
                 if (
@@ -742,6 +753,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 const sanitizedScError = this.boundExecutionError(sanitizeExecutionError(event.error));
                 if (sanitizedScError) {
                     scenario.error = sanitizedScError;
+                    this.approxRetainedBytes += this.estimateErrorBytes(sanitizedScError);
                 }
                 if (event.skipReason) {
                     scenario.skipReason = event.skipReason;
@@ -771,6 +783,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run || !event.text) {
                     return;
                 }
+                const prevRunOutLen = run.output.length;
                 const runNext = this.appendBounded(
                     run.output,
                     event.text,
@@ -779,6 +792,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     Boolean(run.outputTruncated)
                 );
                 run.output = runNext.value;
+                this.approxRetainedBytes += Math.max(0, runNext.value.length - prevRunOutLen) * 2;
                 if (runNext.truncated) {
                     run.outputTruncated = true;
                     run.outputOmittedChars = runNext.omittedChars;
@@ -787,6 +801,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (event.scenarioId) {
                     const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
                     if (scenario) {
+                        const prevScOutLen = scenario.output.length;
                         const scNext = this.appendBounded(
                             scenario.output,
                             event.text,
@@ -795,6 +810,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                             Boolean(scenario.outputTruncated)
                         );
                         scenario.output = scNext.value;
+                        this.approxRetainedBytes += Math.max(0, scNext.value.length - prevScOutLen) * 2;
                         if (scNext.truncated) {
                             scenario.outputTruncated = true;
                             scenario.outputOmittedChars = scNext.omittedChars;
@@ -1172,6 +1188,9 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         if (removedCount > 0) {
+            const synced = this.computeAggregateMemory();
+            this.approxRetainedBytes = synced.bytes;
+            this.approxRetainedRecords = synced.records;
             this._onDidChange.fire({ kind: 'history_cleared' });
         }
         return removedCount;
@@ -1202,6 +1221,8 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.lastSelectionByRun.clear();
         this.runOrder.length = 0;
         this.evictedCompletedRuns = 0;
+        this.approxRetainedBytes = 0;
+        this.approxRetainedRecords = 0;
         this._onDidChange.dispose();
         this._onDidChangeSelection.dispose();
     }
@@ -1347,6 +1368,8 @@ export class ExecutionResultStore implements vscode.Disposable {
             return;
         }
         run.lateDiagnostics.push(diagnostic);
+        this.approxRetainedRecords += 1;
+        this.approxRetainedBytes += 128 + diagnostic.reason.length * 2 + this.estimateErrorBytes(diagnostic.error);
     }
 
     private getOrCreateScenario(
@@ -1421,6 +1444,8 @@ export class ExecutionResultStore implements vscode.Disposable {
         if (scenario.testItemId) {
             itemIdMap.set(scenario.testItemId, scenario);
         }
+        this.approxRetainedRecords += 1;
+        this.approxRetainedBytes += 256;
         return scenario;
     }
 
@@ -1640,8 +1665,18 @@ export class ExecutionResultStore implements vscode.Disposable {
      * 4. Trims late diagnostics if aggregate record counts still exceed `maxTotalRetainedRecords`.
      */
     private enforceGlobalMemoryBudget(protectedRunId?: string): void {
+        // O(1) fast path: conservative incremental upper-bound counters stay below caps
+        if (
+            this.approxRetainedBytes <= this.maxTotalRetainedBytes &&
+            this.approxRetainedRecords <= this.maxTotalRetainedRecords
+        ) {
+            return;
+        }
+
         let totals = this.computeAggregateMemory();
         if (totals.bytes <= this.maxTotalRetainedBytes && totals.records <= this.maxTotalRetainedRecords) {
+            this.approxRetainedBytes = totals.bytes;
+            this.approxRetainedRecords = totals.records;
             return;
         }
 
@@ -1727,6 +1762,10 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
             }
         }
+
+        const synced = this.computeAggregateMemory();
+        this.approxRetainedBytes = synced.bytes;
+        this.approxRetainedRecords = synced.records;
     }
 
     private boundTextField(

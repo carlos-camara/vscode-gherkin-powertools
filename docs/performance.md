@@ -79,6 +79,41 @@ This ensures logging operations remain strictly allocation-light and avoid synch
 To ensure long-term stability across rapid configuration changes and Extension Host test runs, all telemetry and diagnostic loggers formally track their own lifecycles via the extension context.
 This guarantees zero-overhead cleanup and strict state isolation when deactivated or reset.
 
+## Large Execution Dataset Benchmarks (`npm run bench:execution`)
+
+To validate Execution Inspector scalability across large enterprise test runs (`100`, `1,000`, and `5,000` executable cases) and adversarial workloads (large Scenario Outlines, sustained long logs, 50% failure bursts, and rapid multi-step bursts), run the deterministic benchmark suite:
+
+```bash
+npm run bench:execution
+# Machine-readable JSON output:
+node scripts/benchmark-execution-datasets.js --json
+```
+
+### Baseline Environment & Raw Measurements
+- **Recorded:** `2026-12-13T17:08:26Z`
+- **Runtime:** Node `v26.14.0` (V8 `14.6.202.34-node.58`)
+- **Machine:** 12th Gen Intel(R) Core(TM) i7-12700H (20 logical cores, 31.7 GB RAM) on `win32 10.0.26300 (x64)`
+
+| Workload | Events | Store Ingest (ms) | Throughput (ev/s) | Analytics (ms) | Snapshot Build (ms) | Snapshot JSON (KB) | HTML Render (ms) | Truncated |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 100 cases (standard + comparison) | 1,002 | 1.00 | 1,002,000 | 2.95 | 3.93 | 450.6 | 1.14 | No |
+| 1,000 cases (standard + comparison) | 10,002 | 5.41 | 1,849,175 | 24.56 | 28.56 | 3,363.5 | 9.04 | No |
+| 5,000 cases (enterprise scale) | 50,002 | 20.86 | 2,397,074 | 67.10 | 93.59 | 15,734.8 | 35.61 | No |
+| Large Outline (1,000 outline rows) | 10,002 | 2.83 | 3,529,661 | 16.29 | 20.64 | 4,127.1 | 9.12 | No |
+| Long Logs (500 cases × 2KB logs) | 4,502 | 2.54 | 1,773,977 | 6.98 | 9.42 | 2,751.6 | 3.87 | Yes |
+| High Failures (1,000 cases, 50% fail) | 10,002 | 4.19 | 2,388,651 | 17.05 | 24.52 | 3,814.2 | 6.75 | No |
+| Burst Events (2,000 cases × 5 steps) | 30,002 | 12.83 | 2,338,936 | 35.83 | 47.31 | 8,885.5 | 24.93 | No |
+
+### Optimization Impact & Justified Thresholds
+Benchmarking the 1,000-row outline and 5,000-case workloads uncovered two quadratic bottlenecks in Scenario Outline projection:
+1. `buildAllScenarioOutlineResults` previously scanned all leaf scenarios once per outline group (`O(N × G)`). Replacing it with single-pass `buildDeduplicatedScenarioOutlineResults` (`O(N)`) cut 1,000-row outline analytics from `99.16 ms` to `16.29 ms` (**6.1× faster**).
+2. `InspectorRunDetail` previously serialized the entire outline table under every row's `scenarioId` key (`O(R²)` in JSON). Storing deduplicated `outlineResultsByKey` plus compact `outlineKeyByScenarioId` pointers reduced 1,000-row outline snapshot JSON from `17.89 MB` to `4.13 MB` (**-76.9%**) and 5,000-case snapshot JSON from `38.86 MB` to `15.73 MB` (**-59.5%**).
+
+Thresholds enforced by `scripts/benchmark-execution-datasets.js` keep Extension Host snapshots responsive while tolerating slower CI runners:
+- **100 cases:** ingest `<= 250 ms`, analytics `<= 50 ms`, snapshot `<= 100 ms`, HTML `<= 100 ms` (interactive single-feature feedback).
+- **1,000 cases:** ingest `<= 1,000 ms`, analytics `<= 250 ms`, snapshot `<= 400 ms`, HTML `<= 400 ms` (below VS Code's 500 ms responsiveness warning).
+- **5,000 cases:** ingest `<= 4,000 ms`, analytics `<= 1,200 ms`, snapshot `<= 2,000 ms`, HTML `<= 2,000 ms` (linear scaling guard against accidental `O(N²)` regressions).
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:
