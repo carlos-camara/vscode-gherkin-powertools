@@ -281,6 +281,20 @@ export class DiagnosticEngine {
 
 let diagnosticOutputChannel: vscode.OutputChannel | undefined;
 
+/**
+ * Idempotently disposes and clears the cached Diagnostics OutputChannel so
+ * deactivation never leaves a dangling channel reference across reactivations.
+ */
+export function disposeDiagnosticsChannel(): void {
+    const ch = diagnosticOutputChannel;
+    diagnosticOutputChannel = undefined;
+    try {
+        ch?.dispose();
+    } catch {
+        // Ignore
+    }
+}
+
 export async function showDiagnosticsReport(
     context: vscode.ExtensionContext,
     symbolCache?: SymbolCache,

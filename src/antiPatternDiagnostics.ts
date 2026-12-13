@@ -233,12 +233,17 @@ export class AntiPatternDiagnosticsManager {
     }
 
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
         this.disposed = true;
         this.eventBusDisposable.dispose();
         if (this.timeout) {
             clearTimeout(this.timeout);
             this.timeout = undefined;
         }
+        antiPatternRegistry.clear();
+        this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();
     }
 }

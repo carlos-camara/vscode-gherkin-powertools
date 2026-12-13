@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 interface FeatureFileDiagnostics {
     includedCount: number;
@@ -10,6 +11,7 @@ interface FeatureFileDiagnostics {
 
 export class FeatureDiscoveryService {
     private featureWatchers: vscode.FileSystemWatcher[] = [];
+    private watcherSubscriptions: vscode.Disposable[] = [];
     private debounceTimers: Map<string, NodeJS.Timeout> = new Map();
     public configService?: ConfigurationService;
     private _eventBus?: WorkspaceEventBus;
@@ -213,13 +215,24 @@ export class FeatureDiscoveryService {
             this.debounceEvent(`delete:${uri.toString()}`, () => this._eventBus?.publish({ type: 'featureFileDeleted', uri }));
         };
         
+        const trackWatcherSubs = (watcher: vscode.FileSystemWatcher, folderUri?: vscode.Uri) => {
+            const candidates: Array<vscode.Disposable | undefined> = [
+                watcher.onDidCreate(uri => wrapCreated(uri, folderUri)),
+                watcher.onDidChange(uri => wrapChanged(uri, folderUri)),
+                watcher.onDidDelete(uri => wrapDeleted(uri, folderUri))
+            ];
+            for (const sub of candidates) {
+                if (sub && typeof sub.dispose === 'function') {
+                    this.watcherSubscriptions.push(sub);
+                }
+            }
+        };
+
         if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
             const uniqueGlobs = Array.from(new Set(this.getFeatureGlobs(undefined)));
             for (const pattern of uniqueGlobs) {
                 const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-                watcher.onDidCreate(uri => wrapCreated(uri));
-                watcher.onDidChange(uri => wrapChanged(uri));
-                watcher.onDidDelete(uri => wrapDeleted(uri));
+                trackWatcherSubs(watcher);
                 this.featureWatchers.push(watcher);
             }
             return this.featureWatchers;
@@ -230,9 +243,7 @@ export class FeatureDiscoveryService {
             for (const pattern of uniqueGlobs) {
                 const relativePattern = new vscode.RelativePattern(folder, pattern);
                 const watcher = vscode.workspace.createFileSystemWatcher(relativePattern);
-                watcher.onDidCreate(uri => wrapCreated(uri, folder.uri));
-                watcher.onDidChange(uri => wrapChanged(uri, folder.uri));
-                watcher.onDidDelete(uri => wrapDeleted(uri, folder.uri));
+                trackWatcherSubs(watcher, folder.uri);
                 this.featureWatchers.push(watcher);
             }
         }
@@ -240,8 +251,23 @@ export class FeatureDiscoveryService {
         return this.featureWatchers;
     }
 
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
+            const uriPart = key.slice(key.indexOf(':') + 1);
+            if (ResourceIdentity.isUriUnderRoot(uriPart, folderUri)) {
+                clearTimeout(timer);
+                this.debounceTimers.delete(key);
+            }
+        }
+        if (this.featureWatchers.length > 0) {
+            this.setupWatchers();
+        }
+    }
+
     public dispose() {
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        this._eventBus = undefined;
         this.disposeWatchers();
     }
 
@@ -251,8 +277,20 @@ export class FeatureDiscoveryService {
         }
         this.debounceTimers.clear();
 
+        while (this.watcherSubscriptions.length > 0) {
+            this.watcherSubscriptions.pop()?.dispose();
+        }
+
         this.featureWatchers.forEach(watcher => watcher.dispose());
         this.featureWatchers = [];
+    }
+
+    public getResourceCounts(): { watchers: number; subscriptions: number; pendingTimers: number } {
+        return {
+            watchers: this.featureWatchers.length,
+            subscriptions: this.watcherSubscriptions.length + (this.eventBusDisposable ? 1 : 0),
+            pendingTimers: this.debounceTimers.size
+        };
     }
 
     public getDiagnostics(): FeatureFileDiagnostics {

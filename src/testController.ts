@@ -92,6 +92,7 @@ export class GherkinTestController {
         excludedIds: ReadonlySet<string>;
     }>();
     private activeCancellationSources = new Set<vscode.CancellationTokenSource>();
+    private disposed = false;
 
     constructor(
         context: vscode.ExtensionContext,
@@ -215,6 +216,9 @@ export class GherkinTestController {
 
                 const timer = setTimeout(() => {
                     this.debounceTimers.delete(key);
+                    if (this.disposed) {
+                        return;
+                    }
                     const fileItem = this.getOrCreateFile(doc.uri);
                     this.parseTestsInDocumentContent(fileItem, doc);
                 }, 400);
@@ -230,7 +234,43 @@ export class GherkinTestController {
             }
         }
     }
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        const idsToDelete: string[] = [];
+        this.controller.items.forEach(item => {
+            if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, folderUri)) {
+                idsToDelete.push(item.id);
+            }
+        });
+        for (const id of idsToDelete) {
+            this.controller.items.delete(id);
+            this.clearExampleMetadataForFile(id);
+        }
+        for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                clearTimeout(timer);
+                this.debounceTimers.delete(key);
+            }
+        }
+        for (const key of Array.from(this.stepDurationsByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.stepDurationsByUri.delete(key);
+            }
+        }
+        for (const key of Array.from(this.activeStepByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.activeStepByUri.delete(key);
+            }
+        }
+    }
+
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
         for (const cts of this.activeCancellationSources) {
             try {
                 cts.cancel();
@@ -241,6 +281,8 @@ export class GherkinTestController {
         this.activeCancellationSources.clear();
         this.exampleMetaById.clear();
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        this.eventBus = undefined;
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
         this.debounceTimers.clear();

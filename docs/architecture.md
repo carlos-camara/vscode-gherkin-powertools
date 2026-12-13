@@ -106,7 +106,15 @@ To provide intelligent Behave step autocomplete locally and deterministically, t
 ### Lifecycle & Disposal
 `WorkspaceEventBus` (`src/eventBus.ts`) derives the `WorkspaceEvent` union and `TypedWorkspaceEventBus` contract directly from `WorkspaceEventMap`, enforcing compile-time payload safety across publishers, subscribers (`onEvent` / `onEventType`), and `DeferredBootstrap` with zero `any` contracts.
 It prevents duplicate delivery when the same handler is registered more than once while keeping each returned `vscode.Disposable` independently idempotent, isolates throwing listeners, and rejects late publishes or subscriptions after disposal.
-Every subscriber (including `AntiPatternDiagnosticsManager`) tracks and disposes its `eventBusDisposable` cleanly during teardown.
+
+Explicit resource ownership and idempotent teardown are enforced across every long-lived service:
+- **Tracked Watchers & Subscriptions:** `BehaveFileDiscoveryService` (`src/discovery.ts`), `FeatureDiscoveryService` (`src/featureDiscovery.ts`), and `EnvironmentIndexService` (`src/environmentIndex.ts`) store and dispose every `FileSystemWatcher` and every `onDidCreate`/`onDidChange`/`onDidDelete` listener subscription.
+  They clear Event Bus references on teardown and expose `getResourceCounts()` / `activeSubscriptionCount` for deterministic baseline verification.
+- **Timers, Registries & Bounded Caches:** `GherkinLinter` clears its `flushDebounceTimer` and `invalidationQueue` on idempotent `dispose()`, and `AntiPatternDiagnosticsManager` clears its `antiPatternRegistry` and `eventBusDisposable`.
+  `CompletionContextCache` (max `10` canonical-URI LRU entries, evicted on `onDidCloseTextDocument`) and `EnvironmentIndexService` (max `100` LRU entries) bound memory growth deterministically.
+- **Workspace Folder Removal:** `vscode.workspace.onDidChangeWorkspaceFolders` routes removed workspace roots to `discoveryService`, `featureDiscoveryService`, `environmentIndex`, `completionContextCache`, `testController`, and `execution` session arguments so removed roots release watchers, debounce timers, caches, and `TestItem`s without disrupting sibling roots.
+- **Module-Level Panels, Channels & Active Runs:** `ExtensionLifecycle` owns `registerExecutionListeners()` and `completionContextCache`.
+  `deactivate()` idempotently tears down the Project Health Dashboard panel (`disposeProjectHealthDashboard`), diagnostic output channels (`disposeDiagnosticsChannel`, `disposeCompletionDiagnosticsChannel`), `MetricsLogger`, `disposeAllActiveExecutions()`, and discovery services so resource counts return to baseline `0`.
 
 ## First-Run Onboarding Experience
 

@@ -6,6 +6,7 @@ import type { Dialect } from '@cucumber/gherkin';
 import { CompletionRankingService, RankingContext, RankingScore } from './completionRanking';
 import { astRepository } from './ast';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 interface CompletionContextSnapshot {
     version: number;
@@ -13,14 +14,22 @@ interface CompletionContextSnapshot {
     featureStepTexts: string[];
 }
 
-export class CompletionContextCache {
+export class CompletionContextCache implements vscode.Disposable {
+    private static readonly MAX_ENTRIES = 10;
     private cache = new Map<string, CompletionContextSnapshot>();
 
+    public get size(): number {
+        return this.cache.size;
+    }
+
     public async getSnapshot(document: vscode.TextDocument, stepRegex: RegExp): Promise<CompletionContextSnapshot> {
-        const uriStr = document.uri.toString();
+        const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
         const cached = this.cache.get(uriStr);
 
         if (cached && cached.version === document.version) {
+            // Refresh LRU order
+            this.cache.delete(uriStr);
+            this.cache.set(uriStr, cached);
             return cached;
         }
 
@@ -83,8 +92,8 @@ export class CompletionContextCache {
 
         this.cache.set(uriStr, snapshot);
 
-        // Bound memory to max 10 open documents
-        if (this.cache.size > 10) {
+        // Bound memory to max 10 open documents (LRU)
+        if (this.cache.size > CompletionContextCache.MAX_ENTRIES) {
             const firstKey = this.cache.keys().next().value;
             if (firstKey) this.cache.delete(firstKey);
         }
@@ -92,8 +101,20 @@ export class CompletionContextCache {
         return snapshot;
     }
 
-    public invalidate(uri: vscode.Uri) {
-        this.cache.delete(uri.toString());
+    public invalidate(uri: vscode.Uri): void {
+        this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.cache.delete(key);
+            }
+        }
+    }
+
+    public dispose(): void {
+        this.cache.clear();
     }
 }
 

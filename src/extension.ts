@@ -6,7 +6,7 @@ import { GherkinDocumentSymbolProvider } from './outline';
 import { GherkinFoldingRangeProvider } from './folding';
 import { GherkinLinter } from './linter';
 import { GherkinHighlighter } from './highlighter';
-import { showProjectHealthDashboard } from './statistics';
+import { showProjectHealthDashboard, disposeProjectHealthDashboard } from './statistics';
 import { MetricsHistory } from './history';
 import { GherkinDefinitionProvider } from './definition';
 import { SymbolCache, FeatureCache } from './cache';
@@ -16,7 +16,7 @@ import { diagnosticRegistry } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { GherkinCompletionProvider, CompletionContextCache } from './completion';
 import { CompletionRankingService } from './completionRanking';
-import { explainCompletionRanking } from './completionDiagnostics';
+import { explainCompletionRanking, disposeCompletionDiagnosticsChannel } from './completionDiagnostics';
 import { GherkinHoverProvider } from './hover';
 import { astRepository } from './ast';
 import { WorkspaceGraph } from './graph';
@@ -24,7 +24,7 @@ import { metricsLogger } from './metrics';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
-import { showDiagnosticsReport } from './diagnostics';
+import { showDiagnosticsReport, disposeDiagnosticsChannel } from './diagnostics';
 import { showOnboardingNotificationIfNeeded, FirstRunExperience } from './onboarding';
 import { showCommandCenter } from './commandCenter';
 import { GherkinTestController } from './testController';
@@ -183,7 +183,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         }
 
         metricsLogger.bind(context);
-        registerExecutionListeners(context);
+        if (!lifecycle.register(...registerExecutionListeners())) {
+            return;
+        }
 
         // 3. Service Dependencies
         discoveryService.configService = configService;
@@ -245,6 +247,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         const rankingService = new CompletionRankingService(workspaceGraph, context.workspaceState);
         const completionContextCache = new CompletionContextCache();
+        if (!lifecycle.register(completionContextCache)) {
+            return;
+        }
 
         const antiPatternDiagnostics = new AntiPatternDiagnosticsManager(workspaceGraph, symbolCache, eventBus, configService);
         if (!lifecycle.register(antiPatternDiagnostics)) {
@@ -540,6 +545,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             vscode.workspace.onDidCloseTextDocument(doc => {
                 if (!lifecycle.isCancelledOrDisposed) {
                     linter.clear(doc);
+                    completionContextCache.invalidate(doc.uri);
+                }
+            }),
+            vscode.workspace.onDidChangeWorkspaceFolders(e => {
+                if (lifecycle.isCancelledOrDisposed) {
+                    return;
+                }
+                for (const removed of e.removed) {
+                    discoveryService.removeWorkspaceFolder(removed.uri);
+                    featureDiscoveryService.removeWorkspaceFolder(removed.uri);
+                    environmentIndex.removeWorkspaceFolder(removed.uri);
+                    completionContextCache.removeWorkspaceFolder(removed.uri);
+                    testController.removeWorkspaceFolder(removed.uri);
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {
@@ -593,19 +611,20 @@ export function deactivate() {
     if (activeLifecycle) {
         activeLifecycle.dispose();
     }
-    try {
-        disposeAllActiveExecutions();
-    } catch (err) {
-        logger.debug(`Error disposing active executions during deactivate: ${err}`);
-    }
-    try {
-        discoveryService.dispose();
-    } catch (err) {
-        logger.debug(`Error disposing discoveryService during deactivate: ${err}`);
-    }
-    try {
-        featureDiscoveryService.dispose();
-    } catch (err) {
-        logger.debug(`Error disposing featureDiscoveryService during deactivate: ${err}`);
+    const teardownSteps: Array<[string, () => void]> = [
+        ['disposeProjectHealthDashboard', () => disposeProjectHealthDashboard()],
+        ['disposeDiagnosticsChannel', () => disposeDiagnosticsChannel()],
+        ['disposeCompletionDiagnosticsChannel', () => disposeCompletionDiagnosticsChannel()],
+        ['metricsLogger', () => metricsLogger.dispose()],
+        ['disposeAllActiveExecutions', () => disposeAllActiveExecutions()],
+        ['discoveryService', () => discoveryService.dispose()],
+        ['featureDiscoveryService', () => featureDiscoveryService.dispose()]
+    ];
+    for (const [label, fn] of teardownSteps) {
+        try {
+            fn();
+        } catch (err) {
+            logger.debug(`Error disposing ${label} during deactivate: ${err}`);
+        }
     }
 }

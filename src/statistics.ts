@@ -70,6 +70,30 @@ let currentPanel: vscode.WebviewPanel | undefined;
 let currentPanelMessageDisposable: vscode.Disposable | undefined;
 let currentPanelDisposed = true;
 
+/**
+ * Returns whether the Project Health Dashboard panel is currently open and active.
+ */
+export function isProjectHealthDashboardOpen(): boolean {
+    return Boolean(currentPanel && !currentPanelDisposed);
+}
+
+/**
+ * Idempotently disposes the Project Health Dashboard panel and its message listener
+ * during extension deactivation so no panel or closure is retained.
+ */
+export function disposeProjectHealthDashboard(): void {
+    const panel = currentPanel;
+    currentPanelDisposed = true;
+    currentPanel = undefined;
+    currentPanelMessageDisposable?.dispose();
+    currentPanelMessageDisposable = undefined;
+    try {
+        panel?.dispose();
+    } catch {
+        // Ignore already-disposed panel errors
+    }
+}
+
 export interface HealthDashboardMessageHostDeps {
     metrics: ProjectHealthMetrics;
     symbolCache: SymbolCache;
