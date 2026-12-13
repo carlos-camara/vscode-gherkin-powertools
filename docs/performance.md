@@ -114,6 +114,20 @@ Thresholds enforced by `scripts/benchmark-execution-datasets.js` keep Extension 
 - **1,000 cases:** ingest `<= 1,000 ms`, analytics `<= 250 ms`, snapshot `<= 400 ms`, HTML `<= 400 ms` (below VS Code's 500 ms responsiveness warning).
 - **5,000 cases:** ingest `<= 4,000 ms`, analytics `<= 1,200 ms`, snapshot `<= 2,000 ms`, HTML `<= 2,000 ms` (linear scaling guard against accidental `O(N²)` regressions).
 
+## Webview Snapshot & Rendering Update Optimization
+
+`ExecutionInspectorController` (`src/executionInspector/webview/controller.ts`) and the modular client script (`src/executionInspector/webview/renderers/outputAndEvents.ts`) minimize IPC serialization and DOM churn during live test runs:
+
+- **Burst Coalescing & Immediate Terminal Flushes:** Rapid `ExecutionResultStore` updates within `throttleMs` coalesce into a single trailing flush, while terminal run transitions (`run_finished`, `run_cancelled`, `run_errored`) bypass throttling and flush the authoritative final snapshot immediately.
+- **Hidden-Panel Gating & Resync on Reveal/Reopen:** When `panel.visible === false`, the controller marks state dirty and skips snapshot construction and `postMessage` completely. When `onDidChangeViewState` restores visibility or the panel is reopened (`ready`), it immediately resyncs a full consistent snapshot.
+- **Versioned Incremental Host Patches (`protocolVersion: 1`):**
+  - `selection_patch` updates tab, scenario, step, output drawer toggle, or sidebar visibility within the same run without rebuilding analytics or re-serializing all scenarios (>10× smaller payloads on medium/large runs).
+  - `output_patch` coalesces safe streaming `output_appended` chunks into a single append delta when buffers are not truncated or memory-trimmed.
+  - Monotonic `version` numbers prevent stale out-of-order patches from overwriting newer client state.
+- **Dropped-Update Recovery:** If `panel.webview.postMessage(...)` resolves to `false`, rejects, or throws synchronously, the controller marks the panel desynced and automatically escalates the recovery retry (and next visibility/event sync) to an authoritative full `snapshot`.
+- **Three-Slot Client DOM Deduplication & Focus Preservation:** The webview renders into `#ei-toolbar-slot`, `#ei-main-slot`/`#ei-main-content`, and `#ei-output-slot`, skipping `innerHTML` writes when unchanged.
+- **Direct Output Appends & Interaction Stability:** Unfiltered `output_patch` updates append directly to `.output-pre.textContent`, while full updates preserve scroll offsets, active input focus, and `[selectionStart, selectionEnd]` text ranges.
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

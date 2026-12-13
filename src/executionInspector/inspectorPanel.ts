@@ -21,6 +21,7 @@ export {
     InspectorSnapshot,
     InspectorStackLink,
     InspectorStepView,
+    InspectorUpdateMetrics,
     InspectorWebviewMessage
 } from './webview/types';
 export {

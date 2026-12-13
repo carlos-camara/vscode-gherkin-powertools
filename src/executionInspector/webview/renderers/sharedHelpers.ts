@@ -72,6 +72,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     let liveClockInterval = null;
     let lastRenderedTab = null;
     let lastRenderedRunId = null;
+    let lastAppliedVersion = 0;
+    let lastToolbarHtml = null;
+    let lastMainHtml = null;
+    let lastOutputHtml = null;
 
     function esc(str) {
         if (str === null || str === undefined) { return ''; }

@@ -76,6 +76,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     height: 100vh;
     overflow: hidden;
 }
+.ei-slot-contents {
+    display: contents;
+}
 
 /* Single Unified Translucent Toolbar */
 .unified-bar {

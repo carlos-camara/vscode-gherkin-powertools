@@ -130,11 +130,40 @@ export interface InspectorSnapshot {
     isExecutionSidebarVisible: boolean;
 }
 
+export interface InspectorUpdateMetrics {
+    fullSnapshotsSent: number;
+    incrementalPatchesSent: number;
+    selectionPatchesSent: number;
+    outputPatchesSent: number;
+    skippedWhileHidden: number;
+    droppedDeliveries: number;
+    coalescedEvents: number;
+    terminalFlushes: number;
+    resyncsOnRevealOrReopen: number;
+}
+
 export type InspectorHostMessage =
     | {
         protocolVersion: WebviewProtocolVersion;
         type: 'snapshot';
+        version?: number;
         payload: InspectorSnapshot;
+    }
+    | {
+        protocolVersion: WebviewProtocolVersion;
+        type: 'selection_patch';
+        version: number;
+        selection: ExecutionSelectionState;
+        isExecutionSidebarVisible?: boolean;
+    }
+    | {
+        protocolVersion: WebviewProtocolVersion;
+        type: 'output_patch';
+        version: number;
+        runId: string;
+        outputDelta: string;
+        scenarioId?: string;
+        scenarioOutputDelta?: string;
     };
 
 export type InspectorWebviewMessage =

@@ -123,20 +123,76 @@ export function getOutputAndEventsScript(): string {
         }
     }
 
-    function render() {
+    function ensureAppSlots(app) {
+        let toolbarSlot = document.getElementById('ei-toolbar-slot');
+        let mainSlot = document.getElementById('ei-main-slot');
+        let mainContent = document.getElementById('ei-main-content');
+        let outputSlot = document.getElementById('ei-output-slot');
+        if (!toolbarSlot || !mainSlot || !mainContent || !outputSlot) {
+            app.innerHTML =
+                '<div id="ei-toolbar-slot" class="ei-slot-contents"></div>' +
+                '<main id="ei-main-slot" class="main-content" role="tabpanel"><div id="ei-main-content" class="content-wrap"></div></main>' +
+                '<div id="ei-output-slot" class="ei-slot-contents"></div>';
+            toolbarSlot = document.getElementById('ei-toolbar-slot');
+            mainSlot = document.getElementById('ei-main-slot');
+            mainContent = document.getElementById('ei-main-content');
+            outputSlot = document.getElementById('ei-output-slot');
+            lastToolbarHtml = null;
+            lastMainHtml = null;
+            lastOutputHtml = null;
+        }
+        return { toolbarSlot, mainSlot, mainContent, outputSlot };
+    }
+
+    function captureFocusState(slots) {
+        const activeEl = document.activeElement;
+        if (!activeEl || !activeEl.getAttribute) { return null; }
+        let slotName = null;
+        if (slots.toolbarSlot && slots.toolbarSlot.contains(activeEl)) { slotName = 'toolbar'; }
+        else if (slots.mainSlot && slots.mainSlot.contains(activeEl)) { slotName = 'main'; }
+        else if (slots.outputSlot && slots.outputSlot.contains(activeEl)) { slotName = 'output'; }
+        if (!slotName) { return null; }
+        return {
+            slotName,
+            action: activeEl.getAttribute('data-action'),
+            id: activeEl.id || null,
+            selStart: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
+            selEnd: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null
+        };
+    }
+
+    function restoreFocusState(app, focusState, changedSlots) {
+        if (!focusState || !changedSlots[focusState.slotName]) { return; }
+        let restored = null;
+        if (focusState.action && (focusState.action === 'map-search' || focusState.action === 'timeline-search' || focusState.action === 'failure-search' || focusState.action === 'output-search')) {
+            restored = app.querySelector('[data-action="' + focusState.action + '"]');
+        } else if (focusState.id) {
+            restored = document.getElementById(focusState.id);
+        }
+        if (restored && typeof restored.focus === 'function') {
+            restored.focus({ preventScroll: true });
+            if (focusState.selStart !== null && typeof restored.setSelectionRange === 'function') {
+                const endPos = focusState.selEnd !== null ? focusState.selEnd : focusState.selStart;
+                restored.setSelectionRange(focusState.selStart, endPos);
+            }
+        }
+    }
+
+    function render(options) {
         const app = document.getElementById('app');
         if (!app) { return; }
 
-        const prevMain = app.querySelector('.main-content');
-        const prevMainScroll = prevMain ? prevMain.scrollTop : 0;
-        const prevFailList = app.querySelector('.failure-list');
-        const prevFailScroll = prevFailList ? prevFailList.scrollTop : 0;
-        const prevOutput = app.querySelector('.output-pre');
-        const prevOutputScroll = prevOutput ? prevOutput.scrollTop : 0;
+        const onlySlot = options && options.onlySlot ? options.onlySlot : null;
+        const slots = ensureAppSlots(app);
+        const focusState = captureFocusState(slots);
 
-        const activeEl = document.activeElement;
-        const activeAction = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-action') : null;
-        const activeSelStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+        const prevMainScroll = slots.mainSlot ? slots.mainSlot.scrollTop : 0;
+        const prevFailList = slots.mainContent ? slots.mainContent.querySelector('.failure-list') : null;
+        const prevFailScroll = prevFailList ? prevFailList.scrollTop : 0;
+        const prevOutlineWrap = slots.mainContent ? slots.mainContent.querySelector('.outline-table-wrap') : null;
+        const prevOutlineScroll = prevOutlineWrap ? prevOutlineWrap.scrollTop : 0;
+        const prevOutput = slots.outputSlot ? slots.outputSlot.querySelector('.output-pre') : null;
+        const prevOutputScroll = prevOutput ? prevOutput.scrollTop : 0;
 
         const run = snapshot.selectedRun || null;
         const curTab = snapshot.selection.tab || 'overview';
@@ -148,52 +204,135 @@ export function getOutputAndEventsScript(): string {
         lastRenderedTab = curTab;
         lastRenderedRunId = curRunId;
 
-        let bodyHtml = '';
-        if (!run) {
-            bodyHtml = renderEmptyState();
-        } else {
-            if (curTab === 'timeline') {
-                bodyHtml = renderTimeline(run);
-            } else if (curTab === 'failures') {
-                bodyHtml = renderFailures(run);
+        const changedSlots = { toolbar: false, main: false, output: false };
+
+        if (!onlySlot || onlySlot === 'toolbar') {
+            const nextToolbarHtml = renderUnifiedToolbar(run);
+            if (nextToolbarHtml !== lastToolbarHtml && slots.toolbarSlot) {
+                slots.toolbarSlot.innerHTML = nextToolbarHtml;
+                lastToolbarHtml = nextToolbarHtml;
+                changedSlots.toolbar = true;
+            }
+        }
+
+        if (!onlySlot || onlySlot === 'main') {
+            let bodyHtml = '';
+            if (!run) {
+                bodyHtml = renderEmptyState();
             } else {
-                bodyHtml = renderOverview(run);
-            }
-        }
-
-        app.innerHTML =
-            renderUnifiedToolbar(run) +
-            '<main class="main-content" role="tabpanel"><div class="content-wrap">' + bodyHtml + '</div></main>' +
-            renderOutputDrawer(run);
-
-        if (sameContext) {
-            const nextMain = app.querySelector('.main-content');
-            if (nextMain && prevMainScroll > 0) {
-                nextMain.scrollTop = prevMainScroll;
-            }
-            const nextFailList = app.querySelector('.failure-list');
-            if (nextFailList && prevFailScroll > 0) {
-                nextFailList.scrollTop = prevFailScroll;
-            }
-            const nextOutput = app.querySelector('.output-pre');
-            if (nextOutput && prevOutputScroll > 0) {
-                nextOutput.scrollTop = prevOutputScroll;
-            }
-        }
-
-        if (activeAction && (activeAction === 'map-search' || activeAction === 'timeline-search' || activeAction === 'failure-search' || activeAction === 'output-search')) {
-            const restored = app.querySelector('[data-action="' + activeAction + '"]');
-            if (restored) {
-                restored.focus({ preventScroll: true });
-                if (activeSelStart !== null && typeof restored.setSelectionRange === 'function') {
-                    restored.setSelectionRange(activeSelStart, activeSelStart);
+                if (curTab === 'timeline') {
+                    bodyHtml = renderTimeline(run);
+                } else if (curTab === 'failures') {
+                    bodyHtml = renderFailures(run);
+                } else {
+                    bodyHtml = renderOverview(run);
                 }
             }
+            if (bodyHtml !== lastMainHtml && slots.mainContent) {
+                slots.mainContent.innerHTML = bodyHtml;
+                lastMainHtml = bodyHtml;
+                changedSlots.main = true;
+            }
         }
+
+        if (!onlySlot || onlySlot === 'output') {
+            const nextOutputHtml = renderOutputDrawer(run);
+            if (nextOutputHtml !== lastOutputHtml && slots.outputSlot) {
+                slots.outputSlot.innerHTML = nextOutputHtml;
+                lastOutputHtml = nextOutputHtml;
+                changedSlots.output = true;
+            }
+        }
+
+        if (sameContext) {
+            if (changedSlots.main && slots.mainSlot && prevMainScroll > 0) {
+                slots.mainSlot.scrollTop = prevMainScroll;
+            }
+            if (changedSlots.main && slots.mainContent) {
+                const nextFailList = slots.mainContent.querySelector('.failure-list');
+                if (nextFailList && prevFailScroll > 0) {
+                    nextFailList.scrollTop = prevFailScroll;
+                }
+                const nextOutlineWrap = slots.mainContent.querySelector('.outline-table-wrap');
+                if (nextOutlineWrap && prevOutlineScroll > 0) {
+                    nextOutlineWrap.scrollTop = prevOutlineScroll;
+                }
+            }
+            if (changedSlots.output && slots.outputSlot && prevOutputScroll > 0) {
+                const nextOutput = slots.outputSlot.querySelector('.output-pre');
+                if (nextOutput) {
+                    nextOutput.scrollTop = prevOutputScroll;
+                }
+            }
+        } else if (changedSlots.main && slots.mainSlot) {
+            slots.mainSlot.scrollTop = 0;
+        }
+
+        restoreFocusState(app, focusState, changedSlots);
 
         syncLiveClock(run);
         requestLazyStepResolution(run);
         persistUiState();
+    }
+
+    function applyOutputPatch(msg) {
+        const run = snapshot && snapshot.selectedRun;
+        if (!run || run.id !== msg.runId) { return; }
+
+        const prevRunHadOutput = Boolean(run.output && run.output.trim().length > 0);
+        if (typeof msg.outputDelta === 'string' && msg.outputDelta.length > 0) {
+            run.output = (run.output || '') + msg.outputDelta;
+        }
+
+        let matchedScenario = null;
+        let prevScenarioHadOutput = false;
+        if (msg.scenarioId && typeof msg.scenarioOutputDelta === 'string' && msg.scenarioOutputDelta.length > 0 && Array.isArray(run.scenarios)) {
+            matchedScenario = run.scenarios.find(s => s.id === msg.scenarioId) || null;
+            if (matchedScenario) {
+                prevScenarioHadOutput = Boolean(matchedScenario.output && matchedScenario.output.trim().length > 0);
+                matchedScenario.output = (matchedScenario.output || '') + msg.scenarioOutputDelta;
+            }
+        }
+
+        if (!snapshot.selection || !snapshot.selection.showOutput) {
+            return;
+        }
+
+        const outputSlot = document.getElementById('ei-output-slot');
+        const pre = outputSlot ? outputSlot.querySelector('.output-pre') : null;
+        const hasSearch = Boolean(ui.outputSearch && ui.outputSearch.trim().length > 0);
+        const selectedScenario = ui.outputScope === 'scenario' ? getSelectedScenario(run, snapshot.selection.tab === 'failures') : null;
+        if (ui.outputScope === 'scenario' && (!selectedScenario || !matchedScenario || selectedScenario.id !== matchedScenario.id)) {
+            return;
+        }
+        const canDirectAppend =
+            Boolean(pre) &&
+            !hasSearch &&
+            ((ui.outputScope === 'run' && prevRunHadOutput && typeof msg.outputDelta === 'string' && msg.outputDelta.length > 0) ||
+                (ui.outputScope === 'scenario' &&
+                    selectedScenario &&
+                    matchedScenario &&
+                    selectedScenario.id === matchedScenario.id &&
+                    prevScenarioHadOutput &&
+                    typeof msg.scenarioOutputDelta === 'string' &&
+                    msg.scenarioOutputDelta.length > 0));
+
+        if (canDirectAppend && pre) {
+            const deltaText = ui.outputScope === 'scenario' ? msg.scenarioOutputDelta : msg.outputDelta;
+            const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 24;
+            pre.textContent = (pre.textContent || '') + deltaText;
+            if (wasAtBottom) {
+                pre.scrollTop = pre.scrollHeight;
+            }
+            const copyBtn = outputSlot.querySelector('[data-action="copy-text"][data-label="Execution output"]');
+            if (copyBtn) {
+                copyBtn.setAttribute('data-text', ui.outputScope === 'scenario' ? (selectedScenario.output || '') : (run.output || ''));
+            }
+            lastOutputHtml = null;
+            return;
+        }
+
+        render({ onlySlot: 'output' });
     }
 
     function syncLiveClock(run) {
@@ -834,16 +973,16 @@ export function getOutputAndEventsScript(): string {
         if (action === 'map-search') {
             ui.mapSearch = target.value || '';
             ui.mapPage = 1;
-            render();
+            render({ onlySlot: 'main' });
         } else if (action === 'timeline-search') {
             ui.timelineSearch = target.value || '';
-            render();
+            render({ onlySlot: 'main' });
         } else if (action === 'failure-search') {
             ui.failureSearch = target.value || '';
-            render();
+            render({ onlySlot: 'main' });
         } else if (action === 'output-search') {
             ui.outputSearch = target.value || '';
-            render();
+            render({ onlySlot: 'output' });
         }
     });
 
@@ -855,7 +994,7 @@ export function getOutputAndEventsScript(): string {
 
         if (e.key === 'Escape' && ui.runPickerOpen) {
             ui.runPickerOpen = false;
-            render();
+            render({ onlySlot: 'toolbar' });
             return;
         }
         if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -928,7 +1067,12 @@ export function getOutputAndEventsScript(): string {
     window.addEventListener('message', (event) => {
         const msg = event.data;
         if (!msg || typeof msg !== 'object' || msg.protocolVersion !== PROTOCOL_VERSION) { return; }
+
         if (msg.type === 'snapshot' && msg.payload && typeof msg.payload === 'object') {
+            if (typeof msg.version === 'number') {
+                if (msg.version < lastAppliedVersion && msg.version !== 1) { return; }
+                lastAppliedVersion = msg.version;
+            }
             const prevRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             snapshot = msg.payload;
             const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
@@ -938,6 +1082,59 @@ export function getOutputAndEventsScript(): string {
                 ui.selectedStepId = snapshot.selection.stepId;
             }
             render();
+            return;
+        }
+
+        if (msg.type === 'selection_patch' && msg.selection && typeof msg.selection === 'object') {
+            if (typeof msg.version === 'number') {
+                if (msg.version < lastAppliedVersion) { return; }
+                lastAppliedVersion = msg.version;
+            }
+            const prevSel = snapshot.selection || {};
+            const nextSel = msg.selection;
+            const prevSidebarVisible = snapshot.isExecutionSidebarVisible;
+            snapshot.selection = nextSel;
+            if (typeof msg.isExecutionSidebarVisible === 'boolean') {
+                snapshot.isExecutionSidebarVisible = msg.isExecutionSidebarVisible;
+            }
+            if (prevSel.scenarioId !== nextSel.scenarioId) {
+                ui.selectedStepId = nextSel.stepId || null;
+            } else if (nextSel.stepId) {
+                ui.selectedStepId = nextSel.stepId;
+            }
+            const onlySidebarChanged =
+                prevSel.tab === nextSel.tab &&
+                prevSel.runId === nextSel.runId &&
+                prevSel.scenarioId === nextSel.scenarioId &&
+                prevSel.stepId === nextSel.stepId &&
+                prevSel.showOutput === nextSel.showOutput &&
+                prevSidebarVisible !== snapshot.isExecutionSidebarVisible;
+            if (onlySidebarChanged) {
+                render({ onlySlot: 'toolbar' });
+                return;
+            }
+            const onlyOutputToggleChanged =
+                prevSel.tab === nextSel.tab &&
+                prevSel.runId === nextSel.runId &&
+                prevSel.scenarioId === nextSel.scenarioId &&
+                prevSel.stepId === nextSel.stepId &&
+                prevSidebarVisible === snapshot.isExecutionSidebarVisible &&
+                prevSel.showOutput !== nextSel.showOutput;
+            if (onlyOutputToggleChanged) {
+                render({ onlySlot: 'toolbar' });
+                render({ onlySlot: 'output' });
+                return;
+            }
+            render();
+            return;
+        }
+
+        if (msg.type === 'output_patch' && typeof msg.runId === 'string') {
+            if (typeof msg.version === 'number') {
+                if (msg.version < lastAppliedVersion) { return; }
+                lastAppliedVersion = msg.version;
+            }
+            applyOutputPatch(msg);
         }
     });
 

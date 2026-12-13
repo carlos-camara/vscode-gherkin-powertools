@@ -394,25 +394,95 @@ export function validateInspectorMessage(
     }
 }
 
-const HOST_SNAPSHOT_KEYS = new Set(['protocolVersion', 'type', 'payload']);
+const HOST_SNAPSHOT_KEYS = new Set(['protocolVersion', 'type', 'version', 'payload']);
+const HOST_SELECTION_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'selection', 'isExecutionSidebarVisible']);
+const HOST_OUTPUT_PATCH_KEYS = new Set(['protocolVersion', 'type', 'version', 'runId', 'outputDelta', 'scenarioId', 'scenarioOutputDelta']);
+const MAX_OUTPUT_PATCH_CHARS = 128 * 1024;
+
+function isValidHostVersion(value: unknown): value is number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
 
 /**
  * Validates outgoing/incoming Host -> Webview protocol envelopes for the
- * Execution Inspector.
+ * Execution Inspector (`snapshot`, `selection_patch`, `output_patch`).
  */
 export function validateInspectorHostMessage(raw: unknown): InspectorHostMessage | undefined {
-    if (!isPlainRecord(raw) || !hasOnlyAllowedKeys(raw, HOST_SNAPSHOT_KEYS)) {
+    if (!isPlainRecord(raw) || raw.protocolVersion !== INSPECTOR_PROTOCOL_VERSION || typeof raw.type !== 'string') {
         return undefined;
     }
-    if (raw.protocolVersion !== INSPECTOR_PROTOCOL_VERSION || raw.type !== 'snapshot') {
-        return undefined;
+
+    if (raw.type === 'snapshot') {
+        if (!hasOnlyAllowedKeys(raw, HOST_SNAPSHOT_KEYS)) {
+            return undefined;
+        }
+        if (raw.version !== undefined && !isValidHostVersion(raw.version)) {
+            return undefined;
+        }
+        if (!isPlainRecord(raw.payload) || !Array.isArray(raw.payload.runs) || !isPlainRecord(raw.payload.selection)) {
+            return undefined;
+        }
+        return raw.version !== undefined
+            ? {
+                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                type: 'snapshot',
+                version: raw.version,
+                payload: raw.payload as unknown as InspectorSnapshot
+            }
+            : {
+                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                type: 'snapshot',
+                payload: raw.payload as unknown as InspectorSnapshot
+            };
     }
-    if (!isPlainRecord(raw.payload) || !Array.isArray(raw.payload.runs) || !isPlainRecord(raw.payload.selection)) {
-        return undefined;
+
+    if (raw.type === 'selection_patch') {
+        if (!hasOnlyAllowedKeys(raw, HOST_SELECTION_PATCH_KEYS) || !isValidHostVersion(raw.version)) {
+            return undefined;
+        }
+        if (!isPlainRecord(raw.selection) || typeof raw.selection.tab !== 'string' || !VALID_TABS.has(raw.selection.tab as InspectorTab) || typeof raw.selection.showOutput !== 'boolean') {
+            return undefined;
+        }
+        if (raw.isExecutionSidebarVisible !== undefined && typeof raw.isExecutionSidebarVisible !== 'boolean') {
+            return undefined;
+        }
+        return {
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'selection_patch',
+            version: raw.version,
+            selection: raw.selection as unknown as InspectorSnapshot['selection'],
+            ...(raw.isExecutionSidebarVisible !== undefined ? { isExecutionSidebarVisible: raw.isExecutionSidebarVisible } : {})
+        };
     }
-    return {
-        protocolVersion: INSPECTOR_PROTOCOL_VERSION,
-        type: 'snapshot',
-        payload: raw.payload as unknown as InspectorSnapshot
-    };
+
+    if (raw.type === 'output_patch') {
+        if (!hasOnlyAllowedKeys(raw, HOST_OUTPUT_PATCH_KEYS) || !isValidHostVersion(raw.version)) {
+            return undefined;
+        }
+        const runId = validateBoundedId(raw.runId, MAX_RUN_ID_LENGTH);
+        if (!runId || typeof raw.outputDelta !== 'string' || raw.outputDelta.length > MAX_OUTPUT_PATCH_CHARS) {
+            return undefined;
+        }
+        let scenarioId: string | undefined;
+        if (raw.scenarioId !== undefined) {
+            scenarioId = validateBoundedId(raw.scenarioId, MAX_ENTITY_ID_LENGTH);
+            if (!scenarioId) {
+                return undefined;
+            }
+        }
+        if (raw.scenarioOutputDelta !== undefined && (typeof raw.scenarioOutputDelta !== 'string' || raw.scenarioOutputDelta.length > MAX_OUTPUT_PATCH_CHARS)) {
+            return undefined;
+        }
+        return {
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'output_patch',
+            version: raw.version,
+            runId,
+            outputDelta: raw.outputDelta,
+            ...(scenarioId !== undefined ? { scenarioId } : {}),
+            ...(raw.scenarioOutputDelta !== undefined ? { scenarioOutputDelta: raw.scenarioOutputDelta } : {})
+        };
+    }
+
+    return undefined;
 }
