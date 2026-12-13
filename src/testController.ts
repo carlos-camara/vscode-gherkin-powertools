@@ -7,11 +7,8 @@ import { logger } from './logger';
 import { ConfigurationService } from './configuration';
 import {
     ExecutionReservation,
-    ProcessFailureDiagnostic,
-    classifyRunnerOutputFailure,
     containsSensitiveExecutionArg,
     isDeletedWorkspaceFeatureFile,
-    runBehaveForTestRun,
     snapshotExecutionAdditionalArgs,
     tryReserveExecution
 } from './execution';
@@ -19,12 +16,20 @@ import * as path from 'path';
 import { WorkspaceEventBus } from './eventBus';
 import { ExecutionResultStore } from './executionInspector/store';
 import {
-    BEHAVE_CAPABILITIES,
-    BEHAVE_FRAMEWORK_ID,
-    BehaveEventNormalizer,
-    BehaveScenarioDescriptor
-} from './executionInspector/behaveAdapter';
-import { SourceFileSnapshot, isFailureStatus, normalizeStatus, stripAnsi } from './executionInspector/models';
+    ExecutionAdapter,
+    ExecutionAdapterRegistry,
+    ExecutionDiagnostic,
+    ExecutionScenarioDescriptor,
+    ExecutionTargetResult
+} from './executionInspector/adapter';
+import { createDefaultExecutionAdapterRegistry } from './executionInspector/defaultAdapters';
+import {
+    NormalizedExecutionEvent,
+    SourceFileSnapshot,
+    SourceLocationRef,
+    isFailureStatus,
+    stripAnsi
+} from './executionInspector/models';
 import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
@@ -70,6 +75,7 @@ export class GherkinTestController {
     private controller: vscode.TestController;
     private configService: ConfigurationService;
     private executionStore?: ExecutionResultStore;
+    private adapterRegistry: ExecutionAdapterRegistry;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -98,12 +104,14 @@ export class GherkinTestController {
         context: vscode.ExtensionContext,
         configService: ConfigurationService,
         testControllerId?: string,
-        executionStore?: ExecutionResultStore
+        executionStore?: ExecutionResultStore,
+        adapterRegistry?: ExecutionAdapterRegistry
     ) {
         this.configService = configService;
         this.executionStore = executionStore;
+        this.adapterRegistry = adapterRegistry ?? createDefaultExecutionAdapterRegistry();
         const cid = testControllerId || 'gherkin-tests';
-        this.controller = vscode.tests.createTestController(cid, 'Gherkin / Behave');
+        this.controller = vscode.tests.createTestController(cid, 'Gherkin Tests');
 
         this.activeStepDecoration = vscode.window.createTextEditorDecorationType({
             backgroundColor: new vscode.ThemeColor('editor.wordHighlightBackground'),
@@ -930,6 +938,19 @@ export class GherkinTestController {
         }
 
         const target = resolved.item;
+        const targetFolder = target.uri ? vscode.workspace.getWorkspaceFolder(target.uri) : vscode.workspace.getWorkspaceFolder(uri);
+        const adapter = this.adapterRegistry.resolve(target.uri ?? uri, targetFolder);
+
+        if (mode === 'debug' && (!adapter.capabilities.debugging || typeof adapter.debugTarget !== 'function')) {
+            const reason = `Debugging is not supported by the "${adapter.displayName}" execution adapter.`;
+            vscode.window.showWarningMessage(reason);
+            return { executed: false, reason };
+        }
+        if (target.description === 'Example' && !adapter.capabilities.outlineExampleGranularity) {
+            const reason = `Scenario Outline example row execution is not supported by the "${adapter.displayName}" execution adapter.`;
+            vscode.window.showWarningMessage(reason);
+            return { executed: false, reason };
+        }
         if (mode === 'debug' && target.id.includes('#examples:')) {
             const rowCount = this.collectExecutableLeafItems([target]).length;
             if (rowCount !== 1) {
@@ -1010,7 +1031,18 @@ export class GherkinTestController {
         return result;
     }
 
-    private describeExecutableItem(item: vscode.TestItem): BehaveScenarioDescriptor {
+    public getAdapterRegistry(): ExecutionAdapterRegistry {
+        return this.adapterRegistry;
+    }
+
+    public resolveAdapter(
+        uri: vscode.Uri | undefined,
+        workspaceFolder?: vscode.WorkspaceFolder
+    ): ExecutionAdapter {
+        return this.adapterRegistry.resolve(uri, workspaceFolder);
+    }
+
+    private describeExecutableItem(item: vscode.TestItem): ExecutionScenarioDescriptor {
         const line = extractLineFromId(item.id);
         const isOutlineExample = item.description === 'Example';
 
@@ -1247,6 +1279,46 @@ export class GherkinTestController {
             return false;
         }
 
+        if (mode === 'debug') {
+            const debugTarget = liveExecutionItems[0];
+            const debugFolder = debugTarget.uri ? vscode.workspace.getWorkspaceFolder(debugTarget.uri) : undefined;
+            const debugAdapter = this.adapterRegistry.resolve(debugTarget.uri, debugFolder);
+            if (!debugAdapter.capabilities.debugging || typeof debugAdapter.debugTarget !== 'function') {
+                vscode.window.showWarningMessage(
+                    `Debugging is not supported by the "${debugAdapter.displayName}" execution adapter.`
+                );
+                return false;
+            }
+            if (debugTarget.description === 'Example' && !debugAdapter.capabilities.outlineExampleGranularity) {
+                vscode.window.showWarningMessage(
+                    `Scenario Outline example row debugging is not supported by the "${debugAdapter.displayName}" execution adapter.`
+                );
+                return false;
+            }
+        }
+
+        if (mode === 'run') {
+            const supportedItems: vscode.TestItem[] = [];
+            let unsupportedOutlineAdapterName: string | undefined;
+            for (const item of liveExecutionItems) {
+                const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
+                const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
+                if (item.description === 'Example' && !itemAdapter.capabilities.outlineExampleGranularity) {
+                    unsupportedOutlineAdapterName = itemAdapter.displayName;
+                    continue;
+                }
+                supportedItems.push(item);
+            }
+            if (supportedItems.length === 0 && unsupportedOutlineAdapterName) {
+                vscode.window.showWarningMessage(
+                    `Scenario Outline example row execution is not supported by the "${unsupportedOutlineAdapterName}" execution adapter.`
+                );
+                run?.end();
+                return false;
+            }
+            liveExecutionItems.splice(0, liveExecutionItems.length, ...supportedItems);
+        }
+
         const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
             return extractLineFromId(item.id);
         };
@@ -1280,17 +1352,20 @@ export class GherkinTestController {
             effectiveExecutionItems = reservedItems;
         }
 
-        // Snapshot resource-scoped additional arguments synchronously at launch for every
-        // target so mid-run workspace setting or session edits never mutate an in-flight run.
+        // Resolve the execution adapter per target and snapshot resource-scoped additional
+        // arguments synchronously at launch so mid-run setting or session edits never mutate in-flight runs.
+        const itemAdapterMap = new Map<vscode.TestItem, ExecutionAdapter>();
         const launchAdditionalArgsByItem = new Map<vscode.TestItem, readonly string[]>();
         for (const item of effectiveExecutionItems) {
             if (!item.uri) {
                 continue;
             }
             const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+            const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
+            itemAdapterMap.set(item, itemAdapter);
             launchAdditionalArgsByItem.set(
                 item,
-                snapshotExecutionAdditionalArgs(item.uri, this.configService, 'behave', itemFolder)
+                snapshotExecutionAdditionalArgs(item.uri, this.configService, itemAdapter.frameworkKey, itemFolder)
             );
         }
 
@@ -1301,182 +1376,44 @@ export class GherkinTestController {
             itemReservations.clear();
         };
 
-        // Initialize shared ExecutionResultStore tracking for this run (no second engine!)
+        // Partition targets into deterministic batches by (adapter.id, workspaceId) so
+        // mixed multi-root workspaces with distinct adapters execute independently with
+        // accurate per-adapter capabilities, framework IDs, and store runs while sharing
+        // the single native VS Code TestRun.
+        interface ExecutionBatch {
+            readonly key: string;
+            readonly adapter: ExecutionAdapter;
+            readonly folder?: vscode.WorkspaceFolder;
+            readonly workspaceId: string;
+            readonly items: vscode.TestItem[];
+        }
+        const batches: ExecutionBatch[] = [];
+        const batchMap = new Map<string, ExecutionBatch>();
+        const defaultFolder = vscode.workspace.workspaceFolders?.[0];
+        for (const item of effectiveExecutionItems) {
+            const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : defaultFolder;
+            const adapter = itemAdapterMap.get(item) ?? this.adapterRegistry.resolve(item.uri, itemFolder);
+            const workspaceId = itemFolder ? ResourceIdentity.getCanonicalUriString(itemFolder.uri) : 'workspace:default';
+            const batchKey = `${adapter.id}::${workspaceId}`;
+            let batch = batchMap.get(batchKey);
+            if (!batch) {
+                batch = {
+                    key: batchKey,
+                    adapter,
+                    folder: itemFolder,
+                    workspaceId,
+                    items: []
+                };
+                batchMap.set(batchKey, batch);
+                batches.push(batch);
+            }
+            batch.items.push(item);
+        }
+
         const store = this.executionStore;
-        const firstUri = effectiveExecutionItems.find(i => i.uri)?.uri ?? itemsToRun.find(i => i.uri)?.uri;
-        const folder = firstUri ? vscode.workspace.getWorkspaceFolder(firstUri) : vscode.workspace.workspaceFolders?.[0];
-        const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-        const runId = store ? invocationRunId : undefined;
-        const normalizer = runId ? new BehaveEventNormalizer(runId, folder?.uri.fsPath) : undefined;
-        const leafItems = store ? this.collectExecutableLeafItems(effectiveExecutionItems) : [];
-        let runFinalized = false;
         let nativeRunEnded = false;
-        const featureProcessErrors: string[] = [];
         const finalizedNativeItems = new Set<string>();
-
-        // Idempotent native TestItem finalizer: first terminal outcome per item wins
-        // and no native mutation can occur after the run has reached a terminal state.
-        const finalizeNativeItem = (
-            target: vscode.TestItem,
-            outcome: 'passed' | 'failed' | 'errored' | 'skipped',
-            message?: vscode.TestMessage | readonly vscode.TestMessage[],
-            durationMs?: number
-        ): boolean => {
-            if (!run || runFinalized || nativeRunEnded) {
-                return false;
-            }
-            if (finalizedNativeItems.has(target.id)) {
-                return false;
-            }
-            finalizedNativeItems.add(target.id);
-            switch (outcome) {
-                case 'passed':
-                    run.passed(target, durationMs);
-                    break;
-                case 'failed':
-                    run.failed(target, message ?? [], durationMs);
-                    break;
-                case 'errored':
-                    run.errored(target, message ?? [], durationMs);
-                    break;
-                case 'skipped':
-                    run.skipped(target);
-                    break;
-            }
-            return true;
-        };
-
-        // Centralized, idempotent run-level finalizer shared across cancellation,
-        // process errors, and normal completion so native TestRun and Inspector stay in lockstep.
-        const finalizeRun = (
-            outcome: 'cancelled' | 'errored' | 'finished',
-            errorMessage?: string
-        ): void => {
-            if (runFinalized) {
-                return;
-            }
-            runFinalized = true;
-            if (store && runId) {
-                const nowTs = Date.now();
-                if (outcome === 'cancelled') {
-                    store.applyEvent({
-                        type: 'run_cancelled',
-                        runId,
-                        timestamp: nowTs
-                    });
-                } else if (outcome === 'errored') {
-                    store.applyEvent({
-                        type: 'run_errored',
-                        runId,
-                        error: {
-                            message: errorMessage || 'Test execution process exited unexpectedly.',
-                            isHookOrProcessError: true
-                        },
-                        timestamp: nowTs
-                    });
-                } else {
-                    store.applyEvent({
-                        type: 'run_finished',
-                        runId,
-                        timestamp: nowTs
-                    });
-                }
-            }
-        };
-
-        if (store && runId) {
-            const originTargets = effectiveExecutionItems
-                .filter((it): it is vscode.TestItem & { uri: vscode.Uri } => Boolean(it.uri))
-                .map(it => ({ uri: it.uri, line: resolveTargetLine(it) }));
-            this.runOriginItems.set(runId, {
-                targets: originTargets,
-                excludedIds: new Set(excludedIds)
-            });
-            while (this.runOriginItems.size > 20) {
-                const oldestKey = this.runOriginItems.keys().next().value;
-                if (oldestKey === undefined) { break; }
-                this.runOriginItems.delete(oldestKey);
-            }
-            const firstItemArgs = effectiveExecutionItems.length > 0
-                ? (launchAdditionalArgsByItem.get(effectiveExecutionItems[0]) ?? [])
-                : [];
-            const hasSelectionFilterArg = firstItemArgs.some(arg =>
-                /^(-t|--tags|-n|--name|--include|--exclude|--stage)(=|$)/i.test(arg.trim())
-            );
-            const isFullWorkspaceRun =
-                (!request.include || request.include.length === 0) &&
-                excludedIds.size === 0 &&
-                !hasSelectionFilterArg;
-            const fingerprint = captureExecutionFingerprint({
-                framework: BEHAVE_FRAMEWORK_ID,
-                mode,
-                projectName: folder?.name,
-                selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
-                selectedCount: leafItems.length,
-                additionalArgs: firstItemArgs
-            });
-            const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
-                ? fingerprint.selection.safeFilters.join(' ')
-                : (hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
-                    ? firstItemArgs.join(' ')
-                    : undefined);
-            const firstCfg = firstUri ? this.configService.getConfiguration(firstUri) : undefined;
-            const configuredEnvId = (firstCfg?.behave?.localExecutable || firstCfg?.behave?.execution?.executable || '').trim() || undefined;
-            const sourceSnapshots: Record<string, SourceFileSnapshot> = {};
-            for (const target of effectiveExecutionItems) {
-                if (!target.uri) { continue; }
-                const canonical = ResourceIdentity.getCanonicalUriString(target.uri);
-                if (sourceSnapshots[canonical]) { continue; }
-                const snap = this.captureSourceFileSnapshot(target.uri);
-                if (snap) {
-                    sourceSnapshots[canonical] = snap;
-                }
-            }
-            store.applyEvent({
-                type: 'run_started',
-                runId,
-                name: this.buildRunDisplayName(effectiveExecutionItems, leafItems),
-                framework: BEHAVE_FRAMEWORK_ID,
-                mode,
-                workspaceId: folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'workspace:default',
-                workspaceName: folder?.name,
-                projectName: folder?.name,
-                capabilities: BEHAVE_CAPABILITIES,
-                selection: {
-                    kind: isFullWorkspaceRun ? 'full' : 'partial',
-                    filterSummary: safeFilterSummary,
-                    environmentId: configuredEnvId
-                },
-                fingerprint,
-                sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
-                totalSelected: leafItems.length,
-                timestamp: Date.now()
-            });
-
-            for (const leaf of leafItems) {
-                store.applyEvent({
-                    type: 'scenario_enqueued',
-                    runId,
-                    scenario: this.describeExecutableItem(leaf)
-                });
-            }
-
-            const autoOpen = vscode.workspace
-                .getConfiguration('gherkinPowerTools', firstUri)
-                .get<boolean>('execution.autoOpenInspector', false);
-            if (autoOpen) {
-                void vscode.commands.executeCommand('gherkinPowerTools.execution.openInspector');
-            }
-        }
-
-        // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
-        // so late process exit codes or buffered stdout frames can never override cancellation.
-        const cancelDisposable = token.onCancellationRequested(() => {
-            finalizeRun('cancelled');
-        });
-        if (token.isCancellationRequested) {
-            finalizeRun('cancelled');
-        }
+        let anyDebugAborted = false;
 
         const isExecutableLeafTestItem = (node: vscode.TestItem): boolean => {
             if (node.id.includes('#error:') || !node.id.includes('#scenario:')) {
@@ -1492,6 +1429,19 @@ export class GherkinTestController {
                 }
             });
             return !hasRealChild;
+        };
+
+        const findItemByIdRecursive = (parent: vscode.TestItem, targetId: string): vscode.TestItem | undefined => {
+            if (parent.id === targetId && isExecutableLeafTestItem(parent)) {
+                return parent;
+            }
+            for (const [, child] of parent.children) {
+                const found = findItemByIdRecursive(child, targetId);
+                if (found) {
+                    return found;
+                }
+            }
+            return undefined;
         };
 
         // Helper to find an executable leaf item by its line number (never returns a Scenario Outline container)
@@ -1519,515 +1469,790 @@ export class GherkinTestController {
             return undefined;
         };
 
-        let debugAbortedBeforeStart = false;
         try {
-            for (const item of effectiveExecutionItems) {
-                if (token.isCancellationRequested || runFinalized) break;
-                if (!item.uri) continue;
-
-                const line = resolveTargetLine(item);
-                const itemReservation = itemReservations.get(item);
-                if (!runFinalized) {
-                    run?.started(item);
+            for (const batch of batches) {
+                if (token.isCancellationRequested) {
+                    break;
                 }
-                if (mode === 'run') {
-                    const activeOnUri = this.activeStepByUri.get(getCanonicalId(item.uri));
-                    if (!activeOnUri || activeOnUri.size === 0) {
-                        this.clearStepDurationDecorations(item.uri);
+
+                const adapter = batch.adapter;
+                const folder = batch.folder;
+                const batchItems = batch.items;
+                const firstUri = batchItems.find(i => i.uri)?.uri;
+                const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+                const runId = store ? invocationRunId : undefined;
+                const leafItems = store ? this.collectExecutableLeafItems(batchItems) : [];
+                let runFinalized = false;
+                const featureProcessErrors: string[] = [];
+
+                // Idempotent native TestItem finalizer: first terminal outcome per item wins
+                // and no native mutation can occur after the batch or run has reached a terminal state.
+                const finalizeNativeItem = (
+                    target: vscode.TestItem,
+                    outcome: 'passed' | 'failed' | 'errored' | 'skipped',
+                    message?: vscode.TestMessage | readonly vscode.TestMessage[],
+                    durationMs?: number
+                ): boolean => {
+                    if (!run || runFinalized || nativeRunEnded) {
+                        return false;
                     }
-                }
-
-                const resolveDescriptorForEvent = (evLine: number | undefined, evName: string | undefined): BehaveScenarioDescriptor | undefined => {
-                    const matched = (evLine !== undefined ? findItemByLine(item, evLine) : undefined)
-                        || (evName ? findItemByName(item, evName) : undefined);
-                    return matched ? this.describeExecutableItem(matched) : undefined;
+                    if (finalizedNativeItems.has(target.id)) {
+                        return false;
+                    }
+                    finalizedNativeItems.add(target.id);
+                    switch (outcome) {
+                        case 'passed':
+                            run.passed(target, durationMs);
+                            break;
+                        case 'failed':
+                            run.failed(target, message ?? [], durationMs);
+                            break;
+                        case 'errored':
+                            run.errored(target, message ?? [], durationMs);
+                            break;
+                        case 'skipped':
+                            run.skipped(target);
+                            break;
+                    }
+                    return true;
                 };
 
-                if (mode === 'debug') {
-                    const debugUri = item.uri;
-                    const onDebugEvent = (event: any) => {
-                        if (event.event === 'step_start' && typeof event.data?.line === 'number') {
-                            this.setActiveStepDecoration(debugUri, event.data.line, invocationRunId);
-                        } else if (event.event === 'scenario_result' || event.event === 'eof') {
-                            this.clearActiveStepDecoration(debugUri, invocationRunId);
-                        }
-                        if (store && normalizer) {
-                            const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
-                            for (const nEvent of normalized) {
-                                store.applyEvent(nEvent);
-                            }
-                        }
-                    };
-                    try {
-                        const debugOutcome = await vscode.commands.executeCommand<boolean | undefined>(
-                            line !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
-                            debugUri,
-                            line,
-                            onDebugEvent,
-                            token,
-                            launchAdditionalArgsByItem.get(item)
-                        );
-                        if (debugOutcome === false) {
-                            debugAbortedBeforeStart = true;
-                        }
-                    } finally {
-                        this.clearActiveStepDecoration(debugUri, invocationRunId);
-                        normalizer?.resetActiveScenario();
+                // Centralized, idempotent run-level finalizer shared across cancellation,
+                // process errors, and normal completion so native TestRun and Inspector stay in lockstep.
+                const finalizeRun = (
+                    outcome: 'cancelled' | 'errored' | 'finished',
+                    errorMessage?: string
+                ): void => {
+                    if (runFinalized) {
+                        return;
                     }
-                } else if (run) {
-                    // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
-                    const headerText = `\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`;
-                    run.appendOutput(headerText, undefined, item);
+                    runFinalized = true;
                     if (store && runId) {
-                        store.applyEvent({ type: 'output_appended', runId, text: headerText });
+                        const nowTs = Date.now();
+                        if (outcome === 'cancelled') {
+                            store.applyEvent({
+                                type: 'run_cancelled',
+                                runId,
+                                timestamp: nowTs
+                            });
+                        } else if (outcome === 'errored') {
+                            store.applyEvent({
+                                type: 'run_errored',
+                                runId,
+                                error: {
+                                    message: errorMessage || 'Test execution process exited unexpectedly.',
+                                    isHookOrProcessError: true
+                                },
+                                timestamp: nowTs
+                            });
+                        } else {
+                            store.applyEvent({
+                                type: 'run_finished',
+                                runId,
+                                timestamp: nowTs
+                            });
+                        }
+                    }
+                };
+
+                if (store && runId) {
+                    const originTargets = batchItems
+                        .filter((it): it is vscode.TestItem & { uri: vscode.Uri } => Boolean(it.uri))
+                        .map(it => ({ uri: it.uri, line: resolveTargetLine(it) }));
+                    this.runOriginItems.set(runId, {
+                        targets: originTargets,
+                        excludedIds: new Set(excludedIds)
+                    });
+                    while (this.runOriginItems.size > 20) {
+                        const oldestKey = this.runOriginItems.keys().next().value;
+                        if (oldestKey === undefined) { break; }
+                        this.runOriginItems.delete(oldestKey);
+                    }
+                    const firstItemArgs = batchItems.length > 0
+                        ? (launchAdditionalArgsByItem.get(batchItems[0]) ?? [])
+                        : [];
+                    const hasSelectionFilterArg = firstItemArgs.some(arg =>
+                        /^(-t|--tags|-n|--name|--include|--exclude|--stage)(=|$)/i.test(arg.trim())
+                    );
+                    const isFullWorkspaceRun =
+                        batches.length === 1 &&
+                        (!request.include || request.include.length === 0) &&
+                        excludedIds.size === 0 &&
+                        !hasSelectionFilterArg;
+                    const fingerprint = captureExecutionFingerprint({
+                        framework: adapter.id,
+                        mode,
+                        projectName: folder?.name,
+                        selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
+                        selectedCount: leafItems.length,
+                        additionalArgs: firstItemArgs
+                    });
+                    const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
+                        ? fingerprint.selection.safeFilters.join(' ')
+                        : (hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
+                            ? firstItemArgs.join(' ')
+                            : undefined);
+                    const configuredEnvId = firstUri
+                        ? adapter.resolveEnvironmentId?.(firstUri, this.configService)
+                        : undefined;
+                    const sourceSnapshots: Record<string, SourceFileSnapshot> = {};
+                    for (const target of batchItems) {
+                        if (!target.uri) { continue; }
+                        const canonical = ResourceIdentity.getCanonicalUriString(target.uri);
+                        if (sourceSnapshots[canonical]) { continue; }
+                        const snap = this.captureSourceFileSnapshot(target.uri);
+                        if (snap) {
+                            sourceSnapshots[canonical] = snap;
+                        }
+                    }
+                    store.applyEvent({
+                        type: 'run_started',
+                        runId,
+                        name: this.buildRunDisplayName(batchItems, leafItems),
+                        framework: adapter.id,
+                        mode,
+                        workspaceId: batch.workspaceId,
+                        workspaceName: folder?.name,
+                        projectName: folder?.name,
+                        capabilities: adapter.capabilities,
+                        selection: {
+                            kind: isFullWorkspaceRun ? 'full' : 'partial',
+                            filterSummary: safeFilterSummary,
+                            environmentId: configuredEnvId
+                        },
+                        fingerprint,
+                        sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
+                        totalSelected: leafItems.length,
+                        timestamp: Date.now()
+                    });
+
+                    for (const leaf of leafItems) {
+                        store.applyEvent({
+                            type: 'scenario_enqueued',
+                            runId,
+                            scenario: this.describeExecutableItem(leaf)
+                        });
                     }
 
-                    let capturedOutput = '';
-                    let currentScenarioItem: vscode.TestItem | undefined;
-                    let currentScenarioFailed = false;
-                    let currentScenarioDuration = 0;
-                    let currentScenarioErrorFile: string | undefined;
-                    let currentScenarioErrorLine: number | undefined;
-                    let currentScenarioErrorMessage: string | undefined;
-                    const processedItems = new Set<vscode.TestItem>();
-                    const itemDiagnostics: ProcessFailureDiagnostic[] = [];
-                    let itemEventsReceived = 0;
-                    let itemReportedFailure = false;
+                    const autoOpen = vscode.workspace
+                        .getConfiguration('gherkinPowerTools', firstUri)
+                        .get<boolean>('execution.autoOpenInspector', false);
+                    if (autoOpen) {
+                        void vscode.commands.executeCommand('gherkinPowerTools.execution.openInspector');
+                    }
+                }
 
-                    let exitCode: number | null = null;
-                    try {
-                        exitCode = await runBehaveForTestRun(
-                            item.uri,
-                            line,
-                            this.configService,
-                            (text) => {
-                                capturedOutput += text;
-                                if (!runFinalized && !nativeRunEnded) {
-                                    run.appendOutput(text, undefined, currentScenarioItem || item);
-                                }
-                                if (store && runId) {
-                                    store.applyEvent({
-                                        type: 'output_appended',
-                                        runId,
-                                        scenarioId: normalizer?.getActiveScenarioId(),
-                                        text
-                                    });
-                                }
-                            },
-                            token,
-                            (event) => {
-                            if (event.event !== 'runner_meta') {
-                                itemEventsReceived++;
+                // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
+                // so late process exit codes or buffered stdout frames can never override cancellation.
+                const cancelDisposable = token.onCancellationRequested(() => {
+                    finalizeRun('cancelled');
+                });
+                if (token.isCancellationRequested) {
+                    finalizeRun('cancelled');
+                }
+
+                let batchDebugAborted = false;
+                try {
+                    for (const item of batchItems) {
+                        if (token.isCancellationRequested || runFinalized) break;
+                        if (!item.uri) continue;
+
+                        const line = resolveTargetLine(item);
+                        const itemReservation = itemReservations.get(item);
+                        if (!runFinalized) {
+                            run?.started(item);
+                        }
+                        if (mode === 'run') {
+                            const activeOnUri = this.activeStepByUri.get(getCanonicalId(item.uri));
+                            if (!activeOnUri || activeOnUri.size === 0) {
+                                this.clearStepDurationDecorations(item.uri);
                             }
-                            if (store && normalizer) {
-                                const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
-                                for (const nEvent of normalized) {
+                        }
+
+                        const resolveDescriptorForEvent = (
+                            evLine: number | undefined,
+                            evName: string | undefined
+                        ): ExecutionScenarioDescriptor | undefined => {
+                            const matched = (evLine !== undefined ? findItemByLine(item, evLine) : undefined)
+                                || (evName ? findItemByName(item, evName) : undefined);
+                            return matched ? this.describeExecutableItem(matched) : undefined;
+                        };
+
+                        if (mode === 'debug') {
+                            const debugUri = item.uri;
+                            try {
+                                const debugResult = await adapter.debugTarget!({
+                                    runId: invocationRunId,
+                                    targetUri: debugUri,
+                                    targetLine: line,
+                                    workspaceFolder: folder,
+                                    configService: this.configService,
+                                    additionalArgs: launchAdditionalArgsByItem.get(item),
+                                    token,
+                                    resolveScenario: resolveDescriptorForEvent,
+                                    onOutput: (text) => {
+                                        if (store && runId) {
+                                            store.applyEvent({ type: 'output_appended', runId, text });
+                                        }
+                                    },
+                                    onEvent: (nEvent: NormalizedExecutionEvent) => {
+                                        if (nEvent.type === 'step_started' && typeof nEvent.location?.line === 'number') {
+                                            this.setActiveStepDecoration(debugUri, nEvent.location.line, invocationRunId);
+                                        } else if (nEvent.type === 'step_finished' || nEvent.type === 'scenario_finished') {
+                                            this.clearActiveStepDecoration(debugUri, invocationRunId);
+                                        }
+                                        if (store) {
+                                            store.applyEvent(nEvent);
+                                        }
+                                    }
+                                });
+                                if (debugResult.abortedBeforeStart) {
+                                    batchDebugAborted = true;
+                                    anyDebugAborted = true;
+                                } else if (debugResult.exitCode !== 0 && debugResult.exitCode !== null) {
+                                    featureProcessErrors.push(
+                                        debugResult.classifiedFailureMessage ||
+                                        `${adapter.displayName} debug session exited with code ${debugResult.exitCode}.`
+                                    );
+                                }
+                            } catch (err) {
+                                const errMsg = err instanceof Error ? err.message : String(err);
+                                featureProcessErrors.push(`${adapter.displayName} debug error: ${errMsg}`);
+                            } finally {
+                                this.clearActiveStepDecoration(debugUri, invocationRunId);
+                            }
+                        } else if (run) {
+                            // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
+                            const headerText = `\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`;
+                            run.appendOutput(headerText, undefined, item);
+                            if (store && runId) {
+                                store.applyEvent({ type: 'output_appended', runId, text: headerText });
+                            }
+
+                            let capturedOutput = '';
+                            let activeScenarioId: string | undefined;
+                            let currentScenarioItem: vscode.TestItem | undefined;
+                            let currentScenarioFailed = false;
+                            let currentScenarioDurationMs = 0;
+                            let currentScenarioErrorLocation: SourceLocationRef | undefined;
+                            let currentScenarioErrorMessage: string | undefined;
+                            const processedItems = new Set<vscode.TestItem>();
+                            const itemDiagnostics: ExecutionDiagnostic[] = [];
+                            let itemEventsReceived = 0;
+                            let itemReportedFailure = false;
+                            let adapterResult: ExecutionTargetResult = { exitCode: null, executionEventsEmitted: 0 };
+
+                            const resolveNativeItemForScenario = (
+                                scenarioId: string,
+                                testItemId?: string,
+                                evLine?: number,
+                                evName?: string
+                            ): vscode.TestItem | undefined => {
+                                if (currentScenarioItem && (currentScenarioItem.id === scenarioId || (testItemId && currentScenarioItem.id === testItemId))) {
+                                    return currentScenarioItem;
+                                }
+                                if (testItemId) {
+                                    const byTestId = findItemByIdRecursive(item, testItemId);
+                                    if (byTestId) return byTestId;
+                                }
+                                const byScenarioId = findItemByIdRecursive(item, scenarioId);
+                                if (byScenarioId) return byScenarioId;
+                                const lineFromId = evLine ?? extractLineFromId(scenarioId);
+                                if (lineFromId !== undefined) {
+                                    const byLine = findItemByLine(item, lineFromId);
+                                    if (byLine) return byLine;
+                                }
+                                if (evName) {
+                                    return findItemByName(item, evName);
+                                }
+                                return undefined;
+                            };
+
+                            const handleNormalizedEvent = (nEvent: NormalizedExecutionEvent) => {
+                                if (nEvent.type !== 'run_metadata_updated' && nEvent.type !== 'output_appended') {
+                                    itemEventsReceived++;
+                                }
+                                if (store) {
                                     store.applyEvent(nEvent);
                                 }
-                            }
 
-                            // Never mutate native TestRun after cancellation or terminal finalization
-                            if (token.isCancellationRequested || runFinalized) {
-                                return;
-                            }
-
-                            if (event.event === 'scenario') {
-                                // If an earlier scenario never emitted scenario_result, mark it finalized
-                                // so native TestRun stays aligned with normalizer's unknown closeout.
-                                if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
-                                    processedItems.add(currentScenarioItem);
-                                    finalizeNativeItem(currentScenarioItem, 'skipped');
+                                // Never mutate native TestRun after cancellation or terminal finalization
+                                if (token.isCancellationRequested || runFinalized) {
+                                    return;
                                 }
-                                currentScenarioFailed = false;
-                                currentScenarioDuration = 0;
-                                currentScenarioErrorFile = undefined;
-                                currentScenarioErrorLine = undefined;
-                                currentScenarioErrorMessage = undefined;
-                                currentScenarioItem = findItemByLine(item, event.data.line) || (event.data.name ? findItemByName(item, event.data.name) : undefined);
-                                if (currentScenarioItem && !finalizedNativeItems.has(currentScenarioItem.id)) {
-                                    const childrenToRemove: string[] = [];
-                                    currentScenarioItem.children.forEach(child => {
-                                        if (child.id.includes('#error:')) {
-                                            childrenToRemove.push(child.id);
+
+                                if (nEvent.type === 'output_appended') {
+                                    capturedOutput += nEvent.text;
+                                    if (!nativeRunEnded) {
+                                        run.appendOutput(nEvent.text, undefined, currentScenarioItem || item);
+                                    }
+                                    return;
+                                }
+
+                                if (nEvent.type === 'scenario_started') {
+                                    if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                                        processedItems.add(currentScenarioItem);
+                                        finalizeNativeItem(currentScenarioItem, 'skipped');
+                                    }
+                                    activeScenarioId = nEvent.scenarioId;
+                                    currentScenarioFailed = false;
+                                    currentScenarioDurationMs = 0;
+                                    currentScenarioErrorLocation = undefined;
+                                    currentScenarioErrorMessage = undefined;
+                                    currentScenarioItem = resolveNativeItemForScenario(
+                                        nEvent.scenarioId,
+                                        nEvent.testItemId,
+                                        nEvent.line,
+                                        nEvent.scenarioName
+                                    );
+                                    if (currentScenarioItem && !finalizedNativeItems.has(currentScenarioItem.id)) {
+                                        const childrenToRemove: string[] = [];
+                                        currentScenarioItem.children.forEach(child => {
+                                            if (child.id.includes('#error:')) {
+                                                childrenToRemove.push(child.id);
+                                            }
+                                        });
+                                        childrenToRemove.forEach(id => currentScenarioItem!.children.delete(id));
+                                        run.started(currentScenarioItem);
+                                    }
+                                    return;
+                                }
+
+                                if (nEvent.type === 'step_started') {
+                                    if (currentScenarioItem?.uri && typeof nEvent.location?.line === 'number') {
+                                        this.setActiveStepDecoration(currentScenarioItem.uri, nEvent.location.line, invocationRunId);
+                                    }
+                                    return;
+                                }
+
+                                if (nEvent.type === 'step_finished') {
+                                    if (currentScenarioItem?.uri) {
+                                        this.clearActiveStepDecoration(currentScenarioItem.uri, invocationRunId);
+                                        if (typeof nEvent.location?.line === 'number') {
+                                            this.recordStepDuration(
+                                                currentScenarioItem.uri,
+                                                nEvent.location.line,
+                                                typeof nEvent.durationMs === 'number' ? nEvent.durationMs / 1000 : 0,
+                                                nEvent.status || 'passed'
+                                            );
                                         }
-                                    });
-                                    childrenToRemove.forEach(id => currentScenarioItem!.children.delete(id));
-                                    run.started(currentScenarioItem);
-                                }
-                            } else if (event.event === 'step_start') {
-                                if (currentScenarioItem && currentScenarioItem.uri && typeof event.data.line === 'number') {
-                                    this.setActiveStepDecoration(currentScenarioItem.uri, event.data.line, invocationRunId);
-                                }
-                            } else if (event.event === 'step') {
-                                if (currentScenarioItem && currentScenarioItem.uri) {
-                                    this.clearActiveStepDecoration(currentScenarioItem.uri, invocationRunId);
-                                    if (typeof event.data.line === 'number') {
-                                        this.recordStepDuration(
-                                            currentScenarioItem.uri,
-                                            event.data.line,
-                                            typeof event.data.duration === 'number' ? event.data.duration : 0,
-                                            event.data.status || 'passed'
-                                        );
                                     }
-                                }
-                                if (['failed', 'undefined', 'ambiguous', 'error', 'errored', 'hook_error'].includes(event.data.status)) {
-                                    currentScenarioFailed = true;
-                                    if (event.data.error_file && event.data.error_line !== undefined) {
-                                        currentScenarioErrorFile = event.data.error_file;
-                                        currentScenarioErrorLine = event.data.error_line;
+                                    if (isFailureStatus(nEvent.status)) {
+                                        currentScenarioFailed = true;
+                                        if (nEvent.error?.location) {
+                                            currentScenarioErrorLocation = nEvent.error.location;
+                                        }
+                                        if (nEvent.error?.message) {
+                                            currentScenarioErrorMessage = nEvent.error.message;
+                                        }
                                     }
-                                    if (event.data.error_message) {
-                                        currentScenarioErrorMessage = event.data.error_message;
+                                    if (typeof nEvent.durationMs === 'number' && Number.isFinite(nEvent.durationMs) && nEvent.durationMs >= 0) {
+                                        currentScenarioDurationMs += nEvent.durationMs;
                                     }
+                                    return;
                                 }
-                                if (event.data.duration) {
-                                    currentScenarioDuration += event.data.duration;
-                                }
-                            } else if (event.event === 'scenario_result') {
-                                const eventLine = typeof event.data?.line === 'number' ? event.data.line : undefined;
-                                const targetScenarioItem =
-                                    currentScenarioItem && (eventLine === undefined || extractLineFromId(currentScenarioItem.id) === eventLine)
-                                        ? currentScenarioItem
-                                        : (eventLine !== undefined ? findItemByLine(item, eventLine) : undefined);
 
-                                if (targetScenarioItem) {
-                                    // Idempotent guard: ignore duplicate scenario_result for already finalized items
+                                if (nEvent.type === 'scenario_finished') {
+                                    const targetScenarioItem = resolveNativeItemForScenario(nEvent.scenarioId);
+                                    if (!targetScenarioItem) {
+                                        if (nEvent.scenarioId === activeScenarioId) {
+                                            activeScenarioId = undefined;
+                                            currentScenarioItem = undefined;
+                                        }
+                                        return;
+                                    }
+
+                                    // Idempotent guard: ignore duplicate scenario_finished for already finalized items
                                     if (finalizedNativeItems.has(targetScenarioItem.id)) {
                                         if (targetScenarioItem === currentScenarioItem) {
                                             this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
                                             currentScenarioItem = undefined;
+                                            activeScenarioId = undefined;
                                         }
                                         return;
                                     }
                                     processedItems.add(targetScenarioItem);
 
-                                    if (event.data.context_snapshot) {
-                                        const keys = Object.keys(event.data.context_snapshot);
-                                        if (keys.length > 0) {
-                                            let snapshotOutput = '\r\n\x1b[35m--------------------------------------------------\x1b[0m\r\n';
-                                            snapshotOutput += '\x1b[35mFINAL CONTEXT STATE (Context Snapshot)\x1b[0m\r\n';
-                                            snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n';
-                                            for (const key of keys) {
-                                                snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${event.data.context_snapshot[key]}\r\n`;
-                                            }
-                                            snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
-                                            run.appendOutput(snapshotOutput, undefined, targetScenarioItem);
-                                        }
-                                    }
-
-                                    const rawStatus = String(event.data.status || '').trim().toLowerCase();
-                                    const normalizedResultStatus = normalizeStatus(rawStatus);
-                                    const isFailure = isFailureStatus(normalizedResultStatus) || currentScenarioFailed;
+                                    const effectiveDurationMs =
+                                        typeof nEvent.durationMs === 'number' && Number.isFinite(nEvent.durationMs) && nEvent.durationMs > 0
+                                            ? nEvent.durationMs
+                                            : (currentScenarioDurationMs > 0 ? currentScenarioDurationMs : undefined);
+                                    const isFailure = isFailureStatus(nEvent.status) || currentScenarioFailed;
                                     if (isFailure) {
                                         itemReportedFailure = true;
-                                        if (event.data.error_message) {
-                                            currentScenarioErrorMessage = event.data.error_message;
+                                        if (nEvent.error?.message) {
+                                            currentScenarioErrorMessage = nEvent.error.message;
                                         }
+                                        const errorLocation = nEvent.error?.location ?? currentScenarioErrorLocation;
                                         const rawMsg = currentScenarioErrorMessage || 'Scenario failed';
                                         const msgText = rawMsg.split('\n').filter((l, index, arr) => index === 0 || l !== arr[index - 1]).join('\n');
 
+                                        const fenceLang = adapter.errorCodeFenceLanguage || 'text';
                                         const md = new vscode.MarkdownString();
-                                        md.appendMarkdown(`**Execution Failed**\n\n\`\`\`python\n${msgText}\n\`\`\``);
+                                        md.appendMarkdown(`**Execution Failed**\n\n\`\`\`${fenceLang}\n${msgText}\n\`\`\``);
                                         const msg = new vscode.TestMessage(md);
 
                                         let stepItem: vscode.TestItem | undefined;
-                                        if (currentScenarioErrorFile && currentScenarioErrorLine !== undefined) {
-                                            const errUri = vscode.Uri.file(currentScenarioErrorFile);
-                                            const pos = new vscode.Position(currentScenarioErrorLine - 1, 0);
+                                        if (errorLocation && errorLocation.line > 0) {
+                                            const errUri = vscode.Uri.parse(errorLocation.uri);
+                                            const pos = new vscode.Position(errorLocation.line - 1, 0);
                                             msg.location = new vscode.Location(errUri, pos);
 
                                             // Create a child TestItem so clicking the scenario doesn't auto-open peek view
-                                            const stepId = `${targetScenarioItem.id}#error:${currentScenarioErrorLine}`;
+                                            const stepId = `${targetScenarioItem.id}#error:${errorLocation.line}`;
                                             stepItem = this.controller.createTestItem(
                                                 stepId,
-                                                `Failed at line ${currentScenarioErrorLine}`,
+                                                `Failed at line ${errorLocation.line}`,
                                                 errUri
                                             );
                                             stepItem.description = 'Exception';
                                             stepItem.range = new vscode.Range(pos, pos);
                                             targetScenarioItem.children.add(stepItem);
                                             run.started(stepItem);
-                                            run.failed(stepItem, msg, currentScenarioDuration * 1000 || undefined);
+                                            run.failed(stepItem, msg, effectiveDurationMs);
                                         }
 
                                         if (stepItem) {
                                             // Fail the scenario without a message to prevent auto-peek
-                                            finalizeNativeItem(targetScenarioItem, 'failed', [], currentScenarioDuration * 1000 || undefined);
+                                            finalizeNativeItem(targetScenarioItem, 'failed', [], effectiveDurationMs);
                                         } else {
-                                            finalizeNativeItem(targetScenarioItem, 'failed', msg, currentScenarioDuration * 1000 || undefined);
+                                            finalizeNativeItem(targetScenarioItem, 'failed', msg, effectiveDurationMs);
                                         }
-                                    } else if (normalizedResultStatus === 'passed') {
-                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, currentScenarioDuration * 1000 || undefined);
+                                    } else if (nEvent.status === 'passed') {
+                                        finalizeNativeItem(targetScenarioItem, 'passed', undefined, effectiveDurationMs);
                                     } else if (
-                                        normalizedResultStatus === 'skipped' ||
-                                        normalizedResultStatus === 'not_executed' ||
-                                        normalizedResultStatus === 'cancelled'
+                                        nEvent.status === 'skipped' ||
+                                        nEvent.status === 'not_executed' ||
+                                        nEvent.status === 'cancelled'
                                     ) {
                                         finalizeNativeItem(targetScenarioItem, 'skipped');
                                     } else {
                                         // Unknown / unrecognized status: NEVER infer pass in native Testing
                                         const unknownMsg = new vscode.TestMessage(
-                                            `Runner reported unknown scenario status "${rawStatus || 'unknown'}". Outcome could not be confirmed.`
+                                            `${adapter.displayName} reported unknown scenario status. Outcome could not be confirmed.`
                                         );
                                         finalizeNativeItem(targetScenarioItem, 'errored', unknownMsg);
                                     }
+
                                     this.clearActiveStepDecoration(targetScenarioItem.uri, invocationRunId);
                                     if (targetScenarioItem === currentScenarioItem) {
                                         currentScenarioItem = undefined;
+                                        activeScenarioId = undefined;
                                     }
                                 }
-                            }
-                        },
-                        itemReservation,
-                        (diag) => {
-                            itemDiagnostics.push(diag);
-                        },
-                        launchAdditionalArgsByItem.get(item)
-                    );
-                    } finally {
-                        if (itemReservation) {
-                            itemReservation.release();
-                            itemReservations.delete(item);
-                        }
-                    }
+                            };
 
-                    // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
-                    if (token.isCancellationRequested || runFinalized) {
-                        this.clearActiveStepDecoration(item.uri, invocationRunId);
-                        normalizer?.resetActiveScenario();
-                        finalizeRun('cancelled');
-                        if (exitCode !== 0 && exitCode !== null && store && runId) {
-                            const cleanLate = stripAnsi(capturedOutput).trim();
-                            // Record late process exit as diagnostic without overriding authoritative 'cancelled' status
-                            store.applyEvent({
-                                type: 'run_errored',
-                                runId,
-                                error: {
-                                    message: cleanLate || `Behave exited with code ${exitCode} after cancellation.`,
-                                    isHookOrProcessError: true
-                                },
-                                timestamp: Date.now()
-                            });
-                        }
-                        break;
-                    }
-
-                    const resolveActionableFailure = (fallbackContext?: string): string => {
-                        const startupDiag = itemDiagnostics.find(d =>
-                            d.kind === 'missing_executable' ||
-                            d.kind === 'permission_denied' ||
-                            d.kind === 'spawn_error' ||
-                            d.kind === 'timeout'
-                        );
-                        if (startupDiag) {
-                            return startupDiag.message;
-                        }
-                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, exitCode);
-                        if (outputDiag && (outputDiag.kind === 'formatter_import_failure' || outputDiag.kind === 'missing_behave')) {
-                            return outputDiag.message;
-                        }
-                        const streamDiag = itemDiagnostics.find(d =>
-                            d.kind === 'truncated_stream' || d.kind === 'malformed_event'
-                        );
-                        if (streamDiag) {
-                            const clean = stripAnsi(capturedOutput).trim();
-                            return clean && !clean.includes(streamDiag.message)
-                                ? `${streamDiag.message}\n${clean}`
-                                : streamDiag.message;
-                        }
-                        if (outputDiag) {
-                            return outputDiag.message;
-                        }
-                        if (itemDiagnostics.length > 0) {
-                            return itemDiagnostics[0].message;
-                        }
-                        const clean = stripAnsi(capturedOutput).trim();
-                        if (clean) {
-                            return clean;
-                        }
-                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
-                        return fallbackContext
-                            ? `Behave exited (${exitDesc}) ${fallbackContext}.`
-                            : `Behave exited with ${exitDesc}.`;
-                    };
-
-                    // 2. Handle process termination mid-scenario / mid-step (scenario started but never emitted scenario_result).
-                    if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
-                        const crashedScenario = currentScenarioItem;
-                        const activeScenarioId = normalizer?.getActiveScenarioId() || crashedScenario.id;
-                        this.clearActiveStepDecoration(crashedScenario.uri, invocationRunId);
-                        currentScenarioItem = undefined;
-                        normalizer?.resetActiveScenario();
-                        processedItems.add(crashedScenario);
-
-                        if (exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) {
-                            itemReportedFailure = true;
-                            const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
-                            const errMsg = resolveActionableFailure(`while executing "${crashedScenario.label}"`);
-                            const md = new vscode.MarkdownString(`**Behave terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
-                            finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
-                            if (store && runId) {
-                                store.applyEvent({
-                                    type: 'scenario_finished',
-                                    runId,
-                                    scenarioId: activeScenarioId,
-                                    status: 'errored',
-                                    endTime: Date.now(),
-                                    error: {
-                                        message: errMsg,
-                                        isHookOrProcessError: true
+                            try {
+                                adapterResult = await adapter.runTarget({
+                                    runId: invocationRunId,
+                                    targetUri: item.uri,
+                                    targetLine: line,
+                                    workspaceFolder: folder,
+                                    configService: this.configService,
+                                    additionalArgs: launchAdditionalArgsByItem.get(item),
+                                    reservation: itemReservation,
+                                    token,
+                                    resolveScenario: resolveDescriptorForEvent,
+                                    onOutput: (text) => {
+                                        capturedOutput += text;
+                                        if (!runFinalized && !nativeRunEnded) {
+                                            run.appendOutput(text, undefined, currentScenarioItem || item);
+                                        }
+                                        if (store && runId) {
+                                            store.applyEvent({
+                                                type: 'output_appended',
+                                                runId,
+                                                scenarioId: activeScenarioId,
+                                                text
+                                            });
+                                        }
+                                    },
+                                    onEvent: handleNormalizedEvent,
+                                    onDiagnostic: (diag) => {
+                                        itemDiagnostics.push(diag);
+                                    },
+                                    onContextSnapshot: (scenarioId, snapshot) => {
+                                        if (token.isCancellationRequested || runFinalized || nativeRunEnded) {
+                                            return;
+                                        }
+                                        const keys = Object.keys(snapshot);
+                                        if (keys.length === 0) {
+                                            return;
+                                        }
+                                        const snapshotTarget = (scenarioId ? resolveNativeItemForScenario(scenarioId) : undefined) || currentScenarioItem || item;
+                                        let snapshotOutput = '\r\n\x1b[35m--------------------------------------------------\x1b[0m\r\n';
+                                        snapshotOutput += '\x1b[35mFINAL CONTEXT STATE (Context Snapshot)\x1b[0m\r\n';
+                                        snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n';
+                                        for (const key of keys) {
+                                            snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${snapshot[key]}\r\n`;
+                                        }
+                                        snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
+                                        run.appendOutput(snapshotOutput, undefined, snapshotTarget);
                                     }
                                 });
-                            }
-                        } else {
-                            finalizeNativeItem(crashedScenario, 'skipped');
-                            if (store && runId) {
-                                store.applyEvent({
-                                    type: 'scenario_finished',
-                                    runId,
-                                    scenarioId: activeScenarioId,
-                                    status: 'unknown',
-                                    endTime: Date.now()
+                            } catch (err) {
+                                const errMsg = err instanceof Error ? err.message : String(err);
+                                itemDiagnostics.push({
+                                    kind: 'adapter_error',
+                                    message: `${adapter.displayName} adapter failed unexpectedly: ${errMsg}`,
+                                    priority: 'startup'
                                 });
-                            }
-                            featureProcessErrors.push(
-                                `Behave exited with code 0 before reporting completion for "${crashedScenario.label}".`
-                            );
-                        }
-                    }
-
-                    const targetLeaves = this.collectExecutableLeafItems([item]);
-
-                    // 3. Process failed before executing any scenarios, or exited 0 with zero formatter events.
-                    if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
-                        const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
-                        const errMessage = resolveActionableFailure();
-                        const md = new vscode.MarkdownString(`**Behave exited with ${exitDesc}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
-                        const testMsg = new vscode.TestMessage(md);
-                        finalizeNativeItem(item, 'failed', testMsg);
-                        for (const leaf of targetLeaves) {
-                            if (leaf.id !== item.id) {
-                                finalizeNativeItem(leaf, 'errored', testMsg);
-                            }
-                        }
-                        if (store && runId) {
-                            const nowTs = Date.now();
-                            for (const leaf of targetLeaves) {
-                                store.applyEvent({
-                                    type: 'scenario_finished',
-                                    runId,
-                                    scenarioId: leaf.id,
-                                    status: 'errored',
-                                    endTime: nowTs,
-                                    error: {
-                                        message: errMessage,
-                                        isHookOrProcessError: true
-                                    }
-                                });
-                            }
-                            if (effectiveExecutionItems.length === 1) {
-                                finalizeRun('errored', errMessage);
-                            } else {
-                                // Multi-file run: scope the error strictly to this target's scenarios
-                                // so remaining features still run and finalize cleanly.
-                                featureProcessErrors.push(`${item.label}: ${errMessage}`);
-                            }
-                        }
-                    } else if (exitCode === 0 && processedItems.size === 0 && itemEventsReceived === 0 && targetLeaves.length > 0) {
-                        // Never infer pass from missing events: exit code 0 without a single formatter event
-                        // indicates the formatter did not run or stdout was swallowed/corrupted.
-                        const outputDiag = classifyRunnerOutputFailure(capturedOutput, 0);
-                        const errMessage = outputDiag?.message
-                            || 'Behave exited with code 0 without emitting any execution events. Verify that the selected interpreter runs Behave and does not suppress the VS Code formatter ("vscode_behave_formatter").';
-                        const md = new vscode.MarkdownString(`**No execution events received from Behave.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
-                        const testMsg = new vscode.TestMessage(md);
-                        finalizeNativeItem(item, 'errored', testMsg);
-                        for (const leaf of targetLeaves) {
-                            if (leaf.id !== item.id) {
-                                finalizeNativeItem(leaf, 'errored', testMsg);
-                            }
-                        }
-                        if (store && runId) {
-                            const nowTs = Date.now();
-                            for (const leaf of targetLeaves) {
-                                store.applyEvent({
-                                    type: 'scenario_finished',
-                                    runId,
-                                    scenarioId: leaf.id,
-                                    status: 'unknown',
-                                    endTime: nowTs
-                                });
-                            }
-                        }
-                        featureProcessErrors.push(errMessage);
-                    } else {
-                        // 4. Preserve completed partial results and mark remaining unreached leaves cleanly.
-                        const markUnprocessed = (node: vscode.TestItem) => {
-                            const realChildren: vscode.TestItem[] = [];
-                            node.children.forEach(child => {
-                                if (!child.id.includes('#error:')) {
-                                    realChildren.push(child);
+                                adapterResult = { exitCode: null, executionEventsEmitted: itemEventsReceived };
+                            } finally {
+                                if (itemReservation) {
+                                    itemReservation.release();
+                                    itemReservations.delete(item);
                                 }
-                            });
-                            if (realChildren.length === 0) {
-                                if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
-                                    finalizeNativeItem(node, 'skipped');
-                                    if (store && runId && node.id.includes('#scenario:')) {
+                            }
+
+                            const exitCode = adapterResult.exitCode;
+                            const totalEventsReceived = Math.max(itemEventsReceived, adapterResult.executionEventsEmitted);
+
+                            // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
+                            if (token.isCancellationRequested || runFinalized) {
+                                this.clearActiveStepDecoration(item.uri, invocationRunId);
+                                finalizeRun('cancelled');
+                                if (exitCode !== 0 && exitCode !== null && store && runId) {
+                                    const cleanLate = stripAnsi(capturedOutput).trim();
+                                    // Record late process exit as diagnostic without overriding authoritative 'cancelled' status
+                                    store.applyEvent({
+                                        type: 'run_errored',
+                                        runId,
+                                        error: {
+                                            message: cleanLate || `${adapter.displayName} exited with code ${exitCode} after cancellation.`,
+                                            isHookOrProcessError: true
+                                        },
+                                        timestamp: Date.now()
+                                    });
+                                }
+                                break;
+                            }
+
+                            const resolveActionableFailure = (fallbackContext?: string): string => {
+                                const startupDiag = itemDiagnostics.find(d =>
+                                    d.priority === 'startup' ||
+                                    d.kind === 'missing_executable' ||
+                                    d.kind === 'permission_denied' ||
+                                    d.kind === 'spawn_error' ||
+                                    d.kind === 'timeout' ||
+                                    d.kind === 'adapter_error'
+                                );
+                                if (startupDiag) {
+                                    return startupDiag.message;
+                                }
+                                const runnerEnvDiag = itemDiagnostics.find(d => d.priority === 'runner_environment');
+                                if (runnerEnvDiag) {
+                                    return runnerEnvDiag.message;
+                                }
+                                const streamDiag = itemDiagnostics.find(d =>
+                                    d.priority === 'stream' ||
+                                    d.kind === 'truncated_stream' ||
+                                    d.kind === 'malformed_event'
+                                );
+                                if (streamDiag) {
+                                    const clean = stripAnsi(capturedOutput).trim();
+                                    return clean && !clean.includes(streamDiag.message)
+                                        ? `${streamDiag.message}\n${clean}`
+                                        : streamDiag.message;
+                                }
+                                if (adapterResult.classifiedFailureMessage) {
+                                    return adapterResult.classifiedFailureMessage;
+                                }
+                                if (itemDiagnostics.length > 0) {
+                                    return itemDiagnostics[0].message;
+                                }
+                                const clean = stripAnsi(capturedOutput).trim();
+                                if (clean) {
+                                    return clean;
+                                }
+                                const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                                return fallbackContext
+                                    ? `${adapter.displayName} exited (${exitDesc}) ${fallbackContext}.`
+                                    : `${adapter.displayName} exited with ${exitDesc}.`;
+                            };
+
+                            // 2. Handle process termination mid-scenario / mid-step (scenario started but never emitted scenario_finished).
+                            if (currentScenarioItem && !processedItems.has(currentScenarioItem)) {
+                                const crashedScenario = currentScenarioItem;
+                                const crashedScenarioId = activeScenarioId || crashedScenario.id;
+                                this.clearActiveStepDecoration(crashedScenario.uri, invocationRunId);
+                                currentScenarioItem = undefined;
+                                activeScenarioId = undefined;
+                                processedItems.add(crashedScenario);
+
+                                if (exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) {
+                                    itemReportedFailure = true;
+                                    const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                                    const errMsg = resolveActionableFailure(`while executing "${crashedScenario.label}"`);
+                                    const md = new vscode.MarkdownString(`**${adapter.displayName} terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
+                                    finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
+                                    if (store && runId) {
                                         store.applyEvent({
                                             type: 'scenario_finished',
                                             runId,
-                                            scenarioId: node.id,
-                                            status: 'not_executed',
+                                            scenarioId: crashedScenarioId,
+                                            status: 'errored',
+                                            endTime: Date.now(),
+                                            error: {
+                                                message: errMsg,
+                                                isHookOrProcessError: true
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    finalizeNativeItem(crashedScenario, 'skipped');
+                                    if (store && runId) {
+                                        store.applyEvent({
+                                            type: 'scenario_finished',
+                                            runId,
+                                            scenarioId: crashedScenarioId,
+                                            status: 'unknown',
                                             endTime: Date.now()
                                         });
                                     }
+                                    featureProcessErrors.push(
+                                        `${adapter.displayName} exited with code 0 before reporting completion for "${crashedScenario.label}".`
+                                    );
                                 }
-                            } else {
-                                realChildren.forEach(markUnprocessed);
                             }
-                        };
-                        markUnprocessed(item);
 
-                        // Detect unexpected process failure or stream corruption after partial results
-                        // so partial passes are preserved while the run itself ends coherently as errored.
-                        const hasStreamOrStartupDiagnostic = itemDiagnostics.some(d =>
-                            d.kind === 'truncated_stream' ||
-                            d.kind === 'malformed_event' ||
-                            d.kind === 'timeout' ||
-                            d.kind === 'missing_executable' ||
-                            d.kind === 'permission_denied' ||
-                            d.kind === 'spawn_error'
-                        );
-                        const hasUnexpectedExitAfterPartial =
-                            exitCode === null ||
-                            (exitCode !== 0 && !itemReportedFailure);
-                        if (hasStreamOrStartupDiagnostic || hasUnexpectedExitAfterPartial) {
-                            const partialErr = resolveActionableFailure(
-                                `after completing ${processedItems.size} scenario(s)`
-                            );
-                            featureProcessErrors.push(partialErr);
+                            const targetLeaves = this.collectExecutableLeafItems([item]);
+
+                            // 3. Process failed before executing any scenarios, or exited 0 with zero execution events.
+                            if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
+                                const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
+                                const errMessage = resolveActionableFailure();
+                                const md = new vscode.MarkdownString(`**${adapter.displayName} exited with ${exitDesc}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                                const testMsg = new vscode.TestMessage(md);
+                                finalizeNativeItem(item, 'failed', testMsg);
+                                for (const leaf of targetLeaves) {
+                                    if (leaf.id !== item.id) {
+                                        finalizeNativeItem(leaf, 'errored', testMsg);
+                                    }
+                                }
+                                if (store && runId) {
+                                    const nowTs = Date.now();
+                                    for (const leaf of targetLeaves) {
+                                        store.applyEvent({
+                                            type: 'scenario_finished',
+                                            runId,
+                                            scenarioId: leaf.id,
+                                            status: 'errored',
+                                            endTime: nowTs,
+                                            error: {
+                                                message: errMessage,
+                                                isHookOrProcessError: true
+                                            }
+                                        });
+                                    }
+                                    if (batchItems.length === 1) {
+                                        finalizeRun('errored', errMessage);
+                                    } else {
+                                        // Multi-file run: scope the error strictly to this target's scenarios
+                                        // so remaining features still run and finalize cleanly.
+                                        featureProcessErrors.push(`${item.label}: ${errMessage}`);
+                                    }
+                                }
+                            } else if (exitCode === 0 && processedItems.size === 0 && totalEventsReceived === 0 && targetLeaves.length > 0) {
+                                // Never infer pass from missing events: exit code 0 without a single execution event
+                                // indicates the runner/formatter did not execute or output was swallowed/corrupted.
+                                const errMessage =
+                                    adapterResult.missingEventsMessage ||
+                                    `${adapter.displayName} exited with code 0 without emitting any execution events.`;
+                                const md = new vscode.MarkdownString(`**No execution events received from ${adapter.displayName}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                                const testMsg = new vscode.TestMessage(md);
+                                finalizeNativeItem(item, 'errored', testMsg);
+                                for (const leaf of targetLeaves) {
+                                    if (leaf.id !== item.id) {
+                                        finalizeNativeItem(leaf, 'errored', testMsg);
+                                    }
+                                }
+                                if (store && runId) {
+                                    const nowTs = Date.now();
+                                    for (const leaf of targetLeaves) {
+                                        store.applyEvent({
+                                            type: 'scenario_finished',
+                                            runId,
+                                            scenarioId: leaf.id,
+                                            status: 'unknown',
+                                            endTime: nowTs
+                                        });
+                                    }
+                                }
+                                featureProcessErrors.push(errMessage);
+                            } else {
+                                // 4. Preserve completed partial results and mark remaining unreached leaves cleanly.
+                                const markUnprocessed = (node: vscode.TestItem) => {
+                                    const realChildren: vscode.TestItem[] = [];
+                                    node.children.forEach(child => {
+                                        if (!child.id.includes('#error:')) {
+                                            realChildren.push(child);
+                                        }
+                                    });
+                                    if (realChildren.length === 0) {
+                                        if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
+                                            finalizeNativeItem(node, 'skipped');
+                                            if (store && runId && node.id.includes('#scenario:')) {
+                                                store.applyEvent({
+                                                    type: 'scenario_finished',
+                                                    runId,
+                                                    scenarioId: node.id,
+                                                    status: 'not_executed',
+                                                    endTime: Date.now()
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        realChildren.forEach(markUnprocessed);
+                                    }
+                                };
+                                markUnprocessed(item);
+
+                                // Detect unexpected process failure or stream corruption after partial results
+                                // so partial passes are preserved while the run itself ends coherently as errored.
+                                const hasStreamOrStartupDiagnostic = itemDiagnostics.some(d =>
+                                    d.priority === 'startup' ||
+                                    d.priority === 'stream' ||
+                                    d.kind === 'truncated_stream' ||
+                                    d.kind === 'malformed_event' ||
+                                    d.kind === 'timeout' ||
+                                    d.kind === 'missing_executable' ||
+                                    d.kind === 'permission_denied' ||
+                                    d.kind === 'spawn_error' ||
+                                    d.kind === 'adapter_error'
+                                );
+                                const hasUnexpectedExitAfterPartial =
+                                    exitCode === null ||
+                                    (exitCode !== 0 && !itemReportedFailure);
+                                if (hasStreamOrStartupDiagnostic || hasUnexpectedExitAfterPartial) {
+                                    const partialErr = resolveActionableFailure(
+                                        `after completing ${processedItems.size} scenario(s)`
+                                    );
+                                    featureProcessErrors.push(partialErr);
+                                }
+                            }
                         }
                     }
-                    normalizer?.resetActiveScenario();
+                } finally {
+                    cancelDisposable.dispose();
+                    if (token.isCancellationRequested || batchDebugAborted) {
+                        finalizeRun('cancelled');
+                    } else if (featureProcessErrors.length > 0) {
+                        finalizeRun('errored', featureProcessErrors.join('\n\n'));
+                    } else {
+                        finalizeRun('finished');
+                    }
+                    this.clearActiveStepDecoration(undefined, invocationRunId);
                 }
             }
         } finally {
-            cancelDisposable.dispose();
             releaseAllReservations();
-            if (token.isCancellationRequested || debugAbortedBeforeStart) {
-                finalizeRun('cancelled');
-            } else if (featureProcessErrors.length > 0) {
-                finalizeRun('errored', featureProcessErrors.join('\n\n'));
-            } else {
-                finalizeRun('finished');
-            }
-            this.clearActiveStepDecoration(undefined, invocationRunId);
             if (run && !nativeRunEnded) {
                 nativeRunEnded = true;
                 run.end();
             }
         }
-        return !debugAbortedBeforeStart;
+        return !anyDebugAborted;
     }
 
 }
