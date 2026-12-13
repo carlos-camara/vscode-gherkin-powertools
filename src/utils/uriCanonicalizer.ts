@@ -1,5 +1,8 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+
+const IS_REAL_DARWIN_HOST = os.type() === 'Darwin';
 
 export type CaseSensitivityResolver = (fsPath: string) => boolean | undefined;
 
@@ -334,8 +337,8 @@ export function isResourceUriCaseSensitive(
             }
             return false;
         }
-        // Only run live host fs probes when actually running on macOS
-        if (process.platform === 'darwin') {
+        // Only run live host fs probes when actually running on a macOS kernel
+        if (IS_REAL_DARWIN_HOST) {
             const probed = probeFilesystemCaseSensitivity(fsPath);
             if (typeof probed === 'boolean') {
                 return probed;
