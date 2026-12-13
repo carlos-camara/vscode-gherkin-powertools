@@ -1,5 +1,6 @@
 import * as assert from 'assert';
 import {
+    EXECUTION_FINGERPRINT_VERSION,
     FAILURE_FINGERPRINT_VERSION,
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
@@ -7,6 +8,7 @@ import {
     aggregateTimingProvenance,
     assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
+    buildExecutionFingerprint,
     buildFailureSignature,
     buildScenarioOutlineResults,
     canTransitionRunStatus,
@@ -26,9 +28,11 @@ import {
     createDefaultCapabilities,
     extractErrorHeadline,
     extractExceptionType,
+    extractSafeSelectionFilters,
     extractStackTraceLocations,
     extractStructuredAssertionDiff,
     formatDurationMs,
+    formatExecutionFingerprintSummary,
     formatExecutionSummaryMarkdown,
     formatTimingProvenanceLabel,
     getExecutableLeafScenarios,
@@ -42,8 +46,10 @@ import {
     resolveStepImplementationIdentity,
     sanitizeDurationMs,
     sanitizeExecutionError,
+    sanitizeSafeProfileIdentifier,
     stripAnsi
 } from '../../executionInspector/models';
+import { captureExecutionFingerprint } from '../../executionInspector/fingerprint';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { BEHAVE_CAPABILITIES, BehaveEventNormalizer } from '../../executionInspector/behaveAdapter';
 
@@ -3331,6 +3337,144 @@ suite('Execution Inspector Store & Models Test Suite', () => {
             assert.strictEqual(fullAvail.debugging, 'available');
             assert.strictEqual(fullAvail.isIncompleteRun, false);
             assert.strictEqual(fullAvail.hasRerunnableScenarios, true);
+        } finally {
+            localStore.dispose();
+        }
+    });
+
+    test('Execution fingerprints: allowlist filtering, unknown fields, sensitive arguments, runner_meta version, and immutability', () => {
+        const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        try {
+            // 1. Minimal / unknown optional metadata -> explicit unknown labels
+            const minimalFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                mode: 'run',
+                selectionKind: 'full',
+                selectedCount: 5
+            });
+            assert.ok(minimalFp.id.startsWith(`${EXECUTION_FINGERPRINT_VERSION}:`));
+            assert.strictEqual(minimalFp.frameworkVersion, undefined);
+            assert.strictEqual(minimalFp.project, undefined);
+            assert.strictEqual(Object.isFrozen(minimalFp), true);
+            assert.strictEqual(Object.isFrozen(minimalFp.selection), true);
+            const minimalSummary = formatExecutionFingerprintSummary(minimalFp);
+            assert.ok(minimalSummary.includes('(version unknown)'));
+            assert.ok(minimalSummary.includes('project Unknown'));
+
+            // 2. Deterministic IDs across distinct selection scopes/profiles
+            const fullFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                frameworkVersion: '1.2.6',
+                mode: 'run',
+                projectName: 'orders-service',
+                selectionKind: 'full',
+                selectedCount: 10
+            });
+            const partialFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                frameworkVersion: '1.2.6',
+                mode: 'run',
+                projectName: 'orders-service',
+                selectionKind: 'partial',
+                selectedCount: 3,
+                additionalArgs: ['--tags', '@smoke']
+            });
+            assert.notStrictEqual(fullFp.id, partialFp.id, 'Distinct selection scopes must produce distinct fingerprint IDs');
+
+            // 3. Sensitive arguments, raw env, raw filesystem profile, and arbitrary args strictly excluded by allowlist
+            const extracted = extractSafeSelectionFilters([
+                '-t', '@smoke and not @wip',
+                '--stage=staging',
+                '--lang', 'es',
+                '--wip',
+                '-D', 'api_key=sk-live-supersecret999',
+                '--token', 'ghp_SecretTokenValue123456',
+                '--password=hunter2',
+                '--define', 'db=https://alice:topsecret@db.internal/prod',
+                '--junit-directory', 'C:\\Users\\alice\\private\\reports',
+                '--tags', 'token=leaked_value'
+            ]);
+            assert.deepStrictEqual(extracted.safeFilters, [
+                '--lang=es',
+                '--stage=staging',
+                '--tags=@smoke and not @wip',
+                '--wip'
+            ]);
+            assert.strictEqual(extracted.omittedUnsafeArgs, true);
+            assert.strictEqual(
+                sanitizeSafeProfileIdentifier('C:\\Users\\alice\\.venv\\Scripts\\python.exe', 'behave:run'),
+                'behave:run',
+                'Raw executable path must never be accepted as safe profile identifier'
+            );
+
+            const sensitiveFp = buildExecutionFingerprint({
+                framework: 'Behave',
+                project: 'orders-service',
+                profile: 'C:\\Users\\alice\\secret-token=123',
+                mode: 'debug',
+                selectionKind: 'partial',
+                selectedCount: 2,
+                additionalArgs: [
+                    '--tags', '@smoke',
+                    '-D', 'client_secret=super-secret-xyz',
+                    '--api-key', 'AKIAIOSFODNN7EXAMPLE',
+                    '--custom-flag', 'arbitrary-value'
+                ],
+                // Extra untrusted runtime fields (raw env, rawArgs) must be ignored completely
+                ...( { env: { AWS_SECRET_ACCESS_KEY: 'must-never-appear' }, rawArgs: ['--password=nope'] } as any )
+            });
+            const serialized = JSON.stringify(sensitiveFp);
+            assert.ok(!serialized.includes('super-secret-xyz'));
+            assert.ok(!serialized.includes('AKIAIOSFODNN7EXAMPLE'));
+            assert.ok(!serialized.includes('AWS_SECRET_ACCESS_KEY'));
+            assert.ok(!serialized.includes('must-never-appear'));
+            assert.ok(!serialized.includes('arbitrary-value'));
+            assert.ok(!serialized.includes('alice'));
+            assert.strictEqual(sensitiveFp.profile, 'behave:debug');
+            assert.deepStrictEqual(sensitiveFp.selection.safeFilters, ['--tags=@smoke']);
+            assert.strictEqual(sensitiveFp.selection.omittedUnsafeArgs, true);
+
+            // 4. Normal success case: BehaveEventNormalizer runner_meta enriches frameworkVersion while active, immutable after finish
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'fp-run-1',
+                name: 'Smoke Suite',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo/orders-service',
+                workspaceName: 'orders-service',
+                projectName: 'orders-service',
+                capabilities: BEHAVE_CAPABILITIES,
+                fingerprint: captureExecutionFingerprint({
+                    framework: 'Behave',
+                    mode: 'run',
+                    projectName: 'orders-service',
+                    selectionKind: 'partial',
+                    selectedCount: 1,
+                    additionalArgs: ['-t', '@smoke', '-D', 'password=hidden']
+                }),
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            const idBeforeVersion = localStore.getRun('fp-run-1')!.fingerprint!.id;
+            const normalizer = new BehaveEventNormalizer('fp-run-1');
+            const metaEvents = normalizer.normalize({ event: 'runner_meta', data: { framework_version: '1.2.6' } }, () => undefined, 1005);
+            assert.strictEqual(metaEvents.length, 1);
+            localStore.applyEvent(metaEvents[0]);
+            const fpAfterVersion = localStore.getRun('fp-run-1')!.fingerprint!;
+            assert.strictEqual(fpAfterVersion.frameworkVersion, '1.2.6');
+            assert.notStrictEqual(fpAfterVersion.id, idBeforeVersion, 'Adding framework version must deterministically update fingerprint ID');
+
+            localStore.applyEvent({ type: 'run_finished', runId: 'fp-run-1', timestamp: 1100 });
+            // Late metadata update after terminal run must be ignored to preserve historical immutability
+            localStore.applyEvent({ type: 'run_metadata_updated', runId: 'fp-run-1', frameworkVersion: '9.9.9' });
+            assert.strictEqual(localStore.getRun('fp-run-1')!.fingerprint!.frameworkVersion, '1.2.6');
+
+            const md = formatExecutionSummaryMarkdown(localStore.getRun('fp-run-1')!);
+            assert.ok(md.includes('**Fingerprint:** `efp:v1:'));
+            assert.ok(md.includes('Behave 1.2.6'));
+            assert.ok(md.includes('unsafe/arbitrary args omitted'));
+            assert.ok(!md.includes('hidden'), 'Secret argument value must never appear in Markdown export');
         } finally {
             localStore.dispose();
         }

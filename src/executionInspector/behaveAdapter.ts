@@ -116,6 +116,17 @@ export class BehaveEventNormalizer {
         const data = raw.data || {};
         const events: NormalizedExecutionEvent[] = [];
 
+        if (raw.event === 'runner_meta') {
+            if (typeof data.framework_version === 'string' && data.framework_version.trim().length > 0) {
+                events.push({
+                    type: 'run_metadata_updated',
+                    runId: this.runId,
+                    frameworkVersion: data.framework_version.trim()
+                });
+            }
+            return events;
+        }
+
         if (raw.event === 'feature') {
             this.currentFeatureName = typeof data.name === 'string' ? data.name : this.currentFeatureName;
             if (typeof data.filename === 'string' && data.filename.trim()) {

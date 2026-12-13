@@ -7,6 +7,7 @@ import {
     ExecutionCapabilities,
     ExecutionCounts,
     ExecutionError,
+    ExecutionFingerprint,
     ExecutionMetadataAvailability,
     ExecutionRun,
     ExecutionSelectionState,
@@ -119,6 +120,7 @@ export interface InspectorRunDetail {
     hasDeletedSources?: boolean;
     capabilities: ExecutionCapabilities;
     availability: ExecutionMetadataAvailability;
+    fingerprint?: ExecutionFingerprint;
     startTime: number;
     endTime?: number;
     durationMs?: number;
@@ -577,6 +579,7 @@ export function buildInspectorSnapshot(
             hasDeletedSources,
             capabilities: { ...selectedRun.capabilities },
             availability,
+            fingerprint: selectedRun.fingerprint,
             startTime: selectedRun.startTime,
             endTime: selectedRun.endTime,
             durationMs: isActive
@@ -3892,9 +3895,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '<span style="font-size:11.5px;color:var(--ei-muted);">' + esc(new Date(run.startTime).toLocaleTimeString()) + '</span>' +
                     '</div>' +
                     '<div class="hero-meta">' +
-                        '<span>' + esc(run.framework) + (run.mode === 'debug' ? ' · Debug' : '') + '</span>' +
+                        '<span>' + esc(run.framework + (run.fingerprint && run.fingerprint.frameworkVersion ? ' ' + run.fingerprint.frameworkVersion : '')) + (run.mode === 'debug' ? ' · Debug' : '') + '</span>' +
                         (run.workspaceName ? '<span>· ' + esc(run.workspaceName) + '</span>' : '') +
                         '<span title="Completed ' + c.completed + ' of ' + c.total + ' · Executed ' + c.executed + ' · Discovered ' + c.discovered + ' · Selected ' + c.selected + '">· <strong>' + c.completed + '/' + c.total + '</strong> (' + c.progressPercent + '%) · ' + c.executed + ' executed' + (c.discovered !== c.selected ? ' · ' + c.discovered + ' discovered / ' + c.selected + ' selected' : '') + '</span>' +
+                        (run.fingerprint
+                            ? (function () {
+                                const fp = run.fingerprint;
+                                const fpCopy = fp.id + ' · ' + fp.framework + ' ' + (fp.frameworkVersion || '(version unknown)') + ' · project ' + (fp.project || 'Unknown') + ' · profile ' + fp.profile + ' · ' + fp.selection.kind + ' (' + fp.selection.selectedCount + ' selected)' + (fp.selection.safeFilters.length > 0 ? (' · filters: ' + fp.selection.safeFilters.join(' ')) : '') + (fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '');
+                                return '<button type="button" class="meta-pill clickable" style="padding:0 6px;font-size:10.5px;font-family:var(--ei-mono);" data-action="copy-text" data-label="Execution fingerprint" data-text="' + esc(fpCopy) + '" title="' + esc('Click to copy execution fingerprint — ' + fpCopy) + '">' + esc(fp.id) + '</button>';
+                            })()
+                            : '') +
                     '</div>' +
                     '<div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(c.progressPercent) + '">' +
                         '<div class="progress-seg-passed" style="width:' + pct(c.passed) + '"></div>' +

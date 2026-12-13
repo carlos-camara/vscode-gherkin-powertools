@@ -21,6 +21,13 @@ class VSCodeFormatter(Formatter):
                 self._events_fp = open(events_file, "a", encoding="utf-8")
             except OSError:
                 self._events_fp = None
+        try:
+            import behave as _behave_pkg
+            fw_ver = getattr(_behave_pkg, "__version__", None)
+            if isinstance(fw_ver, str) and fw_ver.strip():
+                self._emit("runner_meta", {"framework_version": fw_ver.strip()})
+        except Exception:
+            pass
 
     def step(self, step):
         self._step_queue.append(step)

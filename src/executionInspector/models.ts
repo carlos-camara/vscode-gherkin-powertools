@@ -158,6 +158,50 @@ export interface RunSelectionMetadata {
     environmentId?: string;
 }
 
+export const EXECUTION_FINGERPRINT_VERSION = 'efp:v1';
+
+export interface ExecutionFingerprintSelection {
+    readonly kind: RunSelectionKind;
+    readonly selectedCount: number;
+    /** Strictly allowlisted selection flags only (e.g. --tags, --stage, --lang, --wip, --stop, --no-skipped). */
+    readonly safeFilters: readonly string[];
+    /** True when sensitive or non-allowlisted arguments were detected and omitted from the fingerprint. */
+    readonly omittedUnsafeArgs: boolean;
+}
+
+/**
+ * Strictly allowlisted, reproducible metadata fingerprint for an execution run.
+ * Captures only framework/version, safe project name, safe execution profile,
+ * and allowlisted selection metadata—never raw environment variables,
+ * credentials, tokens, user home paths, or arbitrary command-line arguments.
+ */
+export interface ExecutionFingerprint {
+    readonly version: typeof EXECUTION_FINGERPRINT_VERSION;
+    /** Deterministic SHA-256 short identifier (`efp:v1:<16-hex>`) computed strictly over allowlisted fields. */
+    readonly id: string;
+    readonly framework: string;
+    /** Optional framework version (e.g. `1.2.6`); `undefined` indicates explicitly unknown. */
+    readonly frameworkVersion?: string;
+    /** Safe project name (stripped of paths and credentials); `undefined` indicates explicitly unknown. */
+    readonly project?: string;
+    /** Safe execution profile identifier (never raw paths or secrets). */
+    readonly profile: string;
+    readonly selection: ExecutionFingerprintSelection;
+}
+
+export interface ExecutionFingerprintInput {
+    framework?: string;
+    frameworkVersion?: string;
+    project?: string;
+    profile?: string;
+    mode?: 'run' | 'debug';
+    selectionKind?: RunSelectionKind;
+    selectedCount?: number;
+    additionalArgs?: readonly string[];
+    safeFilters?: readonly string[];
+    omittedUnsafeArgs?: boolean;
+}
+
 export interface ExecutionRun {
     id: string;
     sequenceNumber: number;
@@ -170,6 +214,7 @@ export interface ExecutionRun {
     status: ExecutionRunStatus;
     capabilities: ExecutionCapabilities;
     selection?: RunSelectionMetadata;
+    fingerprint?: ExecutionFingerprint;
     sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
     startTime: number;
     endTime?: number;
@@ -549,9 +594,15 @@ export type NormalizedExecutionEvent =
           projectName?: string;
           capabilities: ExecutionCapabilities;
           selection?: RunSelectionMetadata;
+          fingerprint?: ExecutionFingerprint;
           sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
           totalSelected: number;
           timestamp: number;
+      }
+    | {
+          type: 'run_metadata_updated';
+          runId: string;
+          frameworkVersion?: string;
       }
     | {
           type: 'scenario_enqueued';
@@ -698,6 +749,246 @@ export interface ExecutionMetadataAvailability {
     hasRerunnableScenarios: boolean;
     /** True when at least one non-deleted failed scenario can be rerun. */
     hasRerunnableFailures: boolean;
+}
+
+const SAFE_BOOLEAN_SELECTION_FLAGS = new Set([
+    '--no-skipped',
+    '--stop',
+    '--wip'
+]);
+
+const SENSITIVE_VALUE_FLAGS = new Set([
+    '-d',
+    '--define',
+    '--password',
+    '--passwd',
+    '--secret',
+    '--token',
+    '--api-key',
+    '--apikey',
+    '--auth-token',
+    '--client-secret',
+    '--private-key',
+    '--userdata'
+]);
+
+const SECRET_LIKE_TOKEN_PATTERN =
+    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|ghp_|github_pat_|gho_|sk-[a-z0-9]|akia[0-9a-z]{12}|eyj[a-z0-9_-]{8,}\.eyj|:\/\/[^/\s:@]+:[^/\s@]+@)/i;
+
+const SAFE_TAG_EXPRESSION_PATTERN = /^[@A-Za-z0-9_.,~()\s-]{1,128}$/;
+const SAFE_STAGE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_LANG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
+const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$/;
+const SAFE_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:()-]{0,63}$/;
+
+/**
+ * Extracts strictly allowlisted Gherkin/Behave selection filters from raw
+ * command-line arguments. Arbitrary flags, userdata (`-D`/`--define`), raw
+ * paths, and secret-like values are unconditionally excluded and flagged via
+ * `omittedUnsafeArgs: true`.
+ */
+export function extractSafeSelectionFilters(
+    args: readonly string[] | undefined
+): { safeFilters: string[]; omittedUnsafeArgs: boolean } {
+    if (!args || args.length === 0) {
+        return { safeFilters: [], omittedUnsafeArgs: false };
+    }
+
+    const safe: string[] = [];
+    let omittedUnsafeArgs = false;
+
+    const isSafeTagValue = (val: string): boolean => {
+        const trimmed = val.trim();
+        return (
+            trimmed.length > 0 &&
+            SAFE_TAG_EXPRESSION_PATTERN.test(trimmed) &&
+            !SECRET_LIKE_TOKEN_PATTERN.test(trimmed)
+        );
+    };
+
+    const isSafeFlagValue = (flag: string, val: string): boolean => {
+        const trimmed = val.trim();
+        if (!trimmed || SECRET_LIKE_TOKEN_PATTERN.test(trimmed)) {
+            return false;
+        }
+        if (flag === '--tags' || flag === '-t') {
+            return isSafeTagValue(trimmed);
+        }
+        if (flag === '--stage') {
+            return SAFE_STAGE_PATTERN.test(trimmed);
+        }
+        if (flag === '--lang') {
+            return SAFE_LANG_PATTERN.test(trimmed);
+        }
+        return false;
+    };
+
+    for (let i = 0; i < args.length; i++) {
+        const raw = typeof args[i] === 'string' ? args[i].trim() : '';
+        if (!raw) {
+            continue;
+        }
+        const lower = raw.toLowerCase();
+
+        // Allowlisted boolean flags
+        if (SAFE_BOOLEAN_SELECTION_FLAGS.has(lower)) {
+            safe.push(lower);
+            continue;
+        }
+
+        // Explicitly reject sensitive flags (and skip their following value token)
+        if (SENSITIVE_VALUE_FLAGS.has(lower)) {
+            omittedUnsafeArgs = true;
+            if (i + 1 < args.length) {
+                i++;
+            }
+            continue;
+        }
+
+        // Handle `--flag=value` forms for strictly allowlisted flags
+        const eqIdx = raw.indexOf('=');
+        if (eqIdx > 0) {
+            const flagPart = raw.slice(0, eqIdx).trim().toLowerCase();
+            const valPart = raw.slice(eqIdx + 1).trim();
+            const canonicalFlag = flagPart === '-t' ? '--tags' : flagPart;
+            if ((canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') && isSafeFlagValue(canonicalFlag, valPart)) {
+                safe.push(`${canonicalFlag}=${valPart}`);
+            } else {
+                omittedUnsafeArgs = true;
+            }
+            continue;
+        }
+
+        // Handle `--flag value` two-token forms for strictly allowlisted flags
+        const canonicalFlag = lower === '-t' ? '--tags' : lower;
+        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') {
+            const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
+            if (nextVal && !nextVal.startsWith('-') && isSafeFlagValue(canonicalFlag, nextVal)) {
+                safe.push(`${canonicalFlag}=${nextVal}`);
+                i++;
+            } else {
+                omittedUnsafeArgs = true;
+                if (nextVal && !nextVal.startsWith('-')) {
+                    i++;
+                }
+            }
+            continue;
+        }
+
+        // Any other argument (arbitrary flags, file paths, -Dkey=val, unknown tokens) is excluded by allowlist
+        omittedUnsafeArgs = true;
+    }
+
+    const deduped = Array.from(new Set(safe)).sort((a, b) => a.localeCompare(b));
+    return { safeFilters: deduped, omittedUnsafeArgs };
+}
+
+/**
+ * Sanitizes an execution profile identifier against a strict allowlist so raw
+ * filesystem paths, usernames, and credentials can never enter fingerprints.
+ */
+export function sanitizeSafeProfileIdentifier(raw: string | undefined, fallback: string): string {
+    const trimmed = (raw ?? '').trim();
+    if (
+        trimmed.length > 0 &&
+        SAFE_PROFILE_PATTERN.test(trimmed) &&
+        !SECRET_LIKE_TOKEN_PATTERN.test(trimmed) &&
+        !trimmed.includes('/') &&
+        !trimmed.includes('\\')
+    ) {
+        return trimmed;
+    }
+    const cleanFallback = (fallback || 'default:run').trim().toLowerCase().replace(/[^a-z0-9._:()-]+/g, '-');
+    return SAFE_PROFILE_PATTERN.test(cleanFallback) ? cleanFallback : 'default:run';
+}
+
+/**
+ * Builds an immutable, strictly allowlisted ExecutionFingerprint (`efp:v1:<16-hex>`).
+ * Extra non-allowlisted runtime properties (e.g. raw `env`, `secrets`, `rawArgs`) are
+ * ignored completely, and unavailable fields remain explicitly `undefined` / `'unknown'`.
+ */
+export function buildExecutionFingerprint(input: ExecutionFingerprintInput): ExecutionFingerprint {
+    const rawFramework = typeof input.framework === 'string' ? input.framework.trim() : '';
+    const framework = (rawFramework && !SECRET_LIKE_TOKEN_PATTERN.test(rawFramework))
+        ? rawFramework.slice(0, 64)
+        : 'Unknown';
+
+    const rawVersion = typeof input.frameworkVersion === 'string' ? input.frameworkVersion.trim() : '';
+    const frameworkVersion = rawVersion && SAFE_VERSION_PATTERN.test(rawVersion) && !SECRET_LIKE_TOKEN_PATTERN.test(rawVersion)
+        ? rawVersion
+        : undefined;
+
+    const rawProject = typeof input.project === 'string' ? input.project.trim() : '';
+    let project: string | undefined;
+    if (rawProject && !SECRET_LIKE_TOKEN_PATTERN.test(rawProject) && !rawProject.includes('://')) {
+        const cleanedProject = rawProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
+        if (cleanedProject.length > 0) {
+            project = cleanedProject;
+        }
+    }
+
+    const modeSuffix = input.mode === 'debug' ? 'debug' : 'run';
+    const defaultProfile = `${framework.toLowerCase().replace(/[^a-z0-9._-]+/g, '-') || 'unknown'}:${modeSuffix}`;
+    const profile = sanitizeSafeProfileIdentifier(input.profile, defaultProfile);
+
+    const selectionKind: RunSelectionKind = input.selectionKind === 'full' ? 'full' : 'partial';
+    const selectedCount = typeof input.selectedCount === 'number' && Number.isFinite(input.selectedCount) && input.selectedCount >= 0
+        ? Math.floor(input.selectedCount)
+        : 0;
+
+    let safeFilters: string[] = [];
+    let omittedUnsafeArgs = Boolean(input.omittedUnsafeArgs);
+    if (input.additionalArgs !== undefined) {
+        const extracted = extractSafeSelectionFilters(input.additionalArgs);
+        safeFilters = extracted.safeFilters;
+        omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+    } else if (input.safeFilters !== undefined) {
+        const extracted = extractSafeSelectionFilters(input.safeFilters);
+        safeFilters = extracted.safeFilters;
+        omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+    }
+
+    const frozenFilters = Object.freeze([...safeFilters]);
+    const selection: ExecutionFingerprintSelection = Object.freeze({
+        kind: selectionKind,
+        selectedCount,
+        safeFilters: frozenFilters,
+        omittedUnsafeArgs
+    });
+
+    const canonicalPayload = JSON.stringify([
+        EXECUTION_FINGERPRINT_VERSION,
+        framework.toLowerCase(),
+        frameworkVersion ?? '',
+        project ?? '',
+        profile,
+        selection.kind,
+        selection.selectedCount,
+        selection.safeFilters
+    ]);
+    const digest = crypto.createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 16);
+
+    return Object.freeze({
+        version: EXECUTION_FINGERPRINT_VERSION,
+        id: `${EXECUTION_FINGERPRINT_VERSION}:${digest}`,
+        framework,
+        frameworkVersion,
+        project,
+        profile,
+        selection
+    });
+}
+
+/**
+ * Formats an ExecutionFingerprint into a concise, truthful human-readable
+ * string with explicit `Unknown` labels for unavailable fields.
+ */
+export function formatExecutionFingerprintSummary(fp: ExecutionFingerprint): string {
+    const fwPart = `${fp.framework} ${fp.frameworkVersion ?? '(version unknown)'}`;
+    const projPart = `project ${fp.project ?? 'Unknown'}`;
+    const selFilters = fp.selection.safeFilters.length > 0 ? ` · filters: ${fp.selection.safeFilters.join(' ')}` : '';
+    const omittedPart = fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '';
+    return `${fp.id} · ${fwPart} · ${projPart} · profile ${fp.profile} · ${fp.selection.kind} (${fp.selection.selectedCount} selected)${selFilters}${omittedPart}`;
 }
 
 export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilities>): ExecutionCapabilities {
@@ -3046,10 +3337,14 @@ export function formatExecutionSummaryMarkdown(
     const lines: string[] = [
         `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${runName})`,
         '',
-        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${frameworkName} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
+        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${frameworkName}${run.fingerprint?.frameworkVersion ? ` ${run.fingerprint.frameworkVersion}` : ''} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
+
+    if (run.fingerprint) {
+        lines.push(`- **Fingerprint:** \`${run.fingerprint.id}\` (${formatExecutionFingerprintSummary(run.fingerprint).replace(`${run.fingerprint.id} · `, '')})`);
+    }
 
     if (availability.isIncompleteRun) {
         const incParts: string[] = [];

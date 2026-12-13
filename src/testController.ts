@@ -25,6 +25,7 @@ import {
     BehaveScenarioDescriptor
 } from './executionInspector/behaveAdapter';
 import { SourceFileSnapshot, isFailureStatus, normalizeStatus, stripAnsi } from './executionInspector/models';
+import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
@@ -1364,9 +1365,19 @@ export class GherkinTestController {
                 (!request.include || request.include.length === 0) &&
                 excludedIds.size === 0 &&
                 !hasSelectionFilterArg;
-            const safeFilterSummary = hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
-                ? firstItemArgs.join(' ')
-                : undefined;
+            const fingerprint = captureExecutionFingerprint({
+                framework: BEHAVE_FRAMEWORK_ID,
+                mode,
+                projectName: folder?.name,
+                selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
+                selectedCount: leafItems.length,
+                additionalArgs: firstItemArgs
+            });
+            const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
+                ? fingerprint.selection.safeFilters.join(' ')
+                : (hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
+                    ? firstItemArgs.join(' ')
+                    : undefined);
             const firstCfg = firstUri ? this.configService.getConfiguration(firstUri) : undefined;
             const configuredEnvId = (firstCfg?.behave?.localExecutable || firstCfg?.behave?.execution?.executable || '').trim() || undefined;
             const sourceSnapshots: Record<string, SourceFileSnapshot> = {};
@@ -1394,6 +1405,7 @@ export class GherkinTestController {
                     filterSummary: safeFilterSummary,
                     environmentId: configuredEnvId
                 },
+                fingerprint,
                 sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
                 totalSelected: leafItems.length,
                 timestamp: Date.now()
@@ -1562,7 +1574,9 @@ export class GherkinTestController {
                             },
                             token,
                             (event) => {
-                            itemEventsReceived++;
+                            if (event.event !== 'runner_meta') {
+                                itemEventsReceived++;
+                            }
                             if (store && normalizer) {
                                 const normalized = normalizer.normalize(event, resolveDescriptorForEvent);
                                 for (const nEvent of normalized) {
