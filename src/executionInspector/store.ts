@@ -58,12 +58,15 @@ export class ExecutionResultStore implements vscode.Disposable {
     private readonly runOrder: string[] = []; // newest first
     private readonly scenarioIndexByRun = new Map<string, Map<string, ScenarioExecution>>();
     private readonly scenarioByTestItemId = new Map<string, Map<string, ScenarioExecution>>();
+    private readonly lastSelectionByRun = new Map<string, { scenarioId?: string; exampleId?: string; stepId?: string }>();
     private sequenceCounter = 0;
 
     private selection: ExecutionSelectionState = {
         runId: undefined,
         tab: 'overview',
         scenarioId: undefined,
+        exampleId: undefined,
+        stepId: undefined,
         showOutput: false
     };
 
@@ -134,6 +137,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                         runId: run.id,
                         tab: 'overview',
                         scenarioId: undefined,
+                        exampleId: undefined,
+                        stepId: undefined,
                         showOutput: false
                     };
                     this._onDidChangeSelection.fire({ ...this.selection });
@@ -784,32 +789,142 @@ export class ExecutionResultStore implements vscode.Disposable {
         return { ...this.selection };
     }
 
-    public selectRun(runId: string | undefined, scenarioId?: string): void {
-        if (runId !== undefined && !this.runsById.has(runId)) {
-            return;
+    private resolveScenarioInRun(run: ExecutionRun | undefined, targetId: string | undefined): ScenarioExecution | undefined {
+        if (!run || !targetId) {
+            return undefined;
         }
+        const byId = this.scenarioIndexByRun.get(run.id)?.get(targetId);
+        if (byId) {
+            return byId;
+        }
+        const byItem = this.scenarioByTestItemId.get(run.id)?.get(targetId);
+        if (byItem) {
+            return byItem;
+        }
+        return run.scenarios.find(s => s.id === targetId || s.exampleId === targetId || s.testItemId === targetId);
+    }
+
+    public selectRun(runId: string | undefined, scenarioId?: string, stepId?: string): boolean {
+        if (runId !== undefined && !this.runsById.has(runId)) {
+            return false;
+        }
+        const targetRun = runId !== undefined ? this.runsById.get(runId) : undefined;
         const runChanged = this.selection.runId !== runId;
+
+        let nextScenarioId: string | undefined;
+        let nextExampleId: string | undefined;
+        let nextStepId: string | undefined;
+
+        if (targetRun) {
+            if (scenarioId !== undefined) {
+                const matched = this.resolveScenarioInRun(targetRun, scenarioId);
+                nextScenarioId = matched?.id;
+                nextExampleId = matched?.exampleId;
+                nextStepId = matched && stepId && matched.steps.some(st => st.id === stepId) ? stepId : undefined;
+            } else if (runChanged) {
+                const remembered = this.lastSelectionByRun.get(targetRun.id);
+                const matched = remembered?.scenarioId
+                    ? this.resolveScenarioInRun(targetRun, remembered.scenarioId)
+                    : undefined;
+                nextScenarioId = matched?.id;
+                nextExampleId = matched?.exampleId;
+                nextStepId = matched && remembered?.stepId && matched.steps.some(st => st.id === remembered.stepId)
+                    ? remembered.stepId
+                    : undefined;
+            } else {
+                const matched = this.resolveScenarioInRun(targetRun, this.selection.scenarioId);
+                nextScenarioId = matched?.id;
+                nextExampleId = matched?.exampleId;
+                const candStep = stepId ?? this.selection.stepId;
+                nextStepId = matched && candStep && matched.steps.some(st => st.id === candStep) ? candStep : undefined;
+            }
+            this.lastSelectionByRun.set(targetRun.id, {
+                scenarioId: nextScenarioId,
+                exampleId: nextExampleId,
+                stepId: nextStepId
+            });
+        }
+
         this.selection = {
             ...this.selection,
             runId,
-            scenarioId: scenarioId !== undefined ? scenarioId : (runChanged ? undefined : this.selection.scenarioId)
+            scenarioId: nextScenarioId,
+            exampleId: nextExampleId,
+            stepId: nextStepId
         };
         this._onDidChangeSelection.fire({ ...this.selection });
+        return true;
     }
 
-    public selectTab(tab: InspectorTab, scenarioId?: string): void {
+    public selectTab(tab: InspectorTab, scenarioId?: string, stepId?: string): void {
+        const activeRun = this.getSelectedRun();
+        let nextScenarioId = this.selection.scenarioId;
+        let nextExampleId = this.selection.exampleId;
+        let nextStepId = this.selection.stepId;
+
+        if (scenarioId !== undefined) {
+            const matched = this.resolveScenarioInRun(activeRun, scenarioId);
+            nextScenarioId = matched?.id;
+            nextExampleId = matched?.exampleId;
+            nextStepId = matched && stepId && matched.steps.some(st => st.id === stepId)
+                ? stepId
+                : (matched?.id === this.selection.scenarioId ? this.selection.stepId : undefined);
+        } else if (activeRun && nextScenarioId) {
+            const matched = this.resolveScenarioInRun(activeRun, nextScenarioId);
+            nextScenarioId = matched?.id;
+            nextExampleId = matched?.exampleId;
+            nextStepId = matched && nextStepId && matched.steps.some(st => st.id === nextStepId) ? nextStepId : undefined;
+        }
+
+        if (activeRun) {
+            this.lastSelectionByRun.set(activeRun.id, {
+                scenarioId: nextScenarioId,
+                exampleId: nextExampleId,
+                stepId: nextStepId
+            });
+        }
+
         this.selection = {
             ...this.selection,
             tab,
-            scenarioId: scenarioId !== undefined ? scenarioId : this.selection.scenarioId
+            scenarioId: nextScenarioId,
+            exampleId: nextExampleId,
+            stepId: nextStepId
         };
         this._onDidChangeSelection.fire({ ...this.selection });
     }
 
-    public selectScenario(scenarioId: string | undefined, tab?: InspectorTab): void {
+    public selectScenario(scenarioId: string | undefined, tab?: InspectorTab, stepId?: string): void {
+        const activeRun = this.getSelectedRun();
+        let nextScenarioId: string | undefined;
+        let nextExampleId: string | undefined;
+        let nextStepId: string | undefined;
+
+        if (scenarioId !== undefined) {
+            const matched = this.resolveScenarioInRun(activeRun, scenarioId);
+            if (!matched && activeRun) {
+                return; // Ignore stale/cross-run scenario IDs cleanly
+            }
+            nextScenarioId = matched?.id ?? scenarioId;
+            nextExampleId = matched?.exampleId;
+            nextStepId = matched && stepId && matched.steps.some(st => st.id === stepId)
+                ? stepId
+                : (stepId && !matched ? stepId : undefined);
+        }
+
+        if (activeRun) {
+            this.lastSelectionByRun.set(activeRun.id, {
+                scenarioId: nextScenarioId,
+                exampleId: nextExampleId,
+                stepId: nextStepId
+            });
+        }
+
         this.selection = {
             ...this.selection,
-            scenarioId,
+            scenarioId: nextScenarioId,
+            exampleId: nextExampleId,
+            stepId: nextStepId,
             tab: tab ?? this.selection.tab
         };
         this._onDidChangeSelection.fire({ ...this.selection });
@@ -860,6 +975,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 this.runsById.delete(id);
                 this.scenarioIndexByRun.delete(id);
                 this.scenarioByTestItemId.delete(id);
+                this.lastSelectionByRun.delete(id);
                 this.runOrder.splice(i, 1);
                 removedCount++;
             }
@@ -867,10 +983,16 @@ export class ExecutionResultStore implements vscode.Disposable {
 
         if (this.selection.runId && !this.runsById.has(this.selection.runId)) {
             const nextRun = this.getLatestRun();
+            const remembered = nextRun ? this.lastSelectionByRun.get(nextRun.id) : undefined;
+            const matched = remembered?.scenarioId ? this.resolveScenarioInRun(nextRun, remembered.scenarioId) : undefined;
             this.selection = {
                 ...this.selection,
                 runId: nextRun?.id,
-                scenarioId: undefined
+                scenarioId: matched?.id,
+                exampleId: matched?.exampleId,
+                stepId: matched && remembered?.stepId && matched.steps.some(st => st.id === remembered.stepId)
+                    ? remembered.stepId
+                    : undefined
             };
             this._onDidChangeSelection.fire({ ...this.selection });
         }
@@ -882,8 +1004,15 @@ export class ExecutionResultStore implements vscode.Disposable {
     }
 
     public findScenarioByTestItemId(testItemId: string): { run: ExecutionRun; scenario: ScenarioExecution } | undefined {
+        const selected = this.getSelectedRun();
+        if (selected) {
+            const inSelected = this.resolveScenarioInRun(selected, testItemId);
+            if (inSelected) {
+                return { run: selected, scenario: inSelected };
+            }
+        }
         for (const run of this.getAllRuns()) {
-            const match = run.scenarios.find(s => s.testItemId === testItemId || s.id === testItemId);
+            const match = this.resolveScenarioInRun(run, testItemId);
             if (match) {
                 return { run, scenario: match };
             }
@@ -896,6 +1025,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.runsById.clear();
         this.scenarioIndexByRun.clear();
         this.scenarioByTestItemId.clear();
+        this.lastSelectionByRun.clear();
         this.runOrder.length = 0;
         this._onDidChange.dispose();
         this._onDidChangeSelection.dispose();
@@ -1132,13 +1262,21 @@ export class ExecutionResultStore implements vscode.Disposable {
                     this.runsById.delete(id);
                     this.scenarioIndexByRun.delete(id);
                     this.scenarioByTestItemId.delete(id);
+                    this.lastSelectionByRun.delete(id);
                     this.runOrder.splice(i, 1);
                     i--;
                     if (this.selection.runId === id) {
+                        const nextRun = this.getLatestRun();
+                        const remembered = nextRun ? this.lastSelectionByRun.get(nextRun.id) : undefined;
+                        const matched = remembered?.scenarioId ? this.resolveScenarioInRun(nextRun, remembered.scenarioId) : undefined;
                         this.selection = {
                             ...this.selection,
-                            runId: this.getLatestRun()?.id,
-                            scenarioId: undefined
+                            runId: nextRun?.id,
+                            scenarioId: matched?.id,
+                            exampleId: matched?.exampleId,
+                            stepId: matched && remembered?.stepId && matched.steps.some(st => st.id === remembered.stepId)
+                                ? remembered.stepId
+                                : undefined
                         };
                         this._onDidChangeSelection.fire({ ...this.selection });
                     }

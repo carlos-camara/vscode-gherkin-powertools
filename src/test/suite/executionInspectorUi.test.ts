@@ -1,5 +1,7 @@
 import * as assert from 'assert';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ExecutionResultStore } from '../../executionInspector/store';
@@ -19,7 +21,8 @@ import {
     createDefaultCapabilities,
     extractErrorHeadline,
     extractStackTraceLocations,
-    formatExecutionSummaryMarkdown
+    formatExecutionSummaryMarkdown,
+    normalizeCanonicalComparisonUri
 } from '../../executionInspector/models';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 
@@ -212,6 +215,19 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             type: 'selectTab',
             tab: 'timeline',
             scenarioId: undefined
+        });
+        assert.deepStrictEqual(validateInspectorMessage({ type: 'selectTab', tab: 'timeline', scenarioId: 's1', stepId: 'st1' }), {
+            type: 'selectTab',
+            tab: 'timeline',
+            scenarioId: 's1',
+            stepId: 'st1'
+        });
+        assert.deepStrictEqual(validateInspectorMessage({
+            type: 'syncUiState',
+            uiState: { mapFilter: 'failed', timelineSearch: 'checkout', invalidField: 'drop', timelineSort: 'evil' }
+        }), {
+            type: 'syncUiState',
+            uiState: { mapFilter: 'failed', timelineSearch: 'checkout' }
         });
         assert.ok(validateInspectorMessage({ type: 'openSource', uri: 'file:///c:/repo/a.feature', line: 12 }));
 
@@ -1135,5 +1151,219 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         assert.ok(html.includes('missing'), 'Total Cost chart must disclose missing durations');
         assert.ok(html.includes('Unresolved'), 'Total Cost chart must badge unresolved steps separately');
         assert.ok(html.includes('Ambiguous'), 'Total Cost chart must badge ambiguous steps separately');
+    });
+
+    test('Selection and navigation resilience: close/reopen filter persistence, run switching, eviction fallback, filtered selection preservation, and deleted/stale source navigation', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-sel-nav-'));
+        const featurePath = path.join(tmpDir, 'nav.feature');
+        const originalLines = Array.from({ length: 14 }, (_, i) =>
+            i === 0 ? 'Feature: Nav' : (i === 7 ? '  Scenario: Target Row' : `  # line ${i + 1}`)
+        ).join('\n');
+        fs.writeFileSync(featurePath, originalLines, 'utf8');
+        const featureUri = vscode.Uri.file(featurePath);
+        const origHash = crypto.createHash('sha256').update(Buffer.from(originalLines, 'utf8')).digest('hex');
+
+        const boundedStore = new ExecutionResultStore({ maxCompletedRuns: 2 });
+        const fakeSymbolCache = { async getStepDefinitions() { return []; } } as any;
+        const fakeRunner = {
+            async rerunTarget() { return { executed: true }; },
+            async debugTarget() { return { executed: true }; }
+        };
+        const controller = new ExecutionInspectorController(boundedStore, fakeSymbolCache, fakeRunner, 10);
+
+        const origInfo = vscode.window.showInformationMessage;
+        const origWarn = vscode.window.showWarningMessage;
+        const origOpenDoc = vscode.workspace.openTextDocument;
+        const origShowDoc = vscode.window.showTextDocument;
+        const infos: string[] = [];
+        const warns: string[] = [];
+        const navigatedLines: number[] = [];
+
+        (vscode.window as any).showInformationMessage = (msg: string) => { infos.push(msg); return Promise.resolve(undefined); };
+        (vscode.window as any).showWarningMessage = (msg: string) => { warns.push(msg); return Promise.resolve(undefined); };
+
+        try {
+            const canonicalFeatureUri = normalizeCanonicalComparisonUri(featureUri.toString());
+            const seedRun = (runId: string, ts: number) => {
+                boundedStore.applyEvent({
+                    type: 'run_started',
+                    runId,
+                    name: `Nav ${runId}`,
+                    framework: 'Behave',
+                    mode: 'run',
+                    workspaceId: vscode.Uri.file(tmpDir).toString(),
+                    capabilities: BEHAVE_CAPABILITIES,
+                    sourceSnapshots: {
+                        [canonicalFeatureUri]: {
+                            uri: featureUri.toString(),
+                            canonicalUri: canonicalFeatureUri,
+                            contentHash: origHash,
+                            capturedAt: ts
+                        }
+                    },
+                    totalSelected: 2,
+                    timestamp: ts
+                });
+                for (const idx of [1, 2]) {
+                    const rowId = `${featureUri.toString()}#scenario:${idx === 1 ? 8 : 12}`;
+                    boundedStore.applyEvent({
+                        type: 'scenario_enqueued',
+                        runId,
+                        scenario: {
+                            id: rowId,
+                            testItemId: rowId,
+                            featureId: featureUri.toString(),
+                            featureName: 'Nav',
+                            featureUri: featureUri.toString(),
+                            scenarioId: `${featureUri.toString()}#scenario:2`,
+                            scenarioName: 'Target Row',
+                            exampleId: rowId,
+                            exampleLabel: `case=${idx}`,
+                            isOutlineExample: true,
+                            line: idx === 1 ? 8 : 12
+                        }
+                    });
+                    boundedStore.applyEvent({ type: 'scenario_started', runId, scenarioId: rowId, timestamp: ts + idx * 10 });
+                    boundedStore.applyEvent({
+                        type: 'step_finished',
+                        runId,
+                        scenarioId: rowId,
+                        stepId: `${rowId}#step:0`,
+                        keyword: 'Given',
+                        text: `step ${idx}`,
+                        status: idx === 2 ? 'failed' : 'passed',
+                        durationMs: 20
+                    });
+                    boundedStore.applyEvent({
+                        type: 'scenario_finished',
+                        runId,
+                        scenarioId: rowId,
+                        status: idx === 2 ? 'failed' : 'passed',
+                        durationMs: 20,
+                        endTime: ts + idx * 10 + 20
+                    });
+                }
+                boundedStore.applyEvent({ type: 'run_finished', runId, timestamp: ts + 100 });
+            };
+
+            seedRun('nav-r1', 1000);
+            seedRun('nav-r2', 2000);
+
+            const row1Id = `${featureUri.toString()}#scenario:8`;
+            const row2Id = `${featureUri.toString()}#scenario:12`;
+
+            // 1. Validate syncUiState message sanitization (rejects oversized/invalid inputs)
+            assert.strictEqual(validateInspectorMessage({ type: 'syncUiState', uiState: 'bad' }), undefined);
+            const validUiMsg = validateInspectorMessage({
+                type: 'syncUiState',
+                uiState: {
+                    mapFilter: 'failed',
+                    mapSearch: 'checkout',
+                    timelineSearch: 'case=2',
+                    timelineStatusFilter: 'failed',
+                    failureSearch: 'timeout',
+                    selectedStepId: `${row2Id}#step:0`,
+                    mapSort: 'invalid-sort'
+                }
+            }) as any;
+            assert.strictEqual(validUiMsg.type, 'syncUiState');
+            assert.strictEqual(validUiMsg.uiState.mapFilter, 'failed');
+            assert.strictEqual(validUiMsg.uiState.mapSort, undefined, 'Invalid sort value must be stripped');
+
+            // 2. Open, select outline row + step, sync filters, switch tabs, CLOSE & REOPEN -> everything preserved
+            controller.open({ runId: 'nav-r1', tab: 'timeline', scenarioId: row2Id, stepId: `${row2Id}#step:0` });
+            await controller.handleWebviewMessage(validUiMsg);
+            await controller.handleWebviewMessage({ type: 'selectTab', tab: 'overview' });
+            await controller.handleWebviewMessage({ type: 'selectTab', tab: 'failures' });
+            await controller.handleWebviewMessage({ type: 'selectTab', tab: 'timeline' });
+
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id);
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`);
+
+            // Simulate panel close & reopen
+            (controller as any).panel.dispose();
+            assert.strictEqual(controller.isOpen(), false);
+            controller.open();
+            assert.strictEqual(controller.isOpen(), true);
+            assert.strictEqual(boundedStore.getSelection().runId, 'nav-r1');
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id);
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`);
+            assert.strictEqual(controller.getUiState().mapFilter, 'failed');
+            assert.strictEqual(controller.getUiState().mapSearch, 'checkout');
+            assert.strictEqual(controller.getUiState().timelineSearch, 'case=2');
+            assert.strictEqual(controller.getUiState().failureSearch, 'timeout');
+
+            // 3. Switch runs (nav-r1 -> nav-r2 -> nav-r1) preserves per-run selection
+            await controller.handleWebviewMessage({ type: 'selectRun', runId: 'nav-r2' });
+            await controller.handleWebviewMessage({ type: 'selectScenario', scenarioId: row1Id, tab: 'timeline', stepId: `${row1Id}#step:0` });
+            await controller.handleWebviewMessage({ type: 'selectRun', runId: 'nav-r1' });
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id);
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`);
+
+            // 4. Evicted run selection falls back gracefully with notice
+            await controller.handleWebviewMessage({ type: 'selectRun', runId: 'evicted-run-999' });
+            assert.ok(infos.some(m => m.includes('evicted from history')), 'Selecting evicted run must inform user');
+            assert.strictEqual(boundedStore.getSelectedRun()?.id, 'nav-r2');
+
+            // 5. Webview HTML preserves filtered selection and parses cleanly
+            const snap = buildInspectorSnapshot(boundedStore, undefined, true, controller.getUiState());
+            const html = getExecutionInspectorHtml({ nonce: 'selNavNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+            const scriptMatch = html.match(/<script nonce="selNavNonce">([\s\S]*?)<\/script>/);
+            assert.ok(scriptMatch && scriptMatch[1]);
+            assert.doesNotThrow(() => {
+                // eslint-disable-next-line no-new-func
+                new Function(scriptMatch[1]);
+            }, 'Generated webview script must be syntactically valid');
+            assert.ok(html.includes('persistUiState'), 'Webview must sync UI filters back to controller');
+            assert.ok(html.includes('reset-timeline-filters'), 'Filtered Timeline must provide Clear Filter action');
+            assert.ok(html.includes('hidden by the current filter'), 'Filtered Timeline must preserve hidden scenario selection');
+
+            // 6. Source navigation: normal success -> stale edited -> truncated past EOF -> deleted file
+            (vscode.workspace as any).openTextDocument = async (u: vscode.Uri) => {
+                const lines = fs.readFileSync(u.fsPath, 'utf8').split(/\r?\n/);
+                return { uri: u, lineCount: lines.length } as any;
+            };
+            (vscode.window as any).showTextDocument = async (doc: any) => {
+                const fakeEditor: any = {
+                    document: doc,
+                    selection: undefined,
+                    revealRange: (r: vscode.Range) => { navigatedLines.push(r.start.line + 1); }
+                };
+                return fakeEditor;
+            };
+
+            // 6a. Normal current file navigation -> exact line 8, no stale/deleted warnings
+            await controller.handleWebviewMessage({ type: 'openSource', uri: featureUri.toString(), line: 8 });
+            assert.strictEqual(navigatedLines[navigatedLines.length - 1], 8);
+            assert.strictEqual(warns.length, 0);
+
+            // 6b. Edited stale file (still 14 lines) -> navigates to line 8 and notifies about possible shift
+            fs.writeFileSync(featurePath, originalLines.replace('Target Row', 'Edited Row'), 'utf8');
+            await controller.handleWebviewMessage({ type: 'openSource', uri: featureUri.toString(), line: 8 });
+            assert.strictEqual(navigatedLines[navigatedLines.length - 1], 8);
+            assert.ok(infos.some(m => m.includes('was edited after Run #')), 'Stale source navigation must inform user');
+
+            // 6c. Truncated file (only 3 lines) -> clamps safely from line 12 to line 3 with warning
+            fs.writeFileSync(featurePath, 'Feature: Short\n  Scenario: S\n    Given x', 'utf8');
+            await controller.handleWebviewMessage({ type: 'openSource', uri: featureUri.toString(), line: 12 });
+            assert.strictEqual(navigatedLines[navigatedLines.length - 1], 3, 'Must clamp out-of-bounds line to EOF');
+            assert.ok(warns.some(w => w.includes('beyond the current end')), 'Out-of-bounds line must warn user');
+
+            // 6d. Deleted file -> does NOT open editor, warns cleanly, store state remains consistent
+            const navCountBeforeDelete = navigatedLines.length;
+            fs.unlinkSync(featurePath);
+            await controller.handleWebviewMessage({ type: 'openSource', uri: featureUri.toString(), line: 8 });
+            assert.strictEqual(navigatedLines.length, navCountBeforeDelete, 'Deleted file must not open an editor');
+            assert.ok(warns.some(w => w.includes('no longer exists on disk')), 'Deleted file must show clear warning');
+            assert.strictEqual(boundedStore.getSelectedRun()?.id, 'nav-r2', 'Failed navigation must leave selection intact');
+        } finally {
+            (vscode.window as any).showInformationMessage = origInfo;
+            (vscode.window as any).showWarningMessage = origWarn;
+            (vscode.workspace as any).openTextDocument = origOpenDoc;
+            (vscode.window as any).showTextDocument = origShowDoc;
+            controller.dispose();
+            boundedStore.dispose();
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });
