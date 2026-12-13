@@ -209,15 +209,33 @@ export function matchEnvironmentSymbolsForTag(
  * Indexes Behave `environment.py` files across the workspace for Tag Hover & Go-to-Definition.
  */
 export class EnvironmentIndexService implements vscode.Disposable {
+    private static readonly MAX_CACHE_ENTRIES = 100;
     private cache = new Map<string, EnvironmentSymbol[]>();
     private initialized = false;
     private initPromise: Promise<void> | null = null;
     private watcher?: vscode.FileSystemWatcher;
+    private watcherDisposables: vscode.Disposable[] = [];
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
+
+    public get cacheSize(): number {
+        return this.cache.size;
+    }
+
+    public get activeSubscriptionCount(): number {
+        return (this.watcher ? 1 : 0) + this.watcherDisposables.length + (this.eventBusDisposable ? 1 : 0);
+    }
 
     public setEventBus(eventBus: WorkspaceEventBus): void {
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        if (this.disposed) {
+            return;
+        }
         this.eventBusDisposable = eventBus.onEvent(e => {
+            if (this.disposed) {
+                return;
+            }
             if (e.type === 'textDocumentChanged' || e.type === 'textDocumentOpened') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (doc.uri.fsPath.endsWith('environment.py')) {
@@ -228,13 +246,31 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public startWatcher(): void {
-        if (this.watcher) return;
-        this.watcher = vscode.workspace.createFileSystemWatcher('**/environment.py');
-        this.watcher.onDidCreate(uri => { void this.updateFile(uri); });
-        this.watcher.onDidChange(uri => { void this.updateFile(uri); });
-        this.watcher.onDidDelete(uri => {
-            this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
-        });
+        if (this.disposed || this.watcher) return;
+        const watcher = vscode.workspace.createFileSystemWatcher('**/environment.py');
+        this.watcher = watcher;
+        const candidates: Array<vscode.Disposable | undefined> = [
+            watcher.onDidCreate(uri => { if (!this.disposed) { void this.updateFile(uri); } }),
+            watcher.onDidChange(uri => { if (!this.disposed) { void this.updateFile(uri); } }),
+            watcher.onDidDelete(uri => {
+                if (!this.disposed) {
+                    this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+                }
+            })
+        ];
+        for (const sub of candidates) {
+            if (sub && typeof sub.dispose === 'function') {
+                this.watcherDisposables.push(sub);
+            }
+        }
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.cache.delete(key);
+            }
+        }
     }
 
     public async ensureInitialized(): Promise<void> {
@@ -269,9 +305,19 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public updateFromText(uri: vscode.Uri, text: string): void {
+        if (this.disposed) {
+            return;
+        }
         const key = ResourceIdentity.getCanonicalUriString(uri);
         const symbols = parseEnvironmentFile(text, uri);
+        this.cache.delete(key);
         this.cache.set(key, symbols);
+        if (this.cache.size > EnvironmentIndexService.MAX_CACHE_ENTRIES) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) {
+                this.cache.delete(oldest);
+            }
+        }
     }
 
     public async getAllSymbols(): Promise<EnvironmentSymbol[]> {
@@ -289,8 +335,17 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        while (this.watcherDisposables.length > 0) {
+            this.watcherDisposables.pop()?.dispose();
+        }
         this.watcher?.dispose();
+        this.watcher = undefined;
         this.cache.clear();
         this.initialized = false;
         this.initPromise = null;

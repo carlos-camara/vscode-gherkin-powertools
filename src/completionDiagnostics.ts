@@ -108,3 +108,16 @@ export async function explainCompletionRanking(
         diagnosticsChannel.show(true); // show but preserve focus
     }
 }
+
+/**
+ * Idempotently disposes the cached Completion Ranking Diagnostics OutputChannel.
+ */
+export function disposeCompletionDiagnosticsChannel(): void {
+    const ch = diagnosticsChannel;
+    diagnosticsChannel = undefined;
+    try {
+        ch?.dispose();
+    } catch {
+        // Ignore
+    }
+}

@@ -2,12 +2,14 @@ import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { loadBehaveProjectConfig } from './behaveConfig';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
-class BehaveFileDiscoveryService {
+export class BehaveFileDiscoveryService {
     private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', timer: NodeJS.Timeout }>();
     private activeGlobs = new Map<string, { stepGlobs: string[], ignoreGlobs: string[] }>();
     private isRebuildingWatchers = false;
     private fileSystemWatchers = new Map<string, vscode.FileSystemWatcher[]>();
+    private watcherSubscriptions = new Map<string, vscode.Disposable[]>();
     public metrics = { totalEventsReceived: 0, totalEventsEmitted: 0 };
 
     // Kept for backward compatibility if other classes access it
@@ -279,12 +281,35 @@ class BehaveFileDiscoveryService {
     }
 
     private disposeWatchersFor(id: string) {
+        const subs = this.watcherSubscriptions.get(id);
+        if (subs) {
+            subs.forEach(s => s?.dispose());
+        }
+        this.watcherSubscriptions.delete(id);
+
         const watchers = this.fileSystemWatchers.get(id);
         if (watchers) {
-            watchers.forEach(w => w.dispose());
+            watchers.forEach(w => w?.dispose());
+            const disposedSet = new Set(watchers);
+            this.stepWatchers = this.stepWatchers.filter(w => !disposedSet.has(w));
         }
         this.fileSystemWatchers.delete(id);
         this.activeGlobs.delete(id);
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        const canonical = ResourceIdentity.getCanonicalUriString(folderUri);
+        for (const id of Array.from(this.fileSystemWatchers.keys())) {
+            if (id === folderUri.toString() || ResourceIdentity.areEqual(id, canonical)) {
+                this.disposeWatchersFor(id);
+            }
+        }
+        for (const [uriStr, pending] of Array.from(this.pendingEvents.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, folderUri)) {
+                clearTimeout(pending.timer);
+                this.pendingEvents.delete(uriStr);
+            }
+        }
     }
 
     private setupWatchersFor(folder: vscode.WorkspaceFolder | undefined, id: string) {
@@ -294,6 +319,7 @@ class BehaveFileDiscoveryService {
 
         this.activeGlobs.set(id, { stepGlobs: [...stepGlobs], ignoreGlobs: [...ignoreGlobs] });
         const watchers: vscode.FileSystemWatcher[] = [];
+        const subs: vscode.Disposable[] = [];
 
         const wrap = (fileUri: vscode.Uri, type: 'create' | 'change' | 'delete') => {
             if (this.isIgnored(fileUri, ignoreGlobs)) return;
@@ -304,13 +330,21 @@ class BehaveFileDiscoveryService {
         for (const pattern of uniqueGlobs) {
             const watchPattern = folder ? new vscode.RelativePattern(folder, pattern) : pattern;
             const watcher = vscode.workspace.createFileSystemWatcher(watchPattern);
-            watcher.onDidCreate(u => wrap(u, 'create'));
-            watcher.onDidChange(u => wrap(u, 'change'));
-            watcher.onDidDelete(u => wrap(u, 'delete'));
+            const candidates: Array<vscode.Disposable | undefined> = [
+                watcher.onDidCreate(u => wrap(u, 'create')),
+                watcher.onDidChange(u => wrap(u, 'change')),
+                watcher.onDidDelete(u => wrap(u, 'delete'))
+            ];
+            for (const sub of candidates) {
+                if (sub && typeof sub.dispose === 'function') {
+                    subs.push(sub);
+                }
+            }
             watchers.push(watcher);
             this.stepWatchers.push(watcher); // keep in global list for backward compatibility if needed
         }
         this.fileSystemWatchers.set(id, watchers);
+        this.watcherSubscriptions.set(id, subs);
     }
 
     public setupWatchers(): vscode.FileSystemWatcher[] {
@@ -321,6 +355,8 @@ class BehaveFileDiscoveryService {
 
     public dispose() {
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        this._eventBus = undefined;
         this.disposeWatchers();
     }
 
@@ -330,14 +366,42 @@ class BehaveFileDiscoveryService {
         }
         this.pendingEvents.clear();
 
+        for (const subs of this.watcherSubscriptions.values()) {
+            subs.forEach(s => s?.dispose());
+        }
+        this.watcherSubscriptions.clear();
+
+        const disposedWatchers = new Set<vscode.FileSystemWatcher>();
         for (const watchers of this.fileSystemWatchers.values()) {
-            watchers.forEach(w => w.dispose());
+            watchers.forEach(w => {
+                if (!disposedWatchers.has(w)) {
+                    disposedWatchers.add(w);
+                    w.dispose();
+                }
+            });
         }
         this.fileSystemWatchers.clear();
         this.activeGlobs.clear();
 
-        this.stepWatchers.forEach(watcher => watcher.dispose());
+        this.stepWatchers.forEach(watcher => {
+            if (!disposedWatchers.has(watcher)) {
+                disposedWatchers.add(watcher);
+                watcher.dispose();
+            }
+        });
         this.stepWatchers = [];
+    }
+
+    public getResourceCounts(): { watchers: number; subscriptions: number; pendingTimers: number } {
+        let subscriptions = this.eventBusDisposable ? 1 : 0;
+        for (const list of this.watcherSubscriptions.values()) {
+            subscriptions += list.length;
+        }
+        return {
+            watchers: this.stepWatchers.length,
+            subscriptions,
+            pendingTimers: this.pendingEvents.size
+        };
     }
 
     public getBestWorkspaceFolder(documentUri: vscode.Uri): vscode.WorkspaceFolder | undefined {

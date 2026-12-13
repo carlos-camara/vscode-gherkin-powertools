@@ -453,8 +453,8 @@ export function disposeAllActiveExecutions(): void {
     }
 }
 
-export function registerExecutionListeners(context: vscode.ExtensionContext) {
-    context.subscriptions.push(
+export function registerExecutionListeners(context?: vscode.ExtensionContext): vscode.Disposable[] {
+    const disposables: vscode.Disposable[] = [
         vscode.tasks.onDidEndTask(e => {
             for (const [key, execution] of activeExecutions.entries()) {
                 if (execution === e.execution) {
@@ -464,9 +464,7 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
                     break;
                 }
             }
-        })
-    );
-    context.subscriptions.push(
+        }),
         vscode.debug.onDidTerminateDebugSession(session => {
             for (const [key, execution] of activeExecutions.entries()) {
                 if (execution === session) {
@@ -476,15 +474,17 @@ export function registerExecutionListeners(context: vscode.ExtensionContext) {
                     break;
                 }
             }
-        })
-    );
-    context.subscriptions.push(
+        }),
         vscode.workspace.onDidChangeWorkspaceFolders(e => {
             for (const removed of e.removed) {
                 clearWorkspaceSessionArgs(removed.uri);
             }
         })
-    );
+    ];
+    if (context) {
+        context.subscriptions.push(...disposables);
+    }
+    return disposables;
 }
 
 export type ExecutionResolutionSource =

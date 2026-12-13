@@ -70,6 +70,9 @@ export class GherkinLinter {
     }
 
     private queueInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
             this.invalidationQueue.set(reason.document.uri.toString(), reason);
         } else if (reason.type === 'configurationChanged') {
@@ -81,17 +84,26 @@ export class GherkinLinter {
         if (this.flushDebounceTimer) {
             clearTimeout(this.flushDebounceTimer);
         }
-        this.flushDebounceTimer = setTimeout(() => this.flush(), 250);
+        this.flushDebounceTimer = setTimeout(() => {
+            this.flushDebounceTimer = undefined;
+            void this.flush();
+        }, 250);
     }
 
     private immediateInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         this.queueInvalidation(reason);
-        if (this.flushDebounceTimer) clearTimeout(this.flushDebounceTimer);
-        this.flush();
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        void this.flush();
     }
 
     private async flush(): Promise<LinterMetrics | undefined> {
-        if (this.isFlushing || this.invalidationQueue.size === 0) return;
+        if (this.disposed || this.isFlushing || this.invalidationQueue.size === 0) return;
         this.isFlushing = true;
         const startTime = Date.now();
 
@@ -1205,10 +1217,22 @@ export class GherkinLinter {
         this.diagnosticCollection.delete(document.uri);
     }
 
+    private disposed = false;
+
     /**
-     * Disposes the diagnostic collection.
+     * Idempotently disposes timers, event subscriptions, diagnostic registry entries,
+     * and the VS Code DiagnosticCollection.
      */
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        this.invalidationQueue.clear();
         for (const [_, pending] of this.pendingRequests) {
             if (pending.timer) {
                 clearTimeout(pending.timer);
@@ -1216,6 +1240,7 @@ export class GherkinLinter {
         }
         this.pendingRequests.clear();
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();
         this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();
