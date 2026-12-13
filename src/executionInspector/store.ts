@@ -9,6 +9,7 @@ import {
     LateExecutionDiagnostic,
     NormalizedExecutionEvent,
     ScenarioExecution,
+    SourceFileSnapshot,
     StepExecution,
     TimingProvenance,
     buildExecutionFingerprint,
@@ -99,9 +100,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return; // Guard against duplicate run_started
                 }
                 this.sequenceCounter++;
-                let frozenSnapshots: Readonly<Record<string, import('./models').SourceFileSnapshot>> | undefined;
+                let frozenSnapshots: Readonly<Record<string, SourceFileSnapshot>> | undefined;
                 if (event.sourceSnapshots) {
-                    const copy: Record<string, import('./models').SourceFileSnapshot> = {};
+                    const copy: Record<string, SourceFileSnapshot> = {};
                     for (const [k, snap] of Object.entries(event.sourceSnapshots)) {
                         const normKey = normalizeCanonicalComparisonUri(k) || k;
                         copy[normKey] = Object.freeze({ ...snap });

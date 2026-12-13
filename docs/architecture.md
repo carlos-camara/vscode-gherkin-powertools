@@ -168,6 +168,15 @@ To ensure long-term stability and prevent regressions in these core architectura
 - All file watchers and the Event Bus are correctly disposed during deactivation.
 - All core modules and services initialize successfully without exceptions during bootstrap.
 - No duplicate command registrations exist.
+- The production TypeScript module graph (`src/` excluding `src/test/`) remains a strict DAG with zero circular dependencies (`src/test/suite/moduleArchitectureAudit.test.ts`).
+
+### Module Dependency Graph & Shared Helpers
+- **Removed Cycles:** The previous 3-module cycle (`statistics.ts` ↔ `antiPatternEngine.ts` and `statistics.ts` ↔ `history.ts`) was removed by extracting `ProjectHealthMetrics` into `src/healthMetricsTypes.ts` (re-exported by `statistics.ts` for compatibility).
+  All remaining production modules form an acyclic graph (`0` strongly connected components).
+- **Decoupled Shared Helpers:** Webview security primitives (`escapeHtml`, `safeJsonForInlineScript`, `isAllowedOpenFileUri`) live in `src/webview/security.ts` (re-exported by `statistics.ts`), decoupling Execution Inspector webview modules from the Project Health Dashboard graph.
+  ANSI escape stripping in `src/execution.ts` reuses the canonical `stripAnsi` from `src/executionInspector/core.ts` instead of a local duplicate.
+- **Justified External Lazy Imports:** Only two intentional external `require()` sites remain: `src/parser.ts` (lazy `@cucumber/gherkin` / `@cucumber/messages` loader with `ERR_REQUIRE_ESM` dynamic `import()` fallback for CJS Mocha tests vs esbuild bundles) and `src/dialect.ts` (`@cucumber/gherkin/dist/gherkin-languages.json`).
+  Client-side `escapeHtml` in `src/executionInspector/webview/renderers/sharedHelpers.ts` is intentionally emitted into the isolated browser webview `<script>` runtime and cannot share Node imports.
 
 ## Deferred Activation Lifecycle
 

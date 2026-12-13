@@ -1,5 +1,5 @@
 import { WorkspaceGraph, FeatureNode, ScenarioNode, StepNode, StepDefNode } from './graph';
-import { ProjectHealthMetrics } from './statistics';
+import type { ProjectHealthMetrics } from './healthMetricsTypes';
 import {
     RuleSeverity,
     RuleConfigValue,

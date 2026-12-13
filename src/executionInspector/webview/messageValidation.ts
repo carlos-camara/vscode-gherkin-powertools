@@ -1,5 +1,5 @@
 import { InspectorTab, InspectorUiState } from '../models';
-import { isAllowedOpenFileUri } from '../../statistics';
+import { isAllowedOpenFileUri } from '../../webview/security';
 import {
     DEFAULT_MAX_WEBVIEW_PAYLOAD_BYTES,
     MAX_WEBVIEW_URI_LENGTH,

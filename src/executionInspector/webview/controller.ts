@@ -19,7 +19,7 @@ import {
 } from '../models';
 import { ExecutionResultStore } from '../store';
 import { SymbolCache } from '../../cache';
-import { isAllowedOpenFileUri } from '../../statistics';
+import { isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { dialectService } from '../../dialect';
 import {
