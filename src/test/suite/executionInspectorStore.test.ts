@@ -1,11 +1,13 @@
 import * as assert from 'assert';
 import {
+    FAILURE_FINGERPRINT_VERSION,
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
     LEGAL_STEP_TRANSITIONS,
     aggregateTimingProvenance,
     assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
+    buildFailureSignature,
     buildScenarioOutlineResults,
     canTransitionRunStatus,
     canTransitionScenarioStatus,
@@ -34,6 +36,8 @@ import {
     isTerminalScenarioStatus,
     isTerminalStepStatus,
     normalizeStatus,
+    normalizeVolatileFailureTokens,
+    redactSensitiveFailureText,
     sanitizeDurationMs,
     stripAnsi
 } from '../../executionInspector/models';
@@ -2505,5 +2509,189 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(cleanCounts.failedTotal, 0);
         assert.strictEqual(cleanCounts.passRatePercent, 100);
         assert.strictEqual(cleanCounts.progressPercent, 100);
+    });
+
+    test('Failure grouping & fingerprints: deterministic versioned IDs, volatile tokens, different errors with same status, missing exceptions, multiline stacks, privacy redaction, reconciliation, and normal recovery', () => {
+        // 1. Volatile token normalization preserves meaningful values while normalizing known volatile tokens
+        const normA = normalizeVolatileFailureTokens(
+            'GatewayError: HTTP 500 for request_id=req_aa11bb22 uuid 550e8400-e29b-41d4-a716-446655440000 at 2026-12-13T00:54:56.123Z obj 0x7f1a2b3c'
+        );
+        const normB = normalizeVolatileFailureTokens(
+            'GatewayError: HTTP 500 for request_id=req_cc33dd44 uuid 11111111-2222-3333-4444-555555555555 at 2026-12-14T09:12:00Z obj 0x7f998877'
+        );
+        const norm404 = normalizeVolatileFailureTokens(
+            'GatewayError: HTTP 404 for request_id=req_aa11bb22 uuid 550e8400-e29b-41d4-a716-446655440000 at 2026-12-13T00:54:56.123Z obj 0x7f1a2b3c'
+        );
+        assert.strictEqual(normA, normB, 'Known volatile tokens (UUID, ISO timestamp, request_id, hex addr) must normalize identically');
+        assert.notStrictEqual(normA, norm404, 'Meaningful HTTP status codes (500 vs 404) must NEVER be collapsed');
+
+        // 2. Privacy redaction removes secrets and home paths
+        const rawSecretErr = 'RuntimeError: Auth failed at C:\\Users\\alice\\repo\\steps.py with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456 url https://bob:s3cr3t@api.example.com/pay api_key=sk-live1234567890abcdef';
+        const redacted = redactSensitiveFailureText(rawSecretErr);
+        assert.ok(!redacted.includes('alice'));
+        assert.ok(!redacted.includes('s3cr3t'));
+        assert.ok(!redacted.includes('eyJhbGciOiJIUzI1NiJ9'));
+        assert.ok(!redacted.includes('sk-live1234567890abcdef'));
+        assert.ok(redacted.includes('<home>'));
+        assert.ok(redacted.includes('<redacted>'));
+
+        // 3. Build a comprehensive failing run with all edge cases
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'fp-run-1',
+            name: 'Fingerprint Audit Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/fp',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 10,
+            timestamp: 1000
+        });
+
+        const addFailed = (
+            id: string,
+            name: string,
+            err?: { message: string; exceptionType?: string; stackTrace?: string; location?: { uri: string; line: number; displayPath?: string } },
+            implLoc?: { uri: string; line: number; displayPath?: string }
+        ) => {
+            store.applyEvent({ type: 'scenario_started', runId: 'fp-run-1', scenarioId: id, featureId: 'f1', featureName: 'Checkout', scenarioName: name, timestamp: 1010 });
+            if (err) {
+                store.applyEvent({
+                    type: 'step_finished',
+                    runId: 'fp-run-1',
+                    scenarioId: id,
+                    stepId: `${id}-st`,
+                    keyword: 'Then',
+                    text: `verify ${name}`,
+                    status: 'failed',
+                    implementationLocation: implLoc,
+                    error: err
+                });
+            }
+            store.applyEvent({ type: 'scenario_finished', runId: 'fp-run-1', scenarioId: id, status: 'failed', error: err, endTime: 1050 });
+        };
+
+        // Pair A: Same failure with dynamic UUID/timestamp/request_id -> MUST group together (2x)
+        const rawDyn1 = 'TimeoutError: Gateway timeout req_aa11bb22 uuid=550e8400-e29b-41d4-a716-446655440000 at 2026-12-13T00:54:56Z';
+        const rawDyn2 = 'TimeoutError: Gateway timeout req_ff99ee88 uuid=99999999-8888-7777-6666-555555555555 at 2026-12-13T02:10:11.456Z';
+        addFailed('dyn-1', 'Dynamic ID 1', { message: rawDyn1, exceptionType: 'TimeoutError' }, { uri: 'file:///ws/fp/steps/gw.py', line: 14, displayPath: 'gw.py' });
+        addFailed('dyn-2', 'Dynamic ID 2', { message: rawDyn2, exceptionType: 'TimeoutError' }, { uri: 'file:///ws/fp/steps/gw.py', line: 28, displayPath: 'gw.py' });
+
+        // Pair B: Multiline Python stack trace with framework frames -> skips behave/matchers.py, picks checkout_steps.py::verify_total and exception header
+        const multiStack1 = [
+            'Traceback (most recent call last):',
+            '  File "/usr/lib/python3/site-packages/behave/matchers.py", line 98, in run',
+            '    func(context, *args, **kwargs)',
+            '  File "C:\\Users\\alice\\repo\\features\\steps\\checkout_steps.py", line 42, in verify_total',
+            '    assert total == 200',
+            'AssertionError: Checkout total mismatch:',
+            '  expected: 200',
+            '  actual: 500'
+        ].join('\n');
+        const multiStack2 = multiStack1.replace('line 42', 'line 49');
+        addFailed('stack-1', 'Multiline stack 1', { message: multiStack1, stackTrace: multiStack1, exceptionType: 'AssertionError' });
+        addFailed('stack-2', 'Multiline stack 2', { message: multiStack2, stackTrace: multiStack2, exceptionType: 'AssertionError' });
+
+        // Pair C: Different errors with SAME status ('failed') and missing exceptionType -> MUST NOT merge
+        addFailed('noexc-1', 'Missing exc A', { message: 'Connection refused on port 8443' });
+        addFailed('noexc-2', 'Missing exc B', { message: 'Database pool exhausted' });
+
+        // Pair D: Ambiguous failures (no error object / generic message, same 'failed' status) -> MUST NOT falsely merge
+        addFailed('ambig-1', 'Unexplained failure 1', undefined);
+        addFailed('ambig-2', 'Unexplained failure 2', undefined);
+
+        // Single E: Bare generic AssertionError at two DIFFERENT source files -> MUST NOT falsely merge
+        addFailed('src-1', 'Bare assert auth', { message: 'AssertionError', exceptionType: 'AssertionError' }, { uri: 'file:///ws/fp/steps/auth_steps.py', line: 10, displayPath: 'auth_steps.py' });
+        // Single F: Secret-bearing error -> raw preserved, fingerprint/signature/Markdown redacted
+        addFailed('secret-1', 'Secret leak check', { message: rawSecretErr, exceptionType: 'RuntimeError' });
+
+        store.applyEvent({ type: 'run_finished', runId: 'fp-run-1', timestamp: 1100 });
+
+        const fpRun = store.getRun('fp-run-1')!;
+        const counts = computeExecutionCounts(fpRun);
+        const clusters = computeFailureClusters(fpRun);
+
+        // Exact reconciliation: zero lost members, cluster totals == counts.failedTotal (10)
+        const totalClustered = clusters.reduce((acc, c) => acc + c.count, 0);
+        const allMemberIds = new Set(clusters.flatMap(c => c.scenarioIds));
+        assert.strictEqual(counts.failedTotal, 10);
+        assert.strictEqual(totalClustered, counts.failedTotal, 'Group totals must reconcile exactly with failedTotal');
+        assert.strictEqual(allMemberIds.size, 10, 'Every failed scenario must belong to exactly one group with zero lost members');
+        assert.strictEqual(clusters.length, 8, 'Expected 2 paired groups + 6 distinct singleton groups = 8');
+
+        // Verify deterministic versioned fingerprints
+        for (const c of clusters) {
+            assert.strictEqual(c.fingerprintVersion, FAILURE_FINGERPRINT_VERSION);
+            assert.strictEqual(c.id, c.fingerprint);
+            assert.ok(/^fp:v1:[0-9a-f]{16}$/.test(c.fingerprint), `Unexpected fingerprint format: ${c.fingerprint}`);
+        }
+
+        // Dynamic ID pair grouped together, raw errors preserved verbatim on ScenarioExecution
+        const dynCluster = clusters.find(c => c.scenarioIds.includes('dyn-1'))!;
+        assert.deepStrictEqual(dynCluster.scenarioIds.sort(), ['dyn-1', 'dyn-2']);
+        assert.strictEqual(dynCluster.sourceFrame, 'gw.py');
+        assert.strictEqual(dynCluster.isAmbiguous, false);
+        assert.strictEqual(fpRun.scenarios.find(s => s.id === 'dyn-1')!.error?.message, rawDyn1, 'Raw error must remain intact in store');
+        assert.strictEqual(fpRun.scenarios.find(s => s.id === 'dyn-2')!.error?.message, rawDyn2, 'Raw error must remain intact in store');
+
+        // Determinism check: calling buildFailureSignature directly yields identical fingerprint regardless of run order
+        const fpDirect1 = buildFailureSignature(fpRun.scenarios.find(s => s.id === 'dyn-1')!);
+        const fpDirect2 = buildFailureSignature(fpRun.scenarios.find(s => s.id === 'dyn-2')!);
+        assert.strictEqual(fpDirect1.fingerprint, fpDirect2.fingerprint);
+
+        // Multiline stack pair grouped together with application source frame & real exception header
+        const stackCluster = clusters.find(c => c.scenarioIds.includes('stack-1'))!;
+        assert.deepStrictEqual(stackCluster.scenarioIds.sort(), ['stack-1', 'stack-2']);
+        assert.strictEqual(stackCluster.sourceFrame, 'checkout_steps.py::verify_total');
+        assert.ok(stackCluster.signature.includes('Checkout total mismatch'), `Expected exception header, got: ${stackCluster.signature}`);
+
+        // Missing exception distinct messages stay separate
+        const noExc1 = clusters.find(c => c.scenarioIds.includes('noexc-1'))!;
+        const noExc2 = clusters.find(c => c.scenarioIds.includes('noexc-2'))!;
+        assert.notStrictEqual(noExc1.fingerprint, noExc2.fingerprint);
+        assert.strictEqual(noExc1.count, 1);
+        assert.strictEqual(noExc2.count, 1);
+
+        // Ambiguous no-error failures stay separate (NOT falsely merged)
+        const ambig1 = clusters.find(c => c.scenarioIds.includes('ambig-1'))!;
+        const ambig2 = clusters.find(c => c.scenarioIds.includes('ambig-2'))!;
+        assert.strictEqual(ambig1.isAmbiguous, true);
+        assert.strictEqual(ambig2.isAmbiguous, true);
+        assert.notStrictEqual(ambig1.fingerprint, ambig2.fingerprint, 'Ambiguous no-error failures must never be falsely merged');
+
+        // Secret-bearing error redacted in cluster & Markdown export while raw stays preserved locally
+        const secretCluster = clusters.find(c => c.scenarioIds.includes('secret-1'))!;
+        assert.ok(!secretCluster.signature.includes('s3cr3t'));
+        assert.ok(!secretCluster.signature.includes('sk-live1234567890abcdef'));
+        assert.ok(!secretCluster.sampleMessage.includes('alice'));
+        assert.strictEqual(fpRun.scenarios.find(s => s.id === 'secret-1')!.error?.message, rawSecretErr);
+
+        const md = formatExecutionSummaryMarkdown(fpRun);
+        assert.ok(md.includes('similar failure groups'), 'Markdown summary must label groups as similar failures');
+        assert.ok(!md.includes('root cause'), 'Markdown summary must not claim proven root causes');
+        assert.ok(!md.includes('s3cr3t') && !md.includes('sk-live1234567890abcdef') && !md.includes('alice'), 'Markdown export must redact secrets and user home paths');
+
+        // 4. Normal success case afterwards confirms zero inconsistent state
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'fp-run-clean',
+            name: 'Clean Post-Failure Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/fp',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 2000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'fp-run-clean', scenarioId: 'ok-1', featureId: 'f', featureName: 'Clean', scenarioName: 'Pass 1', timestamp: 2010 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'fp-run-clean', scenarioId: 'ok-1', status: 'passed', durationMs: 25, endTime: 2035 });
+        store.applyEvent({ type: 'scenario_started', runId: 'fp-run-clean', scenarioId: 'ok-2', featureId: 'f', featureName: 'Clean', scenarioName: 'Pass 2', timestamp: 2040 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'fp-run-clean', scenarioId: 'ok-2', status: 'passed', durationMs: 30, endTime: 2070 });
+        store.applyEvent({ type: 'run_finished', runId: 'fp-run-clean', timestamp: 2080 });
+
+        const cleanRun = store.getRun('fp-run-clean')!;
+        assert.strictEqual(cleanRun.status, 'passed');
+        assert.strictEqual(computeFailureClusters(cleanRun).length, 0);
+        assert.strictEqual(computeExecutionCounts(cleanRun).passed, 2);
     });
 });

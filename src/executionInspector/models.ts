@@ -1,3 +1,5 @@
+import * as crypto from 'crypto';
+
 /**
  * Framework-independent execution domain models and pure helper utilities
  * for Gherkin Execution Inspector.
@@ -316,11 +318,33 @@ export interface FeatureBreakdownEntry {
     firstScenarioId?: string;
 }
 
-export interface FailureCluster {
-    id: string;
+export const FAILURE_FINGERPRINT_VERSION = 'v1' as const;
+
+export interface FailureFingerprint {
+    /** Deterministic versioned fingerprint ID (`fp:v1:<16-char sha256 hex>`). */
+    fingerprint: string;
+    version: typeof FAILURE_FINGERPRINT_VERSION;
+    /** Privacy-safe normalized signature for grouping similar failures. */
     signature: string;
     exceptionType?: string;
+    /** Reliable application source frame (`file` or `file::symbol`) when available. */
+    sourceFrame?: string;
+    /** Privacy-safe concise sample headline (raw error stays preserved on ScenarioExecution/StepExecution). */
     sampleMessage: string;
+    /** True when missing exception/message detail prevented safe merging with other scenarios. */
+    isAmbiguous: boolean;
+}
+
+export interface FailureCluster {
+    /** Deterministic versioned fingerprint ID (`fp:v1:<16-char sha256 hex>`). */
+    id: string;
+    fingerprint: string;
+    fingerprintVersion: typeof FAILURE_FINGERPRINT_VERSION;
+    signature: string;
+    exceptionType?: string;
+    sourceFrame?: string;
+    sampleMessage: string;
+    isAmbiguous: boolean;
     count: number;
     scenarioIds: string[];
 }
@@ -1497,9 +1521,31 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
         }
         const hasTraceback = lines.some(l => /^Traceback \(most recent call last\):/i.test(l));
         if (hasTraceback) {
+            // Find the last stack frame so multiline exception messages pick the actual exception
+            // header line (e.g. `AssertionError: Checkout mismatch:`) rather than a trailing detail line.
+            let lastFrameIdx = -1;
+            for (let i = 0; i < lines.length; i++) {
+                if (/^File\s+"/.test(lines[i]) || /^at\s+/.test(lines[i])) {
+                    lastFrameIdx = i;
+                }
+            }
+            const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
+            for (let i = tailStart; i < lines.length; i++) {
+                const line = lines[i];
+                if (/^Traceback \(most recent call last\):/i.test(line) || /^File\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                    continue;
+                }
+                if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\b\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
+                    const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\s*:\s*$/i.test(line);
+                    if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                        return shortenPathsInErrorLine(`${line} ${lines[i + 1]}`);
+                    }
+                    return shortenPathsInErrorLine(line);
+                }
+            }
             for (let i = lines.length - 1; i >= 0; i--) {
                 const line = lines[i];
-                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^\^+$/.test(line)) {
+                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^[~^]+$/.test(line)) {
                     return shortenPathsInErrorLine(line);
                 }
             }
@@ -1519,68 +1565,283 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
 }
 
 /**
- * Normalizes an error message into a conservative root-cause cluster signature
- * so repeated failures sharing the same underlying assertion or exception group together.
+ * Redacts sensitive tokens, embedded URL credentials, and local user home paths
+ * from failure strings used in fingerprints, group labels, and exported summaries
+ * without mutating raw in-memory `ExecutionError` records.
  */
-export function buildFailureSignature(scenario: ScenarioExecution): { signature: string; exceptionType?: string; sampleMessage: string } {
+export function redactSensitiveFailureText(text: string): string {
+    if (!text) {
+        return '';
+    }
+    return text
+        // Local user home directories (Windows & POSIX)
+        .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
+        .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
+        // Embedded URL credentials (scheme://user:pass@host)
+        .replace(
+            /\b(https?|wss?|ftp|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
+            '$1://<redacted>@'
+        )
+        // Bearer / Basic authorization headers
+        .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, '$1 <redacted>')
+        // JWT tokens
+        .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<redacted-jwt>')
+        // Common VCS / API secret token prefixes
+        .replace(/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, '<redacted-token>')
+        // Key-value secret assignments
+        .replace(
+            /(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token)\s*[:=]\s*['"]?)([^'"\s,;}\])]+)(['"]?)/gi,
+            '$1<redacted>$3'
+        );
+}
+
+/**
+ * Conservatively normalizes ONLY well-known volatile runtime tokens (UUIDs,
+ * ISO-8601 timestamps, hex memory addresses, labeled/prefixed dynamic IDs,
+ * 24-64 char hex hashes, and `line N` numbers) for failure fingerprinting.
+ * Deliberately preserves HTTP status codes, numeric assertion values, and
+ * domain identifiers so distinct failures are never falsely merged.
+ */
+export function normalizeVolatileFailureTokens(text: string): string {
+    if (!text) {
+        return '';
+    }
+    return redactSensitiveFailureText(stripAnsi(text))
+        .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>')
+        .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<timestamp>')
+        .replace(/\b0x[0-9a-f]{4,}\b/gi, '<hex>')
+        .replace(
+            /(\b(?:request|req|trace|correlation|corr|session|sess|transaction|txn|tx|run|job|execution|exec|event|evt|span|object|obj)[_-]?id\s*[:=]\s*['"]?)[A-Za-z0-9_-]{4,}(['"]?)/gi,
+            '$1<id>$2'
+        )
+        .replace(/\b(?:req|trace|corr|span|sess|txn|tx|job|exec|evt)[-_][A-Za-z0-9]{6,}\b/gi, '<id>')
+        .replace(/\b[0-9a-f]{24,64}\b/gi, '<hex-id>')
+        .replace(/\bline\s+\d+\b/gi, 'line <n>')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function isFrameworkInternalPath(filePath: string): boolean {
+    const norm = filePath.replace(/\\/g, '/').toLowerCase();
+    return (
+        norm.includes('/site-packages/behave/') ||
+        norm.includes('/dist-packages/behave/') ||
+        norm.includes('/behave/model.py') ||
+        norm.includes('/behave/matchers.py') ||
+        norm.includes('/behave/runner.py') ||
+        norm.startsWith('<frozen') ||
+        norm.includes('importlib')
+    );
+}
+
+function extractBasenameSafe(rawPathOrUri: string): string {
+    const cleaned = rawPathOrUri.trim();
+    if (!cleaned) {
+        return '';
+    }
+    const withoutScheme = cleaned.replace(/^file:\/\/\/?/i, '');
+    const decoded = (() => {
+        try {
+            return decodeURIComponent(withoutScheme);
+        } catch {
+            return withoutScheme;
+        }
+    })();
+    const parts = decoded.split(/[\\/]/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : decoded;
+}
+
+/**
+ * Extracts a reliable, privacy-safe application source frame (`file` or `file::symbol`)
+ * from stack traces, step implementation locations, or error locations without leaking
+ * user home paths or brittle line numbers.
+ */
+function extractReliableErrorSource(
+    err: ExecutionError | undefined,
+    failedStep: StepExecution | undefined
+): string | undefined {
+    const stackText = stripAnsi(err?.stackTrace || err?.message || '').trim();
+    if (stackText) {
+        const pyFrames: Array<{ filePath: string; funcName?: string }> = [];
+        for (const rawLine of stackText.split(/\r?\n/)) {
+            const pyMatch = rawLine.match(/File\s+"([^"]+)",\s*line\s+\d+(?:,\s*in\s+([^\r\n]+))?/);
+            if (pyMatch) {
+                pyFrames.push({
+                    filePath: pyMatch[1].trim(),
+                    funcName: pyMatch[2]?.trim()
+                });
+                continue;
+            }
+            const jsMatch = rawLine.match(/\bat\s+(?:([^\s(]+)\s+)?\(?([A-Za-z]:\\[^():\r\n]+|\/[^():\r\n]+):\d+(?::\d+)?\)?/);
+            if (jsMatch) {
+                pyFrames.push({
+                    filePath: jsMatch[2].trim(),
+                    funcName: jsMatch[1]?.trim()
+                });
+            }
+        }
+        // Prefer deepest non-framework application frame (Python tracebacks list deepest frame last)
+        for (let i = pyFrames.length - 1; i >= 0; i--) {
+            const frame = pyFrames[i];
+            if (!isFrameworkInternalPath(frame.filePath)) {
+                const file = extractBasenameSafe(frame.filePath);
+                if (file) {
+                    return frame.funcName && frame.funcName !== '<module>'
+                        ? `${file}::${frame.funcName}`
+                        : file;
+                }
+            }
+        }
+        if (pyFrames.length > 0) {
+            const last = pyFrames[pyFrames.length - 1];
+            const file = extractBasenameSafe(last.filePath);
+            if (file) {
+                return last.funcName && last.funcName !== '<module>'
+                    ? `${file}::${last.funcName}`
+                    : file;
+            }
+        }
+    }
+
+    if (failedStep?.implementationLocation?.uri) {
+        const file = failedStep.implementationLocation.displayPath || extractBasenameSafe(failedStep.implementationLocation.uri);
+        if (file) {
+            return file;
+        }
+    }
+
+    if (err?.location?.uri) {
+        const file = err.location.displayPath || extractBasenameSafe(err.location.uri);
+        if (file) {
+            return file;
+        }
+    }
+
+    return undefined;
+}
+
+const GENERIC_UNCHARACTERIZED_MESSAGES = new Set([
+    'execution failed',
+    'scenario failed',
+    'step failed',
+    'failed',
+    'error',
+    'errored',
+    'unknown',
+    'unknown error',
+    'assertion failed'
+]);
+
+/**
+ * Builds a deterministic, versioned failure fingerprint (`fp:v1:<hash>`) from
+ * reliable exception, message, and source fields while conservatively normalizing
+ * only known volatile tokens and applying privacy redaction.
+ *
+ * Raw errors on `scenario.error` and `step.error` are never mutated. Ambiguous or
+ * uncharacterized failures (missing exception and missing/generic message) are
+ * scoped per scenario so unrelated failures are never falsely merged.
+ */
+export function buildFailureSignature(scenario: ScenarioExecution): FailureFingerprint {
     const failedStep = scenario.steps.find(st => isFailureStatus(st.status));
     const err = failedStep?.error || scenario.error;
     const rawMsg = stripAnsi(err?.message || '').trim();
-    const meaningfulLine = extractErrorHeadline(err, `${scenario.status} (no error message)`);
-    const exceptionType = err?.exceptionType || extractExceptionType(rawMsg);
+    const rawStack = stripAnsi(err?.stackTrace || '').trim();
 
-    const normalized = meaningfulLine
-        .replace(/0x[0-9a-f]+/gi, '<hex>')
-        .replace(/\bline\s+\d+\b/gi, 'line <n>')
-        .replace(/\s+/g, ' ')
-        .slice(0, 140);
+    const fallbackLabel = `${scenario.status} (no error message)`;
+    const rawHeadline = extractErrorHeadline(err, fallbackLabel);
+    const exceptionType = err?.exceptionType || extractExceptionType(rawMsg) || extractExceptionType(rawStack);
+    const sourceFrame = extractReliableErrorSource(err, failedStep);
 
+    const safeHeadline = redactSensitiveFailureText(rawHeadline);
+    const normalizedHeadline = normalizeVolatileFailureTokens(rawHeadline);
+
+    // Determine whether we have enough reliable signal to group similar failures safely
+    const strippedDetail = exceptionType
+        ? normalizedHeadline.replace(new RegExp(`^${exceptionType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:?\\s*`, 'i'), '').trim()
+        : normalizedHeadline;
+    const lowerDetail = strippedDetail.toLowerCase();
+    const hasNoErrorContent = !err || (!rawMsg && !rawStack && !exceptionType);
+    const isGenericWithoutDetail = !lowerDetail || GENERIC_UNCHARACTERIZED_MESSAGES.has(lowerDetail);
+    const isAmbiguous = hasNoErrorContent || (!exceptionType && isGenericWithoutDetail) || (isGenericWithoutDetail && !sourceFrame);
+
+    const truncatedNorm = normalizedHeadline.slice(0, 140);
     const shouldPrefixType = Boolean(
         exceptionType &&
-        !normalized.startsWith(exceptionType) &&
-        !(exceptionType === 'AssertionError' && /^ASSERT FAILED:/i.test(normalized))
+        !truncatedNorm.startsWith(exceptionType) &&
+        !(exceptionType === 'AssertionError' && /^ASSERT FAILED:/i.test(truncatedNorm))
     );
-    const signature = shouldPrefixType
-        ? `${exceptionType}: ${normalized}`
-        : normalized;
+    let signature = shouldPrefixType
+        ? `${exceptionType}: ${truncatedNorm}`
+        : truncatedNorm;
+
+    if (isAmbiguous) {
+        const scenarioLabel = scenario.exampleLabel
+            ? `${scenario.scenarioName} [${scenario.exampleLabel}]`
+            : scenario.scenarioName;
+        signature = `${signature} — ${scenarioLabel}`.slice(0, 160);
+    }
+
+    const canonicalPayload = JSON.stringify({
+        v: FAILURE_FINGERPRINT_VERSION,
+        status: classifyExecutionStatus(scenario.status),
+        exceptionType: (exceptionType ?? '').trim(),
+        sourceFrame: (sourceFrame ?? '').trim().toLowerCase(),
+        normalizedMessage: truncatedNorm,
+        ambiguousScope: isAmbiguous ? scenario.id : ''
+    });
+    const digest = crypto.createHash('sha256').update(canonicalPayload, 'utf8').digest('hex').slice(0, 16);
+    const fingerprint = `fp:${FAILURE_FINGERPRINT_VERSION}:${digest}`;
 
     return {
+        fingerprint,
+        version: FAILURE_FINGERPRINT_VERSION,
         signature,
         exceptionType,
-        sampleMessage: meaningfulLine.slice(0, 180)
+        sourceFrame,
+        sampleMessage: safeHeadline.slice(0, 180),
+        isAmbiguous
     };
 }
 
 /**
- * Clusters failed/errored scenarios by normalized error signature.
+ * Groups failed/errored executable leaf scenarios by deterministic versioned
+ * failure fingerprints (`similar failures`, not proven root causes). Guarantees
+ * zero lost members and exact reconciliation with `computeExecutionCounts(run).failedTotal`.
  */
 export function computeFailureClusters(run: ExecutionRun): FailureCluster[] {
     const map = new Map<string, FailureCluster>();
-    let idx = 0;
 
     for (const sc of getExecutableLeafScenarios(run)) {
         if (!isFailureStatus(sc.status)) {
             continue;
         }
-        const { signature, exceptionType, sampleMessage } = buildFailureSignature(sc);
-        let cluster = map.get(signature);
+        const fp = buildFailureSignature(sc);
+        let cluster = map.get(fp.fingerprint);
         if (!cluster) {
-            idx++;
             cluster = {
-                id: `cluster-${idx}`,
-                signature,
-                exceptionType,
-                sampleMessage,
+                id: fp.fingerprint,
+                fingerprint: fp.fingerprint,
+                fingerprintVersion: fp.version,
+                signature: fp.signature,
+                exceptionType: fp.exceptionType,
+                sourceFrame: fp.sourceFrame,
+                sampleMessage: fp.sampleMessage,
+                isAmbiguous: fp.isAmbiguous,
                 count: 0,
                 scenarioIds: []
             };
-            map.set(signature, cluster);
+            map.set(fp.fingerprint, cluster);
         }
         cluster.count++;
         cluster.scenarioIds.push(sc.id);
     }
 
-    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.signature.localeCompare(b.signature));
+    return Array.from(map.values()).sort(
+        (a, b) =>
+            b.count - a.count ||
+            a.signature.localeCompare(b.signature) ||
+            a.fingerprint.localeCompare(b.fingerprint)
+    );
 }
 
 export function normalizeCanonicalComparisonUri(raw: string | undefined): string {
@@ -2342,9 +2603,10 @@ export function formatExecutionSummaryMarkdown(
     }
 
     if (clusters.length > 0) {
-        lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} group${clusters.length === 1 ? '' : 's'})`);
+        lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} similar failure group${clusters.length === 1 ? '' : 's'})`);
         for (const c of clusters.slice(0, 10)) {
-            lines.push(`- **(${c.count}×)** \`${c.signature}\``);
+            const sourceSuffix = c.sourceFrame ? ` · ${c.sourceFrame}` : '';
+            lines.push(`- **(${c.count}×)** \`${redactSensitiveFailureText(c.signature)}\` *(${c.fingerprint}${sourceSuffix})*`);
         }
     }
 
