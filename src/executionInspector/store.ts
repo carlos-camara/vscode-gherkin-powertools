@@ -50,6 +50,16 @@ export interface ExecutionStoreOptions {
 export interface ExecutionStoreChangeEvent {
     kind: 'run_added' | 'run_updated' | 'history_cleared';
     runId?: string;
+    /** Optional reason hint used by observers (e.g. Execution Inspector) to choose incremental vs full updates. */
+    reason?: 'run_started' | 'output_appended' | 'terminal' | 'history_cleared';
+    /** True when the run just transitioned to a terminal status (`passed`, `failed`, `errored`, `cancelled`). */
+    isTerminalTransition?: boolean;
+    /** When `reason === 'output_appended'`, optional scenario ID whose output also grew. */
+    scenarioId?: string;
+    /** When `reason === 'output_appended'` and no truncation/trimming occurred, the exact appended chunk. */
+    outputDelta?: string;
+    /** True when `output_appended` can be safely applied as a pure append delta without re-syncing buffers. */
+    outputIncrementalSafe?: boolean;
 }
 
 const DEFAULT_MAX_COMPLETED_RUNS = 5;
@@ -783,6 +793,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run || !event.text) {
                     return;
                 }
+                const wasRunTruncated = Boolean(run.outputTruncated);
+                const wasRunTrimmed = Boolean(run.memoryTrimmed);
                 const prevRunOutLen = run.output.length;
                 const runNext = this.appendBounded(
                     run.output,
@@ -798,9 +810,12 @@ export class ExecutionResultStore implements vscode.Disposable {
                     run.outputOmittedChars = runNext.omittedChars;
                 }
 
+                let scenarioOutputTruncatedNow = false;
+                let scenarioMatched = false;
                 if (event.scenarioId) {
                     const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
                     if (scenario) {
+                        scenarioMatched = true;
                         const prevScOutLen = scenario.output.length;
                         const scNext = this.appendBounded(
                             scenario.output,
@@ -814,11 +829,25 @@ export class ExecutionResultStore implements vscode.Disposable {
                         if (scNext.truncated) {
                             scenario.outputTruncated = true;
                             scenario.outputOmittedChars = scNext.omittedChars;
+                            scenarioOutputTruncatedNow = true;
                         }
                     }
                 }
                 this.enforceGlobalMemoryBudget(run.id);
-                this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                const incrementalSafe =
+                    !wasRunTruncated &&
+                    !runNext.truncated &&
+                    !wasRunTrimmed &&
+                    !run.memoryTrimmed &&
+                    !scenarioOutputTruncatedNow;
+                this._onDidChange.fire({
+                    kind: 'run_updated',
+                    runId: run.id,
+                    reason: 'output_appended',
+                    scenarioId: scenarioMatched ? event.scenarioId : undefined,
+                    outputDelta: incrementalSafe ? event.text : undefined,
+                    outputIncrementalSafe: incrementalSafe
+                });
                 return;
             }
 
@@ -1306,7 +1335,12 @@ export class ExecutionResultStore implements vscode.Disposable {
         run.status = outcome;
         this.pruneCompletedRuns();
         this.enforceGlobalMemoryBudget();
-        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+        this._onDidChange.fire({
+            kind: 'run_updated',
+            runId: run.id,
+            reason: 'terminal',
+            isTerminalTransition: true
+        });
     }
 
     /**

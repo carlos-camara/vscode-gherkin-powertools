@@ -17,7 +17,7 @@ import {
     normalizeCanonicalComparisonUri,
     resolveBaselineRun
 } from '../models';
-import { ExecutionResultStore } from '../store';
+import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
@@ -26,7 +26,8 @@ import {
     ExecutionSidebarVisibilitySource,
     ExecutionTargetRunner,
     InspectorHostMessage,
-    InspectorSnapshot
+    InspectorSnapshot,
+    InspectorUpdateMetrics
 } from './types';
 import {
     ALLOWED_INSPECTOR_HOST_COMMANDS,
@@ -35,6 +36,15 @@ import {
 } from './messageValidation';
 import { buildInspectorSnapshot } from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
+
+const MAX_COALESCED_OUTPUT_PATCH_CHARS = 64 * 1024;
+
+interface PendingOutputPatch {
+    runId: string;
+    outputDelta: string;
+    scenarioId?: string;
+    scenarioOutputDelta?: string;
+}
 
 /**
  * Manages the single shared Gherkin Execution Inspector WebviewPanel,
@@ -52,6 +62,29 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private uiState: InspectorUiState = createDefaultInspectorUiState();
     private disposed = false;
 
+    private updateVersion = 0;
+    private dirtyData = false;
+    private dirtySelection = false;
+    private deliveryDesynced = false;
+    private retryScheduled = false;
+    private panelHasSyncedBaseline = false;
+    private lastSyncedRunId: string | undefined;
+    private lastSyncedCompareRunId: string | undefined;
+    private pendingOutputPatch: PendingOutputPatch | undefined;
+    private suppressSelectionPush = false;
+
+    private readonly metrics: InspectorUpdateMetrics = {
+        fullSnapshotsSent: 0,
+        incrementalPatchesSent: 0,
+        selectionPatchesSent: 0,
+        outputPatchesSent: 0,
+        skippedWhileHidden: 0,
+        droppedDeliveries: 0,
+        coalescedEvents: 0,
+        terminalFlushes: 0,
+        resyncsOnRevealOrReopen: 0
+    };
+
     constructor(
         private readonly store: ExecutionResultStore,
         private readonly symbolCache: SymbolCache,
@@ -61,8 +94,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
     ) {
         this.throttleMs = throttleMs;
         this.disposables.push(
-            this.store.onDidChange(() => this.scheduleUpdate()),
-            this.store.onDidChangeSelection(() => this.pushUpdateImmediate())
+            this.store.onDidChange((event) => this.handleStoreChange(event)),
+            this.store.onDidChangeSelection(() => this.handleSelectionOrVisibilityChange())
         );
         if (this.sidebarVisibility) {
             this.disposables.push(
@@ -74,7 +107,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                             return;
                         }
                     }
-                    this.pushUpdateImmediate();
+                    this.handleSelectionOrVisibilityChange();
                 })
             );
         }
@@ -92,25 +125,30 @@ export class ExecutionInspectorController implements vscode.Disposable {
             return;
         }
         this.dismissedRunId = undefined;
-        if (options?.runId !== undefined) {
-            const selectedOk = this.store.selectRun(options.runId, options.scenarioId, options.stepId);
-            if (!selectedOk) {
-                const latest = this.store.getLatestRun();
-                this.store.selectRun(latest?.id);
-                vscode.window.showInformationMessage(
-                    latest
-                        ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
-                        : 'Selected execution run is no longer in history.'
-                );
+        this.suppressSelectionPush = true;
+        try {
+            if (options?.runId !== undefined) {
+                const selectedOk = this.store.selectRun(options.runId, options.scenarioId, options.stepId);
+                if (!selectedOk) {
+                    const latest = this.store.getLatestRun();
+                    this.store.selectRun(latest?.id);
+                    vscode.window.showInformationMessage(
+                        latest
+                            ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
+                            : 'Selected execution run is no longer in history.'
+                    );
+                }
+            } else if (options?.scenarioId !== undefined) {
+                this.store.selectScenario(options.scenarioId, options.tab, options.stepId);
             }
-        } else if (options?.scenarioId !== undefined) {
-            this.store.selectScenario(options.scenarioId, options.tab, options.stepId);
-        }
-        if (options?.tab !== undefined) {
-            this.store.selectTab(options.tab, options.scenarioId, options.stepId);
-        }
-        if (options?.showOutput !== undefined) {
-            this.store.setShowOutput(options.showOutput);
+            if (options?.tab !== undefined) {
+                this.store.selectTab(options.tab, options.scenarioId, options.stepId);
+            }
+            if (options?.showOutput !== undefined) {
+                this.store.setShowOutput(options.showOutput);
+            }
+        } finally {
+            this.suppressSelectionPush = false;
         }
         const activeStep = this.store.getSelection().stepId;
         if (activeStep !== undefined) {
@@ -118,8 +156,22 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
 
         if (this.panel) {
+            const wasHidden = !this.isPanelVisible();
+            this.retryScheduled = false;
             this.panel.reveal(options?.viewColumn ?? this.panel.viewColumn ?? vscode.ViewColumn.Active);
-            this.pushUpdateImmediate();
+            if (
+                wasHidden ||
+                this.dirtyData ||
+                this.deliveryDesynced ||
+                this.pendingOutputPatch !== undefined ||
+                this.lastSyncedRunId !== this.store.getSelectedRun()?.id ||
+                this.lastSyncedCompareRunId !== this.compareRunId
+            ) {
+                this.metrics.resyncsOnRevealOrReopen++;
+                this.pushUpdateImmediate();
+            } else {
+                this.pushSelectionOrFullUpdate();
+            }
             return;
         }
 
@@ -138,6 +190,15 @@ export class ExecutionInspectorController implements vscode.Disposable {
         const nonce = crypto.randomBytes(16).toString('hex');
         const cspSource = panel.webview.cspSource || '';
         const initialSnapshot = this.buildSnapshotForPanel();
+        this.updateVersion = 1;
+        this.dirtyData = false;
+        this.dirtySelection = false;
+        this.deliveryDesynced = false;
+        this.retryScheduled = false;
+        this.pendingOutputPatch = undefined;
+        this.panelHasSyncedBaseline = true;
+        this.lastSyncedRunId = initialSnapshot.selectedRun?.id;
+        this.lastSyncedCompareRunId = this.compareRunId;
         panel.webview.html = getExecutionInspectorHtml({ nonce, cspSource, initialSnapshot });
 
         this.panelDisposables.push(
@@ -146,6 +207,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     this.dismissedRunId = this.store.getSelectedRun()?.id ?? '__empty__';
                 }
                 this.cleanupPanel();
+            }),
+            panel.onDidChangeViewState(({ webviewPanel }) => {
+                if (this.disposed || this.panel !== webviewPanel) {
+                    return;
+                }
+                if (webviewPanel.visible) {
+                    this.handlePanelBecameVisible();
+                }
             }),
             panel.webview.onDidReceiveMessage((raw) => {
                 if (this.disposed || this.panel !== panel) {
@@ -162,6 +231,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
     public getUiState(): InspectorUiState {
         return { ...this.uiState };
+    }
+
+    /**
+     * Returns cumulative telemetry counters for snapshot coalescing, hidden-panel gating,
+     * incremental patch delivery, terminal flushes, and dropped-message recovery.
+     */
+    public getUpdateMetrics(): InspectorUpdateMetrics {
+        return { ...this.metrics };
     }
 
     /**
@@ -217,11 +294,16 @@ export class ExecutionInspectorController implements vscode.Disposable {
     }
 
     private cleanupPanel(): void {
-        if (this.updateTimer) {
-            clearTimeout(this.updateTimer);
-            this.updateTimer = undefined;
-        }
+        this.clearUpdateTimer();
         this.panel = undefined;
+        this.dirtyData = false;
+        this.dirtySelection = false;
+        this.deliveryDesynced = false;
+        this.retryScheduled = false;
+        this.panelHasSyncedBaseline = false;
+        this.lastSyncedRunId = undefined;
+        this.lastSyncedCompareRunId = undefined;
+        this.pendingOutputPatch = undefined;
         while (this.panelDisposables.length > 0) {
             const d = this.panelDisposables.pop();
             try {
@@ -232,29 +314,270 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
-    private scheduleUpdate(): void {
-        if (!this.panel || this.updateTimer) {
+    private isPanelVisible(): boolean {
+        return Boolean(this.panel && this.panel.visible !== false);
+    }
+
+    private clearUpdateTimer(): void {
+        if (this.updateTimer) {
+            clearTimeout(this.updateTimer);
+            this.updateTimer = undefined;
+        }
+    }
+
+    private handlePanelBecameVisible(): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        this.retryScheduled = false;
+        if (
+            this.dirtyData ||
+            this.dirtySelection ||
+            this.deliveryDesynced ||
+            this.pendingOutputPatch !== undefined ||
+            this.lastSyncedRunId !== this.store.getSelectedRun()?.id ||
+            this.lastSyncedCompareRunId !== this.compareRunId
+        ) {
+            this.metrics.resyncsOnRevealOrReopen++;
+            this.pushUpdateImmediate();
+        }
+    }
+
+    private handleStoreChange(event: ExecutionStoreChangeEvent): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        this.retryScheduled = false;
+
+        if (!this.isPanelVisible()) {
+            this.dirtyData = true;
+            this.pendingOutputPatch = undefined;
+            this.clearUpdateTimer();
+            this.metrics.skippedWhileHidden++;
+            return;
+        }
+
+        // Terminal run transitions always flush promptly so the final authoritative state is never delayed
+        if (event.isTerminalTransition) {
+            this.dirtyData = true;
+            this.pendingOutputPatch = undefined;
+            this.metrics.terminalFlushes++;
+            this.pushUpdateImmediate();
+            return;
+        }
+
+        // Coalesce pure output appends into a lightweight incremental output_patch when safe
+        if (
+            event.reason === 'output_appended' &&
+            event.outputIncrementalSafe &&
+            event.outputDelta &&
+            !this.dirtyData &&
+            !this.deliveryDesynced &&
+            this.panelHasSyncedBaseline &&
+            event.runId &&
+            event.runId === this.lastSyncedRunId
+        ) {
+            const canMergePatch =
+                !this.pendingOutputPatch ||
+                (this.pendingOutputPatch.runId === event.runId &&
+                    (this.pendingOutputPatch.scenarioId === undefined ||
+                        event.scenarioId === undefined ||
+                        this.pendingOutputPatch.scenarioId === event.scenarioId) &&
+                    this.pendingOutputPatch.outputDelta.length + event.outputDelta.length <= MAX_COALESCED_OUTPUT_PATCH_CHARS);
+
+            if (canMergePatch) {
+                if (!this.pendingOutputPatch) {
+                    this.pendingOutputPatch = {
+                        runId: event.runId,
+                        outputDelta: event.outputDelta,
+                        ...(event.scenarioId
+                            ? { scenarioId: event.scenarioId, scenarioOutputDelta: event.outputDelta }
+                            : {})
+                    };
+                } else {
+                    this.pendingOutputPatch.outputDelta += event.outputDelta;
+                    if (event.scenarioId) {
+                        this.pendingOutputPatch.scenarioId = event.scenarioId;
+                        this.pendingOutputPatch.scenarioOutputDelta =
+                            (this.pendingOutputPatch.scenarioOutputDelta ?? '') + event.outputDelta;
+                    }
+                }
+                this.scheduleCoalescedFlush();
+                return;
+            }
+        }
+
+        this.dirtyData = true;
+        this.pendingOutputPatch = undefined;
+        this.scheduleCoalescedFlush();
+    }
+
+    private handleSelectionOrVisibilityChange(): void {
+        if (this.disposed || !this.panel || this.suppressSelectionPush) {
+            return;
+        }
+        this.retryScheduled = false;
+
+        if (!this.isPanelVisible()) {
+            this.dirtySelection = true;
+            this.clearUpdateTimer();
+            this.metrics.skippedWhileHidden++;
+            return;
+        }
+
+        this.pushSelectionOrFullUpdate();
+    }
+
+    private scheduleCoalescedFlush(): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        if (this.updateTimer) {
+            this.metrics.coalescedEvents++;
             return;
         }
         this.updateTimer = setTimeout(() => {
             this.updateTimer = undefined;
-            this.pushUpdateImmediate();
+            this.flushPendingUpdate();
         }, this.throttleMs);
+    }
+
+    private flushPendingUpdate(): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        if (!this.isPanelVisible()) {
+            this.metrics.skippedWhileHidden++;
+            return;
+        }
+        if (this.dirtyData || this.deliveryDesynced || !this.panelHasSyncedBaseline) {
+            this.pushUpdateImmediate();
+            return;
+        }
+        if (this.pendingOutputPatch) {
+            const patch = this.pendingOutputPatch;
+            this.pendingOutputPatch = undefined;
+            const currentRunId = this.store.getSelectedRun()?.id;
+            if (patch.runId !== currentRunId) {
+                this.pushUpdateImmediate();
+                return;
+            }
+            const version = ++this.updateVersion;
+            this.metrics.incrementalPatchesSent++;
+            this.metrics.outputPatchesSent++;
+            this.postHostMessage({
+                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                type: 'output_patch',
+                version,
+                runId: patch.runId,
+                outputDelta: patch.outputDelta,
+                ...(patch.scenarioId
+                    ? { scenarioId: patch.scenarioId, scenarioOutputDelta: patch.scenarioOutputDelta }
+                    : {})
+            });
+            if (this.dirtySelection && !this.deliveryDesynced) {
+                this.pushSelectionOrFullUpdate();
+            }
+            return;
+        }
+        if (this.dirtySelection) {
+            this.pushSelectionOrFullUpdate();
+        }
+    }
+
+    private pushSelectionOrFullUpdate(): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        if (!this.isPanelVisible()) {
+            this.dirtySelection = true;
+            this.metrics.skippedWhileHidden++;
+            return;
+        }
+        const selectedRunId = this.store.getSelectedRun()?.id;
+        if (
+            this.dirtyData ||
+            this.deliveryDesynced ||
+            !this.panelHasSyncedBaseline ||
+            selectedRunId !== this.lastSyncedRunId ||
+            this.compareRunId !== this.lastSyncedCompareRunId
+        ) {
+            this.pushUpdateImmediate();
+            return;
+        }
+        // Flush any buffered output delta before applying selection patch so ordering stays exact
+        if (this.pendingOutputPatch) {
+            this.clearUpdateTimer();
+            const patch = this.pendingOutputPatch;
+            this.pendingOutputPatch = undefined;
+            const outVersion = ++this.updateVersion;
+            this.metrics.incrementalPatchesSent++;
+            this.metrics.outputPatchesSent++;
+            this.postHostMessage({
+                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+                type: 'output_patch',
+                version: outVersion,
+                runId: patch.runId,
+                outputDelta: patch.outputDelta,
+                ...(patch.scenarioId
+                    ? { scenarioId: patch.scenarioId, scenarioOutputDelta: patch.scenarioOutputDelta }
+                    : {})
+            });
+            if (this.deliveryDesynced) {
+                return;
+            }
+        }
+
+        this.dirtySelection = false;
+        const version = ++this.updateVersion;
+        this.metrics.incrementalPatchesSent++;
+        this.metrics.selectionPatchesSent++;
+        this.postHostMessage({
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'selection_patch',
+            version,
+            selection: this.store.getSelection(),
+            isExecutionSidebarVisible: this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
+        });
+    }
+
+    private handleDroppedDelivery(targetPanel: vscode.WebviewPanel): void {
+        if (this.disposed || this.panel !== targetPanel) {
+            return;
+        }
+        this.deliveryDesynced = true;
+        this.dirtyData = true;
+        this.pendingOutputPatch = undefined;
+        this.metrics.droppedDeliveries++;
+        if (this.isPanelVisible() && !this.retryScheduled) {
+            this.retryScheduled = true;
+            this.scheduleCoalescedFlush();
+        }
     }
 
     private postHostMessage(message: InspectorHostMessage): void {
         if (this.disposed || !this.panel) {
             return;
         }
+        const targetPanel = this.panel;
         try {
-            const result = this.panel.webview.postMessage(message);
+            const result = targetPanel.webview.postMessage(message);
             if (result && typeof (result as PromiseLike<boolean>).then === 'function') {
-                void Promise.resolve(result).catch(() => {
-                    // Ignore late rejection if panel disposed mid-post
-                });
+                void Promise.resolve(result).then(
+                    (delivered) => {
+                        if (delivered === false) {
+                            this.handleDroppedDelivery(targetPanel);
+                        }
+                    },
+                    () => {
+                        this.handleDroppedDelivery(targetPanel);
+                    }
+                );
+            } else if ((result as unknown) === false) {
+                this.handleDroppedDelivery(targetPanel);
             }
         } catch {
-            // Ignore synchronous postMessage errors on disposed webviews
+            this.handleDroppedDelivery(targetPanel);
         }
     }
 
@@ -262,14 +585,27 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (this.disposed || !this.panel) {
             return;
         }
-        if (this.updateTimer) {
-            clearTimeout(this.updateTimer);
-            this.updateTimer = undefined;
+        this.clearUpdateTimer();
+        if (!this.isPanelVisible()) {
+            this.dirtyData = true;
+            this.pendingOutputPatch = undefined;
+            this.metrics.skippedWhileHidden++;
+            return;
         }
         const payload = this.buildSnapshotForPanel();
+        const version = ++this.updateVersion;
+        this.dirtyData = false;
+        this.dirtySelection = false;
+        this.deliveryDesynced = false;
+        this.pendingOutputPatch = undefined;
+        this.panelHasSyncedBaseline = true;
+        this.lastSyncedRunId = payload.selectedRun?.id;
+        this.lastSyncedCompareRunId = this.compareRunId;
+        this.metrics.fullSnapshotsSent++;
         this.postHostMessage({
             protocolVersion: INSPECTOR_PROTOCOL_VERSION,
             type: 'snapshot',
+            version,
             payload
         });
     }
@@ -285,20 +621,30 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
         switch (msg.type) {
             case 'ready':
+                this.retryScheduled = false;
+                if (this.dirtyData || this.dirtySelection || this.deliveryDesynced || this.pendingOutputPatch !== undefined) {
+                    this.metrics.resyncsOnRevealOrReopen++;
+                }
                 this.pushUpdateImmediate();
                 return;
 
             case 'selectRun': {
                 this.compareRunId = undefined;
-                const ok = this.store.selectRun(msg.runId);
-                if (!ok) {
-                    const latest = this.store.getLatestRun();
-                    this.store.selectRun(latest?.id);
-                    vscode.window.showInformationMessage(
-                        latest
-                            ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
-                            : 'Selected execution run is no longer in history.'
-                    );
+                this.suppressSelectionPush = true;
+                let ok = false;
+                try {
+                    ok = this.store.selectRun(msg.runId);
+                    if (!ok) {
+                        const latest = this.store.getLatestRun();
+                        this.store.selectRun(latest?.id);
+                        vscode.window.showInformationMessage(
+                            latest
+                                ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
+                                : 'Selected execution run is no longer in history.'
+                        );
+                    }
+                } finally {
+                    this.suppressSelectionPush = false;
                 }
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
                 this.pushUpdateImmediate();
