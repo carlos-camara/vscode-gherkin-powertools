@@ -363,10 +363,11 @@ export function getOverviewViewScript(): string {
 
         const renderCell = (sc) => {
             const isSlowest = markSlowest && sc.id === slowestScId;
-            const title = sc.featureName + ' › ' + formatScenarioTitle(sc) + ' · ' + statusLabel(sc.status) + (sc.durationMs !== undefined ? ' · ' + fmtMs(sc.durationMs) : '') + (isSlowest ? ' · Slowest' : '');
+            const title = formatBoundedTooltip(sc.featureName + ' › ' + formatScenarioTitle(sc) + ' · ' + statusLabel(sc.status) + (sc.durationMs !== undefined ? ' · ' + fmtMs(sc.durationMs) : '') + (isSlowest ? ' · Slowest' : ''));
             const isSel = snapshot.selection.scenarioId === sc.id;
             return '<button type="button" class="map-cell ' + esc(sc.status) + (isSel ? ' selected' : '') + (isSlowest ? ' slowest' : '') + '" ' +
-                'role="gridcell" data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
+                'role="gridcell" data-map-nav-item="1" data-row-key="' + esc(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
+                'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
                 'aria-label="' + esc(title) + '">' + statusSymbol(sc.status) + '</button>';
         };
 
@@ -374,18 +375,32 @@ export function getOverviewViewScript(): string {
             const isSlowest = markSlowest && sc.id === slowestScId;
             const isSel = snapshot.selection.scenarioId === sc.id;
             const showSub = !hideFeatureSub && distinctFeatures > 1;
+            const maxTitleChars = getOutlineCellMaxChars();
             return '<button type="button" class="map-list-card ' + esc(sc.status) + (isSel ? ' selected' : '') + '" ' +
+                'data-map-nav-item="1" data-row-key="' + esc(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
                 'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
                 '<span class="map-card-badge ' + esc(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
-                    '<div class="map-card-name">' + esc(formatScenarioTitle(sc)) + '</div>' +
-                    (showSub ? '<div class="map-card-sub">' + esc(sc.featureName) + '</div>' : '') +
+                    '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(formatScenarioTitle(sc), maxTitleChars)) + '</div>' +
+                    (showSub ? '<div class="map-card-sub">' + esc(formatBoundedCellText(sc.featureName, 80)) + '</div>' : '') +
                 '</span>' +
                 (sc.durationMs !== undefined
                     ? '<span class="map-card-dur' + (isSlowest ? ' slowest' : '') + '" title="' + (isSlowest ? 'Slowest scenario in this run' : 'Scenario duration') + '">' + esc(fmtMs(sc.durationMs)) + '</span>'
                     : '') +
             '</button>';
         };
+
+        const selectedScenarioInRun = snapshot.selection.scenarioId
+            ? run.scenarios.find(s => s.id === snapshot.selection.scenarioId)
+            : null;
+        const mapSelectedHiddenByFilter = Boolean(
+            selectedScenarioInRun &&
+            hasActiveFilter &&
+            !sortedFiltered.some(s => s.id === selectedScenarioInRun.id)
+        );
+        const mapHiddenSelectionBanner = mapSelectedHiddenByFilter
+            ? '<div class="banner warning" role="status" style="margin-bottom:8px;"><div>Selected case <strong>' + esc(formatBoundedCellText(formatScenarioTitle(selectedScenarioInRun), 120)) + '</strong> is hidden by the active Execution Map filter. Selection remains preserved.</div><button class="btn compact" type="button" data-action="reset-map-filters">Reset Filters</button></div>'
+            : '';
 
         let mapBodyHtml = '';
         let mapPaginationHtml = '';
@@ -428,16 +443,28 @@ export function getOverviewViewScript(): string {
             const totalInPage = pageGroups.reduce((acc, g) => acc + g[1].length, 0);
             const useCardsInGroups = totalInPage <= 40;
 
+            const MAX_FEATURE_GROUP_CELLS = 200;
             for (const [featureName, list] of pageGroups) {
                 const gPassed = list.filter(s => s.status === 'passed').length;
                 const gFailed = list.filter(s => isFail(s.status)).length;
                 const gDur = list.reduce((acc, s) => acc + (typeof s.durationMs === 'number' ? s.durationMs : 0), 0);
                 const gMeta = gPassed + ' passed' + (gFailed > 0 ? ' · <span style="color:var(--ei-failed);font-weight:600;">' + gFailed + ' failed</span>' : '') + (gDur > 0 ? ' · ' + esc(fmtMs(gDur)) : '');
+                let visibleList = list.slice(0, MAX_FEATURE_GROUP_CELLS);
+                if (list.length > MAX_FEATURE_GROUP_CELLS && snapshot.selection.scenarioId && !visibleList.some(s => s.id === snapshot.selection.scenarioId)) {
+                    const selInGroup = list.find(s => s.id === snapshot.selection.scenarioId);
+                    if (selInGroup) {
+                        visibleList = visibleList.slice(0, MAX_FEATURE_GROUP_CELLS - 1).concat([selInGroup]);
+                    }
+                }
+                const remainingInGroup = Math.max(0, list.length - visibleList.length);
                 mapBodyHtml += '<div class="map-group">' +
                     '<div class="map-group-title"><span>' + esc(featureName) + '</span><span style="color:var(--ei-muted);font-weight:400;font-size:11px;font-variant-numeric:tabular-nums;">' + gMeta + '</span></div>' +
                     (useCardsInGroups && list.length <= 20
-                        ? '<div class="map-list-grid">' + list.map(sc => renderListCard(sc, true)).join('') + '</div>'
-                        : '<div class="exec-map-grid" role="grid">' + list.map(renderCell).join('') + '</div>') +
+                        ? '<div class="map-list-grid">' + visibleList.map(sc => renderListCard(sc, true)).join('') + '</div>'
+                        : '<div class="exec-map-grid" role="grid">' + visibleList.map(renderCell).join('') + '</div>') +
+                    (remainingInGroup > 0
+                        ? '<div style="margin-top:6px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--ei-muted);"><span>Showing first ' + visibleList.length + ' of ' + list.length + ' cases in this feature.</span><button type="button" class="btn compact" data-action="filter-feature-paginated" data-feature="' + esc(featureName) + '">Browse All ' + list.length + ' (Paginated)</button></div>'
+                        : '') +
                 '</div>';
             }
             mapPaginationHtml = renderPaginationBar({
@@ -604,6 +631,7 @@ export function getOverviewViewScript(): string {
                         ).join('') +
                     '</div>' +
                   '</div>' +
+                  mapHiddenSelectionBanner +
                   mapBodyHtml +
                   mapPaginationHtml +
                   inlineTagsHtml

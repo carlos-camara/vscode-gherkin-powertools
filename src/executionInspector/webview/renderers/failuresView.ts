@@ -45,9 +45,42 @@ export function getFailuresViewScript(): string {
         const regressionIds = new Set((run.comparisonDelta && run.comparisonDelta.regressionScenarioIds) || []);
         const filtered = getFilteredFailures(run);
 
+        const hasFailureFilter = Boolean((ui.failureSearch && ui.failureSearch.trim()) || ui.failureClusterId !== 'all' || ui.regressionsOnly);
+        const explicitFailureInRun = snapshot.selection.scenarioId
+            ? allFailed.find(s => s.id === snapshot.selection.scenarioId) || null
+            : null;
         const selectedInFiltered = filtered.find(s => s.id === snapshot.selection.scenarioId) || null;
+        const failureSelectedHiddenByFilter = Boolean(explicitFailureInRun && !selectedInFiltered && hasFailureFilter);
         const selected = selectedInFiltered || filtered[0] || allFailed[0];
         const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
+
+        const failurePageSize = Math.max(10, Math.min(200, ui.failurePageSize || 50));
+        const failureTotalPages = Math.max(1, Math.ceil(filtered.length / failurePageSize));
+        const selectedFailurePage = selIdx >= 0 ? (Math.floor(selIdx / failurePageSize) + 1) : -1;
+        if (selectedFailurePage > 0 && selected && ui.failureLastAutoSelectionId !== selected.id) {
+            ui.failurePage = selectedFailurePage;
+            ui.failureLastAutoSelectionId = selected.id;
+        }
+        const curFailurePage = Math.max(1, Math.min(failureTotalPages, ui.failurePage || 1));
+        ui.failurePage = curFailurePage;
+        const failureStartIdx = (curFailurePage - 1) * failurePageSize;
+        const pageFailures = filtered.slice(failureStartIdx, failureStartIdx + failurePageSize);
+        const failurePaginationHtml = renderPaginationBar({
+            page: curFailurePage,
+            totalPages: failureTotalPages,
+            startIdx: failureStartIdx,
+            endIdx: failureStartIdx + pageFailures.length,
+            totalItems: filtered.length,
+            unitLabel: 'failures',
+            pageAction: 'failure-page',
+            sizeAction: 'failure-page-size',
+            viewKey: 'failures',
+            pageSize: failurePageSize,
+            sizeOptions: [25, 50, 100]
+        });
+        const hiddenFailureSelectionBanner = failureSelectedHiddenByFilter
+            ? '<div class="banner warning" role="status" style="margin-bottom:8px;"><div>Selected failure <strong>' + esc(formatBoundedCellText(formatScenarioTitle(explicitFailureInRun), 100)) + '</strong> is hidden by the active filter. Selection remains preserved.</div><button type="button" class="btn compact" data-action="reset-failure-filters">Clear Filter</button></div>'
+            : '';
         const failAvail = run.availability || null;
         const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && (!failAvail || failAvail.hasRerunnableFailures));
         const failBatchHint = !snapshot.isWorkspaceTrusted
@@ -104,27 +137,29 @@ export function getFailuresViewScript(): string {
                     '<button class="btn compact" type="button" data-action="failure-next"' + (selIdx < 0 || selIdx >= filtered.length - 1 ? ' disabled' : '') + ' title="Next failure (ArrowDown)"><span>Next</span>' + svgIcon('chevronRight', 12) + '</button>' +
                 '</div>' +
             '</div>' +
-            '<div class="failure-list">' +
+            hiddenFailureSelectionBanner +
+            '<div class="failure-list" role="listbox" aria-label="Failed scenarios">' +
                 (filtered.length === 0
                     ? '<div style="font-size:12px;color:var(--ei-muted);padding:10px 2px;">No failures match the current filter.</div>'
-                    : filtered.map(sc => {
+                    : pageFailures.map(sc => {
                         const active = selected && sc.id === selected.id;
                         const errLine = extractErrorHeadline(sc);
                         const isReg = regressionIds.has(sc.id);
                         const metaSub = sc.featureName + (typeof sc.durationMs === 'number' ? ' · ' + fmtMs(sc.durationMs) : '');
-                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
+                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
                             '<span class="failure-nav-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                             '<span class="failure-nav-body">' +
                                 '<div class="failure-nav-title">' +
-                                    '<span>' + esc(formatScenarioTitle(sc)) + '</span>' +
+                                    '<span>' + esc(formatBoundedCellText(formatScenarioTitle(sc), 120)) + '</span>' +
                                     (isReg ? '<span class="meta-pill delta-bad" style="padding:0 5px;font-size:9.5px;">Regression</span>' : '') +
                                 '</div>' +
-                                '<div class="failure-nav-meta">' + esc(metaSub) + '</div>' +
-                                '<div class="failure-nav-err" title="' + esc(errLine) + '">' + esc(errLine) + '</div>' +
+                                '<div class="failure-nav-meta">' + esc(formatBoundedCellText(metaSub, 100)) + '</div>' +
+                                '<div class="failure-nav-err" title="' + esc(formatBoundedTooltip(errLine)) + '">' + esc(formatBoundedCellText(errLine, 140)) + '</div>' +
                             '</span>' +
                         '</button>';
                     }).join('')) +
             '</div>' +
+            failurePaginationHtml +
         '</aside>';
 
         const failedStep = selected.steps.find(st => isFail(st.status));

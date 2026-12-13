@@ -156,16 +156,38 @@ export function getOutputAndEventsScript(): string {
             slotName,
             action: activeEl.getAttribute('data-action'),
             id: activeEl.id || null,
+            rowKey: activeEl.getAttribute('data-row-key') || null,
             selStart: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
             selEnd: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null
         };
     }
 
+    function findElementByRowKey(container, rowKey) {
+        if (!container || !rowKey || typeof container.querySelectorAll !== 'function') { return null; }
+        const candidates = container.querySelectorAll('[data-row-key]');
+        for (let i = 0; i < candidates.length; i++) {
+            if (candidates[i].getAttribute && candidates[i].getAttribute('data-row-key') === rowKey) {
+                return candidates[i];
+            }
+        }
+        return null;
+    }
+
+    function applyViewportTierClass(app) {
+        if (!app || !app.classList) { return; }
+        app.classList.remove('layout-compact');
+        app.classList.remove('layout-medium');
+        app.classList.remove('layout-wide');
+        app.classList.add('layout-' + (ui.viewportTier || 'wide'));
+    }
+
     function restoreFocusState(app, focusState, changedSlots) {
         if (!focusState || !changedSlots[focusState.slotName]) { return; }
         let restored = null;
-        if (focusState.action && (focusState.action === 'map-search' || focusState.action === 'timeline-search' || focusState.action === 'failure-search' || focusState.action === 'output-search')) {
+        if (focusState.action && (focusState.action === 'map-search' || focusState.action === 'timeline-search' || focusState.action === 'outline-search' || focusState.action === 'failure-search' || focusState.action === 'output-search')) {
             restored = app.querySelector('[data-action="' + focusState.action + '"]');
+        } else if (focusState.rowKey) {
+            restored = findElementByRowKey(app, focusState.rowKey);
         } else if (focusState.id) {
             restored = document.getElementById(focusState.id);
         }
@@ -182,6 +204,7 @@ export function getOutputAndEventsScript(): string {
         const app = document.getElementById('app');
         if (!app) { return; }
 
+        applyViewportTierClass(app);
         const onlySlot = options && options.onlySlot ? options.onlySlot : null;
         const slots = ensureAppSlots(app);
         const focusState = captureFocusState(slots);
@@ -585,13 +608,15 @@ export function getOutputAndEventsScript(): string {
             case 'toggle-regressions-only': {
                 ui.regressionsOnly = !ui.regressionsOnly;
                 ui.failureClusterId = 'all';
-                render();
+                ui.failurePage = 1;
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'failure-cluster': {
                 ui.failureClusterId = target.getAttribute('data-cluster-id') || 'all';
                 ui.regressionsOnly = false;
-                render();
+                ui.failurePage = 1;
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'open-failure-cluster': {
@@ -667,7 +692,8 @@ export function getOutputAndEventsScript(): string {
             }
             case 'clear-failure-search': {
                 ui.failureSearch = '';
-                render();
+                ui.failurePage = 1;
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'clear-timeline-search': {
@@ -780,8 +806,63 @@ export function getOutputAndEventsScript(): string {
                 const p = parseInt(target.getAttribute('data-page') || '1', 10);
                 if (Number.isFinite(p) && p >= 1) {
                     ui.failedSummaryPage = p;
-                    render();
+                    render({ onlySlot: 'main' });
                 }
+                break;
+            }
+            case 'outline-page': {
+                const p = parseInt(target.getAttribute('data-page') || '1', 10);
+                if (Number.isFinite(p) && p >= 1) {
+                    ui.outlinePage = p;
+                    render({ onlySlot: 'main' });
+                }
+                break;
+            }
+            case 'outline-jump-selected': {
+                const p = parseInt(target.getAttribute('data-page') || '1', 10);
+                if (Number.isFinite(p) && p >= 1) {
+                    ui.outlinePage = p;
+                    render({ onlySlot: 'main' });
+                }
+                break;
+            }
+            case 'clear-outline-search': {
+                ui.outlineSearch = '';
+                ui.outlinePage = 1;
+                render({ onlySlot: 'main' });
+                break;
+            }
+            case 'reset-outline-filters': {
+                ui.outlineSearch = '';
+                ui.outlineStatusFilter = 'all';
+                ui.outlinePage = 1;
+                ui.outlineLastAutoSelectionId = null;
+                render({ onlySlot: 'main' });
+                break;
+            }
+            case 'failure-page': {
+                const p = parseInt(target.getAttribute('data-page') || '1', 10);
+                if (Number.isFinite(p) && p >= 1) {
+                    ui.failurePage = p;
+                    render({ onlySlot: 'main' });
+                }
+                break;
+            }
+            case 'reset-failure-filters': {
+                ui.failureSearch = '';
+                ui.failureClusterId = 'all';
+                ui.regressionsOnly = false;
+                ui.failurePage = 1;
+                ui.failureLastAutoSelectionId = null;
+                render({ onlySlot: 'main' });
+                break;
+            }
+            case 'filter-feature-paginated': {
+                const feat = target.getAttribute('data-feature') || '';
+                ui.mapSearch = feat;
+                ui.mapViewMode = 'grid';
+                ui.mapPage = 1;
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'inspect-scenario': {
@@ -941,6 +1022,24 @@ export function getOutputAndEventsScript(): string {
                 ui.timelineSort = v;
                 render();
             }
+        } else if (action === 'outline-status-filter') {
+            ui.outlineStatusFilter = target.value || 'all';
+            ui.outlinePage = 1;
+            render({ onlySlot: 'main' });
+        } else if (action === 'outline-page-size') {
+            const sz = parseInt(target.value || '50', 10);
+            if (Number.isFinite(sz) && sz >= 10 && sz <= 200) {
+                ui.outlinePageSize = sz;
+                ui.outlinePage = 1;
+                render({ onlySlot: 'main' });
+            }
+        } else if (action === 'failure-page-size') {
+            const sz = parseInt(target.value || '50', 10);
+            if (Number.isFinite(sz) && sz >= 10 && sz <= 200) {
+                ui.failurePageSize = sz;
+                ui.failurePage = 1;
+                render({ onlySlot: 'main' });
+            }
         } else if (action === 'map-page-size') {
             const sz = parseInt(target.value || '20', 10);
             const vKey = target.getAttribute('data-view') || 'list';
@@ -977,8 +1076,13 @@ export function getOutputAndEventsScript(): string {
         } else if (action === 'timeline-search') {
             ui.timelineSearch = target.value || '';
             render({ onlySlot: 'main' });
+        } else if (action === 'outline-search') {
+            ui.outlineSearch = target.value || '';
+            ui.outlinePage = 1;
+            render({ onlySlot: 'main' });
         } else if (action === 'failure-search') {
             ui.failureSearch = target.value || '';
+            ui.failurePage = 1;
             render({ onlySlot: 'main' });
         } else if (action === 'output-search') {
             ui.outputSearch = target.value || '';
@@ -998,6 +1102,82 @@ export function getOutputAndEventsScript(): string {
             return;
         }
         if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            // Accessible keyboard navigation inside Scenario Outline Results grid
+            const outlineRowEl = target && typeof target.closest === 'function' ? target.closest('[data-outline-nav-row="1"]') : null;
+            if (outlineRowEl && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
+                const run = snapshot.selectedRun;
+                const activeSc = getSelectedScenario(run, false);
+                const activeOutline = getActiveOutlineView(run, activeSc);
+                if (activeOutline) {
+                    const entries = getFilteredOutlineEntries(activeOutline.view, activeOutline.key);
+                    const curIdxAttr = parseInt(outlineRowEl.getAttribute('data-outline-index') || '-1', 10);
+                    const curIdx = Number.isFinite(curIdxAttr) && curIdxAttr >= 0 ? curIdxAttr : entries.findIndex(en => en.row.scenarioId === (activeSc && activeSc.id));
+                    const pageSize = Math.max(10, Math.min(200, ui.outlinePageSize || 50));
+                    let nextIdx = -1;
+                    if (e.key === 'ArrowDown') {
+                        nextIdx = Math.min(entries.length - 1, Math.max(0, curIdx) + 1);
+                    } else if (e.key === 'ArrowUp') {
+                        nextIdx = Math.max(0, curIdx - 1);
+                    } else if (e.key === 'PageDown') {
+                        nextIdx = Math.min(entries.length - 1, Math.max(0, curIdx) + pageSize);
+                    } else if (e.key === 'PageUp') {
+                        nextIdx = Math.max(0, curIdx - pageSize);
+                    } else if (e.key === 'Home') {
+                        nextIdx = 0;
+                    } else if (e.key === 'End') {
+                        nextIdx = entries.length - 1;
+                    } else if (e.key === 'Enter' || e.key === ' ') {
+                        nextIdx = curIdx;
+                    }
+                    if (nextIdx >= 0 && nextIdx < entries.length) {
+                        e.preventDefault();
+                        const nextEntry = entries[nextIdx];
+                        ui.outlinePage = Math.floor(nextIdx / pageSize) + 1;
+                        ui.outlineLastAutoSelectionId = nextEntry.row.scenarioId;
+                        snapshot.selection.scenarioId = nextEntry.row.scenarioId;
+                        snapshot.selection.tab = 'timeline';
+                        ui.selectedStepId = null;
+                        postToHost({ type: 'selectScenario', scenarioId: nextEntry.row.scenarioId, tab: 'timeline' });
+                        render({ onlySlot: 'main' });
+                        const appEl = document.getElementById('app');
+                        const nextFocusEl = findElementByRowKey(appEl, nextEntry.rowKey);
+                        if (nextFocusEl && typeof nextFocusEl.focus === 'function') {
+                            nextFocusEl.focus({ preventScroll: false });
+                        }
+                        return;
+                    }
+                }
+            }
+
+            // Accessible keyboard navigation inside Execution Map grid/list
+            const mapItemEl = target && typeof target.closest === 'function' ? target.closest('[data-map-nav-item="1"]') : null;
+            if (mapItemEl && snapshot.selection.tab === 'overview') {
+                if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                    const appEl = document.getElementById('app');
+                    const items = appEl && typeof appEl.querySelectorAll === 'function'
+                        ? Array.from(appEl.querySelectorAll('[data-map-nav-item="1"]'))
+                        : [];
+                    const curMapIdx = items.indexOf(mapItemEl);
+                    if (curMapIdx >= 0 && items.length > 1) {
+                        let targetMapIdx = curMapIdx;
+                        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                            targetMapIdx = Math.min(items.length - 1, curMapIdx + 1);
+                        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                            targetMapIdx = Math.max(0, curMapIdx - 1);
+                        } else if (e.key === 'Home') {
+                            targetMapIdx = 0;
+                        } else if (e.key === 'End') {
+                            targetMapIdx = items.length - 1;
+                        }
+                        if (targetMapIdx !== curMapIdx) {
+                            e.preventDefault();
+                            items[targetMapIdx].focus();
+                            return;
+                        }
+                    }
+                }
+            }
+
             if (e.key === '1' || e.key === '2' || e.key === '3') {
                 const map = { '1': 'overview', '2': 'timeline', '3': 'failures' };
                 const nextTab = map[e.key];
@@ -1138,10 +1318,30 @@ export function getOutputAndEventsScript(): string {
         }
     });
 
+    window.addEventListener('resize', () => {
+        if (resizeDebounceTimer) {
+            clearTimeout(resizeDebounceTimer);
+        }
+        resizeDebounceTimer = setTimeout(() => {
+            resizeDebounceTimer = null;
+            const nextTier = computeViewportTier();
+            if (nextTier !== ui.viewportTier) {
+                ui.viewportTier = nextTier;
+                const appEl = document.getElementById('app');
+                applyViewportTierClass(appEl);
+                render({ onlySlot: 'main' });
+            }
+        }, 120);
+    });
+
     window.addEventListener('unload', () => {
         if (liveClockInterval) {
             clearInterval(liveClockInterval);
             liveClockInterval = null;
+        }
+        if (resizeDebounceTimer) {
+            clearTimeout(resizeDebounceTimer);
+            resizeDebounceTimer = null;
         }
     });
 

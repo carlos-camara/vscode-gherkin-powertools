@@ -32,14 +32,26 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         timelineSearch: initialUi.timelineSearch || '',
         timelineStatusFilter: initialUi.timelineStatusFilter || 'all',
         timelineSort: initialUi.timelineSort || 'order',
+        outlineSearch: initialUi.outlineSearch || '',
+        outlineStatusFilter: initialUi.outlineStatusFilter || 'all',
+        outlinePage: 1,
+        outlinePageSize: 50,
+        outlineLastKey: null,
+        outlineLastAutoSelectionId: null,
         selectedStepId: initialUi.selectedStepId || (snapshot && snapshot.selection && snapshot.selection.stepId) || null,
         failureSearch: initialUi.failureSearch || '',
         failureClusterId: initialUi.failureClusterId || 'all',
+        failurePage: 1,
+        failurePageSize: 50,
+        failureLastAutoSelectionId: null,
         clustersExpanded: false,
         regressionsOnly: Boolean(initialUi.regressionsOnly),
         outputScope: initialUi.outputScope || 'run',
         outputSearch: initialUi.outputSearch || '',
-        runPickerOpen: false
+        runPickerOpen: false,
+        viewportTier: (typeof window !== 'undefined' && typeof window.innerWidth === 'number')
+            ? (window.innerWidth < 640 ? 'compact' : (window.innerWidth < 960 ? 'medium' : 'wide'))
+            : 'wide'
     };
     let lastSyncedUiJson = '';
     function persistUiState() {
@@ -55,6 +67,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             timelineSearch: ui.timelineSearch,
             timelineStatusFilter: ui.timelineStatusFilter,
             timelineSort: ui.timelineSort,
+            outlineSearch: ui.outlineSearch,
+            outlineStatusFilter: ui.outlineStatusFilter,
             selectedStepId: ui.selectedStepId,
             failureSearch: ui.failureSearch,
             failureClusterId: ui.failureClusterId,
@@ -70,12 +84,38 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     }
     const requestedStepImpls = new Set();
     let liveClockInterval = null;
+    let resizeDebounceTimer = null;
     let lastRenderedTab = null;
     let lastRenderedRunId = null;
     let lastAppliedVersion = 0;
     let lastToolbarHtml = null;
     let lastMainHtml = null;
     let lastOutputHtml = null;
+
+    function computeViewportTier() {
+        const w = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 1200;
+        if (w < 640) { return 'compact'; }
+        if (w < 960) { return 'medium'; }
+        return 'wide';
+    }
+
+    function getOutlineCellMaxChars() {
+        if (ui.viewportTier === 'compact') { return 56; }
+        if (ui.viewportTier === 'medium') { return 96; }
+        return 160;
+    }
+
+    function formatBoundedCellText(val, maxChars) {
+        const s = val === null || val === undefined ? '' : String(val);
+        if (s.length <= maxChars) { return s; }
+        return s.slice(0, Math.max(1, maxChars - 1)) + '…';
+    }
+
+    function formatBoundedTooltip(val) {
+        const s = val === null || val === undefined ? '' : String(val);
+        if (s.length <= 400) { return s; }
+        return s.slice(0, 397) + '… (' + s.length + ' chars)';
+    }
 
     function esc(str) {
         if (str === null || str === undefined) { return ''; }
@@ -393,94 +433,248 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return 'Timing unavailable';
     }
 
-    function renderOutlineResultsCard(run, selected) {
-        if (!selected || !selected.isOutlineExample) { return ''; }
+    function getActiveOutlineView(run, selected) {
+        if (!run || !selected || !selected.isOutlineExample) { return null; }
         const outlineKey = run.outlineKeyByScenarioId && run.outlineKeyByScenarioId[selected.id];
         const view = (outlineKey && run.outlineResultsByKey && run.outlineResultsByKey[outlineKey])
             || (run.outlineResultsByScenarioId && run.outlineResultsByScenarioId[selected.id]);
-        if (!view || !view.blocks || view.blocks.length === 0) { return ''; }
+        if (!view || !view.blocks || view.blocks.length === 0) { return null; }
+        return { key: outlineKey || (view.featureId + '::' + view.scenarioName), view };
+    }
 
-        const blocksHtml = view.blocks.map(block => {
-            const countsBits = [];
-            if (block.passedCount > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + block.passedCount + ' passed</span>'); }
-            if (block.failedCount > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + block.failedCount + ' failed</span>'); }
-            if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
-            if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
+    function getFilteredOutlineEntries(view, outlineKey) {
+        const q = (ui.outlineSearch || '').trim().toLowerCase();
+        const stFilter = ui.outlineStatusFilter || 'all';
+        const entries = [];
+        let globalIdx = 0;
+        for (let bIdx = 0; bIdx < view.blocks.length; bIdx++) {
+            const block = view.blocks[bIdx];
+            const rows = block.rows || [];
+            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+                const row = rows[rIdx];
+                globalIdx++;
+                if (stFilter !== 'all') {
+                    if (stFilter === 'failed') {
+                        if (!isFail(row.status)) { continue; }
+                    } else if (row.status !== stFilter) {
+                        continue;
+                    }
+                }
+                if (q) {
+                    const rowVals = Array.isArray(row.values) ? row.values.join(' ') : '';
+                    const hay = (block.groupName + ' ' + row.status + ' ' + (row.line ? 'L' + row.line : '') + ' ' + rowVals).toLowerCase();
+                    if (!hay.includes(q)) { continue; }
+                }
+                entries.push({
+                    block,
+                    blockIdx: bIdx,
+                    row,
+                    rowIdx: rIdx,
+                    globalRowNumber: globalIdx,
+                    rowKey: outlineKey + '::b' + bIdx + '::r' + rIdx + '::' + row.scenarioId
+                });
+            }
+        }
+        return entries;
+    }
 
-            const blockLineBtn = (view.featureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number')
-                ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri) + '" data-line="' + esc(block.groupLine) + '" title="Open Examples block in feature file">L' + esc(block.groupLine) + '</button>'
-                : '';
+    function renderOutlineResultsCard(run, selected) {
+        const activeOutline = getActiveOutlineView(run, selected);
+        if (!activeOutline) { return ''; }
+        const outlineKey = activeOutline.key;
+        const view = activeOutline.view;
 
-            const headerColsHtml = block.columns.map(col => '<th>' + esc(col) + '</th>').join('');
-            const rowsHtml = block.rows.map((row, idx) => {
-                const isSel = row.scenarioId === selected.id;
-                const cellsHtml = block.columns.map((_, colIdx) => {
-                    const val = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
-                    return '<td><span class="outline-cell-val" title="' + esc(val) + '">' + esc(val) + '</span></td>';
+        if (ui.outlineLastKey !== outlineKey) {
+            ui.outlineLastKey = outlineKey;
+            ui.outlinePage = 1;
+            ui.outlineLastAutoSelectionId = null;
+        }
+
+        const filteredEntries = getFilteredOutlineEntries(view, outlineKey);
+        const hasOutlineFilter = Boolean((ui.outlineSearch && ui.outlineSearch.trim()) || (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all'));
+        const pageSize = Math.max(10, Math.min(200, ui.outlinePageSize || 50));
+        const totalFiltered = filteredEntries.length;
+        const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+
+        const selectedFilteredIdx = filteredEntries.findIndex(e => e.row.scenarioId === selected.id);
+        const selectedPage = selectedFilteredIdx >= 0 ? (Math.floor(selectedFilteredIdx / pageSize) + 1) : -1;
+        if (selectedPage > 0 && ui.outlineLastAutoSelectionId !== selected.id) {
+            ui.outlinePage = selectedPage;
+            ui.outlineLastAutoSelectionId = selected.id;
+        }
+
+        const curPage = Math.max(1, Math.min(totalPages, ui.outlinePage || 1));
+        ui.outlinePage = curPage;
+        const startIdx = (curPage - 1) * pageSize;
+        const pageEntries = filteredEntries.slice(startIdx, startIdx + pageSize);
+
+        const selectedHiddenByOutlineFilter = Boolean(hasOutlineFilter && selectedFilteredIdx === -1);
+        const selectedOnOtherPage = Boolean(selectedPage > 0 && selectedPage !== curPage);
+        const maxCellChars = getOutlineCellMaxChars();
+
+        const controlsHtml = (view.totalRows > 10 || hasOutlineFilter)
+            ? '<div class="outline-toolbar">' +
+                '<div class="outline-toolbar-left">' +
+                    '<span class="search-wrap" style="min-width:170px;max-width:280px;">' +
+                        '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
+                        '<input class="search-input" type="search" placeholder="Filter Examples rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
+                        (ui.outlineSearch
+                            ? '<button type="button" class="search-clear-btn" data-action="clear-outline-search" aria-label="Clear table search" title="Clear search">×</button>'
+                            : '') +
+                    '</span>' +
+                    '<select class="run-select" style="min-width:96px;max-width:130px;" data-action="outline-status-filter" aria-label="Filter Examples row status">' +
+                        ['all', 'passed', 'failed', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].map(st =>
+                            '<option value="' + st + '"' + (ui.outlineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
+                        ).join('') +
+                    '</select>' +
+                    (hasOutlineFilter ? '<button type="button" class="btn compact" data-action="reset-outline-filters">Clear Filter</button>' : '') +
+                '</div>' +
+                '<div class="outline-toolbar-right">' +
+                    (selectedOnOtherPage
+                        ? '<button type="button" class="btn compact" data-action="outline-jump-selected" data-page="' + selectedPage + '" title="Jump to the page containing the selected Examples row">Go to Selected (p. ' + selectedPage + ')</button>'
+                        : '') +
+                    '<span class="map-count-pill">' + esc(hasOutlineFilter ? (totalFiltered + ' of ' + view.totalRows + ' rows') : (view.totalRows + ' rows')) + '</span>' +
+                '</div>' +
+              '</div>'
+            : '';
+
+        const hiddenSelectionBanner = selectedHiddenByOutlineFilter
+            ? '<div class="banner warning" role="status" style="margin-bottom:8px;"><div>Selected row <strong>' + esc(formatScenarioTitle(selected)) + '</strong> is hidden by the table filter. Selection and step timeline remain preserved.</div><button type="button" class="btn compact" data-action="reset-outline-filters">Clear Table Filter</button></div>'
+            : '';
+
+        // Group only the current page's bounded rows by Examples block so DOM size stays O(pageSize)
+        const groupedPageBlocks = [];
+        const groupedByIdx = new Map();
+        for (let i = 0; i < pageEntries.length; i++) {
+            const entry = pageEntries[i];
+            let bucket = groupedByIdx.get(entry.blockIdx);
+            if (!bucket) {
+                bucket = { block: entry.block, blockIdx: entry.blockIdx, entries: [] };
+                groupedByIdx.set(entry.blockIdx, bucket);
+                groupedPageBlocks.push(bucket);
+            }
+            bucket.entries.push({ entry, filteredIndex: startIdx + i });
+        }
+
+        const hasSelectedInPage = pageEntries.some(e => e.row.scenarioId === selected.id);
+        let rovingAssigned = false;
+
+        const blocksHtml = groupedPageBlocks.length === 0
+            ? '<div style="color:var(--ei-muted);font-size:12px;padding:10px 2px;">No Examples rows match the current table filter.</div>'
+            : groupedPageBlocks.map(bucket => {
+                const block = bucket.block;
+                const countsBits = [];
+                if (block.passedCount > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + block.passedCount + ' passed</span>'); }
+                if (block.failedCount > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + block.failedCount + ' failed</span>'); }
+                if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
+                if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
+
+                const blockLineBtn = (view.featureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number')
+                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri) + '" data-line="' + esc(block.groupLine) + '" title="Open Examples block in feature file">L' + esc(block.groupLine) + '</button>'
+                    : '';
+
+                const headerColsHtml = block.columns.map(col => '<th scope="col">' + esc(col) + '</th>').join('');
+                const colCount = block.columns.length + 4;
+                const rowsHtml = bucket.entries.map(({ entry, filteredIndex }) => {
+                    const row = entry.row;
+                    const isSel = row.scenarioId === selected.id;
+                    let isTabStop = false;
+                    if (isSel) {
+                        isTabStop = true;
+                        rovingAssigned = true;
+                    } else if (!hasSelectedInPage && !rovingAssigned) {
+                        isTabStop = true;
+                        rovingAssigned = true;
+                    }
+                    const cellsHtml = block.columns.map((_, colIdx) => {
+                        const rawVal = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
+                        const displayVal = formatBoundedCellText(rawVal, maxCellChars);
+                        const titleVal = formatBoundedTooltip(rawVal);
+                        return '<td><span class="outline-cell-val" title="' + esc(titleVal) + '">' + esc(displayVal) + '</span></td>';
+                    }).join('');
+                    const navTitle = row.sourceFreshness && row.sourceFreshness.state === 'deleted'
+                        ? 'Source file was deleted after this execution'
+                        : (row.sourceFreshness && row.sourceFreshness.state === 'modified'
+                            ? ('Source file edited since this run — recorded line ' + row.line + ' may be stale')
+                            : (row.canNavigate
+                                ? ('Open exact Examples row (line ' + row.line + ')')
+                                : 'Source navigation unavailable for this row'));
+                    const rerunTitle = row.canRerun
+                        ? 'Rerun this Examples row via TestController'
+                        : (!snapshot.isWorkspaceTrusted
+                            ? 'Disabled in untrusted workspace'
+                            : (run.isActive
+                                ? 'Unavailable while run is active'
+                                : (!run.capabilities.outlineExampleGranularity
+                                    ? 'Row-level rerun unsupported by framework'
+                                    : 'Source file unavailable')));
+                    const debugTitle = row.canDebug
+                        ? 'Debug this Examples row'
+                        : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
+                    return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
+                        'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + esc(entry.rowKey) + '" ' +
+                        'data-scenario-id="' + esc(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
+                        'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
+                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (row.line ? ' · L' + row.line : '') + '</button></td>' +
+                        '<td><span class="meta-pill status-' + esc(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                        cellsHtml +
+                        '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
+                        '<td><div class="outline-row-actions">' +
+                            '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri || '') + '" data-line="' + esc(row.line || 1) + '"' + (row.canNavigate ? '' : ' disabled') + ' title="' + esc(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + esc(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + esc(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
+                        '</div></td>' +
+                    '</tr>';
                 }).join('');
-                const navTitle = row.sourceFreshness && row.sourceFreshness.state === 'deleted'
-                    ? 'Source file was deleted after this execution'
-                    : (row.sourceFreshness && row.sourceFreshness.state === 'modified'
-                        ? ('Source file edited since this run — recorded line ' + row.line + ' may be stale')
-                        : (row.canNavigate
-                            ? ('Open exact Examples row (line ' + row.line + ')')
-                            : 'Source navigation unavailable for this row'));
-                const rerunTitle = row.canRerun
-                    ? 'Rerun this Examples row via TestController'
-                    : (!snapshot.isWorkspaceTrusted
-                        ? 'Disabled in untrusted workspace'
-                        : (run.isActive
-                            ? 'Unavailable while run is active'
-                            : (!run.capabilities.outlineExampleGranularity
-                                ? 'Row-level rerun unsupported by framework'
-                                : 'Source file unavailable')));
-                const debugTitle = row.canDebug
-                    ? 'Debug this Examples row'
-                    : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
-                return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
-                    '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" title="Inspect step timeline for row #' + (idx + 1) + '">#' + (idx + 1) + (row.line ? ' · L' + row.line : '') + '</button></td>' +
-                    '<td><span class="meta-pill status-' + esc(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
-                    cellsHtml +
-                    '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
-                    '<td><div class="outline-row-actions">' +
-                        '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri || '') + '" data-line="' + esc(row.line || 1) + '"' + (row.canNavigate ? '' : ' disabled') + ' title="' + esc(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
-                        '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + esc(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
-                        '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + esc(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
-                    '</div></td>' +
-                '</tr>';
+
+                return '<div class="outline-block" data-block-index="' + bucket.blockIdx + '" aria-label="' + esc(block.groupName) + '">' +
+                    '<div class="outline-block-header">' +
+                        '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
+                        '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
+                    '</div>' +
+                    '<div class="outline-table-wrap">' +
+                        '<table class="outline-table" role="grid" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
+                            '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col">Duration</th><th scope="col">Actions</th></tr></thead>' +
+                            '<tbody>' + rowsHtml + '</tbody>' +
+                        '</table>' +
+                    '</div>' +
+                '</div>';
             }).join('');
 
-            return '<div class="outline-block" aria-label="' + esc(block.groupName) + '">' +
-                '<div class="outline-block-header">' +
-                    '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
-                    '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
-                '</div>' +
-                '<div class="outline-table-wrap">' +
-                    '<table class="outline-table">' +
-                        '<thead><tr><th>Row</th><th>Status</th>' + headerColsHtml + '<th>Duration</th><th>Actions</th></tr></thead>' +
-                        '<tbody>' + rowsHtml + '</tbody>' +
-                    '</table>' +
-                '</div>' +
-            '</div>';
-        }).join('');
+        const outlinePaginationHtml = renderPaginationBar({
+            page: curPage,
+            totalPages,
+            startIdx,
+            endIdx: startIdx + pageEntries.length,
+            totalItems: totalFiltered,
+            unitLabel: 'rows',
+            pageAction: 'outline-page',
+            sizeAction: 'outline-page-size',
+            viewKey: 'outline',
+            pageSize,
+            sizeOptions: [25, 50, 100, 200]
+        });
 
         return '<section class="section-card outline-results-card" aria-label="Scenario Outline Results">' +
             '<div class="section-header" style="margin-bottom:8px;">' +
                 '<h3 class="section-title">Scenario Outline Results <span style="font-weight:400;color:var(--ei-muted);">(' + view.totalRows + ' row' + (view.totalRows === 1 ? '' : 's') + ' · ' + view.blocks.length + ' Examples block' + (view.blocks.length === 1 ? '' : 's') + ')</span></h3>' +
                 (view.isPartialSelection
                     ? '<span class="meta-pill delta-warn" title="Only a subset of rows was selected for this run">Partial selection</span>'
-                    : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row to inspect its step timeline</span>') +
+                    : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row (or use ↑/↓/PageUp/PageDown/Home/End)</span>') +
             '</div>' +
+            controlsHtml +
+            hiddenSelectionBanner +
             blocksHtml +
+            outlinePaginationHtml +
         '</section>';
     }
 
     function renderSiblingStrip(run, sc, targetTab) {
         const siblings = getOutlineSiblings(run, sc);
         if (siblings.length <= 1) { return ''; }
-        const maxInline = ui.siblingsExpanded ? siblings.length : 10;
+        const maxInline = ui.siblingsExpanded ? Math.min(siblings.length, 100) : 10;
         let visible = siblings.slice(0, maxInline);
-        if (!ui.siblingsExpanded && !visible.some(s => s.id === sc.id)) {
+        if (!visible.some(s => s.id === sc.id)) {
             visible = visible.slice(0, maxInline - 1).concat([sc]);
         }
         const hiddenCount = Math.max(0, siblings.length - visible.length);
@@ -490,12 +684,14 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 '<button type="button" class="sibling-pill ' + esc(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
                     'data-action="' + (targetTab === 'failures' && isFail(sib.status) ? 'open-failure-scenario' : 'open-timeline-scenario') + '" ' +
                     'data-scenario-id="' + esc(sib.id) + '" title="' + esc(formatScenarioTitle(sib) + ' · ' + statusLabel(sib.status)) + '">' +
-                    statusSymbol(sib.status) + ' ' + esc(sib.exampleLabel || 'Row') +
+                    statusSymbol(sib.status) + ' ' + esc(formatBoundedCellText(sib.exampleLabel || 'Row', 48)) +
                 '</button>'
             ).join('') +
-            (hiddenCount > 0
+            (hiddenCount > 0 && !ui.siblingsExpanded
                 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">+' + hiddenCount + ' more</button>'
-                : (siblings.length > 10 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : '')) +
+                : (ui.siblingsExpanded && hiddenCount > 0
+                    ? '<span style="font-size:11px;color:var(--ei-muted);margin-left:4px;">+' + hiddenCount + ' more in Scenario Outline Results table</span><button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>'
+                    : (siblings.length > 10 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : ''))) +
         '</div>';
     }
 
