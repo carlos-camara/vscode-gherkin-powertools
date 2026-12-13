@@ -3114,9 +3114,29 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 return baseFile ? ('ParserError: Failed to parse ' + baseFile) : shortenErrPaths(lines[parseIdx]);
             }
             if (lines.some(l => /^Traceback \\(most recent call last\\):/i.test(l))) {
+                let lastFrameIdx = -1;
+                for (let i = 0; i < lines.length; i++) {
+                    if (/^File\\s+"/.test(lines[i]) || /^at\\s+/.test(lines[i])) {
+                        lastFrameIdx = i;
+                    }
+                }
+                const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
+                for (let i = tailStart; i < lines.length; i++) {
+                    const line = lines[i];
+                    if (/^Traceback \\(most recent call last\\):/i.test(line) || /^File\\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                        continue;
+                    }
+                    if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\b\\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
+                        const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\s*:\\s*$/i.test(line);
+                        if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                            return shortenErrPaths(line + ' ' + lines[i + 1]);
+                        }
+                        return shortenErrPaths(line);
+                    }
+                }
                 for (let i = lines.length - 1; i >= 0; i--) {
                     const line = lines[i];
-                    if (!/^Traceback \\(most recent call last\\):/i.test(line) && !/^File\\s+"/.test(line) && !/^\\^+$/.test(line)) {
+                    if (!/^Traceback \\(most recent call last\\):/i.test(line) && !/^File\\s+"/.test(line) && !/^[~^]+$/.test(line)) {
                         return shortenErrPaths(line);
                     }
                 }
@@ -3800,9 +3820,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '<div class="kpi-sub">' + topCum.callCount + '× · ' + esc(topCum.stepText) + '</div>' +
                       '</button>'
                     : '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' +
-                        '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('alert', 12) + '</span><span>Error Groups</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
+                        '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                         '<div class="kpi-value">' + (run.failureClusters ? run.failureClusters.length : 0) + '</div>' +
-                        '<div class="kpi-sub">' + (failedTotal > 0 ? 'distinct root causes' : 'clean execution') + '</div>' +
+                        '<div class="kpi-sub">' + (failedTotal > 0 ? 'similar failure groups' : 'clean execution') + '</div>' +
                       '</div>') +
             '</div>' +
         '</section>';
@@ -4289,13 +4309,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         const srcLabel = errLoc && errLoc.displayPath ? (errLoc.displayPath + ':' + srcLine) : 'Source';
                         const firstScId = firstSc ? firstSc.id : '';
 
-                        return '<div class="failure-summary-card" role="group" aria-label="Failure group: ' + esc(cl.signature) + '">' +
-                            '<button type="button" class="failure-card-main" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '">' +
+                        return '<div class="failure-summary-card" role="group" aria-label="Similar failure group: ' + esc(cl.signature) + '">' +
+                            '<button type="button" class="failure-card-main" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + ') — heuristic grouping, not a proven root cause') + '">' +
                                 '<span class="cause-count-badge' + (isInfra ? ' is-error' : '') + '" aria-hidden="true">' + cl.count + '×</span>' +
                                 '<span class="failure-card-body">' +
                                     '<div class="failure-err-snippet' + (isInfra ? ' is-error' : '') + '" style="margin-top:0;" title="' + esc(cl.sampleMessage || cl.signature) + '">' + formatErrorSnippetHtml(cl.sampleMessage || cl.signature, isInfra) + '</div>' +
                                     '<div class="failure-card-meta" style="margin-top:5px;">' +
-                                        (distinctFeats.length > 0 ? '<span>' + esc(distinctFeats.slice(0, 2).join(', ') + (distinctFeats.length > 2 ? ' +' + (distinctFeats.length - 2) : '')) + '</span>' : '') +
+                                        (cl.sourceFrame ? '<span>' + esc(cl.sourceFrame) + '</span>' : '') +
+                                        (distinctFeats.length > 0 ? '<span>' + (cl.sourceFrame ? '· ' : '') + esc(distinctFeats.slice(0, 2).join(', ') + (distinctFeats.length > 2 ? ' +' + (distinctFeats.length - 2) : '')) + '</span>' : '') +
                                         (affectedSummary ? '<span style="opacity:0.85;">· ' + esc(affectedSummary) + '</span>' : '') +
                                     '</div>' +
                                 '</span>' +
@@ -4304,7 +4325,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                                 (srcUri && run.capabilities.sourceNavigation
                                     ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open source at ' + esc(srcLabel) + '">' + svgIcon('file', 12) + '<span>' + esc(srcLabel) + '</span></button>'
                                     : '') +
-                                '<button type="button" class="btn compact" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="Inspect all ' + cl.count + ' scenarios in Failures"><span>Inspect</span>' + svgIcon('chevronRight', 12) + '</button>' +
+                                '<button type="button" class="btn compact" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="Inspect all ' + cl.count + ' similar failures in Failures"><span>Inspect</span>' + svgIcon('chevronRight', 12) + '</button>' +
                             '</div>' +
                         '</div>';
                     }).join('') +
@@ -4314,19 +4335,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         startIdx: grpStart,
                         endIdx: grpStart + visibleClusters.length,
                         totalItems: clusters.length,
-                        unitLabel: 'root causes',
+                        unitLabel: 'similar failure groups',
                         pageAction: 'failed-summary-page',
                         pageSize: grpPageSize
                     });
                 } else {
                     const scById = new Map(failedScenarios.map(s => [s.id, s]));
                     const rootCauseRowHtml = (clusterCount > 0 && (clusterCount > 1 || failedScenarios.length > 1))
-                        ? '<div class="root-cause-row" role="group" aria-label="Filter by failure root cause">' +
+                        ? '<div class="root-cause-row" role="group" aria-label="Filter by similar failure group">' +
                             clusters.slice(0, 5).map(cl => {
                                 const firstScId = (cl.scenarioIds && cl.scenarioIds[0]) || '';
                                 const members = (cl.scenarioIds || []).map(id => scById.get(id)).filter(Boolean);
                                 const isInfra = isClusterInfra(cl, members);
-                                return '<button type="button" class="root-cause-chip" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="' + esc('Open Failures filtered by: ' + cl.signature) + '">' +
+                                return '<button type="button" class="root-cause-chip" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="' + esc('Open Failures filtered by similar failure group (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '">' +
                                     '<span class="root-cause-count' + (isInfra ? ' is-error' : '') + '">' + cl.count + '×</span>' +
                                     '<span class="root-cause-sig">' + esc(cl.signature) + '</span>' +
                                 '</button>';
@@ -4411,7 +4432,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
             const failViewSwitchHtml = (!failedCollapsed && clusterCount > 0 && failedScenarios.length > 1)
                 ? '<div class="mini-seg" role="group" aria-label="Failed scenarios view">' +
-                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'grouped' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="grouped">By Cause (' + clusterCount + ')</button>' +
+                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'grouped' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="grouped" title="Group similar failures by deterministic fingerprint">Similar (' + clusterCount + ')</button>' +
                     '<button type="button" class="mini-seg-btn' + (activeFailView === 'scenarios' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="scenarios">Scenarios (' + failedScenarios.length + ')</button>' +
                   '</div>'
                 : '';
@@ -4425,7 +4446,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '</button>' +
                         '<span class="map-count-pill">' + failedScenarios.length + '</span>' +
                         (clusterCount > 0 && failedScenarios.length > 1
-                            ? '<span class="map-count-pill">' + (clusterCount === 1 ? '1 root cause' : clusterCount + ' root causes') + '</span>'
+                            ? '<span class="map-count-pill" title="Heuristic grouping of similar failures by fingerprint (not proven root causes)">' + (clusterCount === 1 ? '1 similar group' : clusterCount + ' similar groups') + '</span>'
                             : '') +
                     '</div>' +
                     '<div class="section-header-right">' +
@@ -4977,7 +4998,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const selIdx = filtered.findIndex(s => s.id === selected.id);
         const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive);
 
-        // Root-Cause Cluster Filter Bar with pinned right action
+        // Similar Failure Cluster Filter Bar with pinned right action
         const maxInlineClusters = ui.clustersExpanded ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
         let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
@@ -4987,7 +5008,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
             chipsHtml += clusters.slice(0, maxInlineClusters).map(cl => {
                 const shortSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
-                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc(cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(shortSig) + '</span></button>';
+                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(shortSig) + '</span></button>';
             }).join('');
             if (hiddenClusters > 0) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
@@ -4995,7 +5016,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">Show less</button>';
             }
         }
-        const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by root cause group">' +
+        const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
             '<div class="cluster-chips">' + chipsHtml + '</div>' +
             '<div class="failures-top-actions">' +
                 '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
@@ -5064,8 +5085,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const errHeadline = extractErrorHeadline(selected);
 
         const sharedRootBannerHtml = (selectedCluster && selectedCluster.count > 1)
-            ? '<div class="failure-shared-banner">' +
-                '<span><strong>Shared root cause</strong> · affects <strong>' + selectedCluster.count + ' scenarios</strong> in this run</span>' +
+            ? '<div class="failure-shared-banner" title="' + esc('Heuristic similar-failure group ' + (selectedCluster.fingerprint || selectedCluster.id) + ' (not a proven root cause)') + '">' +
+                '<span><strong>Similar failures</strong> · <strong>' + selectedCluster.count + ' scenarios</strong> share fingerprint <code>' + esc(selectedCluster.fingerprint || selectedCluster.id) + '</code></span>' +
                 (ui.failureClusterId === selectedCluster.id
                     ? '<button type="button" class="btn compact" data-action="failure-cluster" data-cluster-id="all">Show All Failures</button>'
                     : '<button type="button" class="btn compact" data-action="failure-cluster" data-cluster-id="' + esc(selectedCluster.id) + '">Filter Group (' + selectedCluster.count + ')</button>') +
@@ -5489,9 +5510,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         } else if (kind === 'errors') {
             const count = run.failureClusters ? run.failureClusters.length : 0;
             const iconColor = count > 0 ? 'var(--ei-failed)' : 'var(--ei-passed)';
-            html = '<div class="popover-title"><span style="color:' + iconColor + ';">' + svgIcon('alert', 12) + '</span><span>Error Groups</span></div>' +
-                '<div class="popover-body">Automatically groups failed scenarios that share the same underlying exception or assertion signature (<strong>' + count + '</strong> distinct group' + (count === 1 ? '' : 's') + ').</div>' +
-                (count > 0 ? '<div style="font-size:10.5px;color:var(--ei-muted);margin-top:5px;">Click this card to inspect failure groups in the Failures tab.</div>' : '');
+            html = '<div class="popover-title"><span style="color:' + iconColor + ';">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></div>' +
+                '<div class="popover-body">Heuristically groups failed scenarios with similar exception, message, and source fingerprints (<strong>' + count + '</strong> similar failure group' + (count === 1 ? '' : 's') + '; not proven root causes).</div>' +
+                (count > 0 ? '<div style="font-size:10.5px;color:var(--ei-muted);margin-top:5px;">Click this card to inspect similar failure groups in the Failures tab.</div>' : '');
         } else if (kind === 'perf') {
             html = '<div class="popover-title"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Performance & Bottlenecks</span></div>' +
                 '<ul class="popover-list" style="margin-top:2px;">' +

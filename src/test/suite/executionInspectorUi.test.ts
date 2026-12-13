@@ -1004,4 +1004,58 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             recent.dispose();
         }
     });
+
+    test('Inspector UI exposes versioned failure fingerprints and labels groups as similar failures rather than proven root causes', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'fp-ui-run',
+            name: 'Similar Failures UI Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/fp-ui',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'fp-ui-run', scenarioId: 'f-1', featureId: 'f', featureName: 'Orders', scenarioName: 'Order A', timestamp: 1010 });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'fp-ui-run',
+            scenarioId: 'f-1',
+            status: 'failed',
+            error: { message: 'TimeoutError: Upstream timeout req_11223344', exceptionType: 'TimeoutError' },
+            endTime: 1050
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'fp-ui-run', scenarioId: 'f-2', featureId: 'f', featureName: 'Orders', scenarioName: 'Order B', timestamp: 1060 });
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId: 'fp-ui-run',
+            scenarioId: 'f-2',
+            status: 'failed',
+            error: { message: 'TimeoutError: Upstream timeout req_99887766', exceptionType: 'TimeoutError' },
+            endTime: 1100
+        });
+        store.applyEvent({ type: 'run_finished', runId: 'fp-ui-run', timestamp: 1120 });
+
+        const snap = buildInspectorSnapshot(store);
+        assert.strictEqual(snap.selectedRun!.failureClusters.length, 1);
+        const cluster = snap.selectedRun!.failureClusters[0];
+        assert.strictEqual(cluster.fingerprintVersion, 'v1');
+        assert.ok(/^fp:v1:[0-9a-f]{16}$/.test(cluster.fingerprint));
+        assert.strictEqual(cluster.count, 2);
+
+        const html = getExecutionInspectorHtml({ nonce: 'fpUiNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+        const scriptMatch = html.match(/<script nonce="fpUiNonce">([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch && scriptMatch[1]);
+        assert.doesNotThrow(() => {
+            // eslint-disable-next-line no-new-func
+            new Function(scriptMatch[1]);
+        }, 'Webview script must parse cleanly');
+
+        assert.ok(html.includes('Similar failures'), 'UI must label clusters as similar failures');
+        assert.ok(html.includes('similar failure groups'), 'UI must use similar-failure group terminology');
+        assert.ok(html.includes('not proven root causes'), 'UI must clarify grouping is heuristic, not proven root causes');
+        assert.ok(!html.includes('Shared root cause'), 'UI must not claim Shared root cause');
+        assert.ok(!html.includes('distinct root causes'), 'UI must not claim distinct root causes');
+    });
 });
