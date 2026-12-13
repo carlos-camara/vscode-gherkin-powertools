@@ -103,6 +103,11 @@ export interface InspectorRunDetail {
     failureClusters: FailureCluster[];
     comparisonDelta?: RunComparisonDelta;
     comparableRuns: Array<{ id: string; sequenceNumber: number; name: string }>;
+    /** Deduplicated Scenario Outline tables keyed by outline identity (O(R) JSON size). */
+    outlineResultsByKey?: Record<string, ScenarioOutlineResultsView>;
+    /** Compact `scenarioId -> outlineKey` lookup pointing into `outlineResultsByKey`. */
+    outlineKeyByScenarioId?: Record<string, string>;
+    /** Direct per-scenario lookup populated for small runs (<= 50 outline rows) or selected scenario. */
     outlineResultsByScenarioId?: Record<string, ScenarioOutlineResultsView>;
     scenarios: InspectorScenarioView[];
     output: string;

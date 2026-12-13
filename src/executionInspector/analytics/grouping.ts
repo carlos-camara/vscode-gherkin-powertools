@@ -467,22 +467,15 @@ export function assessHistoricalSourceFreshness(
  *
  * Returns `undefined` when `selected` is not a Scenario Outline example row.
  */
-export function buildScenarioOutlineResults(
+function buildScenarioOutlineResultsFromRows(
     run: ExecutionRun,
     selected: ScenarioExecution,
+    matchingRows: ScenarioExecution[],
     options?: {
         isWorkspaceTrusted?: boolean;
         sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
     }
 ): ScenarioOutlineResultsView | undefined {
-    if (!selected.isOutlineExample) {
-        return undefined;
-    }
-
-    const outlineKey = getOutlineIdentityKey(selected);
-    const matchingRows = getExecutableLeafScenarios(run).filter(
-        other => other.isOutlineExample && getOutlineIdentityKey(other) === outlineKey
-    );
     if (matchingRows.length === 0) {
         return undefined;
     }
@@ -663,9 +656,76 @@ export function buildScenarioOutlineResults(
     };
 }
 
+export function buildScenarioOutlineResults(
+    run: ExecutionRun,
+    selected: ScenarioExecution,
+    options?: {
+        isWorkspaceTrusted?: boolean;
+        sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
+    }
+): ScenarioOutlineResultsView | undefined {
+    if (!selected.isOutlineExample) {
+        return undefined;
+    }
+
+    const outlineKey = getOutlineIdentityKey(selected);
+    const matchingRows = getExecutableLeafScenarios(run).filter(
+        other => other.isOutlineExample && getOutlineIdentityKey(other) === outlineKey
+    );
+    return buildScenarioOutlineResultsFromRows(run, selected, matchingRows, options);
+}
+
+/**
+ * Single-pass O(N) builder returning deduplicated Scenario Outline views keyed by
+ * outline identity plus a compact `scenarioId -> outlineKey` pointer map so JSON
+ * serialization stays strictly O(R) instead of duplicating tables O(R^2) per row.
+ */
+export function buildDeduplicatedScenarioOutlineResults(
+    run: ExecutionRun,
+    options?: {
+        isWorkspaceTrusted?: boolean;
+        sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
+    }
+): {
+    byKey: Record<string, ScenarioOutlineResultsView>;
+    keyByScenarioId: Record<string, string>;
+    totalRows: number;
+} {
+    const groupedRows = new Map<string, ScenarioExecution[]>();
+    let totalRows = 0;
+    for (const sc of getExecutableLeafScenarios(run)) {
+        if (!sc.isOutlineExample) {
+            continue;
+        }
+        totalRows++;
+        const outlineKey = getOutlineIdentityKey(sc);
+        let list = groupedRows.get(outlineKey);
+        if (!list) {
+            list = [];
+            groupedRows.set(outlineKey, list);
+        }
+        list.push(sc);
+    }
+
+    const byKey: Record<string, ScenarioOutlineResultsView> = {};
+    const keyByScenarioId: Record<string, string> = {};
+    for (const [outlineKey, rows] of groupedRows.entries()) {
+        const built = buildScenarioOutlineResultsFromRows(run, rows[0], rows, options);
+        if (!built) {
+            continue;
+        }
+        byKey[outlineKey] = built;
+        for (const sc of rows) {
+            keyByScenarioId[sc.id] = outlineKey;
+        }
+    }
+
+    return { byKey, keyByScenarioId, totalRows };
+}
+
 /**
  * Precomputes Scenario Outline Results views keyed by each outline example's `scenarioId`
- * so the Execution Inspector renders grouped Examples tables with zero duplicated logic.
+ * in a single O(N) pass so direct callers remain backwards-compatible without O(N*G) scans.
  */
 export function buildAllScenarioOutlineResults(
     run: ExecutionRun,
@@ -674,25 +734,13 @@ export function buildAllScenarioOutlineResults(
         sourceFreshnessByUri?: Readonly<Record<string, ScenarioSourceFreshness>>;
     }
 ): Record<string, ScenarioOutlineResultsView> {
-    const byOutlineKey = new Map<string, ScenarioOutlineResultsView>();
+    const { byKey, keyByScenarioId } = buildDeduplicatedScenarioOutlineResults(run, options);
     const byScenarioId: Record<string, ScenarioOutlineResultsView> = {};
-
-    for (const sc of getExecutableLeafScenarios(run)) {
-        if (!sc.isOutlineExample) {
-            continue;
+    for (const [scenarioId, key] of Object.entries(keyByScenarioId)) {
+        const view = byKey[key];
+        if (view) {
+            byScenarioId[scenarioId] = view;
         }
-        const outlineKey = getOutlineIdentityKey(sc);
-        let view = byOutlineKey.get(outlineKey);
-        if (!view) {
-            const built = buildScenarioOutlineResults(run, sc, options);
-            if (!built) {
-                continue;
-            }
-            view = built;
-            byOutlineKey.set(outlineKey, view);
-        }
-        byScenarioId[sc.id] = view;
     }
-
     return byScenarioId;
 }

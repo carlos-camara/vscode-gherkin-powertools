@@ -6,6 +6,7 @@ import {
     ExecutionError,
     ExecutionSelectionState,
     InspectorUiState,
+    ScenarioOutlineResultsView,
     ScenarioSourceFreshness,
     assessHistoricalSourceFreshness,
     cleanErrorMessageForDisplay,
@@ -198,6 +199,15 @@ export function buildInspectorSnapshot(
                 sourceFreshnessByUri
             }
         });
+        let compactOutlineByScenarioId: Record<string, ScenarioOutlineResultsView> | undefined;
+        if (analytics.outlineTotalRows > 0 && analytics.outlineTotalRows <= 50) {
+            compactOutlineByScenarioId = analytics.outlineResultsByScenarioId;
+        } else if (selection.scenarioId && analytics.outlineKeyByScenarioId[selection.scenarioId]) {
+            const key = analytics.outlineKeyByScenarioId[selection.scenarioId];
+            if (analytics.outlineResultsByKey[key]) {
+                compactOutlineByScenarioId = { [selection.scenarioId]: analytics.outlineResultsByKey[key] };
+            }
+        }
 
         selectedRunDetail = {
             id: selectedRun.id,
@@ -226,7 +236,9 @@ export function buildInspectorSnapshot(
             failureClusters: analytics.failureClusters,
             comparisonDelta: analytics.comparisonDelta,
             comparableRuns: analytics.comparableRuns,
-            outlineResultsByScenarioId: analytics.outlineResultsByScenarioId,
+            outlineResultsByKey: Object.keys(analytics.outlineResultsByKey).length > 0 ? analytics.outlineResultsByKey : undefined,
+            outlineKeyByScenarioId: Object.keys(analytics.outlineKeyByScenarioId).length > 0 ? analytics.outlineKeyByScenarioId : undefined,
+            outlineResultsByScenarioId: compactOutlineByScenarioId,
             scenarios: leafScenarios.map(sc => {
                 const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
                 const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
