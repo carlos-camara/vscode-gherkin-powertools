@@ -228,9 +228,13 @@ export class WorkspaceGraph {
     }
 
     private isInitialized = false;
+    private disposed = false;
 
     private initPromise: Promise<void> | null = null;
-    public async initialize(): Promise<void> {
+    public async initialize(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         if (this.isInitialized || this.initPromise) {
             return this.initPromise || Promise.resolve();
         }
@@ -238,17 +242,31 @@ export class WorkspaceGraph {
         this.initPromise = (async () => {
             try {
                 const allDefs = await this.symbolCache.getAllStepDefinitions();
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
                 const pythonUris = new Set(allDefs.map(d => d.uri.toString()));
                 for (const uriStr of pythonUris) {
+                    if (this.disposed || token?.isCancellationRequested) {
+                        return;
+                    }
                     await this.indexPythonFile(vscode.Uri.parse(uriStr));
                 }
 
                 const featureUris = await featureDiscoveryService.getFeatureFiles();
                 for (const uri of featureUris) {
+                    if (this.disposed || token?.isCancellationRequested) {
+                        return;
+                    }
                     await this.indexFeatureFile(uri);
                 }
-                this.isInitialized = true;
+                if (!this.disposed && !token?.isCancellationRequested) {
+                    this.isInitialized = true;
+                }
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
                 logger.error(`WorkspaceGraph: Error during initialization`, err);
                 throw err;
             } finally {
@@ -715,7 +733,9 @@ export class WorkspaceGraph {
     }
 
     public dispose() {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.currentGeneration = new WorkspaceGraphGeneration(this.currentGeneration.version + 1, new Map(), new Map(), new Set());
     }
 }

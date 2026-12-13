@@ -167,10 +167,11 @@ This process is strictly orchestrated by the `DeferredBootstrap` component, whic
 
 ### Activation Submodules
 The extension bootstrap is broken down into clean submodules under `src/activation/`:
-1. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
-2. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
-3. **`commands.ts`**: Registers all user-facing Command Palette commands.
-4. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
+1. **`lifecycle.ts`**: Coordinates each activation generation via `ExtensionLifecycle`—propagating a cooperative `CancellationToken`, preventing late registrations after disposal (`register()`), tracking `degraded` vs `failed` states, disposing partially initialized services in LIFO order, and safely superseding prior generations on repeated activation.
+2. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
+3. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
+4. **`commands.ts`**: Registers all user-facing Command Palette commands.
+5. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
 
 ### Lifecycle Diagram
 
@@ -230,9 +231,11 @@ To ensure high availability of critical services (like file watchers), the initi
 - **Dependent Capabilities** (e.g., Workspace Graph): Only execute if their parent (Symbol Cache) initializes successfully.
 
 ### Safety & Idempotency
-- **Bounded Exponential Retries**: I/O-bound caches utilize a `runWithRetry` helper. They automatically recover from transient read errors (up to 3 attempts with exponential backoff) without causing retry storms.
-- **Cancellable Contexts**: The internal `CancellationToken` is checked at every step—before tasks start, during retries, and before chaining dependent tasks—preventing orphan subscriptions if VS Code deactivates early.
-- **Fail-Safe Cleanup**: The state machine tracks every capability (`pending`, `running`, `ready`, `failed`, `cancelled`). Single-capability failures isolate their state, keeping the overall extension responsive.
+- **Bounded Cancellable Retries**: I/O-bound caches utilize `runWithRetry` with a cancellable backoff timer (`cancellableDelay`), recovering from transient read errors (up to 3 attempts) while immediately clearing timer handles on deactivation.
+- **Cooperative Cancellation & No Late Registrations**: `ExtensionLifecycle` links its cooperative `CancellationToken` to `activate()`, `DeferredBootstrap`, `SymbolCache`, `FeatureCache`, `WorkspaceGraph`, and watcher callbacks.
+  Any disposable passed to `register()` after cancellation or disposal is immediately disposed instead of being pushed to `context.subscriptions`.
+- **Degraded Tracking & Visible Essential Failures**: `DeferredBootstrap.getHealthSummary()` and `ExtensionLifecycle.getSnapshot()` track `healthy`, `degraded`, `failed`, `cancelled`, and `disposed` phases.
+  Optional and dependent failures record degraded state without crashing core features, whereas essential failures surface a visible error notification and dispose partially initialized services in LIFO order.
 
 ## Workspace Relationship Graph
 

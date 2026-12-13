@@ -177,6 +177,7 @@ export class SymbolCache {
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -246,11 +247,16 @@ export class SymbolCache {
     }
 
     public dispose(): void {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.clear();
     }
 
-    public ensureInitialized(): Promise<void> {
+    public ensureInitialized(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return Promise.resolve();
+        }
         if (this.state === 'initializing' || this.state === 'ready') {
             return this.initPromise!;
         }
@@ -259,12 +265,34 @@ export class SymbolCache {
         this.initPromise = (async () => {
             try {
                 const stepFiles = await discoveryService.getStepFiles();
-                await Promise.all(stepFiles.map(file => this.updateFile(file)));
+                if (this.disposed || token?.isCancellationRequested) {
+                    this.state = 'uninitialized';
+                    this.initPromise = null;
+                    return;
+                }
+                for (const file of stepFiles) {
+                    if (this.disposed || token?.isCancellationRequested) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                        return;
+                    }
+                    await this.updateFile(file);
+                }
 
+                if (this.disposed || token?.isCancellationRequested) {
+                    this.state = 'uninitialized';
+                    this.initPromise = null;
+                    return;
+                }
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Symbol cache initialized with ${stepFiles.length} files.`);
                 this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: vscode.Uri.parse('file:///symbolCache/ready') });
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    this.state = 'uninitialized';
+                    this.initPromise = null;
+                    return;
+                }
                 this.state = 'failed';
                 logger.error('Error initializing symbol cache:', err);
                 throw err;
@@ -532,6 +560,7 @@ export class FeatureCache {
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -582,7 +611,10 @@ export class FeatureCache {
         });
     }
 
-    public ensureInitialized(): Promise<void> {
+    public ensureInitialized(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return Promise.resolve();
+        }
         if (this.state === 'ready' || this.state === 'initializing') {
             return this.initPromise!;
         }
@@ -592,11 +624,26 @@ export class FeatureCache {
             try {
                 const featureFiles = await featureDiscoveryService.getFeatureFiles();
                 for (const file of featureFiles) {
+                    if (this.disposed || token?.isCancellationRequested) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                        return;
+                    }
                     await this.updateFile(file);
+                }
+                if (this.disposed || token?.isCancellationRequested) {
+                    this.state = 'uninitialized';
+                    this.initPromise = null;
+                    return;
                 }
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Feature cache initialized with ${featureFiles.length} files.`);
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    this.state = 'uninitialized';
+                    this.initPromise = null;
+                    return;
+                }
                 this.state = 'failed';
                 logger.error('Error initializing feature cache:', err);
                 throw err;
@@ -870,7 +917,9 @@ export class FeatureCache {
     }
 
     public dispose(): void {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.clear();
     }
 }
