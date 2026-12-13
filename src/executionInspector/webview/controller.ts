@@ -14,7 +14,8 @@ import {
     formatExecutionSummaryMarkdown,
     isFailureStatus,
     isTerminalRunStatus,
-    normalizeCanonicalComparisonUri
+    normalizeCanonicalComparisonUri,
+    resolveBaselineRun
 } from '../models';
 import { ExecutionResultStore } from '../store';
 import { SymbolCache } from '../../cache';
@@ -153,6 +154,21 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
     public getUiState(): InspectorUiState {
         return { ...this.uiState };
+    }
+
+    /**
+     * Builds the canonical Markdown summary for `runId` using the controller's active
+     * baseline selection (`compareRunId`) and the pure analytics services, guaranteeing
+     * exact parity between the Inspector UI and Markdown exports.
+     */
+    public buildMarkdownExport(runId: string): string | undefined {
+        const run = this.store.getRun(runId);
+        if (!run) {
+            return undefined;
+        }
+        const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
+        const delta = computeRunComparisonDelta(run, baseline);
+        return formatExecutionSummaryMarkdown(run, delta);
     }
 
     private buildSnapshotForPanel(): InspectorSnapshot {
@@ -304,12 +320,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
             case 'exportMarkdown': {
                 const run = this.store.getRun(msg.runId);
-                if (!run) {
+                const markdown = this.buildMarkdownExport(msg.runId);
+                if (!run || !markdown) {
                     return;
                 }
-                const prev = this.store.getPreviousCompletedRun(run.id);
-                const delta = computeRunComparisonDelta(run, prev);
-                const markdown = formatExecutionSummaryMarkdown(run, delta);
                 await vscode.env.clipboard.writeText(markdown);
                 vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
                 return;
