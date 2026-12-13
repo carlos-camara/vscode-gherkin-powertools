@@ -75,9 +75,9 @@ export class BehaveFileDiscoveryService {
 
     public getIgnoreGlobs(uri?: vscode.Uri): string[] {
         if (this.configService) {
-            return this.configService.getConfiguration(uri)?.behave?.ignoreGlobs || ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'];
+            return this.configService.getConfiguration(uri)?.behave?.ignoreGlobs || ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'];
         }
-        return ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'];
+        return ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'];
     }
 
     public getGlobPattern(uri?: vscode.Uri): string {

@@ -143,6 +143,38 @@ To keep the Execution Inspector responsive on 5,000-row `Scenario Outline` table
   - Table, Failures, and Execution Map filters never silently overwrite `snapshot.selection.scenarioId`; when a filter hides the selected row, an explicit banner preserves selection with a one-click reset (plus **Go to Selected** when on another page).
 - **Long-Cell Bounds & Responsive `resize` Handling:** Cell text and tooltips are bounded before HTML serialization (`160` / `96` / `56` chars by viewport tier `wide` / `medium` / `compact`, tooltips capped at `400` chars with length disclosure), updated on debounced `window.resize` events without losing selection.
 
+## Large Workspace Indexing Benchmarks (`npm run bench:workspace`)
+
+`scripts/benchmark-workspace-indexing.js` generates reproducible on-disk `.feature` and Python Behave step-definition workspaces (`100` to `10,000` test cases, plus excluded-folder noise and rapid-change bursts).
+It exercises the compiled production `BehaveFileDiscoveryService`, `FeatureDiscoveryService`, `AstRepository`, `SymbolCache`, `FeatureCache`, and `WorkspaceGraph` modules while recording `monitorEventLoopDelay` responsiveness and heap delta.
+
+### Measured Results (`release/1.8.9` vs Stable Release `v1.8.8` / `main`)
+
+Recorded on `2026-12-13` using Node `v26.14.0` (V8 `14.6.202.34-node.58`) on an Intel Core i7-12700H (20 logical cores, 31.7 GB RAM, `win32 10.0.26300 x64`):
+
+| Workload | Cases | Features / Steps | `v1.8.8` Cold (ms) | `1.8.9` Cold (ms) | `1.8.9` Warm (ms) | `1.8.9` Incr. (ms) | Graph Nodes | Heap Delta (MB) | Max Loop Lag (ms) |
+|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 cases | 100 | 5 / 5 | 2,012.95 | 60.24 | 1.37 | 308.65 | 286 | 5.07 | 34.67 |
+| 1,000 cases | 1,000 | 25 / 17 | 8,174.16 | 62.06 | 5.20 | 305.80 | 3,343 | 8.26 | 13.35 |
+| 5,000 cases | 5,000 | 100 / 36 | — | 568.13 | 21.93 | 312.23 | 17,412 | 40.93 | 21.02 |
+| 10,000 cases | 10,000 | 200 / 50 | — | 2,012.43 | 41.13 | 304.62 | 34,776 | 69.69 | 37.26 |
+| Excluded folders (800 noise) | 200 | 10 / 5 | 3,510.29 (40 leaked) | 39.44 (0 leaked) | 1.94 | 313.35 | 521 | -0.27 | 9.87 |
+| Rapid changes (25 edits) | 200 | 10 / 5 | 3,458.46 (stale AST) | 13.05 | 1.59 | 314.29 | 521 | -19.40 | 0.00 |
+
+### Bottlenecks Fixed & Regression Budgets
+Benchmarking `v1.8.8` (`main`) uncovered three major indexing bottlenecks fixed in `release/1.8.9`:
+1. `SymbolCache.ensureInitialized()` and `FeatureCache.ensureInitialized()` previously awaited the 300 ms interactive typing debounce sequentially per file (`O(F × 300 ms)`) and rebuilt global step indexes on every file (`O(F²)`).
+   Batching cold-start reads (`CONCURRENCY = 12`) with a single `rebuildIndexes()` pass cut 100-case cold indexing **33.4×** (`2,012.95 ms → 60.24 ms`) and 1,000-case cold indexing **131.7×** (`8,174.16 ms → 62.06 ms`).
+2. `WorkspaceGraph.initialize()` previously committed one `GraphTransaction` per file (cloning `Map<string, GraphNode>` `O(F × V)` times). Building the initial generation in one batched transaction with periodic `setImmediate` yields keeps `10,000` cases (`34,776` nodes) at `2,012 ms` cold start and `37.26 ms` max event-loop lag.
+3. `BehaveFileDiscoveryService.getIgnoreGlobs()` omitted `**/.git/**` from its default ignore list (leaking `.git/hooks/steps/*.py` files); adding `**/.git/**` brings excluded-folder leakage to `0`.
+
+Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: incremental times include the 300 ms interactive typing debounce):
+- **100 cases:** discovery `<= 250 ms`, cold `<= 2,000 ms`, warm `<= 200 ms`, incremental `<= 500 ms`
+- **1,000 cases:** discovery `<= 500 ms`, cold `<= 6,000 ms`, warm `<= 600 ms`, incremental `<= 600 ms`
+- **5,000 cases:** discovery `<= 1,500 ms`, cold `<= 20,000 ms`, warm `<= 2,500 ms`, incremental `<= 1,000 ms`
+- **10,000 cases:** discovery `<= 3,000 ms`, cold `<= 40,000 ms`, warm `<= 5,000 ms`, incremental `<= 1,500 ms`
+- **Excluded folders:** `0` leaked excluded files, discovery `<= 1,500 ms`, cold `<= 3,000 ms`
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:
