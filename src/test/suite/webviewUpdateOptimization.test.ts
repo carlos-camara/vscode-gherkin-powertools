@@ -229,6 +229,9 @@ suite('Webview Snapshot & Rendering Update Optimization Test Suite', () => {
             for (const msg of harness.postedMessages) {
                 assert.strictEqual(msg.type, 'selection_patch');
                 assert.ok(validateInspectorHostMessage(msg), 'Each selection_patch must satisfy host protocol validation');
+                if (msg.type === 'selection_patch') {
+                    assert.strictEqual(msg.selection.runId, 'run-inc-1', 'selection_patch must normalize runId identically to full snapshots');
+                }
                 const patchBytes = Buffer.byteLength(JSON.stringify(msg), 'utf8');
                 assert.ok(
                     patchBytes * 10 < fullSnapshotSize,
@@ -236,10 +239,10 @@ suite('Webview Snapshot & Rendering Update Optimization Test Suite', () => {
                 );
             }
 
-            // Streaming output appends should coalesce into a single lightweight output_patch
-            store.applyEvent({ type: 'output_appended', runId: 'run-inc-1', text: 'line 1\n' });
+            // Streaming output appends should coalesce into a single lightweight ANSI-stripped output_patch
+            store.applyEvent({ type: 'output_appended', runId: 'run-inc-1', text: '\x1b[32mline 1\x1b[0m\n' });
             store.applyEvent({ type: 'output_appended', runId: 'run-inc-1', text: 'line 2\n' });
-            store.applyEvent({ type: 'output_appended', runId: 'run-inc-1', text: 'line 3\n' });
+            store.applyEvent({ type: 'output_appended', runId: 'run-inc-1', text: '\x1b[31mline 3\x1b[0m\n' });
             await delay(55);
 
             const outputPatches = harness.postedMessages.filter(m => m.type === 'output_patch');
@@ -248,7 +251,7 @@ suite('Webview Snapshot & Rendering Update Optimization Test Suite', () => {
             assert.ok(validateInspectorHostMessage(outMsg), 'output_patch must satisfy host protocol validation');
             if (outMsg.type === 'output_patch') {
                 assert.strictEqual(outMsg.runId, 'run-inc-1');
-                assert.strictEqual(outMsg.outputDelta, 'line 1\nline 2\nline 3\n');
+                assert.strictEqual(outMsg.outputDelta, 'line 1\nline 2\nline 3\n', 'output_patch must strip ANSI escape codes consistently with full snapshots');
             }
 
             const metrics = controller.getUpdateMetrics();
@@ -720,6 +723,47 @@ suite('Webview Snapshot & Rendering Update Optimization Test Suite', () => {
             assert.strictEqual(domStats.mainWrites, 2, 'Changed main content should update main slot');
             assert.strictEqual(domStats.focusRestores, 1, 'Active search input focus must be restored');
             assert.deepStrictEqual(domStats.restoredSelection, [2, 5], 'Selection range [start, end] must be preserved');
+
+            // 6. Changing scenario via selection_patch without stepId clears stale selectedStepId
+            dispatch({
+                protocolVersion: 1,
+                type: 'selection_patch',
+                version: 6,
+                selection: {
+                    runId: 'run-dom',
+                    tab: 'timeline',
+                    scenarioId: changedSnapshot.selectedRun.scenarios[0].id,
+                    stepId: `${changedSnapshot.selectedRun.scenarios[0].id}#step:0`,
+                    showOutput: true
+                }
+            });
+            const postedBeforeSwitch = postedToHost.length;
+            dispatch({
+                protocolVersion: 1,
+                type: 'selection_patch',
+                version: 7,
+                selection: {
+                    runId: 'run-dom',
+                    tab: 'timeline',
+                    scenarioId: changedSnapshot.selectedRun.scenarios[1].id,
+                    showOutput: true
+                }
+            });
+            const lastUiSync = postedToHost
+                .slice(postedBeforeSwitch)
+                .reverse()
+                .find((m: any) => m && m.type === 'syncUiState') as any;
+            assert.ok(lastUiSync, 'Expected syncUiState after switching scenario');
+            assert.notStrictEqual(
+                lastUiSync.uiState.selectedStepId,
+                `${changedSnapshot.selectedRun.scenarios[0].id}#step:0`,
+                'Switching scenario without stepId must not retain previous scenario selectedStepId'
+            );
+            assert.strictEqual(
+                lastUiSync.uiState.selectedStepId,
+                `${changedSnapshot.selectedRun.scenarios[1].id}#step:0`,
+                'Timeline should advance selectedStepId to the newly selected scenario step'
+            );
         } finally {
             store.dispose();
         }

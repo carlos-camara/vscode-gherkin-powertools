@@ -15,7 +15,8 @@ import {
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
-    resolveBaselineRun
+    resolveBaselineRun,
+    stripAnsi
 } from '../models';
 import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
@@ -34,7 +35,7 @@ import {
     INSPECTOR_PROTOCOL_VERSION,
     validateInspectorMessage
 } from './messageValidation';
-import { buildInspectorSnapshot } from './viewModels';
+import { buildInspectorSnapshot, resolveSelectionForRun } from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 
 const MAX_COALESCED_OUTPUT_PATCH_CHARS = 64 * 1024;
@@ -442,6 +443,30 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }, this.throttleMs);
     }
 
+    private emitOutputPatch(patch: PendingOutputPatch): void {
+        const cleanOutputDelta = stripAnsi(patch.outputDelta);
+        const cleanScenarioDelta =
+            patch.scenarioId && patch.scenarioOutputDelta !== undefined
+                ? stripAnsi(patch.scenarioOutputDelta)
+                : undefined;
+        if (!cleanOutputDelta && !cleanScenarioDelta) {
+            return;
+        }
+        const version = ++this.updateVersion;
+        this.metrics.incrementalPatchesSent++;
+        this.metrics.outputPatchesSent++;
+        this.postHostMessage({
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'output_patch',
+            version,
+            runId: patch.runId,
+            outputDelta: cleanOutputDelta,
+            ...(patch.scenarioId && cleanScenarioDelta !== undefined
+                ? { scenarioId: patch.scenarioId, scenarioOutputDelta: cleanScenarioDelta }
+                : {})
+        });
+    }
+
     private flushPendingUpdate(): void {
         if (this.disposed || !this.panel) {
             return;
@@ -462,19 +487,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 this.pushUpdateImmediate();
                 return;
             }
-            const version = ++this.updateVersion;
-            this.metrics.incrementalPatchesSent++;
-            this.metrics.outputPatchesSent++;
-            this.postHostMessage({
-                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
-                type: 'output_patch',
-                version,
-                runId: patch.runId,
-                outputDelta: patch.outputDelta,
-                ...(patch.scenarioId
-                    ? { scenarioId: patch.scenarioId, scenarioOutputDelta: patch.scenarioOutputDelta }
-                    : {})
-            });
+            this.emitOutputPatch(patch);
             if (this.dirtySelection && !this.deliveryDesynced) {
                 this.pushSelectionOrFullUpdate();
             }
@@ -494,7 +507,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.metrics.skippedWhileHidden++;
             return;
         }
-        const selectedRunId = this.store.getSelectedRun()?.id;
+        const selectedRun = this.store.getSelectedRun();
+        const selectedRunId = selectedRun?.id;
         if (
             this.dirtyData ||
             this.deliveryDesynced ||
@@ -510,19 +524,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.clearUpdateTimer();
             const patch = this.pendingOutputPatch;
             this.pendingOutputPatch = undefined;
-            const outVersion = ++this.updateVersion;
-            this.metrics.incrementalPatchesSent++;
-            this.metrics.outputPatchesSent++;
-            this.postHostMessage({
-                protocolVersion: INSPECTOR_PROTOCOL_VERSION,
-                type: 'output_patch',
-                version: outVersion,
-                runId: patch.runId,
-                outputDelta: patch.outputDelta,
-                ...(patch.scenarioId
-                    ? { scenarioId: patch.scenarioId, scenarioOutputDelta: patch.scenarioOutputDelta }
-                    : {})
-            });
+            this.emitOutputPatch(patch);
             if (this.deliveryDesynced) {
                 return;
             }
@@ -536,7 +538,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             protocolVersion: INSPECTOR_PROTOCOL_VERSION,
             type: 'selection_patch',
             version,
-            selection: this.store.getSelection(),
+            selection: resolveSelectionForRun(this.store.getSelection(), selectedRun),
             isExecutionSidebarVisible: this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
         });
     }

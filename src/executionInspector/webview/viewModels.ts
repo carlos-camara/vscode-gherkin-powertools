@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
     ExecutionError,
+    ExecutionRun,
     ExecutionSelectionState,
     InspectorUiState,
     ScenarioOutlineResultsView,
@@ -81,6 +82,43 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?:
         location: inferredLocation,
         stackLinks
     };
+}
+
+/**
+ * Resolves and normalizes an `ExecutionSelectionState` against a concrete run's
+ * executable leaf scenarios so full snapshots and incremental `selection_patch`
+ * messages always agree on `runId`, `scenarioId`, `exampleId`, and `stepId`.
+ */
+export function resolveSelectionForRun(
+    selection: ExecutionSelectionState,
+    run?: Pick<ExecutionRun, 'id' | 'scenarios'>
+): ExecutionSelectionState {
+    const resolvedSelection: ExecutionSelectionState = {
+        ...selection,
+        runId: run?.id
+    };
+    if (run && resolvedSelection.scenarioId) {
+        const leafScenarios = getExecutableLeafScenarios(run);
+        const matchedSc = leafScenarios.find(
+            s => s.id === resolvedSelection.scenarioId || s.exampleId === resolvedSelection.scenarioId
+        );
+        if (!matchedSc) {
+            resolvedSelection.scenarioId = undefined;
+            resolvedSelection.exampleId = undefined;
+            resolvedSelection.stepId = undefined;
+        } else {
+            resolvedSelection.scenarioId = matchedSc.id;
+            resolvedSelection.exampleId = matchedSc.exampleId;
+            if (resolvedSelection.stepId && !matchedSc.steps.some(st => st.id === resolvedSelection.stepId)) {
+                resolvedSelection.stepId = undefined;
+            }
+        }
+    } else if (!run) {
+        resolvedSelection.scenarioId = undefined;
+        resolvedSelection.exampleId = undefined;
+        resolvedSelection.stepId = undefined;
+    }
+    return resolvedSelection;
 }
 
 /**
@@ -265,30 +303,7 @@ export function buildInspectorSnapshot(
         };
     }
 
-    const resolvedSelection: ExecutionSelectionState = {
-        ...selection,
-        runId: selectedRun?.id
-    };
-    if (selectedRunDetail && resolvedSelection.scenarioId) {
-        const matchedSc = selectedRunDetail.scenarios.find(
-            s => s.id === resolvedSelection.scenarioId || s.exampleId === resolvedSelection.scenarioId
-        );
-        if (!matchedSc) {
-            resolvedSelection.scenarioId = undefined;
-            resolvedSelection.exampleId = undefined;
-            resolvedSelection.stepId = undefined;
-        } else {
-            resolvedSelection.scenarioId = matchedSc.id;
-            resolvedSelection.exampleId = matchedSc.exampleId;
-            if (resolvedSelection.stepId && !matchedSc.steps.some(st => st.id === resolvedSelection.stepId)) {
-                resolvedSelection.stepId = undefined;
-            }
-        }
-    } else if (!selectedRunDetail) {
-        resolvedSelection.scenarioId = undefined;
-        resolvedSelection.exampleId = undefined;
-        resolvedSelection.stepId = undefined;
-    }
+    const resolvedSelection = resolveSelectionForRun(selection, selectedRun);
 
     return {
         runs,

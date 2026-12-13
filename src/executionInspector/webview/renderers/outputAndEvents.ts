@@ -302,6 +302,9 @@ export function getOutputAndEventsScript(): string {
         const pre = outputSlot ? outputSlot.querySelector('.output-pre') : null;
         const hasSearch = Boolean(ui.outputSearch && ui.outputSearch.trim().length > 0);
         const selectedScenario = ui.outputScope === 'scenario' ? getSelectedScenario(run, snapshot.selection.tab === 'failures') : null;
+        if (ui.outputScope === 'scenario' && (!selectedScenario || !matchedScenario || selectedScenario.id !== matchedScenario.id)) {
+            return;
+        }
         const canDirectAppend =
             Boolean(pre) &&
             !hasSearch &&
@@ -1094,7 +1097,9 @@ export function getOutputAndEventsScript(): string {
             if (typeof msg.isExecutionSidebarVisible === 'boolean') {
                 snapshot.isExecutionSidebarVisible = msg.isExecutionSidebarVisible;
             }
-            if (nextSel.stepId) {
+            if (prevSel.scenarioId !== nextSel.scenarioId) {
+                ui.selectedStepId = nextSel.stepId || null;
+            } else if (nextSel.stepId) {
                 ui.selectedStepId = nextSel.stepId;
             }
             const onlySidebarChanged =
