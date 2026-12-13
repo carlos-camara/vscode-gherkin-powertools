@@ -25,9 +25,14 @@ import { dialectService } from '../../dialect';
 import {
     ExecutionSidebarVisibilitySource,
     ExecutionTargetRunner,
+    InspectorHostMessage,
     InspectorSnapshot
 } from './types';
-import { validateInspectorMessage } from './messageValidation';
+import {
+    ALLOWED_INSPECTOR_HOST_COMMANDS,
+    INSPECTOR_PROTOCOL_VERSION,
+    validateInspectorMessage
+} from './messageValidation';
 import { buildInspectorSnapshot } from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 
@@ -143,6 +148,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 this.cleanupPanel();
             }),
             panel.webview.onDidReceiveMessage((raw) => {
+                if (this.disposed || this.panel !== panel) {
+                    return;
+                }
                 void this.handleWebviewMessage(raw);
             })
         );
@@ -234,8 +242,24 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }, this.throttleMs);
     }
 
+    private postHostMessage(message: InspectorHostMessage): void {
+        if (this.disposed || !this.panel) {
+            return;
+        }
+        try {
+            const result = this.panel.webview.postMessage(message);
+            if (result && typeof (result as PromiseLike<boolean>).then === 'function') {
+                void Promise.resolve(result).catch(() => {
+                    // Ignore late rejection if panel disposed mid-post
+                });
+            }
+        } catch {
+            // Ignore synchronous postMessage errors on disposed webviews
+        }
+    }
+
     private pushUpdateImmediate(): void {
-        if (!this.panel) {
+        if (this.disposed || !this.panel) {
             return;
         }
         if (this.updateTimer) {
@@ -243,10 +267,17 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.updateTimer = undefined;
         }
         const payload = this.buildSnapshotForPanel();
-        void this.panel.webview.postMessage({ type: 'snapshot', payload });
+        this.postHostMessage({
+            protocolVersion: INSPECTOR_PROTOCOL_VERSION,
+            type: 'snapshot',
+            payload
+        });
     }
 
     public async handleWebviewMessage(raw: unknown): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
         const msg = validateInspectorMessage(raw);
         if (!msg) {
             return;
@@ -286,6 +317,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 return;
 
             case 'selectScenario':
+                if (!this.store.getSelectedRun()) {
+                    return; // Reject stale scenario selection when no active/selected run exists
+                }
                 this.store.selectScenario(msg.scenarioId, msg.tab, msg.stepId);
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
                 return;
@@ -302,15 +336,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 return;
 
             case 'openTestingView':
-                await vscode.commands.executeCommand('workbench.view.testing.focus');
-                return;
-
             case 'openExecutionSidebar':
-                await vscode.commands.executeCommand('workbench.view.extension.gherkinExecution');
-                return;
-
             case 'openNativeOutput':
-                await vscode.commands.executeCommand('testing.showMostRecentOutput');
+                await vscode.commands.executeCommand(ALLOWED_INSPECTOR_HOST_COMMANDS[msg.type]);
                 return;
 
             case 'copyText':

@@ -1,3 +1,4 @@
+import { WebviewProtocolVersion } from '../../webview/messagingPrimitives';
 import * as vscode from 'vscode';
 import {
     CumulativeStepCost,
@@ -120,23 +121,30 @@ export interface InspectorSnapshot {
     isExecutionSidebarVisible: boolean;
 }
 
+export type InspectorHostMessage =
+    | {
+        protocolVersion: WebviewProtocolVersion;
+        type: 'snapshot';
+        payload: InspectorSnapshot;
+    };
+
 export type InspectorWebviewMessage =
-    | { type: 'ready' }
-    | { type: 'selectRun'; runId: string }
-    | { type: 'selectCompareRun'; compareRunId: string }
-    | { type: 'selectTab'; tab: InspectorTab; scenarioId?: string; stepId?: string }
-    | { type: 'selectScenario'; scenarioId: string; tab?: InspectorTab; stepId?: string }
-    | { type: 'syncUiState'; uiState: Partial<InspectorUiState> }
-    | { type: 'toggleOutput'; showOutput: boolean }
-    | { type: 'openSource'; uri: string; line?: number }
-    | { type: 'openStepImplementation'; runId: string; scenarioId: string; stepId: string }
-    | { type: 'resolveStepImpl'; runId: string; scenarioId: string; stepId: string }
-    | { type: 'copyText'; text: string; label?: string }
-    | { type: 'rerunScenario'; runId: string; scenarioId: string }
-    | { type: 'rerunFailed'; runId: string }
-    | { type: 'rerunRun'; runId: string }
-    | { type: 'debugScenario'; runId: string; scenarioId: string }
-    | { type: 'exportMarkdown'; runId: string }
-    | { type: 'openTestingView' }
-    | { type: 'openExecutionSidebar' }
-    | { type: 'openNativeOutput' };
+    | { protocolVersion?: WebviewProtocolVersion; type: 'ready' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'selectRun'; runId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'selectCompareRun'; compareRunId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'selectTab'; tab: InspectorTab; scenarioId?: string; stepId?: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'selectScenario'; scenarioId: string; tab?: InspectorTab; stepId?: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'syncUiState'; uiState: Partial<InspectorUiState> }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'toggleOutput'; showOutput: boolean }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openSource'; uri: string; line?: number }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openStepImplementation'; runId: string; scenarioId: string; stepId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'resolveStepImpl'; runId: string; scenarioId: string; stepId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'copyText'; text: string; label?: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'rerunScenario'; runId: string; scenarioId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'rerunFailed'; runId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'rerunRun'; runId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'debugScenario'; runId: string; scenarioId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'exportMarkdown'; runId: string }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openTestingView' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openExecutionSidebar' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openNativeOutput' };

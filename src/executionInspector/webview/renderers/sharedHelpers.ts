@@ -5,6 +5,11 @@
 export function getSharedHelpersScript(serializedSnapshot: string): string {
     return `(function () {
     const vscode = acquireVsCodeApi();
+    const PROTOCOL_VERSION = 1;
+    function postToHost(msg) {
+        if (!msg || typeof msg !== 'object') { return; }
+        vscode.postMessage(Object.assign({ protocolVersion: PROTOCOL_VERSION }, msg));
+    }
     let snapshot = ${serializedSnapshot};
 
     const initialUi = (snapshot && snapshot.uiState) || {};
@@ -60,7 +65,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const serialized = JSON.stringify(payload);
         if (serialized !== lastSyncedUiJson) {
             lastSyncedUiJson = serialized;
-            vscode.postMessage({ type: 'syncUiState', uiState: payload });
+            postToHost({ type: 'syncUiState', uiState: payload });
         }
     }
     const requestedStepImpls = new Set();

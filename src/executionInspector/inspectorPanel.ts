@@ -14,6 +14,7 @@ export {
     ExecutionSidebarVisibilitySource,
     ExecutionTargetRunner,
     InspectorErrorView,
+    InspectorHostMessage,
     InspectorRunDetail,
     InspectorRunSummary,
     InspectorScenarioView,
@@ -22,7 +23,13 @@ export {
     InspectorStepView,
     InspectorWebviewMessage
 } from './webview/types';
-export { validateInspectorMessage } from './webview/messageValidation';
+export {
+    ALLOWED_INSPECTOR_HOST_COMMANDS,
+    ALLOWED_INSPECTOR_MESSAGE_TYPES,
+    INSPECTOR_PROTOCOL_VERSION,
+    validateInspectorHostMessage,
+    validateInspectorMessage
+} from './webview/messageValidation';
 export { buildInspectorSnapshot } from './webview/viewModels';
 export { getExecutionInspectorStyles } from './webview/styles';
 export {
