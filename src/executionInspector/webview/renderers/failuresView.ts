@@ -1,0 +1,306 @@
+/**
+ * Client-side Failures tab renderer (similar-failure cluster bar, searchable failure
+ * list, Assertion Comparison, error callout, stack trace, step trail, and rerun/debug).
+ */
+export function getFailuresViewScript(): string {
+    return `    function renderFailures(run) {
+        const c = run.counts;
+        const allFailed = run.scenarios.filter(s => isFail(s.status));
+        if (allFailed.length === 0 && !run.processError) {
+            let emptyHeading = 'Zero Failures in Run #' + run.sequenceNumber;
+            let emptyDesc = 'Every executed scenario passed cleanly.';
+            if (c.total === 0) {
+                emptyHeading = 'No Test Cases Selected in Run #' + run.sequenceNumber;
+                emptyDesc = 'No executable scenarios or Scenario Outline rows were selected or discovered in this run.';
+            } else if (c.executed === 0) {
+                emptyHeading = 'No Failures — 0 Executed in Run #' + run.sequenceNumber;
+                emptyDesc = 'No scenarios executed to a pass/fail outcome (' + c.completed + '/' + c.total + ' completed as skipped, not executed, cancelled, or unknown).';
+            } else if (c.unknown > 0 || c.notExecuted > 0 || c.cancelled > 0) {
+                const nonExecBits = [];
+                if (c.notExecuted > 0) { nonExecBits.push(c.notExecuted + ' not executed'); }
+                if (c.unknown > 0) { nonExecBits.push(c.unknown + ' unknown'); }
+                if (c.cancelled > 0) { nonExecBits.push(c.cancelled + ' cancelled'); }
+                emptyDesc = 'All ' + c.executed + ' executed scenario' + (c.executed === 1 ? '' : 's') + ' passed (' + nonExecBits.join(', ') + ').';
+            }
+            return '<div class="empty-state">' +
+                '<div style="font-size:28px;color:' + (c.executed > 0 && c.unknown === 0 ? 'var(--ei-passed)' : 'var(--ei-muted)') + ';">' + (c.executed > 0 && c.unknown === 0 ? '✓' : '○') + '</div>' +
+                '<h2>' + esc(emptyHeading) + '</h2>' +
+                '<p>' + esc(emptyDesc) + '</p>' +
+            '</div>';
+        }
+
+        if (allFailed.length === 0 && run.processError) {
+            return '<section class="section-card">' +
+                '<div class="section-header"><h3 class="section-title">Execution Process Failure</h3>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Process error" data-text="' + esc(run.processError.message) + '">Copy Error</button>' +
+                '</div>' +
+                '<pre class="code-block">' + esc(run.processError.message) + '</pre>' +
+            '</section>';
+        }
+
+        const clusters = run.failureClusters || [];
+        if (ui.failureClusterId !== 'all' && !clusters.some(cl => cl.id === ui.failureClusterId)) {
+            ui.failureClusterId = 'all';
+        }
+        const regressionIds = new Set((run.comparisonDelta && run.comparisonDelta.regressionScenarioIds) || []);
+        const filtered = getFilteredFailures(run);
+
+        const selectedInFiltered = filtered.find(s => s.id === snapshot.selection.scenarioId) || null;
+        const selected = selectedInFiltered || filtered[0] || allFailed[0];
+        const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
+        const failAvail = run.availability || null;
+        const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && (!failAvail || failAvail.hasRerunnableFailures));
+        const failBatchHint = !snapshot.isWorkspaceTrusted
+            ? 'Disabled in untrusted workspace'
+            : (run.isActive
+                ? 'Unavailable while execution is running'
+                : (failAvail && !failAvail.hasRerunnableFailures
+                    ? (failAvail.allSourcesMissing ? 'Source locations unavailable for failed scenarios' : (!run.capabilities.outlineExampleGranularity ? 'Precise outline example rerun is not supported by this framework' : 'No rerunnable failed scenarios available'))
+                    : 'Rerun all failed scenarios'));
+
+        // Similar Failure Cluster Filter Bar with pinned right action
+        const maxInlineClusters = ui.clustersExpanded ? clusters.length : 5;
+        const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
+        let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
+        if (regressionIds.size > 0) {
+            chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
+        }
+        if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
+            chipsHtml += clusters.slice(0, maxInlineClusters).map(cl => {
+                const shortSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
+                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(shortSig) + '</span></button>';
+            }).join('');
+            if (hiddenClusters > 0) {
+                chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
+            } else if (clusters.length > 5) {
+                chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">Show less</button>';
+            }
+        }
+        const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
+            '<div class="cluster-chips">' + chipsHtml + '</div>' +
+            '<div class="failures-top-actions">' +
+                '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '" title="' + esc(failBatchHint) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
+            '</div>' +
+        '</div>';
+
+        const countLabel = filtered.length > 0 && selIdx >= 0
+            ? (selIdx + 1) + ' / ' + filtered.length
+            : (filtered.length + ' shown');
+
+        const listPane = '<aside class="section-card" aria-label="Failed scenarios list">' +
+            '<div class="toolbar-row" style="margin-bottom:8px;">' +
+                '<span class="search-wrap" style="max-width:none;">' +
+                    '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
+                    '<input class="search-input" type="search" placeholder="Search failures or errors..." value="' + esc(ui.failureSearch) + '" data-action="failure-search" aria-label="Search failed scenarios"/>' +
+                    (ui.failureSearch
+                        ? '<button type="button" class="search-clear-btn" data-action="clear-failure-search" aria-label="Clear failure search" title="Clear search">×</button>'
+                        : '<span class="search-kbd">/</span>') +
+                '</span>' +
+            '</div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:11.5px;color:var(--ei-muted);font-variant-numeric:tabular-nums;">' +
+                '<span>' + esc(countLabel) + '</span>' +
+                '<div style="display:flex;gap:4px;">' +
+                    '<button class="btn compact" type="button" data-action="failure-prev"' + (selIdx <= 0 ? ' disabled' : '') + ' title="Previous failure (ArrowUp)">' + svgIcon('chevronLeft', 12) + '<span>Prev</span></button>' +
+                    '<button class="btn compact" type="button" data-action="failure-next"' + (selIdx < 0 || selIdx >= filtered.length - 1 ? ' disabled' : '') + ' title="Next failure (ArrowDown)"><span>Next</span>' + svgIcon('chevronRight', 12) + '</button>' +
+                '</div>' +
+            '</div>' +
+            '<div class="failure-list">' +
+                (filtered.length === 0
+                    ? '<div style="font-size:12px;color:var(--ei-muted);padding:10px 2px;">No failures match the current filter.</div>'
+                    : filtered.map(sc => {
+                        const active = selected && sc.id === selected.id;
+                        const errLine = extractErrorHeadline(sc);
+                        const isReg = regressionIds.has(sc.id);
+                        const metaSub = sc.featureName + (typeof sc.durationMs === 'number' ? ' · ' + fmtMs(sc.durationMs) : '');
+                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
+                            '<span class="failure-nav-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
+                            '<span class="failure-nav-body">' +
+                                '<div class="failure-nav-title">' +
+                                    '<span>' + esc(formatScenarioTitle(sc)) + '</span>' +
+                                    (isReg ? '<span class="meta-pill delta-bad" style="padding:0 5px;font-size:9.5px;">Regression</span>' : '') +
+                                '</div>' +
+                                '<div class="failure-nav-meta">' + esc(metaSub) + '</div>' +
+                                '<div class="failure-nav-err" title="' + esc(errLine) + '">' + esc(errLine) + '</div>' +
+                            '</span>' +
+                        '</button>';
+                    }).join('')) +
+            '</div>' +
+        '</aside>';
+
+        const failedStep = selected.steps.find(st => isFail(st.status));
+        const activeError = (failedStep && failedStep.error) || selected.error;
+        const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
+        const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
+        const canDebug = Boolean(canRerun && run.capabilities.debugging);
+        const rerunHint = !snapshot.isWorkspaceTrusted
+            ? 'Disabled in untrusted workspace'
+            : (run.isActive
+                ? 'Unavailable while execution is running'
+                : (isDeletedFailSrc
+                    ? 'Source file was deleted after this execution'
+                    : (!selected.featureUri
+                        ? 'Source location unavailable for this scenario'
+                        : (selected.isOutlineExample && !run.capabilities.outlineExampleGranularity
+                            ? 'Precise example-level rerun is not supported by this framework'
+                            : 'Rerun this exact test case via native TestController'))));
+        const debugHint = !run.capabilities.debugging ? 'Debugging is not supported by this framework' : rerunHint;
+
+        const errLoc = activeError && activeError.location ? activeError.location : null;
+        const errLocLabel = errLoc
+            ? ((errLoc.displayPath || 'Error Line') + (errLoc.line ? ':' + errLoc.line : ''))
+            : 'Error Line';
+        const cleanErrMsg = activeError ? cleanErrorText(activeError.message) : '';
+        const errHeadline = extractErrorHeadline(selected);
+
+        const sharedRootBannerHtml = (selectedCluster && selectedCluster.count > 1)
+            ? '<div class="failure-shared-banner" title="' + esc('Heuristic similar-failure group ' + (selectedCluster.fingerprint || selectedCluster.id) + ' (not a proven root cause)') + '">' +
+                '<span><strong>Similar failures</strong> · <strong>' + selectedCluster.count + ' scenarios</strong> share fingerprint <code>' + esc(selectedCluster.fingerprint || selectedCluster.id) + '</code></span>' +
+                (ui.failureClusterId === selectedCluster.id
+                    ? '<button type="button" class="btn compact" data-action="failure-cluster" data-cluster-id="all">Show All Failures</button>'
+                    : '<button type="button" class="btn compact" data-action="failure-cluster" data-cluster-id="' + esc(selectedCluster.id) + '">Filter Group (' + selectedCluster.count + ')</button>') +
+              '</div>'
+            : '';
+
+        const hasStructuredAssertionDiff = Boolean(
+            run.capabilities.structuredAssertionDiff &&
+            activeError &&
+            typeof activeError.expected === 'string' &&
+            activeError.expected.trim().length > 0 &&
+            typeof activeError.actual === 'string' &&
+            activeError.actual.trim().length > 0
+        );
+        const assertionHtml = hasStructuredAssertionDiff
+            ? '<div style="margin-top:12px;"><div class="section-title">Assertion Comparison</div>' +
+                '<div class="assertion-grid">' +
+                    '<div class="assertion-box expected"><div class="kpi-label">Expected</div><pre style="margin:6px 0 0;font-family:var(--ei-mono);white-space:pre-wrap;">' + esc(activeError.expected) + '</pre></div>' +
+                    '<div class="assertion-box actual"><div class="kpi-label">Actual</div><pre style="margin:6px 0 0;font-family:var(--ei-mono);white-space:pre-wrap;">' + esc(activeError.actual) + '</pre></div>' +
+                '</div></div>'
+            : '';
+
+        const errorCalloutHtml = activeError
+            ? '<div class="failure-error-callout">' +
+                '<div class="failure-error-head">' +
+                    '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">' +
+                        (activeError.exceptionType ? '<span class="meta-pill status-failed" style="padding:1px 7px;font-size:10.5px;">' + esc(activeError.exceptionType) + '</span>' : '') +
+                        '<span class="failure-error-headline">' + esc(errHeadline) + '</span>' +
+                    '</div>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanErrMsg || activeError.message) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
+                '</div>' +
+                (cleanErrMsg && cleanErrMsg !== errHeadline
+                    ? '<pre class="failure-error-pre">' + esc(cleanErrMsg) + '</pre>'
+                    : '') +
+              '</div>'
+            : '<div style="color:var(--ei-muted);font-size:12px;margin-top:8px;">No error message was reported for this failure.</div>';
+
+        const stackHtml = (activeError && activeError.stackTrace)
+            ? '<details open style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Stack Trace</summary>' +
+                '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+                        (run.capabilities.sourceNavigation && activeError.stackLinks && activeError.stackLinks.length > 0
+                            ? activeError.stackLinks.slice(0, 6).map(l =>
+                                '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(l.uri) + '" data-line="' + esc(l.line) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + l.line) + '</span></button>'
+                              ).join('')
+                            : '') +
+                    '</div>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Stack trace" data-text="' + esc(activeError.stackTrace) + '" title="Copy full stack trace to clipboard">' + svgIcon('copy', 12) + '<span>Copy Stack</span></button>' +
+                '</div>' +
+                '<pre class="code-block">' + esc(activeError.stackTrace) + '</pre>' +
+              '</details>'
+            : '';
+
+        const gherkinLine = (failedStep && failedStep.location ? failedStep.location.line : selected.line) || 1;
+        const errLocDuplicatesGherkin = Boolean(
+            errLoc &&
+            selected.featureUri &&
+            errLoc.uri.toLowerCase() === selected.featureUri.toLowerCase() &&
+            (errLoc.line || 1) === gherkinLine
+        );
+        const isParseErr = Boolean(
+            (activeError && activeError.exceptionType && /ParserError/i.test(activeError.exceptionType)) ||
+            /ParserError|Failed to parse/i.test(cleanErrMsg)
+        );
+        const isHookOrProcessFailure = Boolean((activeError && activeError.isHookOrProcessError) || selected.status === 'errored');
+        const noStepsHeading = isParseErr
+            ? 'Feature Parse Error (Before Steps Executed)'
+            : (!run.capabilities.stepStatus
+                ? 'Step Details Unsupported'
+                : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded'));
+        const noStepsBody = isParseErr
+            ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
+            : (!run.capabilities.stepStatus
+                ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
+                : (isHookOrProcessFailure
+                    ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
+                    : 'The runner reported a scenario failure without emitting individual step events.'));
+        const stepSeqHtml = selected.steps.length > 0
+            ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
+                '<div class="step-trail">' + selected.steps.map(st => {
+                    const note = st.status === 'skipped' ? 'Skipped' : (st.status === 'not_executed' ? 'Not executed' : (st.status === 'unknown' ? 'Unknown' : fmtMs(st.durationMs)));
+                    return '<button type="button" class="step-seq-row ' + esc(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + esc(selected.id) + '" data-step-id="' + esc(st.id) + '">' +
+                        '<span>' + renderStepMarkup(st) + '</span>' +
+                        '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(note) + '</span>' +
+                    '</button>';
+                }).join('') + '</div>' +
+              '</div>'
+            : '<div class="timeline-empty-banner" style="margin-top:14px;">' +
+                '<span class="timeline-empty-icon errored" aria-hidden="true">!</span>' +
+                '<div style="flex:1;min-width:0;">' +
+                    '<div style="font-weight:600;font-size:12.5px;">' + esc(noStepsHeading) + '</div>' +
+                    '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">' + esc(noStepsBody) + '</div>' +
+                    '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
+                        (errLoc && run.capabilities.sourceNavigation
+                            ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
+                            : '') +
+                        ((run.capabilities.executionLogs || (run.output && run.output.trim().length > 0))
+                            ? '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>'
+                            : '') +
+                    '</div>' +
+                '</div>' +
+              '</div>';
+
+        const detailPane = '<div class="section-card" aria-label="Failure details">' +
+            '<div class="failure-detail-header">' +
+                '<div style="min-width:0;flex:1 1 260px;">' +
+                    '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
+                        '<span class="meta-pill status-' + esc(selected.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span>' +
+                        '<span>' + esc(formatScenarioTitle(selected)) + '</span>' +
+                        (regressionIds.has(selected.id) ? '<span class="meta-pill delta-bad">Regression</span>' : '') +
+                    '</div>' +
+                    '<div style="font-size:12px;color:var(--ei-muted);margin-top:4px;">' +
+                        esc(selected.featureName) +
+                        (typeof selected.durationMs === 'number' ? ' · ' + esc(fmtMs(selected.durationMs)) : '') +
+                        (failedStep ? ' · failed at step' : '') +
+                    '</div>' +
+                    (selected.tags && selected.tags.length > 0
+                        ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
+                        : '') +
+                '</div>' +
+                '<div class="failure-detail-actions">' +
+                    '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(rerunHint) + '"' + (canRerun ? '' : ' disabled') + '>' + svgIcon('play', 11) + '<span>Rerun</span></button>' +
+                    '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(debugHint) + '"' + (canDebug ? '' : ' disabled') + '>' + svgIcon('bug', 12) + '<span>Debug</span></button>' +
+                    (selected.featureUri && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(gherkinLine) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                        : '') +
+                    (failedStep && failedStep.implementationLocation && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(failedStep.implementationLocation.uri) + '" data-line="' + esc(failedStep.implementationLocation.line) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
+                        : '') +
+                    (errLoc && !errLocDuplicatesGherkin && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '" title="Jump directly to ' + esc(errLocLabel) + '">' + svgIcon('alert', 12) + '<span>' + esc(errLocLabel) + '</span></button>'
+                        : '') +
+                '</div>' +
+            '</div>' +
+            sharedRootBannerHtml +
+            renderSiblingStrip(run, selected, 'failures') +
+            assertionHtml +
+            errorCalloutHtml +
+            stackHtml +
+            stepSeqHtml +
+            (selected.output
+                ? '<details style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Relevant Execution Output</summary><pre class="code-block">' + esc(selected.output) + '</pre></details>'
+                : '') +
+        '</div>';
+
+        return clusterBarHtml + '<div class="failures-layout">' + listPane + detailPane + '</div>';
+    }`;
+}
