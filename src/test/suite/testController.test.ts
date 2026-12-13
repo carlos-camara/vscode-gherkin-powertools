@@ -2440,7 +2440,14 @@ Feature: Debug Feature
             child.stderr = new EventEmitter();
             child.kill = () => {};
             setTimeout(() => {
-                const matchedKey = Object.keys(scenarioStatusesByFile).find(k => targetArg.toLowerCase().includes(k));
+                const normalizedTarget = `/${targetArg.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()}`;
+                const matchedKey = normalizedTarget.endsWith('/v1/auth.feature')
+                    ? 'v1'
+                    : normalizedTarget.endsWith('/v2/auth.feature')
+                        ? 'v2'
+                        : normalizedTarget.endsWith('/pricing.feature')
+                            ? 'pricing'
+                            : undefined;
                 const list = matchedKey ? scenarioStatusesByFile[matchedKey] : [];
                 let hadFailure = false;
                 for (const sc of list) {
@@ -2541,7 +2548,7 @@ Feature: Debug Feature
             // 5 unambiguous matches: v1 Sign in (line shifted 2->5!), v2 Sign in, Domestic 10, Domestic 20, International gold
             assert.strictEqual(delta.matchedCount, 5);
             assert.strictEqual(delta.regressionScenarioIds.length, 2, 'Only v1 Sign in and International gold should be flagged as regressions');
-            assert.ok(delta.regressionScenarioIds.some(id => id.includes('v1') && id.endsWith('#scenario:5')));
+            assert.ok(delta.regressionScenarioIds.some(id => id.includes('/v1/auth.feature') && id.endsWith('#scenario:5')));
             assert.ok(delta.regressionScenarioIds.some(id => id.includes('pricing.feature') && id.endsWith('#scenario:12')));
             assert.strictEqual(delta.fixedScenarioIds.length, 1);
             assert.ok(delta.fixedScenarioIds[0].endsWith('#scenario:9'));
