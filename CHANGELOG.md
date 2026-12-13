@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
-## [1.8.9] - 2026-12-09
+## [1.8.9] - 2026-12-13
 
 ### 🚀 Added
 - **Step-Implementation Performance Aggregation (`src/executionInspector/models.ts`, `src/executionInspector/behaveAdapter.ts`, `src/executionInspector/store.ts`, `src/executionInspector/inspectorPanel.ts`, `assets/vscode_behave_formatter.py`)**: Grouped step performance metrics in `computeCumulativeStepCosts` by stable implementation identity (`resolveStepImplementationIdentity` using canonical implementation URI/line plus Behave `impl_name`/`impl_pattern`) rather than rendered step text so parameterized step variants roll up into one definition entry; added `measuredCount`, `missingDurationCount`, `medianDurationMs` (P50), `p95DurationMs`, `maxDurationMs`, `distinctVariantCount`, `hasParallelOverlap`, and `resolutionState` (`resolved` | `unresolved` | `ambiguous`); kept ambiguous and unresolved steps strictly separated from resolved implementations; and surfaced full sample-size, percentile, missing-duration, variant-count, and parallel-accumulation disclosures in the Execution Inspector **Total Cost** chart and **Top Bottleneck** popover.
