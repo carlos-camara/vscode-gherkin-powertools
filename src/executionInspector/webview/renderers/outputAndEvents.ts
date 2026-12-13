@@ -333,7 +333,7 @@ export function getOutputAndEventsScript(): string {
                 '<ul class="popover-list">' +
                     '<li>Bars cascade left to right showing when each step ran and its proportional duration (<strong>&lt;1ms</strong> steps show a subtle dot).</li>' +
                     '<li>The <strong>Slowest</strong> badge marks the step taking the largest share of scenario time.</li>' +
-                    '<li>Click any step (or use <strong>↑ / ↓</strong>) to open its <strong>Gherkin</strong> line and Python <strong>Step Code</strong> on the right.</li>' +
+                    '<li>Click any step (or use <strong>↑ / ↓</strong>) to open its <strong>Gherkin</strong> line and <strong>Step Code</strong> on the right.</li>' +
                 '</ul>';
         } else {
             return;

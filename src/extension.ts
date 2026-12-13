@@ -29,6 +29,7 @@ import { showOnboardingNotificationIfNeeded, FirstRunExperience } from './onboar
 import { showCommandCenter } from './commandCenter';
 import { GherkinTestController } from './testController';
 import { ExecutionResultStore } from './executionInspector/store';
+import { createDefaultExecutionAdapterRegistry } from './executionInspector/defaultAdapters';
 import { GherkinExecutionSidebar } from './executionInspector/sidebarProvider';
 import { ExecutionInspectorController } from './executionInspector/inspectorPanel';
 import { isFailureStatus } from './executionInspector/models';
@@ -198,7 +199,14 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        const testController = new GherkinTestController(context, configService, undefined, executionStore);
+        const executionAdapters = createDefaultExecutionAdapterRegistry();
+        const testController = new GherkinTestController(
+            context,
+            configService,
+            undefined,
+            executionStore,
+            executionAdapters
+        );
         testController.setEventBus(eventBus);
         if (!lifecycle.register(testController)) {
             return;

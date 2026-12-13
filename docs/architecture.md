@@ -414,12 +414,16 @@ To support seamless configuration across local VS Code, remote development envir
 
 ## Gherkin Execution Inspector Architecture
 
-To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events directly from the existing `GherkinTestController`.
+To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events through framework-independent `ExecutionAdapter` contracts resolved by `GherkinTestController`.
 
 ```mermaid
 flowchart TD
-    TC["GherkinTestController\n(Single TestController)"] -->|"Raw Behave NDJSON"| BN["BehaveEventNormalizer\n(src/executionInspector/behaveAdapter.ts)"]
-    BN -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
+    TC["GherkinTestController\n(Single Native TestController)"] -->|"resolve(uri, root)"| REG["ExecutionAdapterRegistry\n(src/executionInspector/adapter.ts)"]
+    REG -->|"Default / Root Match"| BA["BehaveExecutionAdapter\n(src/executionInspector/behaveAdapter.ts)"]
+    REG -.->|"Mixed Root / Synthetic"| SA["Custom ExecutionAdapter\n(NormalizedExecutionEvent)"]
+    BA -->|"NormalizedExecutionEvent"| TC
+    SA -.->|"NormalizedExecutionEvent"| TC
+    TC -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
     ES -->|"Throttled updates"| SB["GherkinExecutionSidebar\n(3 Native TreeDataProviders)"]
     ES -->|"Throttled snapshot"| IP["ExecutionInspectorController\n(Shared WebviewPanel)"]
     SC["SymbolCache"] -.->|"Fallback step lookup"| IP
@@ -427,8 +431,9 @@ flowchart TD
 ```
 
 ### Core Design Principles
-1. **Framework-Independent Presentation (`src/executionInspector/models.ts`):** All UI components and analytics helpers (`computeExecutionCounts`, `computePerformanceSummary`, `computeCumulativeStepCosts`, `computeFeatureBreakdown`, `computeTagBreakdown`, `computeFailureClusters`, `computeRunComparisonDelta`, `extractErrorHeadline`) consume normalized models.
-   Behave-specific parsing stays isolated inside `behaveAdapter.ts` and `assets/vscode_behave_formatter.py`.
+1. **Framework-Independent Execution Contracts (`src/executionInspector/adapter.ts`, `defaultAdapters.ts`, `models.ts`):** `GherkinTestController` has zero direct Behave imports and resolves an `ExecutionAdapter` per workspace root via `ExecutionAdapterRegistry`.
+   `BehaveExecutionAdapter` (`behaveAdapter.ts`) wraps the existing `runBehaveForTestRun` process runner, `BehaveEventNormalizer`, and Behave debug commands without introducing a second execution engine.
+   Adapters emit `NormalizedExecutionEvent`s and declare `ExecutionCapabilities`, enabling capability-gated debugging/outline-row actions and mixed multi-root execution partitioning while keeping UI and analytics completely free of Behave-specific assumptions.
 2. **Deterministic Lifecycle & Idempotent Finalization (`models.ts`, `store.ts`, `testController.ts`):** Explicit legal transition tables (`LEGAL_RUN_TRANSITIONS`, `LEGAL_SCENARIO_TRANSITIONS`, `LEGAL_STEP_TRANSITIONS`) keep every terminal outcome immutable.
    Late errors after cancellation or duplicate/out-of-order events never override the first authoritative status and are captured separately in bounded `lateDiagnostics`.
    Centralized finalization (`finalizeRun`, `finalizeScenarioChildren`, and idempotent native `TestRun` finalization) guarantees zero active child scenarios or steps after any terminal run while distinguishing `skipped`, `not_executed`, and `unknown`.

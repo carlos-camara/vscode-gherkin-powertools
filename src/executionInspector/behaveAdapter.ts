@@ -1,5 +1,16 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { ConfigurationService } from '../configuration';
+import {
+    classifyRunnerOutputFailure,
+    runBehaveForTestRun
+} from '../execution';
+import {
+    ExecutionAdapter,
+    ExecutionRunContext,
+    ExecutionScenarioDescriptor,
+    ExecutionTargetResult
+} from './adapter';
 import {
     ExecutionCapabilities,
     ExecutionError,
@@ -36,28 +47,7 @@ export interface BehaveRawEvent {
     data?: Record<string, any>;
 }
 
-export interface BehaveScenarioDescriptor {
-    id: string;
-    testItemId?: string;
-    featureId: string;
-    featureName: string;
-    featureUri?: string;
-    ruleName?: string;
-    scenarioId: string;
-    scenarioName: string;
-    exampleId?: string;
-    exampleGroup?: string;
-    exampleGroupIndex?: number;
-    exampleGroupLine?: number;
-    exampleRowIndex?: number;
-    exampleLabel?: string;
-    exampleRowValues?: string;
-    exampleColumns?: string[];
-    exampleValues?: string[];
-    isOutlineExample: boolean;
-    tags?: string[];
-    line?: number;
-}
+export type BehaveScenarioDescriptor = ExecutionScenarioDescriptor;
 
 /**
  * Stateful, per-run translator that converts raw `VSCodeFormatter` (Behave) NDJSON events
@@ -494,4 +484,144 @@ export class BehaveEventNormalizer {
         }
         return undefined;
     }
+}
+
+/**
+ * Built-in `ExecutionAdapter` wrapping the existing Behave process runner
+ * (`runBehaveForTestRun`), Behave debug commands, and `BehaveEventNormalizer`.
+ * Preserves the single native execution engine with zero duplicate runner code.
+ */
+export class BehaveExecutionAdapter implements ExecutionAdapter {
+    public readonly id = BEHAVE_FRAMEWORK_ID;
+    public readonly displayName = 'Behave';
+    public readonly frameworkKey = 'behave';
+    public readonly capabilities: ExecutionCapabilities = BEHAVE_CAPABILITIES;
+    public readonly errorCodeFenceLanguage = 'python';
+
+    public resolveEnvironmentId(
+        uri: vscode.Uri,
+        configService: ConfigurationService
+    ): string | undefined {
+        const cfg = configService.getConfiguration(uri);
+        return (cfg?.behave?.localExecutable || cfg?.behave?.execution?.executable || '').trim() || undefined;
+    }
+
+    public async runTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
+        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri.fsPath);
+        let capturedOutput = '';
+        let executionEventsEmitted = 0;
+
+        try {
+            const exitCode = await runBehaveForTestRun(
+                context.targetUri,
+                context.targetLine,
+                context.configService,
+                (text) => {
+                    capturedOutput += text;
+                    context.onOutput(text);
+                },
+                context.token,
+                (rawEvent) => {
+                    if (rawEvent?.event !== 'runner_meta') {
+                        executionEventsEmitted++;
+                    }
+                    const activeScenarioIdBefore = normalizer.getActiveScenarioId();
+                    if (
+                        rawEvent?.event === 'scenario_result' &&
+                        rawEvent.data?.context_snapshot &&
+                        typeof rawEvent.data.context_snapshot === 'object'
+                    ) {
+                        context.onContextSnapshot?.(
+                            activeScenarioIdBefore,
+                            rawEvent.data.context_snapshot as Record<string, unknown>
+                        );
+                    }
+                    const normalized = normalizer.normalize(rawEvent, context.resolveScenario);
+                    for (const nEvent of normalized) {
+                        context.onEvent(nEvent);
+                    }
+                },
+                context.reservation,
+                (diag) => {
+                    const priority =
+                        diag.kind === 'missing_executable' ||
+                        diag.kind === 'permission_denied' ||
+                        diag.kind === 'spawn_error' ||
+                        diag.kind === 'timeout'
+                            ? 'startup'
+                            : diag.kind === 'truncated_stream' || diag.kind === 'malformed_event'
+                                ? 'stream'
+                                : 'output';
+                    context.onDiagnostic?.({
+                        kind: diag.kind,
+                        message: diag.message,
+                        code: diag.code,
+                        priority
+                    });
+                },
+                context.additionalArgs
+            );
+
+            const outputDiag = classifyRunnerOutputFailure(capturedOutput, exitCode);
+            if (outputDiag) {
+                const isRunnerEnv =
+                    outputDiag.kind === 'formatter_import_failure' ||
+                    outputDiag.kind === 'missing_behave';
+                context.onDiagnostic?.({
+                    kind: outputDiag.kind,
+                    message: outputDiag.message,
+                    code: outputDiag.code,
+                    priority: isRunnerEnv ? 'runner_environment' : 'output'
+                });
+            }
+
+            return {
+                exitCode,
+                executionEventsEmitted,
+                missingEventsMessage:
+                    outputDiag?.message ||
+                    'Behave exited with code 0 without emitting any execution events. Verify that the selected interpreter runs Behave and does not suppress the VS Code formatter ("vscode_behave_formatter").'
+            };
+        } finally {
+            normalizer.resetActiveScenario();
+        }
+    }
+
+    public async debugTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
+        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri.fsPath);
+        let executionEventsEmitted = 0;
+
+        const onDebugEvent = (rawEvent: BehaveRawEvent) => {
+            if (rawEvent?.event !== 'runner_meta') {
+                executionEventsEmitted++;
+            }
+            const normalized = normalizer.normalize(rawEvent, context.resolveScenario);
+            for (const nEvent of normalized) {
+                context.onEvent(nEvent);
+            }
+        };
+
+        try {
+            const debugOutcome = await vscode.commands.executeCommand<boolean | undefined>(
+                context.targetLine !== undefined ? 'gherkinPowerTools.debugScenario' : 'gherkinPowerTools.debugFeature',
+                context.targetUri,
+                context.targetLine,
+                onDebugEvent,
+                context.token,
+                context.additionalArgs
+            );
+            const abortedBeforeStart = debugOutcome === false;
+            return {
+                exitCode: abortedBeforeStart ? 1 : 0,
+                executionEventsEmitted,
+                abortedBeforeStart
+            };
+        } finally {
+            normalizer.resetActiveScenario();
+        }
+    }
+}
+
+export function createBehaveExecutionAdapter(): ExecutionAdapter {
+    return new BehaveExecutionAdapter();
 }
