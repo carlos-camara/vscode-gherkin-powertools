@@ -15,13 +15,15 @@ import {
     canTransitionScenarioStatus,
     canTransitionStepStatus,
     computeObservedElapsedMs,
+    createDefaultCapabilities,
     isFailureStatus,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
     isTerminalStepStatus,
     normalizeCanonicalComparisonUri,
     normalizeStatus,
-    sanitizeDurationMs
+    sanitizeDurationMs,
+    sanitizeExecutionError
 } from './models';
 
 export interface ExecutionStoreOptions {
@@ -107,17 +109,19 @@ export class ExecutionResultStore implements vscode.Disposable {
                 const run: ExecutionRun = {
                     id: event.runId,
                     sequenceNumber: this.sequenceCounter,
-                    name: event.name,
-                    framework: event.framework,
-                    mode: event.mode,
-                    workspaceId: event.workspaceId,
+                    name: (event.name || '').trim() || 'Unnamed Execution',
+                    framework: (event.framework || '').trim() || 'Unknown',
+                    mode: event.mode === 'debug' ? 'debug' : 'run',
+                    workspaceId: (event.workspaceId || '').trim() || 'unknown-workspace',
                     workspaceName: event.workspaceName,
                     projectName: event.projectName,
                     status: 'running',
-                    capabilities: { ...event.capabilities },
+                    capabilities: createDefaultCapabilities(event.capabilities),
                     selection: event.selection ? Object.freeze({ ...event.selection }) : undefined,
                     sourceSnapshots: frozenSnapshots,
-                    startTime: event.timestamp,
+                    startTime: typeof event.timestamp === 'number' && Number.isFinite(event.timestamp)
+                        ? event.timestamp
+                        : Date.now(),
                     totalSelected: Number.isFinite(event.totalSelected) && event.totalSelected > 0
                         ? Math.floor(event.totalSelected)
                         : 0,
@@ -487,13 +491,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.implementationPattern) {
                         existing.implementationPattern = event.implementationPattern;
                     }
-                    if (event.error) {
-                        existing.error = event.error;
+                    const sanitizedError = sanitizeExecutionError(event.error);
+                    if (sanitizedError) {
+                        existing.error = sanitizedError;
                     }
                     if (event.output) {
                         existing.output = existing.output ? `${existing.output}\n${event.output}` : event.output;
                     }
                 } else {
+                    const sanitizedError = sanitizeExecutionError(event.error);
                     const validEventDur = sanitizeDurationMs(event.durationMs);
                     let computedDuration: number | undefined;
                     let stepTimingSource: TimingProvenance = 'unavailable';
@@ -523,7 +529,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         implementationId: event.implementationId,
                         implementationName: event.implementationName,
                         implementationPattern: event.implementationPattern,
-                        error: event.error,
+                        error: sanitizedError,
                         output: event.output,
                         isHook: event.isHook,
                         hookKind: event.hookKind
@@ -531,11 +537,14 @@ export class ExecutionResultStore implements vscode.Disposable {
                     scenario.steps.push(step);
                 }
 
-                if (event.error && isFailureStatus(status) && !scenario.error) {
-                    scenario.error = event.error;
+                const stepSanitizedError = sanitizeExecutionError(event.error);
+                if (stepSanitizedError && isFailureStatus(status) && !scenario.error) {
+                    scenario.error = stepSanitizedError;
                 }
                 const recordedStep = scenario.steps.find(s => s.id === event.stepId);
                 if (
+                    run.capabilities.stepDurations &&
+                    (!recordedStep?.isHook || run.capabilities.hookDurations) &&
                     recordedStep?.durationMs === undefined &&
                     status !== 'skipped' &&
                     status !== 'not_executed' &&
@@ -633,8 +642,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                         scenario.timingSource = 'unavailable';
                     }
                 }
-                if (event.error) {
-                    scenario.error = event.error;
+                const sanitizedScError = sanitizeExecutionError(event.error);
+                if (sanitizedScError) {
+                    scenario.error = sanitizedScError;
                 }
                 if (event.skipReason) {
                     scenario.skipReason = event.skipReason;
@@ -697,7 +707,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
-                this.finalizeRun(run, 'errored', event.timestamp, 'run_errored', event.error);
+                this.finalizeRun(run, 'errored', event.timestamp, 'run_errored', sanitizeExecutionError(event.error));
                 return;
             }
 
