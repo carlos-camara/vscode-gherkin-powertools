@@ -61,6 +61,8 @@ export interface ExecutionError {
     actual?: string;
     location?: SourceLocationRef;
     isHookOrProcessError?: boolean;
+    truncated?: boolean;
+    omittedChars?: number;
 }
 
 export type TimingProvenance = 'framework' | 'observed' | 'estimated' | 'unavailable';
@@ -83,6 +85,8 @@ export interface StepExecution {
     implementationPattern?: string;
     error?: ExecutionError;
     output?: string;
+    outputTruncated?: boolean;
+    outputOmittedChars?: number;
     isHook?: boolean;
     hookKind?: string;
 }
@@ -121,6 +125,7 @@ export interface ScenarioExecution {
     skipReason?: string;
     output: string;
     outputTruncated?: boolean;
+    outputOmittedChars?: number;
     timingComplete: boolean;
 }
 
@@ -225,8 +230,23 @@ export interface ExecutionRun {
     scenarios: ScenarioExecution[];
     output: string;
     outputTruncated?: boolean;
+    outputOmittedChars?: number;
+    memoryTrimmed?: boolean;
     processError?: ExecutionError;
     lateDiagnostics?: LateExecutionDiagnostic[];
+}
+
+export interface ExecutionMemoryBudgetSnapshot {
+    readonly maxTotalRetainedBytes: number;
+    readonly retainedBytes: number;
+    readonly maxTotalRetainedRecords: number;
+    readonly retainedRecords: number;
+    readonly retainedRuns: number;
+    readonly activeRuns: number;
+    readonly completedRuns: number;
+    readonly evictedCompletedRuns: number;
+    readonly truncatedBuffers: number;
+    readonly memoryPressureActive: boolean;
 }
 
 export type ExecutionStatusCategory =

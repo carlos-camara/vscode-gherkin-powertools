@@ -55,13 +55,32 @@ export function getOutputAndEventsScript(): string {
               '</details>'
             : '';
 
+        const activeScopeTruncated = ui.outputScope === 'scenario'
+            ? Boolean(selectedScenario && selectedScenario.outputTruncated)
+            : Boolean(run && run.outputTruncated);
+        const activeOmittedChars = ui.outputScope === 'scenario'
+            ? (selectedScenario && typeof selectedScenario.outputOmittedChars === 'number' ? selectedScenario.outputOmittedChars : 0)
+            : (run && typeof run.outputOmittedChars === 'number' ? run.outputOmittedChars : 0);
+        const omittedSuffix = activeOmittedChars > 0
+            ? (activeOmittedChars >= 1024 ? ' (' + (activeOmittedChars / 1024).toFixed(1) + 'K chars omitted)' : ' (' + activeOmittedChars + ' chars omitted)')
+            : '';
+        const truncationNotice = activeScopeTruncated
+            ? '<span style="font-size:11px;color:var(--ei-warning);">Output truncated to preserve memory' + esc(omittedSuffix) + '</span>'
+            : (run && run.memoryTrimmed
+                ? '<span style="font-size:11px;color:var(--ei-warning);">Verbose logs trimmed under global memory budget</span>'
+                : '');
+        const budgetEvictionNotice = (snapshot.memoryBudget && snapshot.memoryBudget.evictedCompletedRuns > 0 && snapshot.memoryBudget.memoryPressureActive)
+            ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;" title="Older completed runs were evicted to stay within the global execution memory budget">' + snapshot.memoryBudget.evictedCompletedRuns + ' older run(s) evicted</span>'
+            : '';
+
         return '<section class="output-drawer" aria-label="Execution output">' +
             '<div class="output-drawer-header">' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                     '<strong style="font-size:12px;">Execution Output</strong>' +
                     '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="run">Complete Run</button>' +
                     '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
-                    (run && run.outputTruncated ? '<span style="font-size:11px;color:var(--ei-warning);">Output truncated to preserve memory</span>' : '') +
+                    truncationNotice +
+                    budgetEvictionNotice +
                 '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;">' +
                     matchInfo +

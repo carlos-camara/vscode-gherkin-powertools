@@ -258,6 +258,8 @@ export function buildInspectorSnapshot(
             }),
             output: stripAnsi(selectedRun.output),
             outputTruncated: selectedRun.outputTruncated,
+            outputOmittedChars: selectedRun.outputOmittedChars,
+            memoryTrimmed: selectedRun.memoryTrimmed,
             processError: enrichErrorForView(selectedRun.processError, workspaceRootPath),
             lateDiagnostics: selectedRun.lateDiagnostics ? [...selectedRun.lateDiagnostics] : undefined
         };
@@ -293,6 +295,7 @@ export function buildInspectorSnapshot(
         selectedRun: selectedRunDetail,
         selection: resolvedSelection,
         uiState: uiState ? { ...uiState } : undefined,
+        memoryBudget: store.getMemoryBudgetSnapshot(),
         isWorkspaceTrusted: vscode.workspace.isTrusted,
         hasWorkspaceFolders: Boolean(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0),
         isExecutionSidebarVisible
