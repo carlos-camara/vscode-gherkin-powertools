@@ -292,6 +292,14 @@ To prevent race conditions during heavy background indexing and ensure dependent
 3. **Concurrency Isolation:** The transaction mechanism uses a `commitMutex` to ensure writes are serialized. Crucially, if a newer file update supersedes a pending transaction (detected via `updateRequests`), the stale transaction is safely dropped, preventing out-of-order writes from corrupting the graph.
 4. **Failure Safety:** If an error occurs during parsing or inside a transaction block, the transaction is cleanly aborted, and the last known-good `currentGeneration` remains entirely unaffected.
 
+### Cache Invalidation & Asynchronous Index Consistency
+To prevent stale asynchronous reads, out-of-order delete/recreate events, or lingering diagnostics across rapid edits, renames, and canceled indexing:
+- **Per-URI Monotonic Generations (`SymbolCache`, `FeatureCache`, `AstRepository`, `EnvironmentIndexService`):** Every `updateFile`, `removeFile`, `clear`, and `invalidate` bumps a per-URI canonical generation counter. Async disk reads and parses re-check both file and global clear generations (plus `CancellationToken`) before committing so slower superseded writes are silently discarded.
+- **Disk Content Signatures in `AstRepository`:** Disk reads (`version <= 0`) include a fast SHA-1 content signature alongside `version`, ensuring re-parses when files change on disk without an open editor version bump, and canonical invalidation clears both raw and canonical URI keys across `featureFileCreated`, `featureFileChanged`, `featureFileDeleted`, and `textDocumentClosed`.
+- **Canonical Event Coalescing (`FeatureDiscoveryService`, `BehaveFileDiscoveryService`):** Both watchers coalesce rapid `create` / `change` / `delete` bursts per canonical URI and verify disk existence via `vscode.workspace.fs.stat` before emitting, preventing inverted `create`/`delete` ordering during atomic saves, delete/recreate cycles, and renames.
+- **Stale-Safe Linter Diagnostics (`GherkinLinter`):** Clears diagnostics on `featureFileDeleted`/`textDocumentClosed`, rejects superseded `requestId` passes, re-validates when `SymbolCache.getGeneration()` advances mid-lint, and drains invalidations queued while `flush()` is active.
+- **Stale-Safe Anti-Pattern Diagnostics (`AntiPatternDiagnosticsManager`):** Clears deleted URIs immediately and discards stale `runAnalysis()` passes using a monotonic `analysisGeneration`.
+
 ### How the Graph Works
 1. **Incremental, Event-Driven Construction:** Subscribes to the `WorkspaceEventBus`. When a Gherkin document or Python step file is changed, the graph updates only the affected nodes via `executeTransaction`.
 2. **Zero-Overhead Parsing:** Instead of re-parsing text, it natively consumes the memoized AST from the `AstRepository` and the pre-indexed symbols from the `SymbolCache`.

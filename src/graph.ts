@@ -371,7 +371,7 @@ export class WorkspaceGraph {
 
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uriStr);
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
@@ -543,7 +543,17 @@ export class WorkspaceGraph {
                 }
                 tx.setNode(featureNode);
             });
-        } catch (err) {
+        } catch (err: any) {
+            if (this.updateRequests.get(uriStr) === reqId) {
+                const msg = typeof err?.message === 'string' ? err.message : '';
+                if (err?.code === 'ENOENT' || err?.code === 'FileNotFound' || /ENOENT|FileNotFound|does not exist/i.test(msg)) {
+                    await this.executeTransaction(reqId, uriStr, async (tx) => {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                    });
+                    return;
+                }
+            }
             logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
         }
     }
@@ -563,7 +573,7 @@ export class WorkspaceGraph {
 
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
@@ -621,7 +631,17 @@ export class WorkspaceGraph {
                 tx.setNode(pyFileNode);
                 await this.resolveImpactedStepsTx(tx);
             });
-        } catch (err) {
+        } catch (err: any) {
+            if (this.updateRequests.get(uriStr) === reqId) {
+                const msg = typeof err?.message === 'string' ? err.message : '';
+                if (err?.code === 'ENOENT' || err?.code === 'FileNotFound' || /ENOENT|FileNotFound|does not exist/i.test(msg)) {
+                    await this.executeTransaction(reqId, uriStr, async (tx) => {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                    });
+                    return;
+                }
+            }
             logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
         }
     }

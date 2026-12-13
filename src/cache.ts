@@ -178,6 +178,37 @@ export class SymbolCache {
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private disposed = false;
+    private generation = 0;
+    private clearGeneration = 0;
+    private fileGenerations: Map<string, number> = new Map();
+
+    public getGeneration(): number {
+        return this.generation;
+    }
+
+    public getFileGeneration(uri: vscode.Uri | string): number {
+        return this.fileGenerations.get(this.getCanonicalUri(uri)) ?? 0;
+    }
+
+    private bumpFileGeneration(uriString: string): number {
+        const next = (this.fileGenerations.get(uriString) ?? 0) + 1;
+        this.fileGenerations.set(uriString, next);
+        return next;
+    }
+
+    private isStaleWrite(
+        uriString: string,
+        expectedFileGen: number,
+        expectedClearGen: number,
+        token?: vscode.CancellationToken
+    ): boolean {
+        return (
+            this.disposed ||
+            Boolean(token?.isCancellationRequested) ||
+            this.clearGeneration !== expectedClearGen ||
+            this.fileGenerations.get(uriString) !== expectedFileGen
+        );
+    }
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -233,11 +264,14 @@ export class SymbolCache {
     }
 
     public clear(): void {
+        this.clearGeneration++;
+        this.generation++;
         for (const pending of this.updateDebounce.values()) {
             clearTimeout(pending.timeout);
             pending.resolves.forEach(r => r());
         }
         this.updateDebounce.clear();
+        this.fileGenerations.clear();
         this.cache.clear();
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
@@ -262,35 +296,44 @@ export class SymbolCache {
         }
 
         this.state = 'initializing';
+        const initClearGen = this.clearGeneration;
         this.initPromise = (async () => {
             try {
                 const stepFiles = await discoveryService.getStepFiles();
-                if (this.disposed || token?.isCancellationRequested) {
-                    this.state = 'uninitialized';
-                    this.initPromise = null;
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
                     return;
                 }
                 for (const file of stepFiles) {
-                    if (this.disposed || token?.isCancellationRequested) {
-                        this.state = 'uninitialized';
-                        this.initPromise = null;
+                    if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                        if (this.clearGeneration === initClearGen) {
+                            this.state = 'uninitialized';
+                            this.initPromise = null;
+                        }
                         return;
                     }
-                    await this.updateFile(file);
+                    await this.updateFile(file, token);
                 }
 
-                if (this.disposed || token?.isCancellationRequested) {
-                    this.state = 'uninitialized';
-                    this.initPromise = null;
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
                     return;
                 }
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Symbol cache initialized with ${stepFiles.length} files.`);
                 this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: vscode.Uri.parse('file:///symbolCache/ready') });
             } catch (err) {
-                if (this.disposed || token?.isCancellationRequested) {
-                    this.state = 'uninitialized';
-                    this.initPromise = null;
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
                     return;
                 }
                 this.state = 'failed';
@@ -302,10 +345,15 @@ export class SymbolCache {
         return this.initPromise;
     }
 
-    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void> }> = new Map();
+    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void>, fileGen: number }> = new Map();
 
-    public async updateFile(uri: vscode.Uri): Promise<void> {
+    public async updateFile(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
 
         return new Promise<void>((resolve) => {
             const existing = this.updateDebounce.get(uriString);
@@ -318,23 +366,37 @@ export class SymbolCache {
 
             const timeout = setTimeout(async () => {
                 this.updateDebounce.delete(uriString);
-                await this.processFile(uri);
+                if (!this.isStaleWrite(uriString, fileGen, clearGen, token)) {
+                    await this.processFile(uri, uriString, fileGen, clearGen, token);
+                }
                 resolves.forEach(r => r());
             }, 300);
 
-            this.updateDebounce.set(uriString, { timeout, resolves });
+            this.updateDebounce.set(uriString, { timeout, resolves, fileGen });
         });
     }
 
-    private async processFile(uri: vscode.Uri): Promise<void> {
+    private async processFile(
+        uri: vscode.Uri,
+        uriString: string = this.getCanonicalUri(uri),
+        expectedFileGen: number = this.fileGenerations.get(uriString) ?? 0,
+        expectedClearGen: number = this.clearGeneration,
+        token?: vscode.CancellationToken
+    ): Promise<void> {
+        if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+            return;
+        }
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriString);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
                 const rawBytes = await vscode.workspace.fs.readFile(uri);
                 content = new TextDecoder('utf8').decode(rawBytes);
+            }
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
             }
             const lines = content.split(/\r?\n/);
             const definitions: StepDefinition[] = [];
@@ -454,10 +516,17 @@ export class SymbolCache {
                     });
             }
 
-            this.cache.set(this.getCanonicalUri(uri), definitions);
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
+            this.cache.set(uriString, definitions);
             this.rebuildIndexes();
+            this.generation++;
             this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error updating cache for file ${uri.fsPath}:`, err);
             this.removeFile(uri);
         }
@@ -465,14 +534,19 @@ export class SymbolCache {
 
     public removeFile(uri: vscode.Uri): void {
         const uriString = this.getCanonicalUri(uri);
+        this.bumpFileGeneration(uriString);
         const existingTimeout = this.updateDebounce.get(uriString);
         if (existingTimeout) {
             clearTimeout(existingTimeout.timeout);
             existingTimeout.resolves.forEach(r => r());
             this.updateDebounce.delete(uriString);
         }
-        this.cache.delete(uriString);
+        const existed = this.cache.delete(uriString);
         this.rebuildIndexes();
+        this.generation++;
+        if (existed && !this.disposed) {
+            this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+        }
     }
 
     private rebuildIndexes(): void {
@@ -554,13 +628,44 @@ interface FileState {
 export class FeatureCache {
     private fileTagCounts: Map<string, FileState> = new Map();
     private globalTagCount: Map<string, number> = new Map();
-    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void> }> = new Map();
+    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void>, fileGen: number }> = new Map();
 
     public state: CacheState = 'uninitialized';
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private disposed = false;
+    private generation = 0;
+    private clearGeneration = 0;
+    private fileGenerations: Map<string, number> = new Map();
+
+    public getGeneration(): number {
+        return this.generation;
+    }
+
+    public getFileGeneration(uri: vscode.Uri | string): number {
+        return this.fileGenerations.get(this.getCanonicalUri(uri)) ?? 0;
+    }
+
+    private bumpFileGeneration(uriString: string): number {
+        const next = (this.fileGenerations.get(uriString) ?? 0) + 1;
+        this.fileGenerations.set(uriString, next);
+        return next;
+    }
+
+    private isStaleWrite(
+        uriString: string,
+        expectedFileGen: number,
+        expectedClearGen: number,
+        token?: vscode.CancellationToken
+    ): boolean {
+        return (
+            this.disposed ||
+            Boolean(token?.isCancellationRequested) ||
+            this.clearGeneration !== expectedClearGen ||
+            this.fileGenerations.get(uriString) !== expectedFileGen
+        );
+    }
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -620,28 +725,35 @@ export class FeatureCache {
         }
 
         this.state = 'initializing';
+        const initClearGen = this.clearGeneration;
         this.initPromise = (async () => {
             try {
                 const featureFiles = await featureDiscoveryService.getFeatureFiles();
                 for (const file of featureFiles) {
-                    if (this.disposed || token?.isCancellationRequested) {
-                        this.state = 'uninitialized';
-                        this.initPromise = null;
+                    if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                        if (this.clearGeneration === initClearGen) {
+                            this.state = 'uninitialized';
+                            this.initPromise = null;
+                        }
                         return;
                     }
-                    await this.updateFile(file);
+                    await this.updateFile(file, token);
                 }
-                if (this.disposed || token?.isCancellationRequested) {
-                    this.state = 'uninitialized';
-                    this.initPromise = null;
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
                     return;
                 }
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Feature cache initialized with ${featureFiles.length} files.`);
             } catch (err) {
-                if (this.disposed || token?.isCancellationRequested) {
-                    this.state = 'uninitialized';
-                    this.initPromise = null;
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
                     return;
                 }
                 this.state = 'failed';
@@ -653,8 +765,13 @@ export class FeatureCache {
         return this.initPromise;
     }
 
-    public async updateFile(uri: vscode.Uri): Promise<void> {
+    public async updateFile(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
 
         return new Promise<void>((resolve) => {
             const existing = this.updateDebounce.get(uriString);
@@ -667,29 +784,48 @@ export class FeatureCache {
 
             const timeout = setTimeout(async () => {
                 this.updateDebounce.delete(uriString);
-                await this.processFile(uri);
+                if (!this.isStaleWrite(uriString, fileGen, clearGen, token)) {
+                    await this.processFile(uri, uriString, fileGen, clearGen, token);
+                }
                 resolves.forEach(r => r());
             }, 300);
 
-            this.updateDebounce.set(uriString, { timeout, resolves });
+            this.updateDebounce.set(uriString, { timeout, resolves, fileGen });
         });
     }
 
-    private async processFile(uri: vscode.Uri): Promise<void> {
+    private async processFile(
+        uri: vscode.Uri,
+        uriString: string = this.getCanonicalUri(uri),
+        expectedFileGen: number = this.fileGenerations.get(uriString) ?? 0,
+        expectedClearGen: number = this.clearGeneration,
+        token?: vscode.CancellationToken
+    ): Promise<void> {
+        if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+            return;
+        }
         let content: string;
+        let docVersion = 0;
         try {
-            // Prefer open document
-            const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            // Prefer open document (matched by canonical URI)
+            const doc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriString);
             if (doc) {
                 content = doc.getText();
+                docVersion = doc.version;
             } else {
                 const bytes = await vscode.workspace.fs.readFile(uri);
                 content = new TextDecoder('utf8').decode(bytes);
             }
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error reading feature file ${uri.toString()}:`, err);
             // File read failure (e.g. temporary unreachability for remote fs). Retain old state but mark stale.
-            const existing = this.fileTagCounts.get(this.getCanonicalUri(uri));
+            const existing = this.fileTagCounts.get(uriString);
             if (existing) {
                 existing.status = 'stale';
             }
@@ -697,7 +833,10 @@ export class FeatureCache {
         }
 
         try {
-            const { document: docAST, errors } = await astRepository.getAST({ uri, version: 0, getText: () => content });
+            const { document: docAST, errors } = await astRepository.getAST({ uri, version: docVersion, getText: () => content });
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             const tagCounts = new Map<string, number>();
 
             const addTagCount = (tag: string, count: number) => {
@@ -751,16 +890,19 @@ export class FeatureCache {
                     }
                 }
                 const status = errors.length > 0 ? 'partial' : 'current';
-                this.updateIncrementalTagCounts(this.getCanonicalUri(uri), tagCounts, status);
+                this.updateIncrementalTagCounts(uriString, tagCounts, status);
             } else {
                 // Partial or unparsable AST, use fallback
                 const fallbackCounts = this.fallbackParseTags(content);
-                this.updateIncrementalTagCounts(this.getCanonicalUri(uri), fallbackCounts, 'partial');
+                this.updateIncrementalTagCounts(uriString, fallbackCounts, 'partial');
             }
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error parsing feature file ${uri.toString()}:`, err);
             const fallbackCounts = this.fallbackParseTags(content);
-            this.updateIncrementalTagCounts(this.getCanonicalUri(uri), fallbackCounts, 'partial');
+            this.updateIncrementalTagCounts(uriString, fallbackCounts, 'partial');
         }
     }
 
@@ -850,10 +992,12 @@ export class FeatureCache {
         }
 
         this.fileTagCounts.set(uriString, { counts: newCounts, status });
+        this.generation++;
     }
 
     public removeFile(uri: vscode.Uri): void {
         const uriString = this.getCanonicalUri(uri);
+        this.bumpFileGeneration(uriString);
         const existingTimeout = this.updateDebounce.get(uriString);
         if (existingTimeout) {
             clearTimeout(existingTimeout.timeout);
@@ -868,6 +1012,7 @@ export class FeatureCache {
                 this.globalTagCount.set(tag, Math.max(0, currentGlobal - count));
             }
             this.fileTagCounts.delete(uriString);
+            this.generation++;
         }
     }
 
@@ -905,11 +1050,14 @@ export class FeatureCache {
     }
 
     public clear(): void {
+        this.clearGeneration++;
+        this.generation++;
         for (const pending of this.updateDebounce.values()) {
             clearTimeout(pending.timeout);
             pending.resolves.forEach(r => r());
         }
         this.updateDebounce.clear();
+        this.fileGenerations.clear();
         this.fileTagCounts.clear();
         this.globalTagCount.clear();
         this.state = 'uninitialized';
