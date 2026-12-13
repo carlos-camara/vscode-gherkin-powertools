@@ -35,7 +35,7 @@ export function extractLineFromId(id: string): number | undefined {
 }
 
 export function getCanonicalId(uri: vscode.Uri): string {
-    return process.platform === 'linux' ? uri.toString() : uri.toString().toLowerCase();
+    return ResourceIdentity.getCanonicalUriString(uri);
 }
 
 /**

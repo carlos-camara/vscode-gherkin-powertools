@@ -890,10 +890,7 @@ export function isDeletedWorkspaceFeatureFile(
     if (!fs.existsSync(folderPath)) {
         return false;
     }
-    const normFolder = process.platform === 'linux' ? folderPath : folderPath.toLowerCase();
-    const normFile = process.platform === 'linux' ? uri.fsPath : uri.fsPath.toLowerCase();
-    const rel = path.relative(normFolder, normFile);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!ResourceIdentity.isUriUnderRoot(uri, folder.uri) || ResourceIdentity.areEqual(uri, folder.uri)) {
         return false;
     }
     return !fs.existsSync(uri.fsPath);

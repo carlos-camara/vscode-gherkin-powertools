@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
 /**
  * Framework-independent execution domain models and pure helper utilities
@@ -1141,14 +1142,7 @@ export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
 }
 
 export function normalizeCanonicalComparisonUri(raw: string | undefined): string {
-    const trimmed = (raw ?? '').trim();
-    if (!trimmed) {
-        return '';
-    }
-    if (trimmed.toLowerCase().startsWith('file://')) {
-        return process.platform === 'linux' ? trimmed : trimmed.toLowerCase();
-    }
-    return trimmed;
+    return canonicalizeResourceUri(raw);
 }
 
 
