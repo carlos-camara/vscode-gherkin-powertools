@@ -239,8 +239,10 @@ To ensure high availability of critical services (like file watchers), the initi
 To enable instantaneous, O(1) semantic queries across massive projects, the extension introduces the **Workspace Relationship Graph** (`WorkspaceGraph`).
 
 ### VFS URI Canonicalization (Cross-Platform Matcher)
-VS Code URIs (`document.uri.toString()`) inherently preserve the filesystem casing (e.g. `/Users/carlos/...` vs `/users/carlos/...`), which poses a massive risk for dictionary/map lookups during graph traversal on case-insensitive operating systems (macOS, Windows).
-The `WorkspaceGraph` completely mitigates this by abstracting all VFS interactions through a strict `ResourceIdentity.getCanonicalUriString()` resolver, ensuring that nodes are strictly mapped and queries are seamlessly resolved despite underlying platform case idiosyncrasies.
+All resource keys, `TestItem` IDs, execution scopes, suppression lookups, and Execution Inspector comparisons share a single pure URI canonicalizer (`src/utils/uriCanonicalizer.ts`) exposed through `ResourceIdentity` (`src/utils/resourceIdentity.ts`) and `normalizeCanonicalComparisonUri` (`src/executionInspector/core.ts`).
+Schemes are lowercased per RFC 3986, and remote or virtual authorities and paths (`vscode-remote://`, `vscode-vfs://`, `untitled:`) always preserve case and authority identity.
+Windows drives unify `C:\`, `file:///C:/`, and `%3A`/`%3a` into one canonical `%3A` form without cross-drive collisions, Linux paths stay strictly case-sensitive, and macOS probes actual volume case sensitivity (`probeFilesystemCaseSensitivity`) so APFS Case-Sensitive volumes never collide.
+Root containment and relative-path checks (`ResourceIdentity.isUriUnderRoot`, `ResourceIdentity.getRelativePath`) enforce matching scheme/authority and strict `/` segment boundaries without blanket `.toLowerCase()` or basename keys.
 
 ## Source Location Presentation (Multi-Root Clarity)
 

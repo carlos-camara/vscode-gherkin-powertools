@@ -8,6 +8,7 @@ import { ConfigurationService } from './configuration';
 import { SuppressionEngine } from './suppressions';
 import { RuleDiagnostic, RuleId, antiPatternRegistry } from './rules';
 import { logger } from './logger';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 export class AntiPatternDiagnosticsManager {
     private diagnosticCollection: vscode.DiagnosticCollection;
@@ -195,27 +196,24 @@ export class AntiPatternDiagnosticsManager {
     private getEngineForUri(uriString: string, dynamicEngines: Map<string, SuppressionEngine>): SuppressionEngine {
         const parsedUri = vscode.Uri.parse(uriString);
         let workspaceFolder = vscode.workspace.getWorkspaceFolder(parsedUri);
-        
-        // Fallback for case-insensitive platforms if getWorkspaceFolder fails (due to case mismatch)
+
+        // Fallback via unified ResourceIdentity (respecting scheme, authority, segment boundaries, and volume case sensitivity)
         if (!workspaceFolder && vscode.workspace.workspaceFolders) {
-            const isCaseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
-            if (isCaseInsensitive) {
-                const lowerFsPath = parsedUri.fsPath.toLowerCase();
-                for (const folder of vscode.workspace.workspaceFolders) {
-                    if (lowerFsPath.startsWith(folder.uri.fsPath.toLowerCase())) {
-                        workspaceFolder = folder;
-                        break;
-                    }
+            for (const folder of vscode.workspace.workspaceFolders) {
+                if (ResourceIdentity.isUriUnderRoot(parsedUri, folder.uri)) {
+                    workspaceFolder = folder;
+                    break;
                 }
             }
         }
 
         const root = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-        if (!root) return this.suppressionEngine; // Fallback
-        if (!dynamicEngines.has(root)) {
-            dynamicEngines.set(root, new SuppressionEngine(root));
+        if (!root || !workspaceFolder) return this.suppressionEngine; // Fallback
+        const engineKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+        if (!dynamicEngines.has(engineKey)) {
+            dynamicEngines.set(engineKey, new SuppressionEngine(root));
         }
-        return dynamicEngines.get(root)!;
+        return dynamicEngines.get(engineKey)!;
     }
 
     private mapSeverity(severity: string): vscode.DiagnosticSeverity | undefined {
