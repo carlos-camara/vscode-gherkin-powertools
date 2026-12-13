@@ -258,6 +258,14 @@ export function validateInspectorMessage(
                 sanitized.timelineSort = rawUi.timelineSort as InspectorUiState['timelineSort'];
                 acceptedCount++;
             }
+            if (typeof rawUi.outlineSearch === 'string' && rawUi.outlineSearch.length <= MAX_FILTER_STRING_LENGTH && !hasControlChars(rawUi.outlineSearch)) {
+                sanitized.outlineSearch = rawUi.outlineSearch;
+                acceptedCount++;
+            }
+            if (typeof rawUi.outlineStatusFilter === 'string' && VALID_STATUS_FILTERS.has(rawUi.outlineStatusFilter)) {
+                sanitized.outlineStatusFilter = rawUi.outlineStatusFilter;
+                acceptedCount++;
+            }
             if (rawUi.selectedStepId === null || rawUi.selectedStepId === '') {
                 sanitized.selectedStepId = undefined;
                 acceptedCount++;

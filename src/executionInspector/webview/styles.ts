@@ -1922,6 +1922,24 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     background: color-mix(in srgb, var(--ei-focus) 12%, transparent);
     box-shadow: inset 3px 0 0 var(--ei-focus);
 }
+.outline-row:focus-visible {
+    outline: 2px solid var(--ei-focus);
+    outline-offset: -2px;
+}
+.outline-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.outline-toolbar-left, .outline-toolbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
 .outline-row-idx-btn {
     border: none;
     background: transparent;
@@ -1942,6 +1960,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-family: var(--ei-mono);
     font-size: 11.5px;
 }
+.app-shell.layout-medium .outline-cell-val { max-width: 150px; }
+.app-shell.layout-compact .outline-cell-val { max-width: 96px; }
+.app-shell.layout-compact .outline-table th,
+.app-shell.layout-compact .outline-table td { padding: 4px 6px; font-size: 11px; }
 .outline-dur {
     font-family: var(--ei-mono);
     font-size: 11.5px;

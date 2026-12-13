@@ -31,6 +31,17 @@ export function getTimelineViewScript(): string {
         }
         const showSlowestJump = Boolean(slowestScenario && (!selected || selected.id !== slowestScenario.id));
 
+        const MAX_TIMELINE_SELECT_OPTIONS = 200;
+        let selectWindowStart = 0;
+        let selectWindowEnd = filtered.length;
+        if (filtered.length > MAX_TIMELINE_SELECT_OPTIONS) {
+            const center = selIdx >= 0 ? selIdx : 0;
+            const half = Math.floor(MAX_TIMELINE_SELECT_OPTIONS / 2);
+            selectWindowStart = Math.max(0, Math.min(filtered.length - MAX_TIMELINE_SELECT_OPTIONS, center - half));
+            selectWindowEnd = selectWindowStart + MAX_TIMELINE_SELECT_OPTIONS;
+        }
+        const selectWindow = filtered.slice(selectWindowStart, selectWindowEnd);
+
         const selectorBar = '<div class="timeline-controls">' +
             '<span class="search-wrap">' +
                 '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
@@ -53,11 +64,13 @@ export function getTimelineViewScript(): string {
             '<select class="scenario-select" data-action="select-timeline-scenario" aria-label="Select scenario">' +
                 (filtered.length === 0
                     ? '<option value="">No matching scenarios</option>'
-                    : filtered.map(sc =>
+                    : (selectWindowStart > 0 ? '<option value="" disabled>… ' + selectWindowStart + ' earlier scenarios (use search or Prev) …</option>' : '') +
+                      selectWindow.map(sc =>
                         '<option value="' + esc(sc.id) + '"' + (selected && sc.id === selected.id ? ' selected' : '') + '>' +
-                            statusSymbol(sc.status) + ' ' + esc(sc.featureName) + ' › ' + esc(formatScenarioTitle(sc)) + ' (' + esc(fmtPerfMs(sc.durationMs)) + ')' +
+                            statusSymbol(sc.status) + ' ' + esc(formatBoundedCellText(sc.featureName, 48)) + ' › ' + esc(formatBoundedCellText(formatScenarioTitle(sc), 96)) + ' (' + esc(fmtPerfMs(sc.durationMs)) + ')' +
                         '</option>'
-                    ).join('')) +
+                    ).join('') +
+                      (selectWindowEnd < filtered.length ? '<option value="" disabled>… ' + (filtered.length - selectWindowEnd) + ' more scenarios (use search or Next) …</option>' : '')) +
             '</select>' +
             (showSlowestJump
                 ? '<button class="btn compact" type="button" data-action="timeline-jump-slowest" data-scenario-id="' + esc(slowestScenario.id) + '" title="' + esc('Jump to slowest scenario: ' + formatScenarioTitle(slowestScenario) + ' (' + fmtMs(slowestDur) + ')') + '">' + svgIcon('zap', 12) + '<span>Slowest</span></button>'

@@ -128,6 +128,21 @@ Thresholds enforced by `scripts/benchmark-execution-datasets.js` keep Extension 
 - **Three-Slot Client DOM Deduplication & Focus Preservation:** The webview renders into `#ei-toolbar-slot`, `#ei-main-slot`/`#ei-main-content`, and `#ei-output-slot`, skipping `innerHTML` writes when unchanged.
 - **Direct Output Appends & Interaction Stability:** Unfiltered `output_patch` updates append directly to `.output-pre.textContent`, while full updates preserve scroll offsets, active input focus, and `[selectionStart, selectionEnd]` text ranges.
 
+## Large Examples & Scenario Table Optimization
+
+To keep the Execution Inspector responsive on 5,000-row `Scenario Outline` tables and large suites without adding a frontend framework:
+
+- **Bounded DOM via Paging & Windowing:**
+  - `Scenario Outline Results` paginates rows (`25` / `50` / `100` / `200`, default `50` rows/page) while keeping multi-block `Examples:` headers and accurate per-block counts.
+  - The Timeline scenario `<select>` renders a centered window of at most `200` options around the selected scenario instead of 5,000 `<option>` nodes.
+  - The `Failures` sidebar list paginates failed scenarios (`25` / `50` / `100`, default `50`/page), and `Overview` Execution Map `Features` mode caps per-feature inline cells at `200` with a one-click jump to paginated `Grid` view.
+  - The `Outline Examples` sibling strip caps expanded chips at `100` and points larger tables to the paginated `Scenario Outline Results` grid.
+- **Stable Keys, Accessible Keyboard Navigation & Filter Preservation:**
+  - Every table row carries a deterministic `data-row-key` (`outlineKey::b<block>::r<row>::<scenarioId>`), ARIA grid metadata (`role="grid"`, `aria-rowcount`, `aria-rowindex`, `aria-selected`), and roving `tabindex`.
+  - Keyboard navigation supports `ArrowDown`, `ArrowUp`, `PageDown`, `PageUp`, `Home`, `End`, and `Enter`/`Space` across page boundaries while restoring focus by stable `data-row-key`.
+  - Table, Failures, and Execution Map filters never silently overwrite `snapshot.selection.scenarioId`; when a filter hides the selected row, an explicit banner preserves selection with a one-click reset (plus **Go to Selected** when on another page).
+- **Long-Cell Bounds & Responsive `resize` Handling:** Cell text and tooltips are bounded before HTML serialization (`160` / `96` / `56` chars by viewport tier `wide` / `medium` / `compact`, tooltips capped at `400` chars with length disclosure), updated on debounced `window.resize` events without losing selection.
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

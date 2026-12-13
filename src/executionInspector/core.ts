@@ -573,6 +573,8 @@ export interface InspectorUiState {
     timelineSearch: string;
     timelineStatusFilter: string;
     timelineSort: 'order' | 'slowest' | 'failures' | 'name';
+    outlineSearch: string;
+    outlineStatusFilter: string;
     selectedStepId?: string;
     failureSearch: string;
     failureClusterId: string;
@@ -594,6 +596,8 @@ export function createDefaultInspectorUiState(): InspectorUiState {
         timelineSearch: '',
         timelineStatusFilter: 'all',
         timelineSort: 'order',
+        outlineSearch: '',
+        outlineStatusFilter: 'all',
         selectedStepId: undefined,
         failureSearch: '',
         failureClusterId: 'all',
