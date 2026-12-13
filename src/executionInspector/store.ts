@@ -11,6 +11,7 @@ import {
     ScenarioExecution,
     StepExecution,
     TimingProvenance,
+    buildExecutionFingerprint,
     canTransitionRunStatus,
     canTransitionScenarioStatus,
     canTransitionStepStatus,
@@ -106,25 +107,56 @@ export class ExecutionResultStore implements vscode.Disposable {
                     }
                     frozenSnapshots = Object.freeze(copy);
                 }
+                const normalizedWorkspaceId = (event.workspaceId || '').trim() || 'unknown-workspace';
+                const schemeMatch = normalizedWorkspaceId.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+                const derivedScheme = schemeMatch ? schemeMatch[1].toLowerCase() : undefined;
+                const normalizedFramework = (event.framework || '').trim() || 'Unknown';
+                const normalizedMode = event.mode === 'debug' ? 'debug' : 'run';
+                const normalizedSelected = Number.isFinite(event.totalSelected) && event.totalSelected > 0
+                    ? Math.floor(event.totalSelected)
+                    : 0;
+                const fingerprint = event.fingerprint
+                    ? buildExecutionFingerprint({
+                          framework: event.fingerprint.framework || normalizedFramework,
+                          frameworkVersion: event.fingerprint.frameworkVersion,
+                          project: event.fingerprint.project ?? event.projectName ?? event.workspaceName,
+                          workspaceScheme: event.fingerprint.workspaceScheme ?? derivedScheme,
+                          isRemoteRoot: event.fingerprint.isRemoteRoot,
+                          gitCommit: event.fingerprint.gitCommit,
+                          gitDirty: event.fingerprint.gitDirty,
+                          profile: event.fingerprint.profile,
+                          mode: normalizedMode,
+                          selectionKind: event.fingerprint.selection.kind,
+                          selectedCount: event.fingerprint.selection.selectedCount,
+                          safeFilters: event.fingerprint.selection.safeFilters,
+                          omittedUnsafeArgs: event.fingerprint.selection.omittedUnsafeArgs
+                      })
+                    : buildExecutionFingerprint({
+                          framework: normalizedFramework,
+                          project: event.projectName ?? event.workspaceName,
+                          workspaceScheme: derivedScheme,
+                          mode: normalizedMode,
+                          selectionKind: event.selection?.kind ?? 'partial',
+                          selectedCount: normalizedSelected
+                      });
                 const run: ExecutionRun = {
                     id: event.runId,
                     sequenceNumber: this.sequenceCounter,
                     name: (event.name || '').trim() || 'Unnamed Execution',
-                    framework: (event.framework || '').trim() || 'Unknown',
-                    mode: event.mode === 'debug' ? 'debug' : 'run',
-                    workspaceId: (event.workspaceId || '').trim() || 'unknown-workspace',
+                    framework: normalizedFramework,
+                    mode: normalizedMode,
+                    workspaceId: normalizedWorkspaceId,
                     workspaceName: event.workspaceName,
                     projectName: event.projectName,
                     status: 'running',
                     capabilities: createDefaultCapabilities(event.capabilities),
                     selection: event.selection ? Object.freeze({ ...event.selection }) : undefined,
+                    fingerprint,
                     sourceSnapshots: frozenSnapshots,
                     startTime: typeof event.timestamp === 'number' && Number.isFinite(event.timestamp)
                         ? event.timestamp
                         : Date.now(),
-                    totalSelected: Number.isFinite(event.totalSelected) && event.totalSelected > 0
-                        ? Math.floor(event.totalSelected)
-                        : 0,
+                    totalSelected: normalizedSelected,
                     scenarios: [],
                     output: ''
                 };
@@ -149,6 +181,36 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
 
                 this._onDidChange.fire({ kind: 'run_added', runId: run.id });
+                return;
+            }
+
+            case 'run_metadata_updated': {
+                const run = this.runsById.get(event.runId);
+                if (!run || isTerminalRunStatus(run.status)) {
+                    return; // Preserve immutable historical fingerprints once run is terminal
+                }
+                if (event.frameworkVersion && run.fingerprint && !run.fingerprint.frameworkVersion) {
+                    const prev = run.fingerprint;
+                    const updated = buildExecutionFingerprint({
+                        framework: prev.framework,
+                        frameworkVersion: event.frameworkVersion,
+                        project: prev.project,
+                        workspaceScheme: prev.workspaceScheme,
+                        isRemoteRoot: prev.isRemoteRoot,
+                        gitCommit: prev.gitCommit,
+                        gitDirty: prev.gitDirty,
+                        profile: prev.profile,
+                        mode: run.mode,
+                        selectionKind: prev.selection.kind,
+                        selectedCount: prev.selection.selectedCount,
+                        safeFilters: prev.selection.safeFilters,
+                        omittedUnsafeArgs: prev.selection.omittedUnsafeArgs
+                    });
+                    if (updated.frameworkVersion) {
+                        run.fingerprint = updated;
+                        this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
+                    }
+                }
                 return;
             }
 

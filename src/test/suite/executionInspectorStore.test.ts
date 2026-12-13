@@ -1,5 +1,10 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
 import {
+    EXECUTION_FINGERPRINT_VERSION,
     FAILURE_FINGERPRINT_VERSION,
     LEGAL_RUN_TRANSITIONS,
     LEGAL_SCENARIO_TRANSITIONS,
@@ -7,6 +12,7 @@ import {
     aggregateTimingProvenance,
     assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
+    buildExecutionFingerprint,
     buildFailureSignature,
     buildScenarioOutlineResults,
     canTransitionRunStatus,
@@ -26,9 +32,11 @@ import {
     createDefaultCapabilities,
     extractErrorHeadline,
     extractExceptionType,
+    extractSafeSelectionFilters,
     extractStackTraceLocations,
     extractStructuredAssertionDiff,
     formatDurationMs,
+    formatExecutionFingerprintSummary,
     formatExecutionSummaryMarkdown,
     formatTimingProvenanceLabel,
     getExecutableLeafScenarios,
@@ -42,8 +50,10 @@ import {
     resolveStepImplementationIdentity,
     sanitizeDurationMs,
     sanitizeExecutionError,
+    sanitizeSafeProfileIdentifier,
     stripAnsi
 } from '../../executionInspector/models';
+import { captureExecutionFingerprint, captureWorkspaceGitState } from '../../executionInspector/fingerprint';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { BEHAVE_CAPABILITIES, BehaveEventNormalizer } from '../../executionInspector/behaveAdapter';
 
@@ -3333,6 +3343,195 @@ suite('Execution Inspector Store & Models Test Suite', () => {
             assert.strictEqual(fullAvail.hasRerunnableScenarios, true);
         } finally {
             localStore.dispose();
+        }
+    });
+
+    test('Execution fingerprints: allowlist filtering, no Git, dirty tree, sensitive arguments, remote root, runner_meta version, and immutability', () => {
+        const tmpNoGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-fp-nogit-'));
+        const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        try {
+            // 1. No Git: real non-Git directory AND explicit ENOENT failure path -> explicit unknown, no throw
+            const noGitFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                mode: 'run',
+                workspaceUri: vscode.Uri.file(tmpNoGitDir),
+                projectName: 'orders-service',
+                selectionKind: 'full',
+                selectedCount: 5,
+                gitRunner: () => {
+                    const err: any = new Error('spawnSync git ENOENT');
+                    err.code = 'ENOENT';
+                    throw err;
+                }
+            });
+            assert.ok(noGitFp.id.startsWith(`${EXECUTION_FINGERPRINT_VERSION}:`));
+            assert.strictEqual(noGitFp.gitCommit, undefined);
+            assert.strictEqual(noGitFp.gitDirty, 'unknown');
+            assert.strictEqual(noGitFp.isRemoteRoot, false);
+            assert.strictEqual(noGitFp.workspaceScheme, 'file');
+            assert.strictEqual(noGitFp.frameworkVersion, undefined);
+            assert.ok(formatExecutionFingerprintSummary(noGitFp).includes('git unknown (unknown)'));
+            assert.ok(formatExecutionFingerprintSummary(noGitFp).includes('(version unknown)'));
+
+            // Partial Git failure path: rev-parse succeeds, status throws -> commit kept, dirty explicit 'unknown'
+            const partialGit = captureWorkspaceGitState(tmpNoGitDir, (args) => {
+                if (args[0] === 'rev-parse') { return 'AbCdEf1234567890\n'; }
+                throw new Error('git status timed out');
+            });
+            assert.strictEqual(partialGit.gitCommit, 'abcdef123456');
+            assert.strictEqual(partialGit.gitDirty, 'unknown');
+
+            // 2. Dirty tree vs clean tree: deterministic distinct fingerprint IDs
+            const cleanFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                frameworkVersion: '1.2.6',
+                mode: 'run',
+                workspaceUri: vscode.Uri.file(tmpNoGitDir),
+                projectName: 'orders-service',
+                selectionKind: 'full',
+                selectedCount: 10,
+                gitRunner: (args) => (args[0] === 'rev-parse' ? 'a1b2c3d4e5f6\n' : '')
+            });
+            const dirtyFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                frameworkVersion: '1.2.6',
+                mode: 'run',
+                workspaceUri: vscode.Uri.file(tmpNoGitDir),
+                projectName: 'orders-service',
+                selectionKind: 'full',
+                selectedCount: 10,
+                gitRunner: (args) => (args[0] === 'rev-parse' ? 'a1b2c3d4e5f6\n' : ' M features/checkout.feature\n')
+            });
+            assert.strictEqual(cleanFp.gitCommit, 'a1b2c3d4e5f6');
+            assert.strictEqual(cleanFp.gitDirty, 'clean');
+            assert.strictEqual(dirtyFp.gitCommit, 'a1b2c3d4e5f6');
+            assert.strictEqual(dirtyFp.gitDirty, 'dirty');
+            assert.notStrictEqual(cleanFp.id, dirtyFp.id, 'Dirty working tree must produce a distinct fingerprint ID');
+            assert.strictEqual(Object.isFrozen(cleanFp), true);
+            assert.strictEqual(Object.isFrozen(cleanFp.selection), true);
+
+            // 3. Sensitive arguments, raw env, raw filesystem profile, and arbitrary args strictly excluded by allowlist
+            const extracted = extractSafeSelectionFilters([
+                '-t', '@smoke and not @wip',
+                '--stage=staging',
+                '--lang', 'es',
+                '--wip',
+                '-D', 'api_key=sk-live-supersecret999',
+                '--token', 'ghp_SecretTokenValue123456',
+                '--password=hunter2',
+                '--define', 'db=https://alice:topsecret@db.internal/prod',
+                '--junit-directory', 'C:\\Users\\alice\\private\\reports',
+                '--tags', 'token=leaked_value'
+            ]);
+            assert.deepStrictEqual(extracted.safeFilters, [
+                '--lang=es',
+                '--stage=staging',
+                '--tags=@smoke and not @wip',
+                '--wip'
+            ]);
+            assert.strictEqual(extracted.omittedUnsafeArgs, true);
+            assert.strictEqual(
+                sanitizeSafeProfileIdentifier('C:\\Users\\alice\\.venv\\Scripts\\python.exe', 'behave:run'),
+                'behave:run',
+                'Raw executable path must never be accepted as safe profile identifier'
+            );
+
+            const sensitiveFp = buildExecutionFingerprint({
+                framework: 'Behave',
+                project: 'orders-service',
+                profile: 'C:\\Users\\alice\\secret-token=123',
+                mode: 'debug',
+                selectionKind: 'partial',
+                selectedCount: 2,
+                additionalArgs: [
+                    '--tags', '@smoke',
+                    '-D', 'client_secret=super-secret-xyz',
+                    '--api-key', 'AKIAIOSFODNN7EXAMPLE',
+                    '--custom-flag', 'arbitrary-value'
+                ],
+                // Extra untrusted runtime fields must be completely ignored by allowlist
+                ...( { env: { AWS_SECRET_ACCESS_KEY: 'must-never-appear' }, rawArgs: ['--password=nope'] } as any )
+            });
+            const serialized = JSON.stringify(sensitiveFp);
+            assert.ok(!serialized.includes('super-secret-xyz'));
+            assert.ok(!serialized.includes('AKIAIOSFODNN7EXAMPLE'));
+            assert.ok(!serialized.includes('AWS_SECRET_ACCESS_KEY'));
+            assert.ok(!serialized.includes('must-never-appear'));
+            assert.ok(!serialized.includes('arbitrary-value'));
+            assert.ok(!serialized.includes('alice'));
+            assert.strictEqual(sensitiveFp.profile, 'behave:debug');
+            assert.deepStrictEqual(sensitiveFp.selection.safeFilters, ['--tags=@smoke']);
+            assert.strictEqual(sensitiveFp.selection.omittedUnsafeArgs, true);
+
+            // 4. Remote root: must NEVER invoke local git binary; marks isRemoteRoot & git unknown explicitly
+            let remoteGitCalls = 0;
+            const remoteFp = captureExecutionFingerprint({
+                framework: 'Behave',
+                mode: 'run',
+                workspaceUri: vscode.Uri.parse('vscode-remote://ssh-remote+prod-host/srv/app'),
+                projectName: 'app',
+                selectionKind: 'full',
+                selectedCount: 4,
+                gitRunner: () => {
+                    remoteGitCalls++;
+                    return 'deadbeef1234';
+                }
+            });
+            assert.strictEqual(remoteGitCalls, 0, 'Remote root must never run local git probe');
+            assert.strictEqual(remoteFp.isRemoteRoot, true);
+            assert.strictEqual(remoteFp.workspaceScheme, 'vscode-remote');
+            assert.strictEqual(remoteFp.gitCommit, undefined);
+            assert.strictEqual(remoteFp.gitDirty, 'unknown');
+            assert.ok(!JSON.stringify(remoteFp).includes('prod-host'), 'Remote hostname must not leak into fingerprint');
+            assert.ok(formatExecutionFingerprintSummary(remoteFp).includes('remote root (vscode-remote, git unknown)'));
+
+            // 5. Normal success case: BehaveEventNormalizer runner_meta enriches frameworkVersion while active, immutable after finish
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'fp-run-1',
+                name: 'Smoke Suite',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: vscode.Uri.file(tmpNoGitDir).toString(),
+                workspaceName: 'orders-service',
+                projectName: 'orders-service',
+                capabilities: BEHAVE_CAPABILITIES,
+                fingerprint: captureExecutionFingerprint({
+                    framework: 'Behave',
+                    mode: 'run',
+                    workspaceUri: vscode.Uri.file(tmpNoGitDir),
+                    projectName: 'orders-service',
+                    selectionKind: 'partial',
+                    selectedCount: 1,
+                    additionalArgs: ['-t', '@smoke', '-D', 'password=hidden'],
+                    gitRunner: (args) => (args[0] === 'rev-parse' ? '1234567890ab\n' : '')
+                }),
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            const idBeforeVersion = localStore.getRun('fp-run-1')!.fingerprint!.id;
+            const normalizer = new BehaveEventNormalizer('fp-run-1');
+            const metaEvents = normalizer.normalize({ event: 'runner_meta', data: { framework_version: '1.2.6' } }, () => undefined, 1005);
+            assert.strictEqual(metaEvents.length, 1);
+            localStore.applyEvent(metaEvents[0]);
+            const fpAfterVersion = localStore.getRun('fp-run-1')!.fingerprint!;
+            assert.strictEqual(fpAfterVersion.frameworkVersion, '1.2.6');
+            assert.notStrictEqual(fpAfterVersion.id, idBeforeVersion, 'Adding framework version must deterministically update fingerprint ID');
+
+            localStore.applyEvent({ type: 'run_finished', runId: 'fp-run-1', timestamp: 1100 });
+            // Late metadata update after terminal run must be ignored to preserve historical immutability
+            localStore.applyEvent({ type: 'run_metadata_updated', runId: 'fp-run-1', frameworkVersion: '9.9.9' });
+            assert.strictEqual(localStore.getRun('fp-run-1')!.fingerprint!.frameworkVersion, '1.2.6');
+
+            const md = formatExecutionSummaryMarkdown(localStore.getRun('fp-run-1')!);
+            assert.ok(md.includes('**Fingerprint:** `efp:v1:'));
+            assert.ok(md.includes('Behave 1.2.6'));
+            assert.ok(md.includes('commit 1234567890ab (clean)'));
+            assert.ok(md.includes('unsafe/arbitrary args omitted'));
+            assert.ok(!md.includes('hidden'), 'Secret argument value must never appear in Markdown export');
+        } finally {
+            localStore.dispose();
+            fs.rmSync(tmpNoGitDir, { recursive: true, force: true });
         }
     });
 });

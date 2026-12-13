@@ -1519,4 +1519,65 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             localStore.dispose();
         }
     });
+
+    test('Execution fingerprint renders safely in sidebar and Inspector snapshot/HTML for dirty, remote, and sensitive-arg runs', () => {
+        const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const currentProvider = new CurrentExecutionTreeProvider(localStore);
+        try {
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'fp-ui-1',
+                name: 'Dirty Local Run',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///repo/orders',
+                workspaceName: 'orders',
+                projectName: 'orders',
+                capabilities: BEHAVE_CAPABILITIES,
+                fingerprint: {
+                    version: 'efp:v1',
+                    id: 'efp:v1:0000000000000000',
+                    framework: 'Behave',
+                    frameworkVersion: '1.2.6',
+                    project: 'orders',
+                    workspaceScheme: 'file',
+                    isRemoteRoot: false,
+                    gitCommit: 'abcdef123456',
+                    gitDirty: 'dirty',
+                    profile: 'behave:run',
+                    selection: {
+                        kind: 'partial',
+                        selectedCount: 1,
+                        safeFilters: ['--tags=@smoke'],
+                        omittedUnsafeArgs: true
+                    }
+                },
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            localStore.applyEvent({ type: 'run_finished', runId: 'fp-ui-1', timestamp: 1100 });
+
+            const sidebarItems = currentProvider.getChildren();
+            const fpItem = sidebarItems.find(i => i.label === 'Fingerprint');
+            assert.ok(fpItem, 'Sidebar must surface Fingerprint item');
+            assert.ok(String(fpItem?.description).includes('abcdef1*'), 'Dirty commit must be clearly indicated in sidebar');
+            assert.ok(String(fpItem?.tooltip).includes('Behave 1.2.6'));
+            assert.ok(String(fpItem?.tooltip).includes('unsafe/arbitrary args omitted'));
+
+            const snap = buildInspectorSnapshot(localStore, undefined, true);
+            assert.ok(snap.selectedRun?.fingerprint?.id.startsWith('efp:v1:'));
+            assert.strictEqual(snap.selectedRun?.fingerprint?.gitDirty, 'dirty');
+            const html = getExecutionInspectorHtml({ nonce: 'fpUiNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+            const scriptMatch = html.match(/<script nonce="fpUiNonce">([\s\S]*?)<\/script>/);
+            assert.ok(scriptMatch && scriptMatch[1]);
+            assert.doesNotThrow(() => {
+                // eslint-disable-next-line no-new-func
+                new Function(scriptMatch[1]);
+            }, 'Webview script with fingerprint rendering must be syntactically valid');
+            assert.ok(html.includes('Execution fingerprint'));
+        } finally {
+            currentProvider.dispose();
+            localStore.dispose();
+        }
+    });
 });

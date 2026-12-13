@@ -5,6 +5,7 @@ import {
     computeExecutionAvailability,
     computeExecutionCounts,
     formatDurationMs,
+    formatExecutionFingerprintSummary,
     isTerminalRunStatus
 } from './models';
 import { ExecutionResultStore } from './store';
@@ -285,6 +286,21 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
                 iconPath: new vscode.ThemeIcon('watch')
             })
         );
+
+        if (run.fingerprint) {
+            const fp = run.fingerprint;
+            const fpDesc = fp.gitCommit
+                ? `${fp.id} · ${fp.gitCommit.slice(0, 7)}${fp.gitDirty === 'dirty' ? '*' : ''}`
+                : (fp.isRemoteRoot ? `${fp.id} · remote` : fp.id);
+            items.push(
+                new ExecutionSidebarItem('Fingerprint', {
+                    description: fpDesc,
+                    tooltip: formatExecutionFingerprintSummary(fp),
+                    iconPath: new vscode.ThemeIcon('tag'),
+                    contextValue: 'executionFingerprint'
+                })
+            );
+        }
 
         return items;
     }
