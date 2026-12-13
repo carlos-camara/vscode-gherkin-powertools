@@ -12,6 +12,7 @@ import {
     FailureCluster,
     FeatureBreakdownEntry,
     InspectorTab,
+    InspectorUiState,
     LateExecutionDiagnostic,
     PerformanceSummary,
     RunComparisonDelta,
@@ -31,6 +32,7 @@ import {
     computeRunComparisonDelta,
     computeTagBreakdown,
     cleanErrorMessageForDisplay,
+    createDefaultInspectorUiState,
     extractExceptionType,
     extractStackTraceLocations,
     formatExecutionSummaryMarkdown,
@@ -137,6 +139,7 @@ export interface InspectorSnapshot {
     runs: InspectorRunSummary[];
     selectedRun?: InspectorRunDetail;
     selection: ExecutionSelectionState;
+    uiState?: InspectorUiState;
     isWorkspaceTrusted: boolean;
     hasWorkspaceFolders: boolean;
     isExecutionSidebarVisible: boolean;
@@ -146,8 +149,9 @@ export type InspectorWebviewMessage =
     | { type: 'ready' }
     | { type: 'selectRun'; runId: string }
     | { type: 'selectCompareRun'; compareRunId: string }
-    | { type: 'selectTab'; tab: InspectorTab; scenarioId?: string }
-    | { type: 'selectScenario'; scenarioId: string; tab?: InspectorTab }
+    | { type: 'selectTab'; tab: InspectorTab; scenarioId?: string; stepId?: string }
+    | { type: 'selectScenario'; scenarioId: string; tab?: InspectorTab; stepId?: string }
+    | { type: 'syncUiState'; uiState: Partial<InspectorUiState> }
     | { type: 'toggleOutput'; showOutput: boolean }
     | { type: 'openSource'; uri: string; line?: number }
     | { type: 'openStepImplementation'; runId: string; scenarioId: string; stepId: string }
@@ -163,7 +167,16 @@ export type InspectorWebviewMessage =
     | { type: 'openNativeOutput' };
 
 const VALID_TABS = new Set<InspectorTab>(['overview', 'timeline', 'failures']);
+const VALID_MAP_VIEWS = new Set(['auto', 'list', 'grid', 'features']);
+const VALID_MAP_SORTS = new Set(['default', 'slowest', 'failures', 'name']);
+const VALID_FEATURE_SORTS = new Set(['default', 'failures', 'slowest', 'passRate', 'name']);
+const VALID_FAILED_VIEWS = new Set(['auto', 'grouped', 'scenarios']);
+const VALID_PERF_VIEWS = new Set(['cumulative', 'scenarios', 'steps']);
+const VALID_TIMELINE_SORTS = new Set(['order', 'slowest', 'failures', 'name']);
+const VALID_OUTPUT_SCOPES = new Set(['run', 'scenario']);
+const VALID_STATUS_FILTERS = new Set(['all', 'passed', 'failed', 'running', 'pending', 'skipped', 'not_executed', 'unknown', 'cancelled']);
 const MAX_COPY_TEXT_LENGTH = 200_000;
+const MAX_FILTER_STRING_LENGTH = 256;
 
 /**
  * Strictly validates untrusted messages posted from the webview before executing
@@ -207,7 +220,12 @@ export function validateInspectorMessage(raw: unknown): InspectorWebviewMessage 
             const scenarioId = typeof msg.scenarioId === 'string' && msg.scenarioId.length <= 512
                 ? msg.scenarioId
                 : undefined;
-            return { type: 'selectTab', tab: msg.tab as InspectorTab, scenarioId };
+            const stepId = typeof msg.stepId === 'string' && msg.stepId.length <= 512
+                ? msg.stepId
+                : undefined;
+            return stepId !== undefined
+                ? { type: 'selectTab', tab: msg.tab as InspectorTab, scenarioId, stepId }
+                : { type: 'selectTab', tab: msg.tab as InspectorTab, scenarioId };
         }
 
         case 'selectScenario': {
@@ -217,7 +235,72 @@ export function validateInspectorMessage(raw: unknown): InspectorWebviewMessage 
             const tab = typeof msg.tab === 'string' && VALID_TABS.has(msg.tab as InspectorTab)
                 ? (msg.tab as InspectorTab)
                 : undefined;
-            return { type: 'selectScenario', scenarioId: msg.scenarioId, tab };
+            const stepId = typeof msg.stepId === 'string' && msg.stepId.length <= 512
+                ? msg.stepId
+                : undefined;
+            return { type: 'selectScenario', scenarioId: msg.scenarioId, tab, stepId };
+        }
+
+        case 'syncUiState': {
+            if (!msg.uiState || typeof msg.uiState !== 'object' || Array.isArray(msg.uiState)) {
+                return undefined;
+            }
+            const rawUi = msg.uiState as Record<string, unknown>;
+            const sanitized: Partial<InspectorUiState> = {};
+            if (typeof rawUi.mapFilter === 'string' && VALID_STATUS_FILTERS.has(rawUi.mapFilter)) {
+                sanitized.mapFilter = rawUi.mapFilter;
+            }
+            if (typeof rawUi.mapSearch === 'string' && rawUi.mapSearch.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.mapSearch = rawUi.mapSearch;
+            }
+            if (typeof rawUi.mapTagFilter === 'string' && rawUi.mapTagFilter.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.mapTagFilter = rawUi.mapTagFilter;
+            }
+            if (typeof rawUi.mapViewMode === 'string' && VALID_MAP_VIEWS.has(rawUi.mapViewMode)) {
+                sanitized.mapViewMode = rawUi.mapViewMode as InspectorUiState['mapViewMode'];
+            }
+            if (typeof rawUi.mapSort === 'string' && VALID_MAP_SORTS.has(rawUi.mapSort)) {
+                sanitized.mapSort = rawUi.mapSort as InspectorUiState['mapSort'];
+            }
+            if (typeof rawUi.featureSort === 'string' && VALID_FEATURE_SORTS.has(rawUi.featureSort)) {
+                sanitized.featureSort = rawUi.featureSort as InspectorUiState['featureSort'];
+            }
+            if (typeof rawUi.failedSummaryView === 'string' && VALID_FAILED_VIEWS.has(rawUi.failedSummaryView)) {
+                sanitized.failedSummaryView = rawUi.failedSummaryView as InspectorUiState['failedSummaryView'];
+            }
+            if (typeof rawUi.perfView === 'string' && VALID_PERF_VIEWS.has(rawUi.perfView)) {
+                sanitized.perfView = rawUi.perfView as InspectorUiState['perfView'];
+            }
+            if (typeof rawUi.timelineSearch === 'string' && rawUi.timelineSearch.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.timelineSearch = rawUi.timelineSearch;
+            }
+            if (typeof rawUi.timelineStatusFilter === 'string' && VALID_STATUS_FILTERS.has(rawUi.timelineStatusFilter)) {
+                sanitized.timelineStatusFilter = rawUi.timelineStatusFilter;
+            }
+            if (typeof rawUi.timelineSort === 'string' && VALID_TIMELINE_SORTS.has(rawUi.timelineSort)) {
+                sanitized.timelineSort = rawUi.timelineSort as InspectorUiState['timelineSort'];
+            }
+            if (rawUi.selectedStepId === null || rawUi.selectedStepId === '') {
+                sanitized.selectedStepId = undefined;
+            } else if (typeof rawUi.selectedStepId === 'string' && rawUi.selectedStepId.length <= 512) {
+                sanitized.selectedStepId = rawUi.selectedStepId;
+            }
+            if (typeof rawUi.failureSearch === 'string' && rawUi.failureSearch.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.failureSearch = rawUi.failureSearch;
+            }
+            if (typeof rawUi.failureClusterId === 'string' && rawUi.failureClusterId.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.failureClusterId = rawUi.failureClusterId;
+            }
+            if (typeof rawUi.regressionsOnly === 'boolean') {
+                sanitized.regressionsOnly = rawUi.regressionsOnly;
+            }
+            if (typeof rawUi.outputScope === 'string' && VALID_OUTPUT_SCOPES.has(rawUi.outputScope)) {
+                sanitized.outputScope = rawUi.outputScope as InspectorUiState['outputScope'];
+            }
+            if (typeof rawUi.outputSearch === 'string' && rawUi.outputSearch.length <= MAX_FILTER_STRING_LENGTH) {
+                sanitized.outputSearch = rawUi.outputSearch;
+            }
+            return { type: 'syncUiState', uiState: sanitized };
         }
 
         case 'toggleOutput':
@@ -348,7 +431,8 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?:
 export function buildInspectorSnapshot(
     store: ExecutionResultStore,
     compareRunId?: string,
-    isExecutionSidebarVisible: boolean = true
+    isExecutionSidebarVisible: boolean = true,
+    uiState?: InspectorUiState
 ): InspectorSnapshot {
     const allRuns = store.getAllRuns();
     const latestId = allRuns[0]?.id;
@@ -517,13 +601,36 @@ export function buildInspectorSnapshot(
         };
     }
 
+    const resolvedSelection: ExecutionSelectionState = {
+        ...selection,
+        runId: selectedRun?.id
+    };
+    if (selectedRunDetail && resolvedSelection.scenarioId) {
+        const matchedSc = selectedRunDetail.scenarios.find(
+            s => s.id === resolvedSelection.scenarioId || s.exampleId === resolvedSelection.scenarioId
+        );
+        if (!matchedSc) {
+            resolvedSelection.scenarioId = undefined;
+            resolvedSelection.exampleId = undefined;
+            resolvedSelection.stepId = undefined;
+        } else {
+            resolvedSelection.scenarioId = matchedSc.id;
+            resolvedSelection.exampleId = matchedSc.exampleId;
+            if (resolvedSelection.stepId && !matchedSc.steps.some(st => st.id === resolvedSelection.stepId)) {
+                resolvedSelection.stepId = undefined;
+            }
+        }
+    } else if (!selectedRunDetail) {
+        resolvedSelection.scenarioId = undefined;
+        resolvedSelection.exampleId = undefined;
+        resolvedSelection.stepId = undefined;
+    }
+
     return {
         runs,
         selectedRun: selectedRunDetail,
-        selection: {
-            ...selection,
-            runId: selectedRun?.id
-        },
+        selection: resolvedSelection,
+        uiState: uiState ? { ...uiState } : undefined,
         isWorkspaceTrusted: vscode.workspace.isTrusted,
         hasWorkspaceFolders: Boolean(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0),
         isExecutionSidebarVisible
@@ -2984,13 +3091,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     const vscode = acquireVsCodeApi();
     let snapshot = ${serializedSnapshot};
 
+    const initialUi = (snapshot && snapshot.uiState) || {};
     const ui = {
-        mapFilter: 'all',
-        mapSearch: '',
-        mapTagFilter: '',
-        mapViewMode: 'auto',
-        mapSort: 'default',
-        featureSort: 'default',
+        mapFilter: initialUi.mapFilter || 'all',
+        mapSearch: initialUi.mapSearch || '',
+        mapTagFilter: initialUi.mapTagFilter || '',
+        mapViewMode: initialUi.mapViewMode || 'auto',
+        mapSort: initialUi.mapSort || 'default',
+        featureSort: initialUi.featureSort || 'default',
         collapsedSections: { map: false, failed: false, features: false, perf: false },
         tagsExpanded: false,
         siblingsExpanded: false,
@@ -2998,20 +3106,47 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         mapPageSize: { list: 20, grid: 200, features: 5 },
         featurePage: 1,
         failedSummaryPage: 1,
-        failedSummaryView: 'auto',
-        perfView: 'cumulative',
-        timelineSearch: '',
-        timelineStatusFilter: 'all',
-        timelineSort: 'order',
-        selectedStepId: null,
-        failureSearch: '',
-        failureClusterId: 'all',
+        failedSummaryView: initialUi.failedSummaryView || 'auto',
+        perfView: initialUi.perfView || 'cumulative',
+        timelineSearch: initialUi.timelineSearch || '',
+        timelineStatusFilter: initialUi.timelineStatusFilter || 'all',
+        timelineSort: initialUi.timelineSort || 'order',
+        selectedStepId: initialUi.selectedStepId || (snapshot && snapshot.selection && snapshot.selection.stepId) || null,
+        failureSearch: initialUi.failureSearch || '',
+        failureClusterId: initialUi.failureClusterId || 'all',
         clustersExpanded: false,
-        regressionsOnly: false,
-        outputScope: 'run',
-        outputSearch: '',
+        regressionsOnly: Boolean(initialUi.regressionsOnly),
+        outputScope: initialUi.outputScope || 'run',
+        outputSearch: initialUi.outputSearch || '',
         runPickerOpen: false
     };
+    let lastSyncedUiJson = '';
+    function persistUiState() {
+        const payload = {
+            mapFilter: ui.mapFilter,
+            mapSearch: ui.mapSearch,
+            mapTagFilter: ui.mapTagFilter,
+            mapViewMode: ui.mapViewMode,
+            mapSort: ui.mapSort,
+            featureSort: ui.featureSort,
+            failedSummaryView: ui.failedSummaryView,
+            perfView: ui.perfView,
+            timelineSearch: ui.timelineSearch,
+            timelineStatusFilter: ui.timelineStatusFilter,
+            timelineSort: ui.timelineSort,
+            selectedStepId: ui.selectedStepId,
+            failureSearch: ui.failureSearch,
+            failureClusterId: ui.failureClusterId,
+            regressionsOnly: ui.regressionsOnly,
+            outputScope: ui.outputScope,
+            outputSearch: ui.outputSearch
+        };
+        const serialized = JSON.stringify(payload);
+        if (serialized !== lastSyncedUiJson) {
+            lastSyncedUiJson = serialized;
+            vscode.postMessage({ type: 'syncUiState', uiState: payload });
+        }
+    }
     const requestedStepImpls = new Set();
     let liveClockInterval = null;
     let lastRenderedTab = null;
@@ -4634,13 +4769,17 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             return '<div class="section-card"><p style="color:var(--ei-muted);margin:0;">No scenarios recorded in this execution yet.</p></div>';
         }
         const filtered = getFilteredTimelineScenarios(run);
-        const explicitSelected = snapshot.selection.scenarioId
+        const hasTimelineFilter = Boolean(ui.timelineSearch.trim() || ui.timelineStatusFilter !== 'all');
+        const explicitInFiltered = snapshot.selection.scenarioId
             ? filtered.find(s => s.id === snapshot.selection.scenarioId)
             : null;
-        const selected = explicitSelected || pickBestDefaultTimelineScenario(filtered) || getSelectedScenario(run, false);
-        if (selected && !explicitSelected) {
-            snapshot.selection.scenarioId = selected.id;
-        }
+        const explicitInRun = snapshot.selection.scenarioId
+            ? run.scenarios.find(s => s.id === snapshot.selection.scenarioId)
+            : null;
+        // Preserve stable scenarioId when filters temporarily hide the selected scenario
+        // instead of silently overwriting snapshot.selection.scenarioId with another row.
+        const selectedHiddenByFilter = Boolean(explicitInRun && !explicitInFiltered && hasTimelineFilter);
+        const selected = explicitInFiltered || (filtered.length > 0 ? pickBestDefaultTimelineScenario(filtered) : null);
         const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
 
         let slowestScenario = null;
@@ -4690,8 +4829,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         '</div>';
 
         if (!selected) {
-            return selectorBar + '<div class="section-card"><p style="color:var(--ei-muted);margin:0;">Select a scenario to inspect its step timeline.</p></div>';
+            return selectorBar + '<div class="section-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">' +
+                '<p style="color:var(--ei-muted);margin:0;">' + (hasTimelineFilter ? 'No scenarios match the current Timeline filter.' : 'Select a scenario to inspect its step timeline.') + '</p>' +
+                (hasTimelineFilter ? '<button class="btn compact" type="button" data-action="reset-timeline-filters">Clear Filter</button>' : '') +
+            '</div>';
         }
+        const hiddenSelectionBanner = selectedHiddenByFilter
+            ? '<div class="banner warning" role="status" style="margin-bottom:10px;"><div>Selected scenario <strong>' + esc(formatScenarioTitle(explicitInRun)) + '</strong> is hidden by the current filter. Showing filtered match below without resetting your selection.</div><button class="btn compact" type="button" data-action="reset-timeline-filters">Clear Filter</button></div>'
+            : '';
 
         const steps = selected.steps || [];
         const passedSteps = steps.filter(s => s.status === 'passed').length;
@@ -4968,7 +5113,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             '</section>';
         }
 
-        return selectorBar + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
+        return selectorBar + hiddenSelectionBanner + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
     }
 
     function renderFailures(run) {
@@ -5007,11 +5152,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         }
 
         const clusters = run.failureClusters || [];
+        if (ui.failureClusterId !== 'all' && !clusters.some(cl => cl.id === ui.failureClusterId)) {
+            ui.failureClusterId = 'all';
+        }
         const regressionIds = new Set((run.comparisonDelta && run.comparisonDelta.regressionScenarioIds) || []);
         const filtered = getFilteredFailures(run);
 
-        const selected = filtered.find(s => s.id === snapshot.selection.scenarioId) || filtered[0] || allFailed[0];
-        const selIdx = filtered.findIndex(s => s.id === selected.id);
+        const selectedInFiltered = filtered.find(s => s.id === snapshot.selection.scenarioId) || null;
+        const selected = selectedInFiltered || filtered[0] || allFailed[0];
+        const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
         const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive);
 
         // Similar Failure Cluster Filter Bar with pinned right action
@@ -5396,6 +5545,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         syncLiveClock(run);
         requestLazyStepResolution(run);
+        persistUiState();
     }
 
     function syncLiveClock(run) {
@@ -5611,18 +5761,20 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 const runId = target.getAttribute('data-run-id');
                 ui.runPickerOpen = false;
                 if (runId) {
-                    ui.selectedStepId = null;
-                    ui.failureClusterId = 'all';
-                    ui.regressionsOnly = false;
-                    ui.mapTagFilter = '';
                     ui.tagsExpanded = false;
                     ui.siblingsExpanded = false;
                     ui.mapPage = 1;
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
-                    ui.failedSummaryView = 'auto';
                     vscode.postMessage({ type: 'selectRun', runId });
                 }
+                render();
+                break;
+            }
+            case 'reset-timeline-filters': {
+                ui.timelineSearch = '';
+                ui.timelineStatusFilter = 'all';
+                ui.timelineSort = 'order';
                 render();
                 break;
             }
@@ -5865,7 +6017,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     snapshot.selection.scenarioId = scId;
                     snapshot.selection.tab = 'timeline';
                     ui.selectedStepId = stepId || null;
-                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'timeline' });
+                    vscode.postMessage({ type: 'selectScenario', scenarioId: scId, tab: 'timeline', stepId: stepId || undefined });
                     render();
                 }
                 break;
@@ -5884,6 +6036,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 const stepId = target.getAttribute('data-step-id');
                 if (stepId) {
                     ui.selectedStepId = stepId;
+                    if (snapshot.selection.scenarioId) {
+                        vscode.postMessage({ type: 'selectScenario', scenarioId: snapshot.selection.scenarioId, tab: 'timeline', stepId });
+                    }
                     render();
                 }
                 break;
@@ -5892,8 +6047,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             case 'timeline-next': {
                 if (!run) { break; }
                 const list = getFilteredTimelineScenarios(run);
-                const idx = list.findIndex(s => s.id === snapshot.selection.scenarioId);
-                const nextIdx = action === 'timeline-prev' ? idx - 1 : idx + 1;
+                if (!list.length) { break; }
+                const explicitIdx = list.findIndex(s => s.id === snapshot.selection.scenarioId);
+                const fallbackSc = explicitIdx >= 0 ? list[explicitIdx] : pickBestDefaultTimelineScenario(list);
+                const curIdx = fallbackSc ? list.findIndex(s => s.id === fallbackSc.id) : 0;
+                const nextIdx = action === 'timeline-prev' ? curIdx - 1 : curIdx + 1;
                 if (nextIdx >= 0 && nextIdx < list.length) {
                     snapshot.selection.scenarioId = list[nextIdx].id;
                     ui.selectedStepId = null;
@@ -5906,8 +6064,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             case 'failure-next': {
                 if (!run) { break; }
                 const failedList = getFilteredFailures(run);
-                const idx = failedList.findIndex(s => s.id === snapshot.selection.scenarioId);
-                const nextIdx = action === 'failure-prev' ? idx - 1 : idx + 1;
+                if (!failedList.length) { break; }
+                const explicitIdx = failedList.findIndex(s => s.id === snapshot.selection.scenarioId);
+                const curIdx = explicitIdx >= 0 ? explicitIdx : 0;
+                const nextIdx = action === 'failure-prev' ? curIdx - 1 : curIdx + 1;
                 if (nextIdx >= 0 && nextIdx < failedList.length) {
                     snapshot.selection.scenarioId = failedList[nextIdx].id;
                     vscode.postMessage({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
@@ -6121,7 +6281,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const msg = event.data;
         if (!msg || typeof msg !== 'object') { return; }
         if (msg.type === 'snapshot' && msg.payload) {
+            const prevRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             snapshot = msg.payload;
+            const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
+            if (prevRunId !== nextRunId && snapshot.selection) {
+                ui.selectedStepId = snapshot.selection.stepId || null;
+            } else if (snapshot.selection && snapshot.selection.stepId && !ui.selectedStepId) {
+                ui.selectedStepId = snapshot.selection.stepId;
+            }
             render();
         }
     });
@@ -6154,6 +6321,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private readonly throttleMs: number;
     private compareRunId: string | undefined;
     private dismissedRunId: string | undefined;
+    private uiState: InspectorUiState = createDefaultInspectorUiState();
     private disposed = false;
 
     constructor(
@@ -6188,6 +6356,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         runId?: string;
         tab?: InspectorTab;
         scenarioId?: string;
+        stepId?: string;
         showOutput?: boolean;
         viewColumn?: vscode.ViewColumn;
     }): void {
@@ -6196,15 +6365,28 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
         this.dismissedRunId = undefined;
         if (options?.runId !== undefined) {
-            this.store.selectRun(options.runId, options.scenarioId);
+            const selectedOk = this.store.selectRun(options.runId, options.scenarioId, options.stepId);
+            if (!selectedOk) {
+                const latest = this.store.getLatestRun();
+                this.store.selectRun(latest?.id);
+                vscode.window.showInformationMessage(
+                    latest
+                        ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
+                        : 'Selected execution run is no longer in history.'
+                );
+            }
         } else if (options?.scenarioId !== undefined) {
-            this.store.selectScenario(options.scenarioId, options.tab);
+            this.store.selectScenario(options.scenarioId, options.tab, options.stepId);
         }
         if (options?.tab !== undefined) {
-            this.store.selectTab(options.tab, options.scenarioId);
+            this.store.selectTab(options.tab, options.scenarioId, options.stepId);
         }
         if (options?.showOutput !== undefined) {
             this.store.setShowOutput(options.showOutput);
+        }
+        const activeStep = this.store.getSelection().stepId;
+        if (activeStep !== undefined) {
+            this.uiState.selectedStepId = activeStep;
         }
 
         if (this.panel) {
@@ -6227,11 +6409,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         this.panel = panel;
         const nonce = crypto.randomBytes(16).toString('hex');
         const cspSource = panel.webview.cspSource || '';
-        const initialSnapshot = buildInspectorSnapshot(
-            this.store,
-            this.compareRunId,
-            this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
-        );
+        const initialSnapshot = this.buildSnapshotForPanel();
         panel.webview.html = getExecutionInspectorHtml({ nonce, cspSource, initialSnapshot });
 
         this.panelDisposables.push(
@@ -6249,6 +6427,22 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
     public isOpen(): boolean {
         return this.panel !== undefined;
+    }
+
+    public getUiState(): InspectorUiState {
+        return { ...this.uiState };
+    }
+
+    private buildSnapshotForPanel(): InspectorSnapshot {
+        if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
+            this.compareRunId = undefined;
+        }
+        return buildInspectorSnapshot(
+            this.store,
+            this.compareRunId,
+            this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true,
+            this.uiState
+        );
     }
 
     public dispose(): void {
@@ -6310,11 +6504,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             clearTimeout(this.updateTimer);
             this.updateTimer = undefined;
         }
-        const payload = buildInspectorSnapshot(
-            this.store,
-            this.compareRunId,
-            this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true
-        );
+        const payload = this.buildSnapshotForPanel();
         void this.panel.webview.postMessage({ type: 'snapshot', payload });
     }
 
@@ -6329,22 +6519,44 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 this.pushUpdateImmediate();
                 return;
 
-            case 'selectRun':
+            case 'selectRun': {
                 this.compareRunId = undefined;
-                this.store.selectRun(msg.runId);
+                const ok = this.store.selectRun(msg.runId);
+                if (!ok) {
+                    const latest = this.store.getLatestRun();
+                    this.store.selectRun(latest?.id);
+                    vscode.window.showInformationMessage(
+                        latest
+                            ? `Selected execution run was evicted from history; showing Run #${latest.sequenceNumber}.`
+                            : 'Selected execution run is no longer in history.'
+                    );
+                }
+                this.uiState.selectedStepId = this.store.getSelection().stepId;
+                this.pushUpdateImmediate();
                 return;
+            }
 
             case 'selectCompareRun':
-                this.compareRunId = msg.compareRunId || undefined;
+                this.compareRunId = msg.compareRunId && this.store.getRun(msg.compareRunId)
+                    ? msg.compareRunId
+                    : undefined;
                 this.pushUpdateImmediate();
                 return;
 
             case 'selectTab':
-                this.store.selectTab(msg.tab, msg.scenarioId);
+                this.store.selectTab(msg.tab, msg.scenarioId, msg.stepId);
                 return;
 
             case 'selectScenario':
-                this.store.selectScenario(msg.scenarioId, msg.tab);
+                this.store.selectScenario(msg.scenarioId, msg.tab, msg.stepId);
+                this.uiState.selectedStepId = this.store.getSelection().stepId;
+                return;
+
+            case 'syncUiState':
+                this.uiState = {
+                    ...this.uiState,
+                    ...msg.uiState
+                };
                 return;
 
             case 'toggleOutput':
@@ -6610,11 +6822,28 @@ export class ExecutionInspectorController implements vscode.Disposable {
             return;
         }
         if (uri.scheme === 'file' && !fs.existsSync(uri.fsPath)) {
+            this.pushUpdateImmediate();
             vscode.window.showWarningMessage(
                 `Source file no longer exists on disk (${path.basename(uri.fsPath)}). Historical execution results remain preserved.`
             );
             return;
         }
+
+        const selectedRun = this.store.getSelectedRun();
+        let isStaleHistorical = false;
+        if (selectedRun && isTerminalRunStatus(selectedRun.status) && selectedRun.sourceSnapshots && uri.scheme === 'file') {
+            const canonicalKey = normalizeCanonicalComparisonUri(uri.toString());
+            const recorded = selectedRun.sourceSnapshots[canonicalKey];
+            if (recorded?.contentHash) {
+                try {
+                    const liveHash = crypto.createHash('sha256').update(fs.readFileSync(uri.fsPath)).digest('hex');
+                    isStaleHistorical = liveHash !== recorded.contentHash;
+                } catch {
+                    isStaleHistorical = false;
+                }
+            }
+        }
+
         try {
             const doc = await vscode.workspace.openTextDocument(uri);
             const targetColumn = this.panel?.viewColumn === vscode.ViewColumn.One
@@ -6624,10 +6853,23 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 preview: false,
                 viewColumn: targetColumn
             });
-            const zeroLine = Math.max(0, (line ?? 1) - 1);
+            const requestedLine = typeof line === 'number' && Number.isFinite(line) && line >= 1 ? Math.floor(line) : 1;
+            const maxLine = Math.max(1, doc.lineCount);
+            const clampedLine = Math.min(requestedLine, maxLine);
+            const zeroLine = Math.max(0, clampedLine - 1);
             const pos = new vscode.Position(zeroLine, 0);
             editor.selection = new vscode.Selection(pos, pos);
             editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+
+            if (requestedLine > maxLine) {
+                vscode.window.showWarningMessage(
+                    `Recorded line ${requestedLine} is beyond the current end of ${path.basename(uri.fsPath)} (${maxLine} line${maxLine === 1 ? '' : 's'}); navigated to line ${clampedLine}.`
+                );
+            } else if (isStaleHistorical && selectedRun) {
+                vscode.window.showInformationMessage(
+                    `${path.basename(uri.fsPath)} was edited after Run #${selectedRun.sequenceNumber}; line ${requestedLine} reflects the historical location and may have shifted.`
+                );
+            }
         } catch (err) {
             vscode.window.showErrorMessage(`Could not open source location: ${err}`);
         }

@@ -2965,4 +2965,108 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(cleanCosts[0].hasParallelOverlap, false);
         assert.strictEqual(cleanCosts[0].medianDurationMs, 80);
     });
+
+    test('Execution selection stability: stable run/scenario/example/step IDs across tab switches, run switches, eviction, and normal recovery', () => {
+        const boundedStore = new ExecutionResultStore({ maxCompletedRuns: 2 });
+        try {
+            const createOutlineRun = (runId: string, ts: number) => {
+                boundedStore.applyEvent({
+                    type: 'run_started',
+                    runId,
+                    name: `Run ${runId}`,
+                    framework: 'Behave',
+                    mode: 'run',
+                    workspaceId: 'file:///ws/sel',
+                    capabilities: BEHAVE_CAPABILITIES,
+                    totalSelected: 2,
+                    timestamp: ts
+                });
+                for (const idx of [1, 2]) {
+                    const rowId = `file:///ws/sel/o.feature#scenario:${10 + idx}`;
+                    boundedStore.applyEvent({
+                        type: 'scenario_enqueued',
+                        runId,
+                        scenario: {
+                            id: rowId,
+                            testItemId: rowId,
+                            featureId: 'file:///ws/sel/o.feature',
+                            featureName: 'Outline',
+                            featureUri: 'file:///ws/sel/o.feature',
+                            scenarioId: 'file:///ws/sel/o.feature#scenario:4',
+                            scenarioName: 'Pricing',
+                            exampleId: rowId,
+                            exampleLabel: `row=${idx}`,
+                            isOutlineExample: true,
+                            line: 10 + idx
+                        }
+                    });
+                    boundedStore.applyEvent({ type: 'scenario_started', runId, scenarioId: rowId, timestamp: ts + idx * 10 });
+                    boundedStore.applyEvent({
+                        type: 'step_finished',
+                        runId,
+                        scenarioId: rowId,
+                        stepId: `${rowId}#step:0`,
+                        keyword: 'Given',
+                        text: `tier ${idx}`,
+                        status: idx === 2 ? 'failed' : 'passed',
+                        durationMs: 25
+                    });
+                    boundedStore.applyEvent({
+                        type: 'scenario_finished',
+                        runId,
+                        scenarioId: rowId,
+                        status: idx === 2 ? 'failed' : 'passed',
+                        durationMs: 25,
+                        endTime: ts + idx * 10 + 25
+                    });
+                }
+                boundedStore.applyEvent({ type: 'run_finished', runId, timestamp: ts + 100 });
+            };
+
+            createOutlineRun('sel-r1', 1000);
+            createOutlineRun('sel-r2', 2000);
+
+            const row1Id = 'file:///ws/sel/o.feature#scenario:11';
+            const row2Id = 'file:///ws/sel/o.feature#scenario:12';
+
+            // 1. Select exact outline row + step in sel-r1, switch tabs -> selection preserved
+            assert.strictEqual(boundedStore.selectRun('sel-r1', row2Id, `${row2Id}#step:0`), true);
+            assert.strictEqual(boundedStore.getSelection().runId, 'sel-r1');
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id);
+            assert.strictEqual(boundedStore.getSelection().exampleId, row2Id);
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`);
+
+            boundedStore.selectTab('overview');
+            boundedStore.selectTab('failures');
+            boundedStore.selectTab('timeline');
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id, 'Switching tabs must never reset selected outline row');
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`, 'Switching tabs must preserve selected step');
+
+            // 2. Reject stale/unknown scenario ID cleanly
+            boundedStore.selectScenario('non-existent-scenario-id', 'timeline');
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id, 'Unknown scenario ID must not overwrite valid selection');
+
+            // 3. Switch runs (sel-r1 -> sel-r2 -> sel-r1) restores per-run remembered scenario/example/step
+            assert.strictEqual(boundedStore.selectRun('sel-r2', row1Id, `${row1Id}#step:0`), true);
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row1Id);
+            assert.strictEqual(boundedStore.findScenarioByTestItemId(row1Id)?.run.id, 'sel-r2', 'findScenarioByTestItemId must prefer active selected run');
+
+            assert.strictEqual(boundedStore.selectRun('sel-r1'), true);
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row2Id, 'Returning to sel-r1 must restore its remembered outline row');
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row2Id}#step:0`);
+
+            // 4. Eviction: adding sel-r3 evicts sel-r1 (maxCompletedRuns: 2) while sel-r1 is selected
+            createOutlineRun('sel-r3', 3000);
+            assert.strictEqual(boundedStore.getRun('sel-r1'), undefined, 'Oldest run sel-r1 must be evicted');
+            assert.strictEqual(boundedStore.selectRun('sel-r1'), false, 'Selecting evicted run must return false');
+            assert.strictEqual(boundedStore.getSelectedRun()?.id, 'sel-r3', 'Selection must fall back cleanly to latest retained run');
+
+            // 5. Normal success selection on sel-r3 works cleanly after eviction
+            boundedStore.selectScenario(row1Id, 'timeline', `${row1Id}#step:0`);
+            assert.strictEqual(boundedStore.getSelection().scenarioId, row1Id);
+            assert.strictEqual(boundedStore.getSelection().stepId, `${row1Id}#step:0`);
+        } finally {
+            boundedStore.dispose();
+        }
+    });
 });

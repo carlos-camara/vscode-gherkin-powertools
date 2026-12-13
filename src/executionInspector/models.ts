@@ -486,7 +486,55 @@ export interface ExecutionSelectionState {
     runId?: string;
     tab: InspectorTab;
     scenarioId?: string;
+    exampleId?: string;
+    stepId?: string;
     showOutput: boolean;
+}
+
+/**
+ * Serializable Inspector UI filter and view preferences preserved across tab switches
+ * and panel close/reopen cycles inside the current VS Code session.
+ */
+export interface InspectorUiState {
+    mapFilter: string;
+    mapSearch: string;
+    mapTagFilter: string;
+    mapViewMode: 'auto' | 'list' | 'grid' | 'features';
+    mapSort: 'default' | 'slowest' | 'failures' | 'name';
+    featureSort: 'default' | 'failures' | 'slowest' | 'passRate' | 'name';
+    failedSummaryView: 'auto' | 'grouped' | 'scenarios';
+    perfView: 'cumulative' | 'scenarios' | 'steps';
+    timelineSearch: string;
+    timelineStatusFilter: string;
+    timelineSort: 'order' | 'slowest' | 'failures' | 'name';
+    selectedStepId?: string;
+    failureSearch: string;
+    failureClusterId: string;
+    regressionsOnly: boolean;
+    outputScope: 'run' | 'scenario';
+    outputSearch: string;
+}
+
+export function createDefaultInspectorUiState(): InspectorUiState {
+    return {
+        mapFilter: 'all',
+        mapSearch: '',
+        mapTagFilter: '',
+        mapViewMode: 'auto',
+        mapSort: 'default',
+        featureSort: 'default',
+        failedSummaryView: 'auto',
+        perfView: 'cumulative',
+        timelineSearch: '',
+        timelineStatusFilter: 'all',
+        timelineSort: 'order',
+        selectedStepId: undefined,
+        failureSearch: '',
+        failureClusterId: 'all',
+        regressionsOnly: false,
+        outputScope: 'run',
+        outputSearch: ''
+    };
 }
 
 export type NormalizedExecutionEvent =
