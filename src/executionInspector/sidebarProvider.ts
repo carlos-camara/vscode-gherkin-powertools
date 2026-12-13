@@ -4,6 +4,7 @@ import {
     ExecutionRunStatus,
     computeExecutionAvailability,
     computeExecutionCounts,
+    computeRunDurationMs,
     formatDurationMs,
     formatExecutionFingerprintSummary,
     isTerminalRunStatus
@@ -120,9 +121,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         const counts = computeExecutionCounts(run);
         const availability = computeExecutionAvailability(run);
         const failedTotal = counts.failedTotal;
-        const elapsedMs = isTerminalRunStatus(run.status)
-            ? run.durationMs
-            : (Number.isFinite(run.startTime) ? Math.max(0, Date.now() - run.startTime) : undefined);
+        const elapsedMs = computeRunDurationMs(run);
 
         const items: ExecutionSidebarItem[] = [
             new ExecutionSidebarItem(run.name, {

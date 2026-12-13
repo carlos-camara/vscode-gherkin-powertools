@@ -1,0 +1,1334 @@
+import * as crypto from 'crypto';
+
+/**
+ * Framework-independent execution domain models and pure helper utilities
+ * for Gherkin Execution Inspector.
+ *
+ * Designed so the presentation layer (sidebar & webview) never depends on
+ * Behave-specific output formats, Python stack frames, or runner commands.
+ */
+
+export type ExecutionStatus =
+    | 'pending'
+    | 'running'
+    | 'passed'
+    | 'failed'
+    | 'errored'
+    | 'skipped'
+    | 'not_executed'
+    | 'unknown'
+    | 'cancelled'
+    | 'undefined'
+    | 'ambiguous';
+
+export type ExecutionRunStatus =
+    | 'starting'
+    | 'running'
+    | 'passed'
+    | 'failed'
+    | 'cancelled'
+    | 'errored';
+
+export type InspectorTab = 'overview' | 'timeline' | 'failures';
+
+export interface ExecutionCapabilities {
+    scenarioStatus: boolean;
+    stepStatus: boolean;
+    stepDurations: boolean;
+    stepTimestamps: boolean;
+    hookDurations: boolean;
+    structuredAssertionDiff: boolean;
+    executionLogs: boolean;
+    stepOutput: boolean;
+    sourceNavigation: boolean;
+    debugging: boolean;
+    outlineExampleGranularity: boolean;
+}
+
+export interface SourceLocationRef {
+    uri: string;
+    line: number; // 1-based line number
+    column?: number; // 1-based column number when available
+    displayPath?: string;
+}
+
+export interface ExecutionError {
+    message: string;
+    exceptionType?: string;
+    stackTrace?: string;
+    expected?: string;
+    actual?: string;
+    location?: SourceLocationRef;
+    isHookOrProcessError?: boolean;
+}
+
+export type TimingProvenance = 'framework' | 'observed' | 'estimated' | 'unavailable';
+export type AggregateTimingProvenance = TimingProvenance | 'mixed';
+
+export interface StepExecution {
+    id: string;
+    index: number;
+    keyword?: string;
+    text: string;
+    status: ExecutionStatus;
+    startTime?: number;
+    endTime?: number;
+    durationMs?: number;
+    timingSource?: TimingProvenance;
+    location?: SourceLocationRef;
+    implementationLocation?: SourceLocationRef;
+    implementationId?: string;
+    implementationName?: string;
+    implementationPattern?: string;
+    error?: ExecutionError;
+    output?: string;
+    isHook?: boolean;
+    hookKind?: string;
+}
+
+export interface ScenarioExecution {
+    id: string;
+    testItemId?: string;
+    workspaceId: string;
+    workspaceName?: string;
+    framework: string;
+    featureId: string;
+    featureName: string;
+    featureUri?: string;
+    ruleName?: string;
+    scenarioId: string;
+    scenarioName: string;
+    exampleId?: string;
+    exampleGroup?: string;
+    exampleGroupIndex?: number;
+    exampleGroupLine?: number;
+    exampleRowIndex?: number;
+    exampleLabel?: string;
+    exampleRowValues?: string;
+    exampleColumns?: string[];
+    exampleValues?: string[];
+    isOutlineExample: boolean;
+    tags?: string[];
+    line?: number;
+    status: ExecutionStatus;
+    startTime?: number;
+    endTime?: number;
+    durationMs?: number;
+    timingSource?: TimingProvenance;
+    steps: StepExecution[];
+    error?: ExecutionError;
+    skipReason?: string;
+    output: string;
+    outputTruncated?: boolean;
+    timingComplete: boolean;
+}
+
+export interface LateExecutionDiagnostic {
+    timestamp: number;
+    eventType: NormalizedExecutionEvent['type'];
+    scope: 'run' | 'scenario' | 'step';
+    targetId: string;
+    currentStatus: ExecutionRunStatus | ExecutionStatus;
+    attemptedStatus?: ExecutionRunStatus | ExecutionStatus;
+    reason: string;
+    error?: ExecutionError;
+}
+
+export interface SourceFileSnapshot {
+    readonly uri: string;
+    readonly canonicalUri: string;
+    readonly contentHash?: string;
+    readonly byteLength?: number;
+    readonly mtimeMs?: number;
+    readonly capturedAt: number;
+}
+
+export type HistoricalSourceFreshness = 'current' | 'modified' | 'deleted' | 'unknown';
+
+export interface ScenarioSourceFreshness {
+    state: HistoricalSourceFreshness;
+    reason?: string;
+}
+
+export type RunSelectionKind = 'full' | 'partial';
+
+export interface RunSelectionMetadata {
+    kind: RunSelectionKind;
+    filterSummary?: string;
+    environmentId?: string;
+}
+
+export const EXECUTION_FINGERPRINT_VERSION = 'efp:v1';
+
+export interface ExecutionFingerprintSelection {
+    readonly kind: RunSelectionKind;
+    readonly selectedCount: number;
+    /** Strictly allowlisted selection flags only (e.g. --tags, --stage, --lang, --wip, --stop, --no-skipped). */
+    readonly safeFilters: readonly string[];
+    /** True when sensitive or non-allowlisted arguments were detected and omitted from the fingerprint. */
+    readonly omittedUnsafeArgs: boolean;
+}
+
+/**
+ * Strictly allowlisted, reproducible metadata fingerprint for an execution run.
+ * Captures only framework/version, safe project name, safe execution profile,
+ * and allowlisted selection metadata—never raw environment variables,
+ * credentials, tokens, user home paths, or arbitrary command-line arguments.
+ */
+export interface ExecutionFingerprint {
+    readonly version: typeof EXECUTION_FINGERPRINT_VERSION;
+    /** Deterministic SHA-256 short identifier (`efp:v1:<16-hex>`) computed strictly over allowlisted fields. */
+    readonly id: string;
+    readonly framework: string;
+    /** Optional framework version (e.g. `1.2.6`); `undefined` indicates explicitly unknown. */
+    readonly frameworkVersion?: string;
+    /** Safe project name (stripped of paths and credentials); `undefined` indicates explicitly unknown. */
+    readonly project?: string;
+    /** Safe execution profile identifier (never raw paths or secrets). */
+    readonly profile: string;
+    readonly selection: ExecutionFingerprintSelection;
+}
+
+export interface ExecutionFingerprintInput {
+    framework?: string;
+    frameworkVersion?: string;
+    project?: string;
+    profile?: string;
+    mode?: 'run' | 'debug';
+    selectionKind?: RunSelectionKind;
+    selectedCount?: number;
+    additionalArgs?: readonly string[];
+    safeFilters?: readonly string[];
+    omittedUnsafeArgs?: boolean;
+}
+
+export interface ExecutionRun {
+    id: string;
+    sequenceNumber: number;
+    name: string;
+    framework: string;
+    mode: 'run' | 'debug';
+    workspaceId: string;
+    workspaceName?: string;
+    projectName?: string;
+    status: ExecutionRunStatus;
+    capabilities: ExecutionCapabilities;
+    selection?: RunSelectionMetadata;
+    fingerprint?: ExecutionFingerprint;
+    sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
+    startTime: number;
+    endTime?: number;
+    durationMs?: number;
+    wallClockTimingSource?: TimingProvenance;
+    totalSelected: number;
+    scenarios: ScenarioExecution[];
+    output: string;
+    outputTruncated?: boolean;
+    processError?: ExecutionError;
+    lateDiagnostics?: LateExecutionDiagnostic[];
+}
+
+export type ExecutionStatusCategory =
+    | 'passed'
+    | 'failed'
+    | 'errored'
+    | 'skipped'
+    | 'not_executed'
+    | 'unknown'
+    | 'cancelled'
+    | 'running'
+    | 'pending';
+
+export interface ExecutionCounts {
+    /** Canonical executable leaf denominator (`Math.max(selected, discovered)`). */
+    total: number;
+    /** Canonical denominator alias retained for backwards compatibility (`=== total`). */
+    totalSelected: number;
+    /** Exact count of executable leaf cases selected at run start (`run.totalSelected`). */
+    selected: number;
+    /** Exact count of unique executable leaf cases tracked in `run.scenarios` (outline rows counted once). */
+    discovered: number;
+    /** Executable leaf cases that produced a definitive executed outcome (`passed + failedTotal`). */
+    executed: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    /** Combined failure count (`failed + errored`), centralized so every view agrees. */
+    failedTotal: number;
+    running: number;
+    pending: number;
+    skipped: number;
+    notExecuted: number;
+    unknown: number;
+    cancelled: number;
+    /** Selected leaf cases without a recorded scenario entry (`Math.max(0, selected - discovered)`). */
+    unreportedSelected: number;
+    completed: number;
+    progressPercent: number;
+    /** Centralized pass rate over `executed` (`undefined` when `executed === 0`). */
+    passRatePercent?: number;
+}
+
+export interface PerformanceSummary {
+    hasTimingData: boolean;
+    timingIncomplete: boolean;
+    wallClockDurationMs?: number;
+    wallClockTimingSource: TimingProvenance;
+    scenarioTimingSource: AggregateTimingProvenance;
+    stepTimingSource: AggregateTimingProvenance;
+    accumulatedScenarioDurationMs?: number;
+    hasParallelOverlap: boolean;
+    averageScenarioDurationMs?: number;
+    medianScenarioDurationMs?: number;
+    p95ScenarioDurationMs?: number;
+    minScenarioDurationMs?: number;
+    maxScenarioDurationMs?: number;
+    throughputScenariosPerSec?: number;
+    slowestStepSharePercent?: number;
+    totalMeasuredStepDurationMs?: number;
+    measuredScenarios: number;
+    totalScenarios: number;
+    measuredSteps: number;
+    totalSteps: number;
+    slowestScenarios: Array<{
+        scenarioId: string;
+        scenarioName: string;
+        featureName: string;
+        featureUri?: string;
+        line?: number;
+        exampleLabel?: string;
+        status: ExecutionStatus;
+        durationMs: number;
+    }>;
+    slowestSteps: Array<{
+        scenarioId: string;
+        scenarioName: string;
+        featureName: string;
+        stepId: string;
+        stepText: string;
+        status: ExecutionStatus;
+        durationMs: number;
+        location?: SourceLocationRef;
+        implementationLocation?: SourceLocationRef;
+    }>;
+}
+
+export type StepImplementationResolution = 'resolved' | 'unresolved' | 'ambiguous';
+
+export interface CumulativeStepCost {
+    /** Stable step implementation identity (`impl:<canonicalUri>:<line>`, `ambiguous:<text>`, or `unresolved:<text>`). */
+    implementationId: string;
+    /** Primary label for display (definition pattern, function name, or rendered step text). */
+    displayLabel: string;
+    /** Representative rendered step text (preserved for backwards compatibility). */
+    stepText: string;
+    implementationName?: string;
+    implementationPattern?: string;
+    /** Whether this aggregate represents a resolved implementation or separated unresolved/ambiguous calls. */
+    resolutionState: StepImplementationResolution;
+    /** Total executed calls matching this implementation identity. */
+    callCount: number;
+    /** Number of calls with valid finite non-negative measured durations (`<= callCount`). */
+    measuredCount: number;
+    /** Number of executed calls missing a valid duration (`callCount - measuredCount`). */
+    missingDurationCount: number;
+    failedCount: number;
+    /** Accumulated sum of measured durations in ms. */
+    totalDurationMs: number;
+    /** Mean of measured samples in ms (strictly over `measuredCount`). */
+    averageDurationMs: number;
+    /** Median (P50) of measured samples in ms (`undefined` when `measuredCount === 0`). */
+    medianDurationMs?: number;
+    /** P95 of measured samples in ms (`undefined` when `measuredCount === 0`). */
+    p95DurationMs?: number;
+    /** Maximum single measured sample in ms (`undefined` when `measuredCount === 0`). */
+    maxDurationMs?: number;
+    sharePercent: number;
+    /** True when calls overlapped across parallel scenarios (accumulated != wall-clock). */
+    hasParallelOverlap: boolean;
+    /** Number of distinct rendered step texts aggregated into this implementation (e.g. parameterized steps). */
+    distinctVariantCount: number;
+    sampleScenarioId: string;
+    sampleStepId: string;
+    location?: SourceLocationRef;
+    implementationLocation?: SourceLocationRef;
+}
+
+export interface TagBreakdownEntry {
+    tag: string;
+    total: number;
+    executed: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    failedTotal: number;
+    skipped: number;
+    notExecuted: number;
+    unknown: number;
+    running: number;
+    pending: number;
+    cancelled: number;
+    passRatePercent?: number;
+    totalDurationMs?: number;
+}
+
+export interface FeatureBreakdownEntry {
+    featureId: string;
+    featureName: string;
+    featureUri?: string;
+    total: number;
+    executed: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    failedTotal: number;
+    skipped: number;
+    notExecuted: number;
+    unknown: number;
+    running: number;
+    pending: number;
+    cancelled: number;
+    passRatePercent?: number;
+    totalDurationMs?: number;
+    firstFailedScenarioId?: string;
+    firstScenarioId?: string;
+}
+
+export const FAILURE_FINGERPRINT_VERSION = 'v1' as const;
+
+export interface FailureFingerprint {
+    /** Deterministic versioned fingerprint ID (`fp:v1:<16-char sha256 hex>`). */
+    fingerprint: string;
+    version: typeof FAILURE_FINGERPRINT_VERSION;
+    /** Privacy-safe normalized signature for grouping similar failures. */
+    signature: string;
+    exceptionType?: string;
+    /** Reliable application source frame (`file` or `file::symbol`) when available. */
+    sourceFrame?: string;
+    /** Privacy-safe concise sample headline (raw error stays preserved on ScenarioExecution/StepExecution). */
+    sampleMessage: string;
+    /** True when missing exception/message detail prevented safe merging with other scenarios. */
+    isAmbiguous: boolean;
+}
+
+export interface FailureCluster {
+    /** Deterministic versioned fingerprint ID (`fp:v1:<16-char sha256 hex>`). */
+    id: string;
+    fingerprint: string;
+    fingerprintVersion: typeof FAILURE_FINGERPRINT_VERSION;
+    signature: string;
+    exceptionType?: string;
+    sourceFrame?: string;
+    sampleMessage: string;
+    isAmbiguous: boolean;
+    count: number;
+    scenarioIds: string[];
+}
+
+export type AmbiguousComparisonReason =
+    | 'duplicate_in_current'
+    | 'duplicate_in_previous'
+    | 'duplicate_in_both';
+
+export interface AmbiguousComparisonMatch {
+    comparisonKey: string;
+    label: string;
+    currentScenarioIds: string[];
+    previousScenarioIds: string[];
+    reason: AmbiguousComparisonReason;
+}
+
+export type RunComparability = 'full' | 'partial' | 'non_comparable';
+
+export type ComparisonIncompatibilityReason =
+    | 'different_workspace'
+    | 'different_framework'
+    | 'different_mode'
+    | 'different_environment'
+    | 'no_common_cases'
+    | 'zero_baseline'
+    | 'partial_selection'
+    | 'scope_changed'
+    | 'ambiguous_identities';
+
+export interface RunComparisonDelta {
+    previousRunId: string;
+    previousSequenceNumber: number;
+    previousRunName: string;
+    comparability: RunComparability;
+    comparabilityReasons: ComparisonIncompatibilityReason[];
+    passRateDelta?: number;
+    passRateDenominator: number;
+    commonCurrentPassed: number;
+    commonPreviousPassed: number;
+    durationDeltaMs?: number;
+    wallClockCurrentMs?: number;
+    wallClockPreviousMs?: number;
+    wallClockDeltaMs?: number;
+    commonAccumulatedCurrentMs?: number;
+    commonAccumulatedPreviousMs?: number;
+    commonAccumulatedDurationDeltaMs?: number;
+    commonMeasuredDurationCount: number;
+    commonTimingIncomplete: boolean;
+    matchedCount: number;
+    commonScenarioIds: string[];
+    regressionScenarioIds: string[];
+    fixedScenarioIds: string[];
+    stillFailingScenarioIds: string[];
+    addedScenarioIds: string[];
+    removedScenarioIds: string[];
+    notSelectedScenarioIds: string[];
+    unknownScenarioIds: string[];
+    ambiguousScenarioIds: string[];
+    ambiguousMatches: AmbiguousComparisonMatch[];
+    unmatchedScenarioIds: string[];
+    removedPreviousScenarioIds: string[];
+}
+
+export interface ScenarioOutlineRowResult {
+    scenarioId: string;
+    rowIndex: number;
+    line?: number;
+    status: ExecutionStatus;
+    durationMs?: number;
+    columns: string[];
+    values: string[];
+    exampleLabel?: string;
+    tags?: string[];
+    isSelected: boolean;
+    canNavigate: boolean;
+    canRerun: boolean;
+    canDebug: boolean;
+    sourceFreshness?: ScenarioSourceFreshness;
+    isStaleNavigation: boolean;
+    hasMissingMetadata: boolean;
+}
+
+export interface ScenarioOutlineExamplesBlockResult {
+    groupKey: string;
+    groupName: string;
+    groupIndex: number;
+    groupLine?: number;
+    columns: string[];
+    rows: ScenarioOutlineRowResult[];
+    passedCount: number;
+    failedCount: number;
+    skippedCount: number;
+    otherCount: number;
+}
+
+export interface ScenarioOutlineResultsView {
+    outlineScenarioId: string;
+    outlineName: string;
+    featureName: string;
+    featureUri?: string;
+    totalRows: number;
+    isPartialSelection: boolean;
+    blocks: ScenarioOutlineExamplesBlockResult[];
+}
+
+export interface ExecutionSelectionState {
+    runId?: string;
+    tab: InspectorTab;
+    scenarioId?: string;
+    exampleId?: string;
+    stepId?: string;
+    showOutput: boolean;
+}
+
+/**
+ * Serializable Inspector UI filter and view preferences preserved across tab switches
+ * and panel close/reopen cycles inside the current VS Code session.
+ */
+export interface InspectorUiState {
+    mapFilter: string;
+    mapSearch: string;
+    mapTagFilter: string;
+    mapViewMode: 'auto' | 'list' | 'grid' | 'features';
+    mapSort: 'default' | 'slowest' | 'failures' | 'name';
+    featureSort: 'default' | 'failures' | 'slowest' | 'passRate' | 'name';
+    failedSummaryView: 'auto' | 'grouped' | 'scenarios';
+    perfView: 'cumulative' | 'scenarios' | 'steps';
+    timelineSearch: string;
+    timelineStatusFilter: string;
+    timelineSort: 'order' | 'slowest' | 'failures' | 'name';
+    selectedStepId?: string;
+    failureSearch: string;
+    failureClusterId: string;
+    regressionsOnly: boolean;
+    outputScope: 'run' | 'scenario';
+    outputSearch: string;
+}
+
+export function createDefaultInspectorUiState(): InspectorUiState {
+    return {
+        mapFilter: 'all',
+        mapSearch: '',
+        mapTagFilter: '',
+        mapViewMode: 'auto',
+        mapSort: 'default',
+        featureSort: 'default',
+        failedSummaryView: 'auto',
+        perfView: 'cumulative',
+        timelineSearch: '',
+        timelineStatusFilter: 'all',
+        timelineSort: 'order',
+        selectedStepId: undefined,
+        failureSearch: '',
+        failureClusterId: 'all',
+        regressionsOnly: false,
+        outputScope: 'run',
+        outputSearch: ''
+    };
+}
+
+export type NormalizedExecutionEvent =
+    | {
+          type: 'run_started';
+          runId: string;
+          name: string;
+          framework: string;
+          mode: 'run' | 'debug';
+          workspaceId: string;
+          workspaceName?: string;
+          projectName?: string;
+          capabilities: ExecutionCapabilities;
+          selection?: RunSelectionMetadata;
+          fingerprint?: ExecutionFingerprint;
+          sourceSnapshots?: Readonly<Record<string, SourceFileSnapshot>>;
+          totalSelected: number;
+          timestamp: number;
+      }
+    | {
+          type: 'run_metadata_updated';
+          runId: string;
+          frameworkVersion?: string;
+      }
+    | {
+          type: 'scenario_enqueued';
+          runId: string;
+          scenario: {
+              id: string;
+              testItemId?: string;
+              featureId: string;
+              featureName: string;
+              featureUri?: string;
+              ruleName?: string;
+              scenarioId: string;
+              scenarioName: string;
+              exampleId?: string;
+              exampleGroup?: string;
+              exampleGroupIndex?: number;
+              exampleGroupLine?: number;
+              exampleRowIndex?: number;
+              exampleLabel?: string;
+              exampleRowValues?: string;
+              exampleColumns?: string[];
+              exampleValues?: string[];
+              isOutlineExample: boolean;
+              tags?: string[];
+              line?: number;
+          };
+      }
+    | {
+          type: 'scenario_started';
+          runId: string;
+          scenarioId: string;
+          testItemId?: string;
+          featureId?: string;
+          featureName?: string;
+          featureUri?: string;
+          ruleName?: string;
+          scenarioName?: string;
+          exampleId?: string;
+          exampleGroup?: string;
+          exampleGroupIndex?: number;
+          exampleGroupLine?: number;
+          exampleRowIndex?: number;
+          exampleLabel?: string;
+          exampleRowValues?: string;
+          exampleColumns?: string[];
+          exampleValues?: string[];
+          isOutlineExample?: boolean;
+          tags?: string[];
+          line?: number;
+          timestamp?: number;
+      }
+    | {
+          type: 'step_started';
+          runId: string;
+          scenarioId: string;
+          stepId: string;
+          index?: number;
+          keyword?: string;
+          text: string;
+          location?: SourceLocationRef;
+          timestamp?: number;
+          isHook?: boolean;
+          hookKind?: string;
+      }
+    | {
+          type: 'step_finished';
+          runId: string;
+          scenarioId: string;
+          stepId: string;
+          index?: number;
+          keyword?: string;
+          text: string;
+          status: ExecutionStatus;
+          durationMs?: number;
+          timingSource?: TimingProvenance;
+          startTime?: number;
+          endTime?: number;
+          location?: SourceLocationRef;
+          implementationLocation?: SourceLocationRef;
+          implementationId?: string;
+          implementationName?: string;
+          implementationPattern?: string;
+          error?: ExecutionError;
+          output?: string;
+          isHook?: boolean;
+          hookKind?: string;
+      }
+    | {
+          type: 'scenario_finished';
+          runId: string;
+          scenarioId: string;
+          status: ExecutionStatus;
+          durationMs?: number;
+          timingSource?: TimingProvenance;
+          endTime?: number;
+          error?: ExecutionError;
+          skipReason?: string;
+          timingComplete?: boolean;
+      }
+    | {
+          type: 'output_appended';
+          runId: string;
+          scenarioId?: string;
+          text: string;
+      }
+    | {
+          type: 'run_cancelled';
+          runId: string;
+          timestamp: number;
+      }
+    | {
+          type: 'run_errored';
+          runId: string;
+          error: ExecutionError;
+          timestamp: number;
+      }
+    | {
+          type: 'run_finished';
+          runId: string;
+          status?: ExecutionRunStatus;
+          timestamp: number;
+      };
+
+export type MetadataState = 'available' | 'empty' | 'unavailable' | 'unsupported';
+
+export interface ExecutionMetadataAvailability {
+    steps: MetadataState;
+    stepDurations: MetadataState;
+    stepTimestamps: MetadataState;
+    hookDurations: MetadataState;
+    structuredAssertionDiff: MetadataState;
+    executionLogs: MetadataState;
+    stepOutput: MetadataState;
+    sourceNavigation: MetadataState;
+    debugging: MetadataState;
+    outlineExampleGranularity: MetadataState;
+    /** True when a run ended with unreported selected cases, unknown/not-executed cases, or missing timings on executed cases. */
+    isIncompleteRun: boolean;
+    /** True when at least one scenario in the run has no recorded source URI. */
+    hasMissingSources: boolean;
+    /** True when no discovered scenario in the run has a recorded source URI. */
+    allSourcesMissing: boolean;
+    /** True when at least one non-deleted scenario can be rerun via source location and framework capabilities. */
+    hasRerunnableScenarios: boolean;
+    /** True when at least one non-deleted failed scenario can be rerun. */
+    hasRerunnableFailures: boolean;
+}
+
+const SAFE_BOOLEAN_SELECTION_FLAGS = new Set([
+    '--no-skipped',
+    '--stop',
+    '--wip'
+]);
+
+const SENSITIVE_VALUE_FLAGS = new Set([
+    '-d',
+    '--define',
+    '--password',
+    '--passwd',
+    '--secret',
+    '--token',
+    '--api-key',
+    '--apikey',
+    '--auth-token',
+    '--client-secret',
+    '--private-key',
+    '--userdata'
+]);
+
+const SECRET_LIKE_TOKEN_PATTERN =
+    /(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|ghp_|github_pat_|gho_|sk-[a-z0-9]|akia[0-9a-z]{12}|eyj[a-z0-9_-]{8,}\.eyj|:\/\/[^/\s:@]+:[^/\s@]+@)/i;
+
+const SAFE_TAG_EXPRESSION_PATTERN = /^[@A-Za-z0-9_.,~()\s-]{1,128}$/;
+const SAFE_STAGE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_LANG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
+const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$/;
+const SAFE_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:()-]{0,63}$/;
+
+/**
+ * Extracts strictly allowlisted Gherkin/Behave selection filters from raw
+ * command-line arguments. Arbitrary flags, userdata (`-D`/`--define`), raw
+ * paths, and secret-like values are unconditionally excluded and flagged via
+ * `omittedUnsafeArgs: true`.
+ */
+export function extractSafeSelectionFilters(
+    args: readonly string[] | undefined
+): { safeFilters: string[]; omittedUnsafeArgs: boolean } {
+    if (!args || args.length === 0) {
+        return { safeFilters: [], omittedUnsafeArgs: false };
+    }
+
+    const safe: string[] = [];
+    let omittedUnsafeArgs = false;
+
+    const isSafeTagValue = (val: string): boolean => {
+        const trimmed = val.trim();
+        return (
+            trimmed.length > 0 &&
+            SAFE_TAG_EXPRESSION_PATTERN.test(trimmed) &&
+            !SECRET_LIKE_TOKEN_PATTERN.test(trimmed)
+        );
+    };
+
+    const isSafeFlagValue = (flag: string, val: string): boolean => {
+        const trimmed = val.trim();
+        if (!trimmed || SECRET_LIKE_TOKEN_PATTERN.test(trimmed)) {
+            return false;
+        }
+        if (flag === '--tags' || flag === '-t') {
+            return isSafeTagValue(trimmed);
+        }
+        if (flag === '--stage') {
+            return SAFE_STAGE_PATTERN.test(trimmed);
+        }
+        if (flag === '--lang') {
+            return SAFE_LANG_PATTERN.test(trimmed);
+        }
+        return false;
+    };
+
+    for (let i = 0; i < args.length; i++) {
+        const raw = typeof args[i] === 'string' ? args[i].trim() : '';
+        if (!raw) {
+            continue;
+        }
+        const lower = raw.toLowerCase();
+
+        // Allowlisted boolean flags
+        if (SAFE_BOOLEAN_SELECTION_FLAGS.has(lower)) {
+            safe.push(lower);
+            continue;
+        }
+
+        // Explicitly reject sensitive flags (and skip their following value token)
+        if (SENSITIVE_VALUE_FLAGS.has(lower)) {
+            omittedUnsafeArgs = true;
+            if (i + 1 < args.length) {
+                i++;
+            }
+            continue;
+        }
+
+        // Handle `--flag=value` forms for strictly allowlisted flags
+        const eqIdx = raw.indexOf('=');
+        if (eqIdx > 0) {
+            const flagPart = raw.slice(0, eqIdx).trim().toLowerCase();
+            const valPart = raw.slice(eqIdx + 1).trim();
+            const canonicalFlag = flagPart === '-t' ? '--tags' : flagPart;
+            if ((canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') && isSafeFlagValue(canonicalFlag, valPart)) {
+                safe.push(`${canonicalFlag}=${valPart}`);
+            } else {
+                omittedUnsafeArgs = true;
+            }
+            continue;
+        }
+
+        // Handle `--flag value` two-token forms for strictly allowlisted flags
+        const canonicalFlag = lower === '-t' ? '--tags' : lower;
+        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') {
+            const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
+            if (nextVal && !nextVal.startsWith('-') && isSafeFlagValue(canonicalFlag, nextVal)) {
+                safe.push(`${canonicalFlag}=${nextVal}`);
+                i++;
+            } else {
+                omittedUnsafeArgs = true;
+                if (nextVal && !nextVal.startsWith('-')) {
+                    i++;
+                }
+            }
+            continue;
+        }
+
+        // Any other argument (arbitrary flags, file paths, -Dkey=val, unknown tokens) is excluded by allowlist
+        omittedUnsafeArgs = true;
+    }
+
+    const deduped = Array.from(new Set(safe)).sort((a, b) => a.localeCompare(b));
+    return { safeFilters: deduped, omittedUnsafeArgs };
+}
+
+/**
+ * Sanitizes an execution profile identifier against a strict allowlist so raw
+ * filesystem paths, usernames, and credentials can never enter fingerprints.
+ */
+export function sanitizeSafeProfileIdentifier(raw: string | undefined, fallback: string): string {
+    const trimmed = (raw ?? '').trim();
+    if (
+        trimmed.length > 0 &&
+        SAFE_PROFILE_PATTERN.test(trimmed) &&
+        !SECRET_LIKE_TOKEN_PATTERN.test(trimmed) &&
+        !trimmed.includes('/') &&
+        !trimmed.includes('\\')
+    ) {
+        return trimmed;
+    }
+    const cleanFallback = (fallback || 'default:run').trim().toLowerCase().replace(/[^a-z0-9._:()-]+/g, '-');
+    return SAFE_PROFILE_PATTERN.test(cleanFallback) ? cleanFallback : 'default:run';
+}
+
+/**
+ * Builds an immutable, strictly allowlisted ExecutionFingerprint (`efp:v1:<16-hex>`).
+ * Extra non-allowlisted runtime properties (e.g. raw `env`, `secrets`, `rawArgs`) are
+ * ignored completely, and unavailable fields remain explicitly `undefined` / `'unknown'`.
+ */
+export function buildExecutionFingerprint(input: ExecutionFingerprintInput): ExecutionFingerprint {
+    const rawFramework = typeof input.framework === 'string' ? input.framework.trim() : '';
+    const framework = (rawFramework && !SECRET_LIKE_TOKEN_PATTERN.test(rawFramework))
+        ? rawFramework.slice(0, 64)
+        : 'Unknown';
+
+    const rawVersion = typeof input.frameworkVersion === 'string' ? input.frameworkVersion.trim() : '';
+    const frameworkVersion = rawVersion && SAFE_VERSION_PATTERN.test(rawVersion) && !SECRET_LIKE_TOKEN_PATTERN.test(rawVersion)
+        ? rawVersion
+        : undefined;
+
+    const rawProject = typeof input.project === 'string' ? input.project.trim() : '';
+    let project: string | undefined;
+    if (rawProject && !SECRET_LIKE_TOKEN_PATTERN.test(rawProject) && !rawProject.includes('://')) {
+        const cleanedProject = rawProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
+        if (cleanedProject.length > 0) {
+            project = cleanedProject;
+        }
+    }
+
+    const modeSuffix = input.mode === 'debug' ? 'debug' : 'run';
+    const defaultProfile = `${framework.toLowerCase().replace(/[^a-z0-9._-]+/g, '-') || 'unknown'}:${modeSuffix}`;
+    const profile = sanitizeSafeProfileIdentifier(input.profile, defaultProfile);
+
+    const selectionKind: RunSelectionKind = input.selectionKind === 'full' ? 'full' : 'partial';
+    const selectedCount = typeof input.selectedCount === 'number' && Number.isFinite(input.selectedCount) && input.selectedCount >= 0
+        ? Math.floor(input.selectedCount)
+        : 0;
+
+    let safeFilters: string[] = [];
+    let omittedUnsafeArgs = Boolean(input.omittedUnsafeArgs);
+    if (input.additionalArgs !== undefined) {
+        const extracted = extractSafeSelectionFilters(input.additionalArgs);
+        safeFilters = extracted.safeFilters;
+        omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+    } else if (input.safeFilters !== undefined) {
+        const extracted = extractSafeSelectionFilters(input.safeFilters);
+        safeFilters = extracted.safeFilters;
+        omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+    }
+
+    const frozenFilters = Object.freeze([...safeFilters]);
+    const selection: ExecutionFingerprintSelection = Object.freeze({
+        kind: selectionKind,
+        selectedCount,
+        safeFilters: frozenFilters,
+        omittedUnsafeArgs
+    });
+
+    const canonicalPayload = JSON.stringify([
+        EXECUTION_FINGERPRINT_VERSION,
+        framework.toLowerCase(),
+        frameworkVersion ?? '',
+        project ?? '',
+        profile,
+        selection.kind,
+        selection.selectedCount,
+        selection.safeFilters
+    ]);
+    const digest = crypto.createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 16);
+
+    return Object.freeze({
+        version: EXECUTION_FINGERPRINT_VERSION,
+        id: `${EXECUTION_FINGERPRINT_VERSION}:${digest}`,
+        framework,
+        frameworkVersion,
+        project,
+        profile,
+        selection
+    });
+}
+
+/**
+ * Formats an ExecutionFingerprint into a concise, truthful human-readable
+ * string with explicit `Unknown` labels for unavailable fields.
+ */
+export function formatExecutionFingerprintSummary(fp: ExecutionFingerprint): string {
+    const fwPart = `${fp.framework} ${fp.frameworkVersion ?? '(version unknown)'}`;
+    const projPart = `project ${fp.project ?? 'Unknown'}`;
+    const selFilters = fp.selection.safeFilters.length > 0 ? ` · filters: ${fp.selection.safeFilters.join(' ')}` : '';
+    const omittedPart = fp.selection.omittedUnsafeArgs ? ' · unsafe/arbitrary args omitted' : '';
+    return `${fp.id} · ${fwPart} · ${projPart} · profile ${fp.profile} · ${fp.selection.kind} (${fp.selection.selectedCount} selected)${selFilters}${omittedPart}`;
+}
+
+export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilities>): ExecutionCapabilities {
+    return {
+        scenarioStatus: true,
+        stepStatus: false,
+        stepDurations: false,
+        stepTimestamps: false,
+        hookDurations: false,
+        structuredAssertionDiff: false,
+        executionLogs: false,
+        stepOutput: false,
+        sourceNavigation: false,
+        debugging: false,
+        outlineExampleGranularity: false,
+        ...overrides
+    };
+}
+
+/**
+ * Sanitizes an ExecutionError without fabricating missing expected/actual values.
+ * Empty or whitespace-only expected/actual strings are stripped to undefined, and
+ * if only one side of a diff is present both are omitted so UI never invents the other.
+ */
+export function sanitizeExecutionError(error: ExecutionError | undefined): ExecutionError | undefined {
+    if (!error) {
+        return undefined;
+    }
+    const rawExpected = typeof error.expected === 'string' ? error.expected.trim() : '';
+    const rawActual = typeof error.actual === 'string' ? error.actual.trim() : '';
+    const hasBothSides = rawExpected.length > 0 && rawActual.length > 0;
+    return {
+        ...error,
+        message: typeof error.message === 'string' ? error.message : '',
+        expected: hasBothSides ? error.expected : undefined,
+        actual: hasBothSides ? error.actual : undefined
+    };
+}
+
+
+export const LEGAL_RUN_TRANSITIONS: Readonly<Record<ExecutionRunStatus, readonly ExecutionRunStatus[]>> = {
+    starting: ['running', 'passed', 'failed', 'cancelled', 'errored'],
+    running: ['passed', 'failed', 'cancelled', 'errored'],
+    passed: [],
+    failed: [],
+    cancelled: [],
+    errored: []
+};
+
+export const LEGAL_SCENARIO_TRANSITIONS: Readonly<Record<ExecutionStatus, readonly ExecutionStatus[]>> = {
+    pending: ['running', 'passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    running: ['passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    passed: [],
+    failed: [],
+    errored: [],
+    skipped: [],
+    not_executed: [],
+    unknown: [],
+    cancelled: [],
+    undefined: [],
+    ambiguous: []
+};
+
+export const LEGAL_STEP_TRANSITIONS: Readonly<Record<ExecutionStatus, readonly ExecutionStatus[]>> = {
+    pending: ['running', 'passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    running: ['passed', 'failed', 'errored', 'skipped', 'not_executed', 'unknown', 'cancelled', 'undefined', 'ambiguous'],
+    passed: [],
+    failed: [],
+    errored: [],
+    skipped: [],
+    not_executed: [],
+    unknown: [],
+    cancelled: [],
+    undefined: [],
+    ambiguous: []
+};
+
+export function canTransitionRunStatus(from: ExecutionRunStatus, to: ExecutionRunStatus): boolean {
+    return LEGAL_RUN_TRANSITIONS[from].includes(to);
+}
+
+export function canTransitionScenarioStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
+    return LEGAL_SCENARIO_TRANSITIONS[from].includes(to);
+}
+
+export function canTransitionStepStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
+    return LEGAL_STEP_TRANSITIONS[from].includes(to);
+}
+
+export function normalizeStatus(rawStatus: string | undefined | null): ExecutionStatus {
+    const normalized = String(rawStatus ?? '').trim().toLowerCase();
+    switch (normalized) {
+        case 'passed':
+        case 'pass':
+        case 'ok':
+            return 'passed';
+        case 'failed':
+        case 'fail':
+        case 'failure':
+            return 'failed';
+        case 'error':
+        case 'errored':
+        case 'hook_error':
+            return 'errored';
+        case 'skipped':
+        case 'skip':
+            return 'skipped';
+        case 'not_executed':
+        case 'not-executed':
+        case 'not executed':
+        case 'untested':
+        case 'unreached':
+            return 'not_executed';
+        case 'cancelled':
+        case 'canceled':
+        case 'aborted':
+            return 'cancelled';
+        case 'undefined':
+            return 'undefined';
+        case 'ambiguous':
+            return 'ambiguous';
+        case 'running':
+        case 'executing':
+        case 'in_progress':
+            return 'running';
+        case 'pending':
+        case 'queued':
+        case 'enqueued':
+            return 'pending';
+        case 'unknown':
+        default:
+            return 'unknown';
+    }
+}
+
+export function isFailureStatus(status: ExecutionStatus): boolean {
+    return status === 'failed' || status === 'errored' || status === 'undefined' || status === 'ambiguous';
+}
+
+export function isTerminalScenarioStatus(status: ExecutionStatus): boolean {
+    return status !== 'pending' && status !== 'running';
+}
+
+export function isTerminalStepStatus(status: ExecutionStatus): boolean {
+    return status !== 'pending' && status !== 'running';
+}
+
+export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
+    return status !== 'starting' && status !== 'running';
+}
+
+export function normalizeCanonicalComparisonUri(raw: string | undefined): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (trimmed.toLowerCase().startsWith('file://')) {
+        return process.platform === 'linux' ? trimmed : trimmed.toLowerCase();
+    }
+    return trimmed;
+}
+
+
+export function normalizeComparisonResource(
+    sc: Pick<ScenarioExecution, 'featureUri' | 'featureId' | 'featureName'>
+): string {
+    const uri = normalizeCanonicalComparisonUri(sc.featureUri);
+    if (uri) {
+        return uri;
+    }
+    const featureId = normalizeCanonicalComparisonUri(sc.featureId);
+    if (featureId) {
+        return featureId;
+    }
+    return (sc.featureName ?? '').trim();
+}
+
+/**
+ * Strips ANSI escape sequences safely from untrusted execution output.
+ */
+export function stripAnsi(text: string): string {
+    // eslint-disable-next-line no-control-regex
+    return text.replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g, '');
+}
+
+/**
+ * Formats a duration in milliseconds for compact UI display.
+ * Returns `undefined` when timing is unavailable so UI never displays fake zeros.
+ */
+export function formatDurationMs(durationMs: number | undefined): string {
+    if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+        return '—';
+    }
+    if (durationMs < 1000) {
+        return `${Math.round(durationMs)}ms`;
+    }
+    const totalSeconds = durationMs / 1000;
+    if (totalSeconds < 60) {
+        return `${totalSeconds.toFixed(2)}s`;
+    }
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = Math.round(totalSeconds % 60);
+    if (mins < 60) {
+        return `${mins}m ${secs}s`;
+    }
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hours}h ${remMins}m`;
+}
+
+/**
+ * Conservatively extracts structured expected/actual values ONLY when an error
+ * message uses an unambiguous structured assertion pattern. Returns undefined
+ * otherwise to avoid fabricating values.
+ */
+export function extractStructuredAssertionDiff(errorText: string): { expected: string; actual: string } | undefined {
+    if (!errorText || errorText.length > 16000) {
+        return undefined;
+    }
+
+    // Pattern 1: Explicit labeled multiline / single-line Expected: ... Actual: ...
+    const explicitMatch = errorText.match(
+        /(?:^|\n)\s*Expected\s*:\s*([^\r\n]+)\r?\n\s*(?:Actual|Received|Got|But was)\s*:\s*([^\r\n]+)/i
+    );
+    if (explicitMatch) {
+        const expected = explicitMatch[1].trim();
+        const actual = explicitMatch[2].trim();
+        if (expected.length > 0 && actual.length > 0) {
+            return { expected, actual };
+        }
+    }
+
+    // Pattern 2: Python unittest / pytest style "AssertionError: <actual> != <expected>"
+    // Reject compound boolean expressions so multi-clause asserts are not misparsed as expected/actual.
+    const pyNeqMatch = errorText.match(/AssertionError:\s*([^\r\n]+?)\s*!=\s*([^\r\n]+?)(?:\r?\n|$)/);
+    if (pyNeqMatch) {
+        const actual = pyNeqMatch[1].trim();
+        const expected = pyNeqMatch[2].trim();
+        const isCompound = (val: string): boolean =>
+            val.includes('!=') ||
+            val.includes('==') ||
+            /\b(?:and|or)\b|&&|\|\||;/.test(val);
+        if (
+            expected.length > 0 &&
+            actual.length > 0 &&
+            !actual.includes('AssertionError') &&
+            !isCompound(actual) &&
+            !isCompound(expected)
+        ) {
+            return { expected, actual };
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * Extracts exception type name from common error trace formats (Python, JS, JVM, .NET)
+ * when unambiguously present.
+ */
+export function extractExceptionType(errorText: string): string | undefined {
+    if (!errorText) {
+        return undefined;
+    }
+    const lines = errorText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const match = lines[i].match(/^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|AssertionError))\b\s*:/);
+        if (match) {
+            return match[1];
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Parses file path and line references from stack traces and parser errors:
+ * - Python `File "...", line N`
+ * - Gherkin/Behave parser errors (`Failed to parse "<path>"` + `at line N`, or `at <path>.feature:N`)
+ * - JS/TS/JVM `at ... (path:line:col)`
+ */
+export function extractStackTraceLocations(stackTrace: string): Array<{ filePath: string; line: number; rawLine: string }> {
+    const locations: Array<{ filePath: string; line: number; rawLine: string }> = [];
+    if (!stackTrace) {
+        return locations;
+    }
+
+    const lines = stackTrace.split(/\r?\n/);
+    let pendingParseFile: string | undefined;
+    for (const rawLine of lines) {
+        const parseFileMatch = rawLine.match(/Failed to parse\s+"([^"]+)"/i);
+        if (parseFileMatch) {
+            pendingParseFile = parseFileMatch[1];
+            const inlineLineMatch = rawLine.match(/\bat\s+line\s+(\d+)\b/i);
+            if (inlineLineMatch) {
+                const lineNum = parseInt(inlineLineMatch[1], 10);
+                if (Number.isFinite(lineNum) && lineNum > 0) {
+                    locations.push({ filePath: pendingParseFile, line: lineNum, rawLine });
+                    pendingParseFile = undefined;
+                }
+            }
+            continue;
+        }
+        if (pendingParseFile) {
+            const parseLineMatch = rawLine.match(/\bat\s+line\s+(\d+)\b/i);
+            if (parseLineMatch) {
+                const lineNum = parseInt(parseLineMatch[1], 10);
+                if (Number.isFinite(lineNum) && lineNum > 0) {
+                    locations.push({ filePath: pendingParseFile, line: lineNum, rawLine });
+                    pendingParseFile = undefined;
+                    continue;
+                }
+            }
+        }
+        const featureAtLineMatch = rawLine.match(/\bat\s+([^\r\n:"]+\.feature):(\d+)\b/i);
+        if (featureAtLineMatch) {
+            const lineNum = parseInt(featureAtLineMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: featureAtLineMatch[1].trim(), line: lineNum, rawLine });
+                continue;
+            }
+        }
+        const pyMatch = rawLine.match(/File\s+"([^"]+)",\s*line\s+(\d+)/);
+        if (pyMatch) {
+            const lineNum = parseInt(pyMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: pyMatch[1], line: lineNum, rawLine });
+            }
+            continue;
+        }
+        const jsMatch = rawLine.match(/\(?([A-Za-z]:\\[^():\r\n]+|\/[^():\r\n]+):(\d+)(?::\d+)?\)?/);
+        if (jsMatch) {
+            const lineNum = parseInt(jsMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: jsMatch[1], line: lineNum, rawLine });
+            }
+        }
+    }
+    if (pendingParseFile) {
+        locations.push({ filePath: pendingParseFile, line: 1, rawLine: pendingParseFile });
+    }
+    return locations;
+}
+

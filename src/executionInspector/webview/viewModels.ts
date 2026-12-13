@@ -8,16 +8,10 @@ import {
     InspectorUiState,
     ScenarioSourceFreshness,
     assessHistoricalSourceFreshness,
-    buildAllScenarioOutlineResults,
     cleanErrorMessageForDisplay,
-    computeCumulativeStepCosts,
-    computeExecutionAvailability,
     computeExecutionCounts,
-    computeFailureClusters,
-    computeFeatureBreakdown,
-    computePerformanceSummary,
-    computeRunComparisonDelta,
-    computeTagBreakdown,
+    computeRunAnalytics,
+    computeRunDurationMs,
     extractExceptionType,
     extractStackTraceLocations,
     getExecutableLeafScenarios,
@@ -96,7 +90,8 @@ export function buildInspectorSnapshot(
     store: ExecutionResultStore,
     compareRunId?: string,
     isExecutionSidebarVisible: boolean = true,
-    uiState?: InspectorUiState
+    uiState?: InspectorUiState,
+    nowMs: number = Date.now()
 ): InspectorSnapshot {
     const allRuns = store.getAllRuns();
     const latestId = allRuns[0]?.id;
@@ -118,7 +113,7 @@ export function buildInspectorSnapshot(
             isHistorical: !isActive && run.id !== latestId,
             startTime: run.startTime,
             endTime: run.endTime,
-            durationMs: isActive ? Math.max(0, Date.now() - run.startTime) : run.durationMs,
+            durationMs: computeRunDurationMs(run, nowMs),
             counts: computeExecutionCounts(run)
         };
     });
@@ -126,30 +121,6 @@ export function buildInspectorSnapshot(
     let selectedRunDetail: InspectorRunDetail | undefined;
     if (selectedRun) {
         const isActive = !isTerminalRunStatus(selectedRun.status);
-        const counts = computeExecutionCounts(selectedRun);
-        const performance = computePerformanceSummary(selectedRun, 6);
-        const cumulativeStepCosts = computeCumulativeStepCosts(selectedRun, 6);
-        const featureBreakdown = computeFeatureBreakdown(selectedRun);
-        const tagBreakdown = computeTagBreakdown(selectedRun);
-        const failureClusters = computeFailureClusters(selectedRun);
-        const comparableRuns = allRuns
-            .filter(r =>
-                r.id !== selectedRun.id &&
-                isTerminalRunStatus(r.status) &&
-                r.workspaceId === selectedRun.workspaceId &&
-                r.framework.trim().toLowerCase() === selectedRun.framework.trim().toLowerCase()
-            )
-            .map(r => ({ id: r.id, sequenceNumber: r.sequenceNumber, name: r.name }));
-        const requestedBase = compareRunId ? store.getRun(compareRunId) : undefined;
-        const baselineRun =
-            requestedBase &&
-            requestedBase.id !== selectedRun.id &&
-            requestedBase.workspaceId === selectedRun.workspaceId &&
-            requestedBase.framework.trim().toLowerCase() === selectedRun.framework.trim().toLowerCase()
-                ? requestedBase
-                : store.getPreviousCompletedRun(selectedRun.id);
-        const comparisonDelta = computeRunComparisonDelta(selectedRun, baselineRun);
-
         const leafScenarios = getExecutableLeafScenarios(selectedRun);
         // Read-only freshness probe of recorded source files: never mutates stored historical
         // metadata and never re-parses edited files to reconstruct past results.
@@ -202,11 +173,6 @@ export function buildInspectorSnapshot(
             }
         }
 
-        const outlineResultsByScenarioId = buildAllScenarioOutlineResults(selectedRun, {
-            isWorkspaceTrusted: vscode.workspace.isTrusted,
-            sourceFreshnessByUri
-        });
-
         let workspaceRootPath: string | undefined;
         if (selectedRun.workspaceId && selectedRun.workspaceId.startsWith('file:')) {
             try {
@@ -221,7 +187,17 @@ export function buildInspectorSnapshot(
                 deletedCanonicalUris.add(k);
             }
         }
-        const availability = computeExecutionAvailability(selectedRun, deletedCanonicalUris);
+        const analytics = computeRunAnalytics(selectedRun, {
+            allRuns,
+            compareRunId,
+            nowMs,
+            topN: 6,
+            deletedCanonicalUris,
+            outlineOptions: {
+                isWorkspaceTrusted: vscode.workspace.isTrusted,
+                sourceFreshnessByUri
+            }
+        });
 
         selectedRunDetail = {
             id: selectedRun.id,
@@ -237,22 +213,20 @@ export function buildInspectorSnapshot(
             hasStaleSources,
             hasDeletedSources,
             capabilities: { ...selectedRun.capabilities },
-            availability,
+            availability: analytics.availability,
             fingerprint: selectedRun.fingerprint,
             startTime: selectedRun.startTime,
             endTime: selectedRun.endTime,
-            durationMs: isActive
-                ? (Number.isFinite(selectedRun.startTime) ? Math.max(0, Date.now() - selectedRun.startTime) : undefined)
-                : selectedRun.durationMs,
-            counts,
-            performance,
-            cumulativeStepCosts,
-            featureBreakdown,
-            tagBreakdown,
-            failureClusters,
-            comparisonDelta,
-            comparableRuns,
-            outlineResultsByScenarioId,
+            durationMs: analytics.durationMs,
+            counts: analytics.counts,
+            performance: analytics.performance,
+            cumulativeStepCosts: analytics.cumulativeStepCosts,
+            featureBreakdown: analytics.featureBreakdown,
+            tagBreakdown: analytics.tagBreakdown,
+            failureClusters: analytics.failureClusters,
+            comparisonDelta: analytics.comparisonDelta,
+            comparableRuns: analytics.comparableRuns,
+            outlineResultsByScenarioId: analytics.outlineResultsByScenarioId,
             scenarios: leafScenarios.map(sc => {
                 const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
                 const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]

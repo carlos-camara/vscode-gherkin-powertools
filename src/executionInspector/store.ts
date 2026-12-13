@@ -17,6 +17,7 @@ import {
     canTransitionStepStatus,
     computeObservedElapsedMs,
     createDefaultCapabilities,
+    findPreviousCompletedRun,
     isFailureStatus,
     isTerminalRunStatus,
     isTerminalScenarioStatus,
@@ -810,30 +811,11 @@ export class ExecutionResultStore implements vscode.Disposable {
     }
 
     /**
-     * Finds the immediately preceding completed run in the same workspace retained
-     * in memory, used for in-session regression and duration delta comparisons.
+     * Finds the immediately preceding completed run in the same canonical workspace
+     * and framework retained in memory, delegating to the pure analytics service.
      */
     public getPreviousCompletedRun(runId: string): ExecutionRun | undefined {
-        const current = this.runsById.get(runId);
-        if (!current) {
-            return undefined;
-        }
-        const idx = this.runOrder.indexOf(runId);
-        if (idx === -1) {
-            return undefined;
-        }
-        for (let i = idx + 1; i < this.runOrder.length; i++) {
-            const candidate = this.runsById.get(this.runOrder[i]);
-            if (
-                candidate &&
-                isTerminalRunStatus(candidate.status) &&
-                candidate.workspaceId === current.workspaceId &&
-                candidate.framework.trim().toLowerCase() === current.framework.trim().toLowerCase()
-            ) {
-                return candidate;
-            }
-        }
-        return undefined;
+        return findPreviousCompletedRun(this.getAllRuns(), runId);
     }
 
     public getSelectedRun(): ExecutionRun | undefined {
