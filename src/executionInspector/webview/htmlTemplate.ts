@@ -1,4 +1,4 @@
-import { safeJsonForInlineScript } from '../../statistics';
+import { safeJsonForInlineScript } from '../../webview/security';
 import { InspectorSnapshot } from './types';
 import { getExecutionInspectorStyles } from './styles';
 import { getSharedHelpersScript } from './renderers/sharedHelpers';

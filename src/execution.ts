@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { stripAnsi } from './executionInspector/core';
 
 export type ExecutionFrameworkId = 'behave' | string;
 
@@ -518,14 +519,6 @@ export interface ProcessFailureDiagnostic {
     rawDetail?: string;
 }
 
-function stripAnsiCodes(text: string): string {
-    return text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-}
-
-/**
- * Maps low-level Node.js `child_process.spawn` or task launch errors into
- * actionable diagnostics (missing executable, permission denial, generic spawn error).
- */
 export function classifySpawnError(
     err: unknown,
     executable: string
@@ -570,7 +563,7 @@ export function classifyRunnerOutputFailure(
     exitCode: number | null,
     executable?: string
 ): ProcessFailureDiagnostic | undefined {
-    const clean = stripAnsiCodes(output).trim();
+    const clean = stripAnsi(output).trim();
 
     if (
         /vscode_behave_formatter/i.test(clean) &&

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ProjectHealthMetrics } from './statistics';
+import type { ProjectHealthMetrics } from './healthMetricsTypes';
 
 /**
  * Reads the current Git branch name directly from `.git/HEAD` without spawning a subprocess.

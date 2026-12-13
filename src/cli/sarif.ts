@@ -1,6 +1,6 @@
 import * as path from 'path';
 import type { AntiPattern } from '../antiPatternEngine';
-import type { ProjectHealthMetrics } from '../statistics';
+import type { ProjectHealthMetrics } from '../healthMetricsTypes';
 import type { SuppressionEngine } from '../suppressions';
 
 export type CliFailLevel = 'error' | 'warning' | 'info' | 'hint' | 'none';

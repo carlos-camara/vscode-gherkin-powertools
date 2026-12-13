@@ -20,7 +20,7 @@ import {
     stripAnsi
 } from '../models';
 import { ExecutionResultStore } from '../store';
-import { isAllowedOpenFileUri } from '../../statistics';
+import { isAllowedOpenFileUri } from '../../webview/security';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
 import {
     InspectorErrorView,

@@ -3,68 +3,26 @@ import * as crypto from 'crypto';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
-import { StepAnalyzer, StepAnalysisResult } from './stepAnalyzer';
+import { StepAnalyzer } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
 import { ConfigurationService } from './configuration';
 import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
+import { ProjectHealthMetrics } from './healthMetricsTypes';
+import {
+    escapeHtml,
+    isAllowedOpenFileUri,
+    safeJsonForInlineScript
+} from './webview/security';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
     validateHealthDashboardMessage
 } from './webview/healthDashboardMessaging';
 
-export function escapeHtml(unsafe: string) {
-    return unsafe
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
-}
-
-/**
- * Safely serializes arbitrary JSON for embedding inside an inline `<script>` block,
- * preventing `</script>` breakout and HTML entity / line-separator injection.
- */
-export function safeJsonForInlineScript(value: unknown): string {
-    return JSON.stringify(value)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-}
-
-export interface ProjectHealthMetrics {
-    totalFiles: number;
-    totalFeatures: number;
-    totalScenarios: number;
-    totalBackgrounds: number;
-    totalSteps: number;
-    totalTags: number;
-
-    averageScenarioLength: number;
-    averageBackgroundLength: number;
-
-    largestFeatures: { uri: string; name: string; size: number }[];
-    largestScenarios: { uri: string; line: number; name: string; size: number }[];
-
-    undefinedSteps: StepNode[];
-    tagFrequencies: { name: string; count: number; files: string[] }[];
-
-    stepAnalysis: StepAnalysisResult;
-    parseErrors: { uri: string; errors: any[] }[];
-
-    scores: {
-        complexity: number;
-        maintainability: number;
-        health: number;
-        maintainabilityPenalties: { unused: number, duplicate: number, undefined: number };
-        complexityPenalties: { scenarioLength: number, largestScenario: number, backgroundLength: number, largestFeature: number };
-    };
-}
+export { ProjectHealthMetrics } from './healthMetricsTypes';
+export { escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript } from './webview/security';
 
 let currentPanel: vscode.WebviewPanel | undefined;
 let currentPanelMessageDisposable: vscode.Disposable | undefined;
@@ -196,8 +154,6 @@ export async function handleHealthDashboardMessage(
     }
 }
 
-const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
-
 export function formatRelativeTime(dateStr: string, now: number = Date.now()): string {
     const parsed = new Date(dateStr).getTime();
     if (Number.isNaN(parsed)) {
@@ -220,17 +176,6 @@ export function formatRelativeTime(dateStr: string, now: number = Date.now()): s
     if (weeks < 4) return `${weeks} weeks ago`;
     const months = Math.floor(days / 30);
     return months <= 1 ? 'last month' : `${months} months ago`;
-}
-
-export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
-    if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
-        return undefined;
-    }
-    const uri = vscode.Uri.parse(rawUri);
-    if (!ALLOWED_OPEN_FILE_SCHEMES.has(uri.scheme.toLowerCase())) {
-        return undefined;
-    }
-    return uri;
 }
 
 export function resolveDashboardRules(
