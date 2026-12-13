@@ -77,6 +77,9 @@ export interface StepExecution {
     timingSource?: TimingProvenance;
     location?: SourceLocationRef;
     implementationLocation?: SourceLocationRef;
+    implementationId?: string;
+    implementationName?: string;
+    implementationPattern?: string;
     error?: ExecutionError;
     output?: string;
     isHook?: boolean;
@@ -265,13 +268,41 @@ export interface PerformanceSummary {
     }>;
 }
 
+export type StepImplementationResolution = 'resolved' | 'unresolved' | 'ambiguous';
+
 export interface CumulativeStepCost {
+    /** Stable step implementation identity (`impl:<canonicalUri>:<line>`, `ambiguous:<text>`, or `unresolved:<text>`). */
+    implementationId: string;
+    /** Primary label for display (definition pattern, function name, or rendered step text). */
+    displayLabel: string;
+    /** Representative rendered step text (preserved for backwards compatibility). */
     stepText: string;
+    implementationName?: string;
+    implementationPattern?: string;
+    /** Whether this aggregate represents a resolved implementation or separated unresolved/ambiguous calls. */
+    resolutionState: StepImplementationResolution;
+    /** Total executed calls matching this implementation identity. */
     callCount: number;
+    /** Number of calls with valid finite non-negative measured durations (`<= callCount`). */
+    measuredCount: number;
+    /** Number of executed calls missing a valid duration (`callCount - measuredCount`). */
+    missingDurationCount: number;
     failedCount: number;
+    /** Accumulated sum of measured durations in ms. */
     totalDurationMs: number;
+    /** Mean of measured samples in ms (strictly over `measuredCount`). */
     averageDurationMs: number;
+    /** Median (P50) of measured samples in ms (`undefined` when `measuredCount === 0`). */
+    medianDurationMs?: number;
+    /** P95 of measured samples in ms (`undefined` when `measuredCount === 0`). */
+    p95DurationMs?: number;
+    /** Maximum single measured sample in ms (`undefined` when `measuredCount === 0`). */
+    maxDurationMs?: number;
     sharePercent: number;
+    /** True when calls overlapped across parallel scenarios (accumulated != wall-clock). */
+    hasParallelOverlap: boolean;
+    /** Number of distinct rendered step texts aggregated into this implementation (e.g. parameterized steps). */
+    distinctVariantCount: number;
     sampleScenarioId: string;
     sampleStepId: string;
     location?: SourceLocationRef;
@@ -552,6 +583,9 @@ export type NormalizedExecutionEvent =
           endTime?: number;
           location?: SourceLocationRef;
           implementationLocation?: SourceLocationRef;
+          implementationId?: string;
+          implementationName?: string;
+          implementationPattern?: string;
           error?: ExecutionError;
           output?: string;
           isHook?: boolean;
@@ -1269,18 +1303,104 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
 }
 
 /**
- * Aggregates cumulative execution cost for identical steps repeated across a run
- * (e.g., shared Background/login steps that consume significant total wall time).
+ * Resolves a stable, framework-independent implementation identity for a step so
+ * performance metrics aggregate parameterized calls by their underlying definition
+ * rather than rendered step text, while keeping ambiguous and unresolved steps
+ * strictly separated from resolved implementations.
+ */
+export function resolveStepImplementationIdentity(step: Pick<
+    StepExecution,
+    'keyword' | 'text' | 'status' | 'implementationId' | 'implementationLocation' | 'implementationName' | 'implementationPattern'
+>): {
+    implementationId: string;
+    resolutionState: StepImplementationResolution;
+    displayLabel: string;
+    stepText: string;
+} {
+    const stepText = step.keyword ? `${step.keyword.trim()} ${step.text}`.trim() : step.text.trim();
+    const fallbackText = stepText || 'Unnamed step';
+
+    if (step.status === 'ambiguous') {
+        return {
+            implementationId: `ambiguous:${fallbackText}`,
+            resolutionState: 'ambiguous',
+            displayLabel: fallbackText,
+            stepText: fallbackText
+        };
+    }
+
+    const explicitId = (step.implementationId ?? '').trim();
+    const implUri = step.implementationLocation?.uri
+        ? normalizeCanonicalComparisonUri(step.implementationLocation.uri)
+        : '';
+    const implLine = typeof step.implementationLocation?.line === 'number' && step.implementationLocation.line > 0
+        ? Math.floor(step.implementationLocation.line)
+        : undefined;
+    const implName = (step.implementationName ?? '').trim() || undefined;
+    const implPattern = (step.implementationPattern ?? '').trim() || undefined;
+
+    if (step.status !== 'undefined' && (explicitId || implUri)) {
+        const stableId = explicitId || (implLine !== undefined
+            ? `impl:${implUri}:${implLine}`
+            : (implName ? `impl:${implUri}::${implName}` : `impl:${implUri}`));
+        const displayLabel = implPattern || implName || fallbackText;
+        return {
+            implementationId: stableId,
+            resolutionState: 'resolved',
+            displayLabel,
+            stepText: fallbackText
+        };
+    }
+
+    return {
+        implementationId: `unresolved:${fallbackText}`,
+        resolutionState: 'unresolved',
+        displayLabel: fallbackText,
+        stepText: fallbackText
+    };
+}
+
+function hasOverlappingIntervals(intervals: Array<{ start: number; end: number }>): boolean {
+    if (intervals.length <= 1) {
+        return false;
+    }
+    const sorted = intervals.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+    let maxEnd = sorted[0].end;
+    for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i].start < maxEnd) {
+            return true;
+        }
+        if (sorted[i].end > maxEnd) {
+            maxEnd = sorted[i].end;
+        }
+    }
+    return false;
+}
+
+/**
+ * Aggregates step execution performance metrics by stable step implementation identity
+ * (e.g., parameterized calls hitting the same Python step definition), separating
+ * ambiguous and unresolved steps cleanly and reporting count, measured count, missing
+ * durations, total, mean, median (P50), P95, max, and parallel-overlap awareness.
  */
 export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6): CumulativeStepCost[] {
-    const byStep = new Map<
+    const byImpl = new Map<
         string,
         {
+            implementationId: string;
+            displayLabel: string;
             stepText: string;
+            implementationName?: string;
+            implementationPattern?: string;
+            resolutionState: StepImplementationResolution;
             callCount: number;
             failedCount: number;
+            samples: number[];
             totalDurationMs: number;
             maxSingleMs: number;
+            variants: Set<string>;
+            scenarioIds: Set<string>;
+            intervals: Array<{ start: number; end: number }>;
             sampleScenarioId: string;
             sampleStepId: string;
             location?: SourceLocationRef;
@@ -1288,35 +1408,75 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
         }
     >();
     let grandTotalMs = 0;
+    const runWallClockMs = sanitizeDurationMs(run.durationMs);
 
     for (const sc of getExecutableLeafScenarios(run)) {
+        const scHasInterval =
+            typeof sc.startTime === 'number' &&
+            typeof sc.endTime === 'number' &&
+            Number.isFinite(sc.startTime) &&
+            Number.isFinite(sc.endTime) &&
+            sc.endTime > sc.startTime;
+
         for (const st of sc.steps) {
-            if (typeof st.durationMs !== 'number' || !Number.isFinite(st.durationMs) || st.durationMs < 0) {
+            const validDur = sanitizeDurationMs(st.durationMs);
+            const didExecute =
+                validDur !== undefined ||
+                st.status === 'passed' ||
+                isFailureStatus(st.status) ||
+                st.status === 'unknown';
+            if (!didExecute) {
                 continue;
             }
-            const stepText = st.keyword ? `${st.keyword.trim()} ${st.text}`.trim() : st.text.trim();
-            if (!stepText) {
+
+            const identity = resolveStepImplementationIdentity(st);
+            if (!identity.stepText) {
                 continue;
             }
-            grandTotalMs += st.durationMs;
-            let agg = byStep.get(stepText);
+
+            if (validDur !== undefined) {
+                grandTotalMs += validDur;
+            }
+
+            let agg = byImpl.get(identity.implementationId);
             if (!agg) {
                 agg = {
-                    stepText,
+                    implementationId: identity.implementationId,
+                    displayLabel: identity.displayLabel,
+                    stepText: identity.stepText,
+                    implementationName: st.implementationName?.trim() || undefined,
+                    implementationPattern: st.implementationPattern?.trim() || undefined,
+                    resolutionState: identity.resolutionState,
                     callCount: 0,
                     failedCount: 0,
+                    samples: [],
                     totalDurationMs: 0,
                     maxSingleMs: -1,
+                    variants: new Set<string>(),
+                    scenarioIds: new Set<string>(),
+                    intervals: [],
                     sampleScenarioId: sc.id,
                     sampleStepId: st.id,
                     location: st.location,
                     implementationLocation: st.implementationLocation
                 };
-                byStep.set(stepText, agg);
+                byImpl.set(identity.implementationId, agg);
             }
+
             agg.callCount++;
+            agg.variants.add(identity.stepText);
+            agg.scenarioIds.add(sc.id);
             if (isFailureStatus(st.status)) {
                 agg.failedCount++;
+            }
+            if (!agg.implementationName && st.implementationName?.trim()) {
+                agg.implementationName = st.implementationName.trim();
+            }
+            if (!agg.implementationPattern && st.implementationPattern?.trim()) {
+                agg.implementationPattern = st.implementationPattern.trim();
+                if (agg.resolutionState === 'resolved') {
+                    agg.displayLabel = agg.implementationPattern;
+                }
             }
             if (!agg.implementationLocation && st.implementationLocation) {
                 agg.implementationLocation = st.implementationLocation;
@@ -1324,36 +1484,99 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
             if (!agg.location && st.location) {
                 agg.location = st.location;
             }
-            agg.totalDurationMs += st.durationMs;
-            if (st.durationMs > agg.maxSingleMs) {
-                agg.maxSingleMs = st.durationMs;
-                agg.sampleScenarioId = sc.id;
-                agg.sampleStepId = st.id;
-                if (st.implementationLocation) {
-                    agg.implementationLocation = st.implementationLocation;
-                }
-                if (st.location) {
-                    agg.location = st.location;
+
+            if (
+                typeof st.startTime === 'number' &&
+                typeof st.endTime === 'number' &&
+                Number.isFinite(st.startTime) &&
+                Number.isFinite(st.endTime) &&
+                st.endTime > st.startTime
+            ) {
+                agg.intervals.push({ start: st.startTime, end: st.endTime });
+            } else if (scHasInterval) {
+                agg.intervals.push({ start: sc.startTime!, end: sc.endTime! });
+            }
+
+            if (validDur !== undefined) {
+                agg.samples.push(validDur);
+                agg.totalDurationMs += validDur;
+                if (validDur > agg.maxSingleMs) {
+                    agg.maxSingleMs = validDur;
+                    agg.sampleScenarioId = sc.id;
+                    agg.sampleStepId = st.id;
+                    agg.stepText = identity.stepText;
+                    if (st.implementationLocation) {
+                        agg.implementationLocation = st.implementationLocation;
+                    }
+                    if (st.location) {
+                        agg.location = st.location;
+                    }
                 }
             }
         }
     }
 
-    return Array.from(byStep.values())
-        .sort((a, b) => b.totalDurationMs - a.totalDurationMs)
+    const computePct = (sortedAsc: number[], p: number): number | undefined => {
+        if (sortedAsc.length === 0) {
+            return undefined;
+        }
+        const idx = Math.min(sortedAsc.length - 1, Math.max(0, Math.ceil((p / 100) * sortedAsc.length) - 1));
+        return Math.round(sortedAsc[idx]);
+    };
+
+    return Array.from(byImpl.values())
+        .sort((a, b) => {
+            const aMeasured = a.samples.length > 0 ? 1 : 0;
+            const bMeasured = b.samples.length > 0 ? 1 : 0;
+            if (bMeasured !== aMeasured) {
+                return bMeasured - aMeasured;
+            }
+            return (
+                b.totalDurationMs - a.totalDurationMs ||
+                b.callCount - a.callCount ||
+                a.implementationId.localeCompare(b.implementationId)
+            );
+        })
         .slice(0, topN)
-        .map(agg => ({
-            stepText: agg.stepText,
-            callCount: agg.callCount,
-            failedCount: agg.failedCount,
-            totalDurationMs: Math.round(agg.totalDurationMs),
-            averageDurationMs: Math.round(agg.totalDurationMs / Math.max(1, agg.callCount)),
-            sharePercent: grandTotalMs > 0 ? Math.round((agg.totalDurationMs / grandTotalMs) * 1000) / 10 : 0,
-            sampleScenarioId: agg.sampleScenarioId,
-            sampleStepId: agg.sampleStepId,
-            location: agg.location,
-            implementationLocation: agg.implementationLocation
-        }));
+        .map(agg => {
+            const measuredCount = agg.samples.length;
+            const missingDurationCount = Math.max(0, agg.callCount - measuredCount);
+            const asc = agg.samples.slice().sort((a, b) => a - b);
+            const totalDurationMs = Math.round(agg.totalDurationMs);
+            const hasParallelOverlap =
+                agg.scenarioIds.size > 1 &&
+                (
+                    hasOverlappingIntervals(agg.intervals) ||
+                    (runWallClockMs !== undefined && totalDurationMs > runWallClockMs + 5)
+                );
+
+            return {
+                implementationId: agg.implementationId,
+                displayLabel: agg.displayLabel,
+                stepText: agg.stepText,
+                implementationName: agg.implementationName,
+                implementationPattern: agg.implementationPattern,
+                resolutionState: agg.resolutionState,
+                callCount: agg.callCount,
+                measuredCount,
+                missingDurationCount,
+                failedCount: agg.failedCount,
+                totalDurationMs,
+                averageDurationMs: measuredCount > 0 ? Math.round(agg.totalDurationMs / measuredCount) : 0,
+                medianDurationMs: computePct(asc, 50),
+                p95DurationMs: computePct(asc, 95),
+                maxDurationMs: asc.length > 0 ? Math.round(asc[asc.length - 1]) : undefined,
+                sharePercent: grandTotalMs > 0 && measuredCount > 0
+                    ? Math.round((agg.totalDurationMs / grandTotalMs) * 1000) / 10
+                    : 0,
+                hasParallelOverlap,
+                distinctVariantCount: agg.variants.size,
+                sampleScenarioId: agg.sampleScenarioId,
+                sampleStepId: agg.sampleStepId,
+                location: agg.location,
+                implementationLocation: agg.implementationLocation
+            };
+        });
 }
 
 /**

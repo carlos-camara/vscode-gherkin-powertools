@@ -473,6 +473,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.implementationLocation) {
                         existing.implementationLocation = event.implementationLocation;
                     }
+                    if (event.implementationId) {
+                        existing.implementationId = event.implementationId;
+                    }
+                    if (event.implementationName) {
+                        existing.implementationName = event.implementationName;
+                    }
+                    if (event.implementationPattern) {
+                        existing.implementationPattern = event.implementationPattern;
+                    }
                     if (event.error) {
                         existing.error = event.error;
                     }
@@ -506,6 +515,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                         timingSource: stepTimingSource,
                         location: event.location,
                         implementationLocation: event.implementationLocation,
+                        implementationId: event.implementationId,
+                        implementationName: event.implementationName,
+                        implementationPattern: event.implementationPattern,
                         error: event.error,
                         output: event.output,
                         isHook: event.isHook,
