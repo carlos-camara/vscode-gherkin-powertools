@@ -183,6 +183,7 @@ export function getFailuresViewScript(): string {
                 '<div class="failure-error-head">' +
                     '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">' +
                         (activeError.exceptionType ? '<span class="meta-pill status-failed" style="padding:1px 7px;font-size:10.5px;">' + esc(activeError.exceptionType) + '</span>' : '') +
+                        (activeError.truncated ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;color:var(--ei-warning);">Error truncated to fit memory budget</span>' : '') +
                         '<span class="failure-error-headline">' + esc(errHeadline) + '</span>' +
                     '</div>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanErrMsg || activeError.message) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +

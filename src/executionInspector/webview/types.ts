@@ -6,6 +6,7 @@ import {
     ExecutionCounts,
     ExecutionError,
     ExecutionFingerprint,
+    ExecutionMemoryBudgetSnapshot,
     ExecutionMetadataAvailability,
     ExecutionRun,
     ExecutionSelectionState,
@@ -107,6 +108,8 @@ export interface InspectorRunDetail {
     scenarios: InspectorScenarioView[];
     output: string;
     outputTruncated?: boolean;
+    outputOmittedChars?: number;
+    memoryTrimmed?: boolean;
     processError?: InspectorErrorView;
     lateDiagnostics?: LateExecutionDiagnostic[];
 }
@@ -116,6 +119,7 @@ export interface InspectorSnapshot {
     selectedRun?: InspectorRunDetail;
     selection: ExecutionSelectionState;
     uiState?: InspectorUiState;
+    memoryBudget?: ExecutionMemoryBudgetSnapshot;
     isWorkspaceTrusted: boolean;
     hasWorkspaceFolders: boolean;
     isExecutionSidebarVisible: boolean;
