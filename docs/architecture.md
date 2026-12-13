@@ -104,7 +104,9 @@ To provide intelligent Behave step autocomplete locally and deterministically, t
    regex if the AST is severely malformed.
 
 ### Lifecycle & Disposal
-Every service that calls `eventBus.onEvent()` tracks its subscription with an `eventBusDisposable`. When a service is disposed, it automatically unregisters itself from the Event Bus. When the extension deactivates, the Event Bus itself is disposed, severing all active subscriptions and preventing memory leaks.
+`WorkspaceEventBus` (`src/eventBus.ts`) derives the `WorkspaceEvent` union and `TypedWorkspaceEventBus` contract directly from `WorkspaceEventMap`, enforcing compile-time payload safety across publishers, subscribers (`onEvent` / `onEventType`), and `DeferredBootstrap` with zero `any` contracts.
+It prevents duplicate delivery when the same handler is registered more than once while keeping each returned `vscode.Disposable` independently idempotent, isolates throwing listeners, and rejects late publishes or subscriptions after disposal.
+Every subscriber (including `AntiPatternDiagnosticsManager`) tracks and disposes its `eventBusDisposable` cleanly during teardown.
 
 ## First-Run Onboarding Experience
 

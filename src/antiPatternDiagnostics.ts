@@ -15,6 +15,8 @@ export class AntiPatternDiagnosticsManager {
     private engine: AntiPatternEngine;
     private suppressionEngine: SuppressionEngine;
     private timeout: NodeJS.Timeout | undefined;
+    private eventBusDisposable: vscode.Disposable;
+    private disposed = false;
 
     constructor(
         private graph: WorkspaceGraph,
@@ -29,7 +31,10 @@ export class AntiPatternDiagnosticsManager {
         const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
         this.suppressionEngine = new SuppressionEngine(workspaceRoot);
 
-        this.eventBus.onEvent(event => {
+        this.eventBusDisposable = this.eventBus.onEvent(event => {
+            if (this.disposed) {
+                return;
+            }
             if (
                 event.type === 'featureFileChanged' ||
                 event.type === 'stepFileChanged' ||
@@ -228,8 +233,11 @@ export class AntiPatternDiagnosticsManager {
     }
 
     public dispose() {
+        this.disposed = true;
+        this.eventBusDisposable.dispose();
         if (this.timeout) {
             clearTimeout(this.timeout);
+            this.timeout = undefined;
         }
         this.diagnosticCollection.dispose();
     }
