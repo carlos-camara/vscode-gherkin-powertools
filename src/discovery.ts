@@ -5,7 +5,7 @@ import { loadBehaveProjectConfig } from './behaveConfig';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
 export class BehaveFileDiscoveryService {
-    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', timer: NodeJS.Timeout }>();
+    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', uri: vscode.Uri, timer: NodeJS.Timeout }>();
     private activeGlobs = new Map<string, { stepGlobs: string[], ignoreGlobs: string[] }>();
     private isRebuildingWatchers = false;
     private fileSystemWatchers = new Map<string, vscode.FileSystemWatcher[]>();
@@ -202,11 +202,13 @@ export class BehaveFileDiscoveryService {
     }
 
     public async flushEvent(uriString: string) {
-        const pending = this.pendingEvents.get(uriString);
+        const canonicalKey = ResourceIdentity.getCanonicalUriString(uriString);
+        const pending = this.pendingEvents.get(canonicalKey) ?? this.pendingEvents.get(uriString);
         if (!pending) return;
+        this.pendingEvents.delete(canonicalKey);
         this.pendingEvents.delete(uriString);
 
-        const uri = vscode.Uri.parse(uriString);
+        const uri = pending.uri;
 
         try {
             await vscode.workspace.fs.stat(uri);
@@ -223,19 +225,19 @@ export class BehaveFileDiscoveryService {
                 this.eventBus?.publish({ type: 'stepFileChanged', uri });
             }
         } catch (e) {
-            // File does not exist
-            if (pending.type === 'delete') {
+            // File does not exist: emit delete for pending delete/change so caches never retain stale definitions
+            if (pending.type === 'delete' || pending.type === 'change') {
                 this.metrics.totalEventsEmitted++;
                 this.eventBus?.publish({ type: 'stepFileDeleted', uri });
             }
-            // If create or change but it doesn't exist, ignore (transient file).
+            // If create only and it no longer exists, ignore (transient file).
         }
     }
 
     public queueEvent(uri: vscode.Uri, type: 'create' | 'change' | 'delete', delayMs = 150): void {
         this.metrics.totalEventsReceived++;
-        const uriString = uri.toString();
-        const existing = this.pendingEvents.get(uriString);
+        const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
+        const existing = this.pendingEvents.get(canonicalKey);
 
         let nextType = type;
         if (existing) {
@@ -244,22 +246,24 @@ export class BehaveFileDiscoveryService {
             if (existing.type === 'create' && type === 'change') {
                 nextType = 'create';
             } else if (existing.type === 'create' && type === 'delete') {
-                this.pendingEvents.delete(uriString);
-                return; // cancel
+                this.pendingEvents.delete(canonicalKey);
+                return; // cancel transient create+delete
             } else if (existing.type === 'change' && type === 'change') {
                 nextType = 'change';
             } else if (existing.type === 'change' && type === 'delete') {
                 nextType = 'delete';
             } else if (existing.type === 'delete' && type === 'create') {
                 nextType = 'change';
+            } else if (existing.type === 'delete' && type === 'change') {
+                nextType = 'change';
             }
         }
 
         const timer = setTimeout(() => {
-            this.flushEvent(uriString);
+            void this.flushEvent(canonicalKey);
         }, delayMs);
 
-        this.pendingEvents.set(uriString, { type: nextType, timer });
+        this.pendingEvents.set(canonicalKey, { type: nextType, uri, timer });
     }
 
     public async rebuildWatchers(folder?: vscode.WorkspaceFolder) {

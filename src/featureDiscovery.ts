@@ -13,6 +13,7 @@ export class FeatureDiscoveryService {
     private featureWatchers: vscode.FileSystemWatcher[] = [];
     private watcherSubscriptions: vscode.Disposable[] = [];
     private debounceTimers: Map<string, NodeJS.Timeout> = new Map();
+    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete'; hadDelete: boolean; uri: vscode.Uri; timer: NodeJS.Timeout }>();
     public configService?: ConfigurationService;
     private _eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
@@ -194,25 +195,88 @@ export class FeatureDiscoveryService {
         this.debounceTimers.set(key, timer);
     }
 
+    /**
+     * Coalesces rapid create/change/delete events per canonical URI using a deterministic
+     * state machine and verifies actual file existence on disk before publishing so rapid
+     * delete+recreate, atomic saves, and renames never emit out-of-order events.
+     */
+    public queueEvent(uri: vscode.Uri, type: 'create' | 'change' | 'delete', delayMs = 100): void {
+        const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
+        const existing = this.pendingEvents.get(canonicalKey);
+
+        let nextType = type;
+        let hadDelete = type === 'delete';
+        if (existing) {
+            clearTimeout(existing.timer);
+            hadDelete = existing.hadDelete || type === 'delete';
+            if (existing.type === 'create' && type === 'change') {
+                nextType = 'create';
+            } else if (existing.type === 'create' && type === 'delete') {
+                // Transient create+delete may still need delete if previously indexed; verify via stat on flush
+                nextType = 'delete';
+            } else if (existing.type === 'change' && type === 'change') {
+                nextType = 'change';
+            } else if (existing.type === 'change' && type === 'delete') {
+                nextType = 'delete';
+            } else if (existing.type === 'delete' && type === 'create') {
+                nextType = 'change';
+            } else if (existing.type === 'delete' && type === 'change') {
+                nextType = 'change';
+            }
+        }
+
+        const timer = setTimeout(() => {
+            void this.flushEvent(canonicalKey);
+        }, delayMs);
+
+        this.pendingEvents.set(canonicalKey, { type: nextType, hadDelete, uri, timer });
+    }
+
+    public async flushEvent(canonicalKey: string): Promise<void> {
+        const pending = this.pendingEvents.get(canonicalKey);
+        if (!pending) {
+            return;
+        }
+        this.pendingEvents.delete(canonicalKey);
+
+        if (pending.type === 'delete' || pending.hadDelete) {
+            try {
+                await vscode.workspace.fs.stat(pending.uri);
+                // File still exists on disk (atomic save or delete+recreate) -> emit changed
+                this._eventBus?.publish({ type: 'featureFileChanged', uri: pending.uri });
+            } catch {
+                // File does not exist on disk -> emit deleted so caches/diagnostics never retain stale entries
+                this._eventBus?.publish({ type: 'featureFileDeleted', uri: pending.uri });
+            }
+            return;
+        }
+
+        if (pending.type === 'create') {
+            this._eventBus?.publish({ type: 'featureFileCreated', uri: pending.uri });
+        } else {
+            this._eventBus?.publish({ type: 'featureFileChanged', uri: pending.uri });
+        }
+    }
+
     public setupWatchers(): vscode.FileSystemWatcher[] {
         this.disposeWatchers();
 
         const wrapCreated = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
             if (this.isIgnored(uri, ignoreGlobs)) return;
-            this.debounceEvent(`create:${uri.toString()}`, () => this.eventBus?.publish({ type: 'featureFileCreated', uri }));
+            this.queueEvent(uri, 'create');
         };
 
         const wrapChanged = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
             if (this.isIgnored(uri, ignoreGlobs)) return;
-            this.debounceEvent(`change:${uri.toString()}`, () => this.eventBus?.publish({ type: 'featureFileChanged', uri }));
+            this.queueEvent(uri, 'change');
         };
 
         const wrapDeleted = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
             if (this.isIgnored(uri, ignoreGlobs)) return;
-            this.debounceEvent(`delete:${uri.toString()}`, () => this._eventBus?.publish({ type: 'featureFileDeleted', uri }));
+            this.queueEvent(uri, 'delete');
         };
         
         const trackWatcherSubs = (watcher: vscode.FileSystemWatcher, folderUri?: vscode.Uri) => {
@@ -259,6 +323,12 @@ export class FeatureDiscoveryService {
                 this.debounceTimers.delete(key);
             }
         }
+        for (const [canonicalKey, pending] of Array.from(this.pendingEvents.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(canonicalKey, folderUri)) {
+                clearTimeout(pending.timer);
+                this.pendingEvents.delete(canonicalKey);
+            }
+        }
         if (this.featureWatchers.length > 0) {
             this.setupWatchers();
         }
@@ -277,6 +347,11 @@ export class FeatureDiscoveryService {
         }
         this.debounceTimers.clear();
 
+        for (const pending of this.pendingEvents.values()) {
+            clearTimeout(pending.timer);
+        }
+        this.pendingEvents.clear();
+
         while (this.watcherSubscriptions.length > 0) {
             this.watcherSubscriptions.pop()?.dispose();
         }
@@ -289,7 +364,7 @@ export class FeatureDiscoveryService {
         return {
             watchers: this.featureWatchers.length,
             subscriptions: this.watcherSubscriptions.length + (this.eventBusDisposable ? 1 : 0),
-            pendingTimers: this.debounceTimers.size
+            pendingTimers: this.debounceTimers.size + this.pendingEvents.size
         };
     }
 

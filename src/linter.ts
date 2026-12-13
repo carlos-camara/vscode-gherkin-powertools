@@ -7,6 +7,7 @@ import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -28,6 +29,7 @@ export class GherkinLinter {
     private diagnosticCollection: vscode.DiagnosticCollection;
     private symbolCache: SymbolCache;
     private pendingRequests: Map<string, { timer?: NodeJS.Timeout, requestId: number }> = new Map();
+    private latestRequestIdByUri: Map<string, number> = new Map();
     private nextRequestId: number = 0;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
@@ -54,6 +56,10 @@ export class GherkinLinter {
                 this.immediateInvalidation({ type: 'documentOpened', document: e.document });
             } else if (e.type === 'textDocumentChanged') {
                 this.queueInvalidation({ type: 'documentChanged', document: e.event.document });
+            } else if (e.type === 'featureFileDeleted') {
+                this.clearUri(e.uri);
+            } else if (e.type === 'textDocumentClosed') {
+                this.clearUri(e.document.uri);
             } else if (e.type === 'diagnosticsConfigChanged' || e.type === 'suppressionsChanged') {
                 this.queueInvalidation({ type: 'configurationChanged', affectsLinter: true });
             } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
@@ -74,7 +80,7 @@ export class GherkinLinter {
             return;
         }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-            this.invalidationQueue.set(reason.document.uri.toString(), reason);
+            this.invalidationQueue.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason);
         } else if (reason.type === 'configurationChanged') {
             this.invalidationQueue.set(`config:global`, reason);
         } else if (reason.type === 'stepDefinitionsUpdated') {
@@ -106,68 +112,78 @@ export class GherkinLinter {
         if (this.disposed || this.isFlushing || this.invalidationQueue.size === 0) return;
         this.isFlushing = true;
         const startTime = Date.now();
+        let metrics: LinterMetrics;
 
-        const reasons = Array.from(this.invalidationQueue.values());
-        this.invalidationQueue.clear();
+        try {
+            const reasons = Array.from(this.invalidationQueue.values());
+            this.invalidationQueue.clear();
 
-        let candidates = new Map<string, vscode.TextDocument>();
-        let globalConfigChanged = false;
-        let stepDefsChanged = false;
+            let candidates = new Map<string, vscode.TextDocument>();
+            let globalConfigChanged = false;
+            let stepDefsChanged = false;
 
-        for (const reason of reasons) {
-            if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-                candidates.set(reason.document.uri.toString(), reason.document);
-            } else if (reason.type === 'configurationChanged') {
-                globalConfigChanged = true;
-            } else if (reason.type === 'stepDefinitionsUpdated') {
-                stepDefsChanged = true;
-            }
-        }
-
-        if (globalConfigChanged || stepDefsChanged) {
-            // Add all open feature documents as candidates
-            vscode.workspace.textDocuments.forEach(doc => {
-                if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
-                    candidates.set(doc.uri.toString(), doc);
+            for (const reason of reasons) {
+                if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
+                    candidates.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason.document);
+                } else if (reason.type === 'configurationChanged') {
+                    globalConfigChanged = true;
+                } else if (reason.type === 'stepDefinitionsUpdated') {
+                    stepDefsChanged = true;
                 }
-            });
-        }
-
-        const metrics: LinterMetrics = {
-            candidateDocs: candidates.size,
-            lintedDocs: 0,
-            skippedDocs: 0,
-            elapsedTimeMs: 0
-        };
-
-        // Limit concurrency to 5
-        const limit = 5;
-        const activePromises = new Set<Promise<void>>();
-
-        for (const doc of candidates.values()) {
-            const config = this.configService.getConfiguration(doc.uri);
-            if (!config.linter.enabled) {
-                this.clear(doc);
-                metrics.skippedDocs++;
-                continue;
             }
 
-            const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
-                metrics.lintedDocs++;
-            }).finally(() => {
-                activePromises.delete(p);
-            });
-            activePromises.add(p);
+            if (globalConfigChanged || stepDefsChanged) {
+                // Add all open feature documents as candidates
+                vscode.workspace.textDocuments.forEach(doc => {
+                    if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
+                        candidates.set(ResourceIdentity.getCanonicalUriString(doc.uri), doc);
+                    }
+                });
+            }
 
-            if (activePromises.size >= limit) {
-                await Promise.race(activePromises);
+            metrics = {
+                candidateDocs: candidates.size,
+                lintedDocs: 0,
+                skippedDocs: 0,
+                elapsedTimeMs: 0
+            };
+
+            // Limit concurrency to 5
+            const limit = 5;
+            const activePromises = new Set<Promise<void>>();
+
+            for (const doc of candidates.values()) {
+                if (this.disposed) {
+                    break;
+                }
+                const config = this.configService.getConfiguration(doc.uri);
+                if (!config.linter.enabled) {
+                    this.clear(doc);
+                    metrics.skippedDocs++;
+                    continue;
+                }
+
+                const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
+                    metrics.lintedDocs++;
+                }).finally(() => {
+                    activePromises.delete(p);
+                });
+                activePromises.add(p);
+
+                if (activePromises.size >= limit) {
+                    await Promise.race(activePromises);
+                }
+            }
+
+            await Promise.all(activePromises);
+            metrics.elapsedTimeMs = Date.now() - startTime;
+        } finally {
+            this.isFlushing = false;
+            // Drain any invalidations that arrived while this flush was running so the final state is never lost
+            if (!this.disposed && this.invalidationQueue.size > 0 && !this.flushDebounceTimer) {
+                void this.flush();
             }
         }
-
-        await Promise.all(activePromises);
-
-        metrics.elapsedTimeMs = Date.now() - startTime;
-        this.isFlushing = false;
 
         // Output metrics for observability
         process.stdout.write(`\n--- LINTER FLUSH METRICS: candidates=${metrics.candidateDocs}, linted=${metrics.lintedDocs}, skipped=${metrics.skippedDocs}, time=${metrics.elapsedTimeMs}ms ---\n`);
@@ -189,9 +205,17 @@ export class GherkinLinter {
      * @param version The document version at the time of the request.
      */
     public async lint(document: vscode.TextDocument, requestId: number = ++this.nextRequestId, version: number = document.version, isExplicitCommand: boolean = false) {
-        if (document.languageId !== 'feature' && document.languageId !== 'gherkin') {
+        if (this.disposed || (document.languageId !== 'feature' && document.languageId !== 'gherkin')) {
             return;
         }
+
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        const prevLatest = this.latestRequestIdByUri.get(canonicalUri) ?? 0;
+        if (requestId < prevLatest) {
+            return;
+        }
+        this.latestRequestIdByUri.set(canonicalUri, requestId);
+        const startSymbolCacheGen = this.symbolCache.getGeneration();
 
         const config = this.configService.getConfiguration(document.uri);
         if (!config.linter.enabled) {
@@ -464,9 +488,14 @@ export class GherkinLinter {
         this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
 
         // Before publishing, verify we are still the most recent request for this document,
-        // and the document hasn't been modified or closed during our async parse.
-        if (document.isClosed || document.version !== version) {
+        // and the document hasn't been modified, closed, deleted, or superseded during our async parse.
+        if (this.disposed || document.isClosed || document.version !== version) {
             process.stdout.write(`\n--- LINTER ABORT: version mismatch or closed. doc=${document.uri.toString()} ---\n`);
+            return;
+        }
+
+        if (this.latestRequestIdByUri.get(canonicalUri) !== requestId) {
+            process.stdout.write(`\n--- LINTER ABORT: superseded request. doc=${document.uri.toString()} ---\n`);
             return;
         }
 
@@ -507,6 +536,11 @@ export class GherkinLinter {
 
         diagnosticRegistry.set(document.uri.toString(), finalDiagnostics as RuleDiagnostic[]);
         this.diagnosticCollection.set(document.uri, finalDiagnostics);
+
+        // If SymbolCache changed while this lint pass was in flight, schedule one converging re-check
+        if (!this.disposed && !document.isClosed && this.symbolCache.getGeneration() !== startSymbolCacheGen) {
+            this.queueInvalidation({ type: 'documentChanged', document });
+        }
     }
 
     private collectDocStringLines(document: vscode.TextDocument): { allLines: Set<number>; bodyLines: Set<number> } {
@@ -1213,8 +1247,28 @@ export class GherkinLinter {
             clearTimeout(pending.timer);
         }
         this.pendingRequests.delete(uriStr);
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.invalidationQueue.delete(canonicalUri);
         diagnosticRegistry.delete(document.uri.toString());
         this.diagnosticCollection.delete(document.uri);
+    }
+
+    public clearUri(uri: vscode.Uri) {
+        if (this.disposed) {
+            return;
+        }
+        const uriStr = uri.toString();
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.invalidationQueue.delete(canonicalUri);
+        const pending = this.pendingRequests.get(uriStr);
+        if (pending?.timer) {
+            clearTimeout(pending.timer);
+        }
+        this.pendingRequests.delete(uriStr);
+        diagnosticRegistry.delete(uriStr);
+        this.diagnosticCollection.delete(uri);
     }
 
     private disposed = false;
@@ -1239,6 +1293,7 @@ export class GherkinLinter {
             }
         }
         this.pendingRequests.clear();
+        this.latestRequestIdByUri.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();

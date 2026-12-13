@@ -211,12 +211,20 @@ export function matchEnvironmentSymbolsForTag(
 export class EnvironmentIndexService implements vscode.Disposable {
     private static readonly MAX_CACHE_ENTRIES = 100;
     private cache = new Map<string, EnvironmentSymbol[]>();
+    private fileGenerations = new Map<string, number>();
+    private clearGeneration = 0;
     private initialized = false;
     private initPromise: Promise<void> | null = null;
     private watcher?: vscode.FileSystemWatcher;
     private watcherDisposables: vscode.Disposable[] = [];
     private eventBusDisposable?: vscode.Disposable;
     private disposed = false;
+
+    private bumpFileGeneration(key: string): number {
+        const next = (this.fileGenerations.get(key) ?? 0) + 1;
+        this.fileGenerations.set(key, next);
+        return next;
+    }
 
     public get cacheSize(): number {
         return this.cache.size;
@@ -254,7 +262,7 @@ export class EnvironmentIndexService implements vscode.Disposable {
             watcher.onDidChange(uri => { if (!this.disposed) { void this.updateFile(uri); } }),
             watcher.onDidDelete(uri => {
                 if (!this.disposed) {
-                    this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+                    this.removeFile(uri);
                 }
             })
         ];
@@ -265,9 +273,16 @@ export class EnvironmentIndexService implements vscode.Disposable {
         }
     }
 
+    public removeFile(uri: vscode.Uri): void {
+        const key = ResourceIdentity.getCanonicalUriString(uri);
+        this.bumpFileGeneration(key);
+        this.cache.delete(key);
+    }
+
     public removeWorkspaceFolder(folderUri: vscode.Uri): void {
         for (const key of Array.from(this.cache.keys())) {
             if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.bumpFileGeneration(key);
                 this.cache.delete(key);
             }
         }
@@ -293,14 +308,28 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public async updateFile(uri: vscode.Uri): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        const key = ResourceIdentity.getCanonicalUriString(uri);
+        const expectedGen = this.bumpFileGeneration(key);
+        const expectedClear = this.clearGeneration;
         try {
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(
+                d => ResourceIdentity.getCanonicalUriString(d.uri) === key
+            );
             const text = openDoc
                 ? openDoc.getText()
                 : new TextDecoder('utf8').decode(await vscode.workspace.fs.readFile(uri));
-            this.updateFromText(uri, text);
+            if (this.disposed || this.clearGeneration !== expectedClear || this.fileGenerations.get(key) !== expectedGen) {
+                return;
+            }
+            this.applyParsedText(key, uri, text);
         } catch {
-            this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+            if (this.disposed || this.clearGeneration !== expectedClear || this.fileGenerations.get(key) !== expectedGen) {
+                return;
+            }
+            this.cache.delete(key);
         }
     }
 
@@ -309,6 +338,11 @@ export class EnvironmentIndexService implements vscode.Disposable {
             return;
         }
         const key = ResourceIdentity.getCanonicalUriString(uri);
+        this.bumpFileGeneration(key);
+        this.applyParsedText(key, uri, text);
+    }
+
+    private applyParsedText(key: string, uri: vscode.Uri, text: string): void {
         const symbols = parseEnvironmentFile(text, uri);
         this.cache.delete(key);
         this.cache.set(key, symbols);
@@ -346,6 +380,8 @@ export class EnvironmentIndexService implements vscode.Disposable {
         }
         this.watcher?.dispose();
         this.watcher = undefined;
+        this.clearGeneration++;
+        this.fileGenerations.clear();
         this.cache.clear();
         this.initialized = false;
         this.initPromise = null;

@@ -17,6 +17,7 @@ export class AntiPatternDiagnosticsManager {
     private timeout: NodeJS.Timeout | undefined;
     private eventBusDisposable: vscode.Disposable;
     private disposed = false;
+    private analysisGeneration = 0;
 
     constructor(
         private graph: WorkspaceGraph,
@@ -36,13 +37,20 @@ export class AntiPatternDiagnosticsManager {
                 return;
             }
             if (
+                event.type === 'featureFileCreated' ||
                 event.type === 'featureFileChanged' ||
+                event.type === 'featureFileDeleted' ||
+                event.type === 'stepFileCreated' ||
                 event.type === 'stepFileChanged' ||
+                event.type === 'stepFileDeleted' ||
                 event.type === 'stepDefinitionsUpdated' ||
                 event.type === 'diagnosticsConfigChanged' ||
                 event.type === 'suppressionsChanged' ||
                 event.type === 'textDocumentOpened' // To show diagnostics when opening a file
             ) {
+                if (event.type === 'featureFileDeleted' || event.type === 'stepFileDeleted') {
+                    this.diagnosticCollection.delete(event.uri);
+                }
                 const immediate = (event.type === 'textDocumentOpened' || event.type === 'diagnosticsConfigChanged' || event.type === 'suppressionsChanged');
                 this.triggerAnalysis(immediate);
             }
@@ -66,6 +74,10 @@ export class AntiPatternDiagnosticsManager {
     }
 
     private async runAnalysis() {
+        if (this.disposed) {
+            return;
+        }
+        const gen = ++this.analysisGeneration;
         try {
             const config = vscode.workspace.getConfiguration('gherkinPowerTools');
             const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
@@ -77,6 +89,9 @@ export class AntiPatternDiagnosticsManager {
             const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
             const ruleConfig = resolveDashboardRules(this.configService, workspaceUri);
             const metrics = await calculateHealthMetrics(this.graph, this.symbolCache);
+            if (this.disposed || gen !== this.analysisGeneration) {
+                return; // Reject stale analysis superseded by newer workspace edits/deletions
+            }
             const profile = config.get<string>('profile', 'default');
             let antiPatterns = this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig });
 
@@ -88,6 +103,9 @@ export class AntiPatternDiagnosticsManager {
                 ap.title !== 'Syntax Error'
             );
 
+            if (this.disposed || gen !== this.analysisGeneration) {
+                return;
+            }
             this.updateDiagnostics(antiPatterns);
         } catch (error) {
             logger.error(`Error running anti-pattern analysis: ${error}`);
