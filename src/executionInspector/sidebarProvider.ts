@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import {
     ExecutionRun,
     ExecutionRunStatus,
+    computeExecutionAvailability,
     computeExecutionCounts,
     formatDurationMs,
     isTerminalRunStatus
@@ -116,10 +117,11 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         }
 
         const counts = computeExecutionCounts(run);
+        const availability = computeExecutionAvailability(run);
         const failedTotal = counts.failedTotal;
         const elapsedMs = isTerminalRunStatus(run.status)
             ? run.durationMs
-            : Math.max(0, Date.now() - run.startTime);
+            : (Number.isFinite(run.startTime) ? Math.max(0, Date.now() - run.startTime) : undefined);
 
         const items: ExecutionSidebarItem[] = [
             new ExecutionSidebarItem(run.name, {
@@ -147,7 +149,9 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
         }
 
-        const scopeTooltip = `Selected: ${counts.selected} · Discovered: ${counts.discovered} · Executed: ${counts.executed} · Completed: ${counts.completed}/${counts.total}`;
+        const scopeTooltip = counts.total === 0
+            ? 'No test cases selected or discovered (empty run)'
+            : `Selected: ${counts.selected} · Discovered: ${counts.discovered} · Executed: ${counts.executed} · Completed: ${counts.completed}/${counts.total}`;
         const executedDescParts: string[] = [
             counts.discovered !== counts.selected
                 ? `${counts.executed} (${counts.discovered} discovered / ${counts.selected} selected)`
@@ -244,6 +248,16 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
         }
 
+        if (counts.unreportedSelected > 0 && isTerminalRunStatus(run.status)) {
+            items.push(
+                new ExecutionSidebarItem('Unreported', {
+                    description: `${counts.unreportedSelected} of ${counts.selected}`,
+                    tooltip: `${counts.unreportedSelected} selected test case(s) were never reported by the runner (incomplete run).`,
+                    iconPath: new vscode.ThemeIcon('warning', new vscode.ThemeColor('testing.iconQueued'))
+                })
+            );
+        }
+
         if (run.lateDiagnostics && run.lateDiagnostics.length > 0) {
             items.push(
                 new ExecutionSidebarItem('Late Diagnostics', {
@@ -258,9 +272,16 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
         }
 
+        const durationTooltip = elapsedMs === undefined
+            ? (availability.stepDurations === 'unsupported'
+                ? 'Execution timing is not provided by this framework or was not recorded.'
+                : 'Wall-clock timing unavailable for this run.')
+            : (elapsedMs === 0 ? 'Measured wall-clock duration (<1ms)' : `Wall-clock duration: ${formatDurationMs(elapsedMs)}`);
+
         items.push(
             new ExecutionSidebarItem('Duration', {
                 description: formatDurationMs(elapsedMs),
+                tooltip: durationTooltip,
                 iconPath: new vscode.ThemeIcon('watch')
             })
         );
@@ -315,6 +336,7 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const run = this.store.getSelectedRun();
         const selection = this.store.getSelection();
         const counts = run ? computeExecutionCounts(run) : undefined;
+        const availability = run ? computeExecutionAvailability(run) : undefined;
         const failureCount = counts ? counts.failedTotal : 0;
 
         const isOverviewActive = selection.tab === 'overview' && !selection.showOutput;
@@ -322,6 +344,24 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const isFailuresActive = selection.tab === 'failures' && !selection.showOutput;
         const isOutputActive = Boolean(selection.showOutput);
         const activeIconColor = new vscode.ThemeColor('textLink.foreground');
+        const hasLateDiagnostics = Boolean(run?.lateDiagnostics && run.lateDiagnostics.length > 0);
+        const isOutputUnsupported = Boolean(availability && availability.executionLogs === 'unsupported' && !hasLateDiagnostics);
+        const isStepsUnsupported = Boolean(availability && availability.steps === 'unsupported');
+        const isNonCleanZeroFailures = Boolean(
+            failureCount === 0 &&
+            run &&
+            counts &&
+            (counts.total === 0 || counts.executed === 0 || availability?.isIncompleteRun)
+        );
+        const failuresTooltip = failureCount > 0
+            ? 'Detailed failure inspection, stack traces, and rerun/debug actions'
+            : (run && counts && counts.total === 0
+                ? 'No test cases were selected or discovered in this run'
+                : (run && counts && counts.executed === 0
+                    ? '0 scenarios executed to a pass/fail outcome'
+                    : (availability?.isIncompleteRun
+                        ? '0 failures reported, but the run ended incomplete'
+                        : 'Detailed failure inspection, stack traces, and rerun/debug actions')));
 
         this.cachedItems = [
             new ExecutionSidebarItem('Overview', {
@@ -339,8 +379,10 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem('Execution Timeline', {
                 id: 'analysis:timeline',
-                description: isTimelineActive ? 'Active' : undefined,
-                tooltip: 'Step-by-step scenario execution timeline and durations',
+                description: isTimelineActive ? 'Active' : (isStepsUnsupported ? 'Scenarios only' : undefined),
+                tooltip: isStepsUnsupported
+                    ? 'Step-level timeline details are not supported by this framework (scenario list available)'
+                    : 'Step-by-step scenario execution timeline and durations',
                 iconPath: isTimelineActive
                     ? new vscode.ThemeIcon('graph-line', activeIconColor)
                     : new vscode.ThemeIcon('graph-line'),
@@ -353,10 +395,12 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             new ExecutionSidebarItem(`Failures (${failureCount})`, {
                 id: 'analysis:failures',
                 description: isFailuresActive ? 'Active' : undefined,
-                tooltip: 'Detailed failure inspection, stack traces, and rerun/debug actions',
+                tooltip: failuresTooltip,
                 iconPath: failureCount > 0
                     ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
-                    : new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed')),
+                    : (isNonCleanZeroFailures
+                        ? new vscode.ThemeIcon('circle-outline')
+                        : new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))),
                 command: {
                     command: 'gherkinPowerTools.execution.showFailures',
                     title: 'Show Execution Failures'
@@ -365,8 +409,12 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem('Execution Output', {
                 id: 'analysis:output',
-                description: isOutputActive ? 'Open' : undefined,
-                tooltip: 'Inspect captured execution logs in the Execution Inspector',
+                description: isOutputActive
+                    ? (isOutputUnsupported ? 'Open · Unsupported' : 'Open')
+                    : (isOutputUnsupported ? 'Unsupported' : undefined),
+                tooltip: isOutputUnsupported
+                    ? 'Execution logs are not supported by this framework'
+                    : 'Inspect captured execution logs in the Execution Inspector',
                 iconPath: isOutputActive
                     ? new vscode.ThemeIcon('output', activeIconColor)
                     : new vscode.ThemeIcon('output'),

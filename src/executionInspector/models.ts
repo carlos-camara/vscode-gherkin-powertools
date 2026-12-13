@@ -675,6 +675,31 @@ export type NormalizedExecutionEvent =
           timestamp: number;
       };
 
+export type MetadataState = 'available' | 'empty' | 'unavailable' | 'unsupported';
+
+export interface ExecutionMetadataAvailability {
+    steps: MetadataState;
+    stepDurations: MetadataState;
+    stepTimestamps: MetadataState;
+    hookDurations: MetadataState;
+    structuredAssertionDiff: MetadataState;
+    executionLogs: MetadataState;
+    stepOutput: MetadataState;
+    sourceNavigation: MetadataState;
+    debugging: MetadataState;
+    outlineExampleGranularity: MetadataState;
+    /** True when a run ended with unreported selected cases, unknown/not-executed cases, or missing timings on executed cases. */
+    isIncompleteRun: boolean;
+    /** True when at least one scenario in the run has no recorded source URI. */
+    hasMissingSources: boolean;
+    /** True when no discovered scenario in the run has a recorded source URI. */
+    allSourcesMissing: boolean;
+    /** True when at least one non-deleted scenario can be rerun via source location and framework capabilities. */
+    hasRerunnableScenarios: boolean;
+    /** True when at least one non-deleted failed scenario can be rerun. */
+    hasRerunnableFailures: boolean;
+}
+
 export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilities>): ExecutionCapabilities {
     return {
         scenarioStatus: true,
@@ -689,6 +714,193 @@ export function createDefaultCapabilities(overrides?: Partial<ExecutionCapabilit
         debugging: false,
         outlineExampleGranularity: false,
         ...overrides
+    };
+}
+
+/**
+ * Sanitizes an ExecutionError without fabricating missing expected/actual values.
+ * Empty or whitespace-only expected/actual strings are stripped to undefined, and
+ * if only one side of a diff is present both are omitted so UI never invents the other.
+ */
+export function sanitizeExecutionError(error: ExecutionError | undefined): ExecutionError | undefined {
+    if (!error) {
+        return undefined;
+    }
+    const rawExpected = typeof error.expected === 'string' ? error.expected.trim() : '';
+    const rawActual = typeof error.actual === 'string' ? error.actual.trim() : '';
+    const hasBothSides = rawExpected.length > 0 && rawActual.length > 0;
+    return {
+        ...error,
+        message: typeof error.message === 'string' ? error.message : '',
+        expected: hasBothSides ? error.expected : undefined,
+        actual: hasBothSides ? error.actual : undefined
+    };
+}
+
+/**
+ * Evaluates feature availability across declared framework capabilities and
+ * actual recorded run data so every UI view and export can distinguish
+ * unsupported, unknown/unavailable, zero, and empty states truthfully.
+ */
+export function computeExecutionAvailability(
+    run: ExecutionRun,
+    deletedCanonicalUris?: ReadonlySet<string>
+): ExecutionMetadataAvailability {
+    const cap = createDefaultCapabilities(run.capabilities);
+    const leaves = getExecutableLeafScenarios(run);
+    const counts = computeExecutionCounts(run);
+
+    let totalSteps = 0;
+    let measuredSteps = 0;
+    let hasMonotonicStepTimestamps = false;
+    let totalHooks = 0;
+    let measuredHooks = 0;
+    let hasStepOutput = false;
+    let hasAssertionDiff = false;
+    let hasAnySourceUri = false;
+    let hasMissingSources = false;
+    let hasOutlineRows = false;
+    let hasRerunnableScenarios = false;
+    let hasRerunnableFailures = false;
+
+    for (const sc of leaves) {
+        if (sc.isOutlineExample) {
+            hasOutlineRows = true;
+        }
+        const canonicalUri = sc.featureUri ? normalizeCanonicalComparisonUri(sc.featureUri) : '';
+        const isDeleted = Boolean(canonicalUri && deletedCanonicalUris?.has(canonicalUri));
+        if (sc.featureUri) {
+            hasAnySourceUri = true;
+            const canRerunThis = !isDeleted && (!sc.isOutlineExample || cap.outlineExampleGranularity);
+            if (canRerunThis) {
+                hasRerunnableScenarios = true;
+                if (isFailureStatus(sc.status)) {
+                    hasRerunnableFailures = true;
+                }
+            }
+        } else {
+            hasMissingSources = true;
+        }
+
+        if (
+            sc.error &&
+            typeof sc.error.expected === 'string' &&
+            sc.error.expected.trim().length > 0 &&
+            typeof sc.error.actual === 'string' &&
+            sc.error.actual.trim().length > 0
+        ) {
+            hasAssertionDiff = true;
+        }
+
+        for (const st of sc.steps) {
+            totalSteps++;
+            const validDur = sanitizeDurationMs(st.durationMs);
+            if (validDur !== undefined) {
+                measuredSteps++;
+            }
+            if (
+                typeof st.startTime === 'number' &&
+                typeof st.endTime === 'number' &&
+                Number.isFinite(st.startTime) &&
+                Number.isFinite(st.endTime) &&
+                st.endTime >= st.startTime
+            ) {
+                hasMonotonicStepTimestamps = true;
+            }
+            if (st.isHook) {
+                totalHooks++;
+                if (validDur !== undefined) {
+                    measuredHooks++;
+                }
+            }
+            if (typeof st.output === 'string' && st.output.trim().length > 0) {
+                hasStepOutput = true;
+            }
+            if (
+                st.error &&
+                typeof st.error.expected === 'string' &&
+                st.error.expected.trim().length > 0 &&
+                typeof st.error.actual === 'string' &&
+                st.error.actual.trim().length > 0
+            ) {
+                hasAssertionDiff = true;
+            }
+        }
+    }
+
+    const hasRunLogs = Boolean(
+        (typeof run.output === 'string' && run.output.trim().length > 0) ||
+        leaves.some(sc => typeof sc.output === 'string' && sc.output.trim().length > 0)
+    );
+
+    const steps: MetadataState = totalSteps > 0
+        ? 'available'
+        : (cap.stepStatus ? 'empty' : 'unsupported');
+
+    const stepDurations: MetadataState = measuredSteps > 0
+        ? 'available'
+        : (!cap.stepDurations ? 'unsupported' : (totalSteps === 0 ? 'empty' : 'unavailable'));
+
+    const stepTimestamps: MetadataState = !cap.stepTimestamps
+        ? 'unsupported'
+        : (hasMonotonicStepTimestamps ? 'available' : (totalSteps === 0 ? 'empty' : 'unavailable'));
+
+    const hookDurations: MetadataState = !cap.hookDurations
+        ? 'unsupported'
+        : (measuredHooks > 0 ? 'available' : (totalHooks === 0 ? 'empty' : 'unavailable'));
+
+    const structuredAssertionDiff: MetadataState = !cap.structuredAssertionDiff
+        ? 'unsupported'
+        : (hasAssertionDiff ? 'available' : 'unavailable');
+
+    const executionLogs: MetadataState = hasRunLogs
+        ? 'available'
+        : (cap.executionLogs ? 'empty' : 'unsupported');
+
+    const stepOutput: MetadataState = hasStepOutput
+        ? 'available'
+        : (cap.stepOutput ? 'empty' : 'unsupported');
+
+    const sourceNavigation: MetadataState = !cap.sourceNavigation
+        ? 'unsupported'
+        : (hasAnySourceUri ? 'available' : (leaves.length === 0 ? 'empty' : 'unavailable'));
+
+    const debugging: MetadataState = !cap.debugging
+        ? 'unsupported'
+        : (hasRerunnableScenarios ? 'available' : (leaves.length === 0 ? 'empty' : 'unavailable'));
+
+    const outlineExampleGranularity: MetadataState = !cap.outlineExampleGranularity
+        ? 'unsupported'
+        : (hasOutlineRows ? 'available' : 'empty');
+
+    const isTerminal = isTerminalRunStatus(run.status);
+    const isIncompleteRun = Boolean(
+        isTerminal && (
+            counts.unreportedSelected > 0 ||
+            counts.unknown > 0 ||
+            counts.notExecuted > 0 ||
+            counts.pending > 0 ||
+            (run.status === 'cancelled' && counts.completed < counts.total) ||
+            (run.status === 'errored' && counts.executed === 0 && counts.total > 0)
+        )
+    );
+
+    return {
+        steps,
+        stepDurations,
+        stepTimestamps,
+        hookDurations,
+        structuredAssertionDiff,
+        executionLogs,
+        stepOutput,
+        sourceNavigation,
+        debugging,
+        outlineExampleGranularity,
+        isIncompleteRun,
+        hasMissingSources,
+        allSourcesMissing: leaves.length > 0 && !hasAnySourceUri,
+        hasRerunnableScenarios,
+        hasRerunnableFailures
     };
 }
 
@@ -1129,6 +1341,8 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                     implementationLocation: step.implementationLocation
                 });
             } else if (
+                run.capabilities.stepDurations &&
+                (!step.isHook || run.capabilities.hookDurations) &&
                 isTerminalStepStatus(step.status) &&
                 step.status !== 'skipped' &&
                 step.status !== 'not_executed' &&
@@ -1470,9 +1684,11 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
             const validDur = sanitizeDurationMs(st.durationMs);
             const didExecute =
                 validDur !== undefined ||
-                st.status === 'passed' ||
-                isFailureStatus(st.status) ||
-                st.status === 'unknown';
+                (run.capabilities.stepDurations && (
+                    st.status === 'passed' ||
+                    isFailureStatus(st.status) ||
+                    st.status === 'unknown'
+                ));
             if (!didExecute) {
                 continue;
             }
@@ -2788,7 +3004,12 @@ export function formatExecutionSummaryMarkdown(
     const counts = computeExecutionCounts(run);
     const perf = computePerformanceSummary(run, 5);
     const clusters = computeFailureClusters(run);
-    const passRate = counts.passRatePercent !== undefined ? `${counts.passRatePercent.toFixed(1)}%` : '—';
+    const availability = computeExecutionAvailability(run);
+    const runName = (run.name || '').trim() || 'Unnamed Execution';
+    const frameworkName = (run.framework || '').trim() || 'Unknown';
+    const passRate = counts.passRatePercent !== undefined
+        ? `${counts.passRatePercent.toFixed(1)}%`
+        : (counts.total === 0 ? '— (no test cases selected)' : '— (0 executed)');
     const failPart = counts.errored > 0 && counts.failed > 0
         ? `${counts.failedTotal} failed (${counts.failed} failed, ${counts.errored} errored)`
         : (counts.errored > 0 ? `${counts.failedTotal} failed (${counts.errored} errored)` : `${counts.failedTotal} failed`);
@@ -2812,6 +3033,9 @@ export function formatExecutionSummaryMarkdown(
     if (counts.pending > 0) {
         countParts.push(`${counts.pending} pending`);
     }
+    if (counts.unreportedSelected > 0) {
+        countParts.push(`${counts.unreportedSelected} unreported`);
+    }
     const scopeParts: string[] = [`${counts.executed} executed`];
     if (counts.discovered !== counts.selected) {
         scopeParts.push(`${counts.discovered} discovered`);
@@ -2820,12 +3044,31 @@ export function formatExecutionSummaryMarkdown(
     countParts.push(scopeParts.join(' · '));
 
     const lines: string[] = [
-        `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${run.name})`,
+        `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${runName})`,
         '',
-        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${run.framework} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
+        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${frameworkName} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
+
+    if (availability.isIncompleteRun) {
+        const incParts: string[] = [];
+        if (counts.unreportedSelected > 0) {
+            incParts.push(`${counts.unreportedSelected} of ${counts.selected} selected test case(s) unreported`);
+        }
+        if (counts.unknown > 0) {
+            incParts.push(`${counts.unknown} unknown outcome`);
+        }
+        if (counts.notExecuted > 0) {
+            incParts.push(`${counts.notExecuted} not executed`);
+        }
+        if (incParts.length > 0) {
+            lines.push(`- **Completeness:** Incomplete run (${incParts.join(', ')})`);
+        }
+    }
+    if (availability.allSourcesMissing) {
+        lines.push('- **Source Locations:** Unavailable (not provided by framework)');
+    }
 
     if (delta) {
         const deltaBits: string[] = [];
@@ -2947,11 +3190,22 @@ export function extractStructuredAssertionDiff(errorText: string): { expected: s
     }
 
     // Pattern 2: Python unittest / pytest style "AssertionError: <actual> != <expected>"
-    const pyNeqMatch = errorText.match(/AssertionError:\s*(.+?)\s*!=\s*(.+?)(?:\r?\n|$)/);
+    // Reject compound boolean expressions so multi-clause asserts are not misparsed as expected/actual.
+    const pyNeqMatch = errorText.match(/AssertionError:\s*([^\r\n]+?)\s*!=\s*([^\r\n]+?)(?:\r?\n|$)/);
     if (pyNeqMatch) {
         const actual = pyNeqMatch[1].trim();
         const expected = pyNeqMatch[2].trim();
-        if (expected.length > 0 && actual.length > 0 && !actual.includes('AssertionError')) {
+        const isCompound = (val: string): boolean =>
+            val.includes('!=') ||
+            val.includes('==') ||
+            /\b(?:and|or)\b|&&|\|\||;/.test(val);
+        if (
+            expected.length > 0 &&
+            actual.length > 0 &&
+            !actual.includes('AssertionError') &&
+            !isCompound(actual) &&
+            !isCompound(expected)
+        ) {
             return { expected, actual };
         }
     }

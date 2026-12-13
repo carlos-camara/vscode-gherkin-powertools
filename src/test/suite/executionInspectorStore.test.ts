@@ -14,6 +14,7 @@ import {
     canTransitionStepStatus,
     classifyExecutionStatus,
     computeCumulativeStepCosts,
+    computeExecutionAvailability,
     computeExecutionCounts,
     computeFailureClusters,
     computeFeatureBreakdown,
@@ -40,6 +41,7 @@ import {
     redactSensitiveFailureText,
     resolveStepImplementationIdentity,
     sanitizeDurationMs,
+    sanitizeExecutionError,
     stripAnsi
 } from '../../executionInspector/models';
 import { ExecutionResultStore } from '../../executionInspector/store';
@@ -3067,6 +3069,270 @@ suite('Execution Inspector Store & Models Test Suite', () => {
             assert.strictEqual(boundedStore.getSelection().stepId, `${row1Id}#step:0`);
         } finally {
             boundedStore.dispose();
+        }
+    });
+
+    test('Missing and unsupported metadata: synthetic minimal adapter, incomplete run, missing source, no fabricated hooks/timings/diffs, and normal full-capability case', () => {
+        const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        try {
+            // 1. Synthetic adapter with minimal events (only scenarioStatus: true; everything else unsupported)
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'min-1',
+                name: '   ', // blank name must default safely
+                framework: '', // blank framework must default safely
+                mode: 'run',
+                workspaceId: '   ',
+                capabilities: createDefaultCapabilities(), // all optional capabilities false
+                totalSelected: 2,
+                timestamp: Number.NaN as any // invalid timestamp must default safely without NaN
+            });
+            localStore.applyEvent({
+                type: 'scenario_started',
+                runId: 'min-1',
+                scenarioId: 'min-sc-pass'
+            });
+            localStore.applyEvent({
+                type: 'scenario_finished',
+                runId: 'min-1',
+                scenarioId: 'min-sc-pass',
+                status: 'passed'
+            });
+            localStore.applyEvent({
+                type: 'scenario_started',
+                runId: 'min-1',
+                scenarioId: 'min-sc-fail'
+            });
+            localStore.applyEvent({
+                type: 'scenario_finished',
+                runId: 'min-1',
+                scenarioId: 'min-sc-fail',
+                status: 'failed',
+                error: {
+                    message: 'AssertionError: a != b and c != d',
+                    expected: '   ', // whitespace-only diff must be stripped, never fabricated
+                    actual: 'only-one-side'
+                }
+            });
+            localStore.applyEvent({
+                type: 'run_finished',
+                runId: 'min-1',
+                timestamp: Number.NaN as any // invalid timestamp -> no fabricated wall-clock
+            });
+
+            const minRun = localStore.getRun('min-1')!;
+            assert.strictEqual(minRun.name, 'Unnamed Execution');
+            assert.strictEqual(minRun.framework, 'Unknown');
+            assert.strictEqual(minRun.workspaceId, 'unknown-workspace');
+            assert.strictEqual(Number.isFinite(minRun.startTime), true);
+            assert.strictEqual(minRun.durationMs, undefined, 'Invalid end timestamp must not fabricate wall-clock duration');
+            assert.strictEqual(minRun.scenarios.length, 2);
+            // No fabricated hooks, timings, or expected/actual
+            for (const sc of minRun.scenarios) {
+                assert.strictEqual(sc.steps.length, 0, 'Must never fabricate steps or hooks');
+                assert.strictEqual(sc.durationMs, undefined, 'Must never fabricate scenario duration');
+                assert.strictEqual(sc.featureName, 'Unknown Feature');
+                assert.strictEqual(sc.scenarioName, 'Unknown Scenario');
+            }
+            const failSc = minRun.scenarios.find(s => s.id === 'min-sc-fail')!;
+            assert.strictEqual(failSc.error?.expected, undefined, 'One-sided/whitespace expected must be stripped');
+            assert.strictEqual(failSc.error?.actual, undefined, 'One-sided/whitespace actual must be stripped');
+            assert.strictEqual(
+                extractStructuredAssertionDiff('AssertionError: a != b and c != d'),
+                undefined,
+                'Compound boolean != expression must not fabricate expected/actual'
+            );
+            assert.strictEqual(
+                sanitizeExecutionError({ message: 'err', expected: '10', actual: '' })?.expected,
+                undefined,
+                'Half-empty diff must strip both sides'
+            );
+
+            const minAvail = computeExecutionAvailability(minRun);
+            assert.strictEqual(minAvail.steps, 'unsupported');
+            assert.strictEqual(minAvail.stepDurations, 'unsupported');
+            assert.strictEqual(minAvail.stepTimestamps, 'unsupported');
+            assert.strictEqual(minAvail.hookDurations, 'unsupported');
+            assert.strictEqual(minAvail.structuredAssertionDiff, 'unsupported');
+            assert.strictEqual(minAvail.executionLogs, 'unsupported');
+            assert.strictEqual(minAvail.stepOutput, 'unsupported');
+            assert.strictEqual(minAvail.sourceNavigation, 'unsupported');
+            assert.strictEqual(minAvail.debugging, 'unsupported');
+            assert.strictEqual(minAvail.outlineExampleGranularity, 'unsupported');
+            assert.strictEqual(minAvail.allSourcesMissing, true);
+            assert.strictEqual(minAvail.hasRerunnableScenarios, false);
+            assert.strictEqual(minAvail.hasRerunnableFailures, false);
+            assert.strictEqual(computeCumulativeStepCosts(minRun).length, 0);
+
+            const minMd = formatExecutionSummaryMarkdown(minRun);
+            assert.ok(minMd.includes('Unnamed Execution'));
+            assert.ok(minMd.includes('Source Locations:** Unavailable'));
+
+            // 2. Incomplete run: 4 selected, 1 genuine 0ms pass, 1 started-but-unfinished -> unknown, 2 unreported
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'inc-1',
+                name: 'Incomplete Suite',
+                framework: 'CustomBDD',
+                mode: 'run',
+                workspaceId: 'ws://inc',
+                capabilities: createDefaultCapabilities({
+                    stepStatus: true,
+                    stepDurations: true,
+                    executionLogs: true,
+                    sourceNavigation: true
+                }),
+                totalSelected: 4,
+                timestamp: 1000
+            });
+            localStore.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'inc-1',
+                scenario: {
+                    id: 'inc-sc-1',
+                    featureId: 'f1',
+                    featureName: 'Fast',
+                    scenarioId: 'inc-sc-1',
+                    scenarioName: 'Instant Zero Case',
+                    isOutlineExample: false
+                    // Intentionally missing featureUri (missing source!)
+                }
+            });
+            localStore.applyEvent({
+                type: 'scenario_finished',
+                runId: 'inc-1',
+                scenarioId: 'inc-sc-1',
+                status: 'passed',
+                durationMs: 0, // genuine zero!
+                timingSource: 'framework',
+                endTime: 1000
+            });
+            localStore.applyEvent({
+                type: 'scenario_started',
+                runId: 'inc-1',
+                scenarioId: 'inc-sc-2',
+                featureName: 'Fast',
+                scenarioName: 'Aborted Mid-Run'
+            });
+            localStore.applyEvent({
+                type: 'run_finished',
+                runId: 'inc-1',
+                timestamp: 1100
+            });
+
+            const incRun = localStore.getRun('inc-1')!;
+            const incCounts = computeExecutionCounts(incRun);
+            const incAvail = computeExecutionAvailability(incRun);
+            const incPerf = computePerformanceSummary(incRun);
+            assert.strictEqual(incCounts.selected, 4);
+            assert.strictEqual(incCounts.discovered, 2);
+            assert.strictEqual(incCounts.unreportedSelected, 2);
+            assert.strictEqual(incCounts.unknown, 1);
+            assert.strictEqual(incRun.scenarios[0].durationMs, 0, 'Genuine 0ms duration must be preserved');
+            assert.strictEqual(incRun.scenarios[1].durationMs, undefined, 'Aborted scenario must not fabricate 0ms');
+            assert.strictEqual(incAvail.isIncompleteRun, true);
+            assert.strictEqual(incAvail.executionLogs, 'empty', 'Supported but 0-line logs must be classified empty, not unsupported');
+            assert.strictEqual(incAvail.sourceNavigation, 'unavailable', 'Supported sourceNavigation with missing URIs must be unavailable');
+            assert.strictEqual(incAvail.allSourcesMissing, true);
+            assert.strictEqual(incPerf.measuredScenarios, 1);
+            const incMd = formatExecutionSummaryMarkdown(incRun);
+            assert.ok(incMd.includes('Incomplete run'));
+            assert.ok(incMd.includes('2 of 4 selected test case(s) unreported'));
+
+            // 3. Empty run (0 selected tests) vs normal full-capability success run
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'empty-1',
+                name: 'Empty Selection',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'ws://ok',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 0,
+                timestamp: 2000
+            });
+            localStore.applyEvent({ type: 'run_finished', runId: 'empty-1', timestamp: 2010 });
+            const emptyRun = localStore.getRun('empty-1')!;
+            const emptyAvail = computeExecutionAvailability(emptyRun);
+            assert.strictEqual(emptyAvail.steps, 'empty');
+            assert.strictEqual(emptyAvail.executionLogs, 'empty');
+            assert.strictEqual(emptyAvail.sourceNavigation, 'empty');
+            assert.ok(formatExecutionSummaryMarkdown(emptyRun).includes('no test cases selected'));
+
+            // 4. Normal full-capability success run (including structuredAssertionDiff: true and real hook)
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'full-1',
+                name: 'Full Capability Run',
+                framework: 'RichBDD',
+                mode: 'run',
+                workspaceId: 'ws://ok',
+                capabilities: createDefaultCapabilities({
+                    stepStatus: true,
+                    stepDurations: true,
+                    stepTimestamps: true,
+                    hookDurations: true,
+                    structuredAssertionDiff: true,
+                    executionLogs: true,
+                    stepOutput: true,
+                    sourceNavigation: true,
+                    debugging: true,
+                    outlineExampleGranularity: true
+                }),
+                totalSelected: 1,
+                timestamp: 3000
+            });
+            localStore.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'full-1',
+                scenario: {
+                    id: 'full-sc-1',
+                    featureId: 'file:///ws/ok.feature',
+                    featureName: 'Checkout',
+                    featureUri: 'file:///ws/ok.feature',
+                    scenarioId: 'full-sc-1',
+                    scenarioName: 'Completes payment',
+                    isOutlineExample: false,
+                    line: 5
+                }
+            });
+            localStore.applyEvent({
+                type: 'step_finished',
+                runId: 'full-1',
+                scenarioId: 'full-sc-1',
+                stepId: 'full-st-0',
+                keyword: 'Given',
+                text: 'an active cart',
+                status: 'passed',
+                durationMs: 12,
+                startTime: 3005,
+                endTime: 3017,
+                output: 'cart initialized'
+            });
+            localStore.applyEvent({
+                type: 'scenario_finished',
+                runId: 'full-1',
+                scenarioId: 'full-sc-1',
+                status: 'passed',
+                durationMs: 15,
+                endTime: 3020
+            });
+            localStore.applyEvent({ type: 'output_appended', runId: 'full-1', text: '1 passed' });
+            localStore.applyEvent({ type: 'run_finished', runId: 'full-1', timestamp: 3025 });
+
+            const fullRun = localStore.getRun('full-1')!;
+            const fullAvail = computeExecutionAvailability(fullRun);
+            assert.strictEqual(fullAvail.steps, 'available');
+            assert.strictEqual(fullAvail.stepDurations, 'available');
+            assert.strictEqual(fullAvail.stepTimestamps, 'available');
+            assert.strictEqual(fullAvail.executionLogs, 'available');
+            assert.strictEqual(fullAvail.stepOutput, 'available');
+            assert.strictEqual(fullAvail.sourceNavigation, 'available');
+            assert.strictEqual(fullAvail.debugging, 'available');
+            assert.strictEqual(fullAvail.isIncompleteRun, false);
+            assert.strictEqual(fullAvail.hasRerunnableScenarios, true);
+        } finally {
+            localStore.dispose();
         }
     });
 });

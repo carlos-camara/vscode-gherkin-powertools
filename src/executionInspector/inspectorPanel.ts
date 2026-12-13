@@ -7,6 +7,7 @@ import {
     ExecutionCapabilities,
     ExecutionCounts,
     ExecutionError,
+    ExecutionMetadataAvailability,
     ExecutionRun,
     ExecutionSelectionState,
     FailureCluster,
@@ -25,6 +26,7 @@ import {
     assessHistoricalSourceFreshness,
     buildAllScenarioOutlineResults,
     computeCumulativeStepCosts,
+    computeExecutionAvailability,
     computeExecutionCounts,
     computeFailureClusters,
     computeFeatureBreakdown,
@@ -116,6 +118,7 @@ export interface InspectorRunDetail {
     hasStaleSources?: boolean;
     hasDeletedSources?: boolean;
     capabilities: ExecutionCapabilities;
+    availability: ExecutionMetadataAvailability;
     startTime: number;
     endTime?: number;
     durationMs?: number;
@@ -551,6 +554,14 @@ export function buildInspectorSnapshot(
                 workspaceRootPath = undefined;
             }
         }
+        const deletedCanonicalUris = new Set<string>();
+        for (const [k, freshness] of Object.entries(sourceFreshnessByUri)) {
+            if (freshness.state === 'deleted') {
+                deletedCanonicalUris.add(k);
+            }
+        }
+        const availability = computeExecutionAvailability(selectedRun, deletedCanonicalUris);
+
         selectedRunDetail = {
             id: selectedRun.id,
             sequenceNumber: selectedRun.sequenceNumber,
@@ -565,9 +576,12 @@ export function buildInspectorSnapshot(
             hasStaleSources,
             hasDeletedSources,
             capabilities: { ...selectedRun.capabilities },
+            availability,
             startTime: selectedRun.startTime,
             endTime: selectedRun.endTime,
-            durationMs: isActive ? Math.max(0, Date.now() - selectedRun.startTime) : selectedRun.durationMs,
+            durationMs: isActive
+                ? (Number.isFinite(selectedRun.startTime) ? Math.max(0, Date.now() - selectedRun.startTime) : undefined)
+                : selectedRun.durationMs,
             counts,
             performance,
             cumulativeStepCosts,
@@ -3369,7 +3383,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     }
 
     function renderStepMarkup(st) {
-        const hook = st.isHook ? '<span class="meta-pill" style="margin-right:5px;padding:0 6px;font-size:10px;">Hook ' + esc(st.hookKind || '') + '</span>' : '';
+        const hookLabel = st.hookKind ? ('Hook: ' + st.hookKind) : 'Hook';
+        const hook = st.isHook ? '<span class="meta-pill" style="margin-right:5px;padding:0 6px;font-size:10px;">' + esc(hookLabel) + '</span>' : '';
         const kw = st.keyword ? '<span class="kw">' + esc(st.keyword) + '</span>' : '';
         return hook + kw + esc(st.text);
     }
@@ -3693,7 +3708,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             '</nav>' +
             '<div class="bar-right">' +
                 (run ? '<button class="btn icon-pill" type="button" data-action="export-markdown" data-run-id="' + esc(run.id) + '" title="Copy Markdown summary for PRs or chat" aria-label="Copy Markdown summary">' + svgIcon('copy', 13) + '<span class="btn-label">Summary</span></button>' : '') +
-                '<button class="btn icon-pill" type="button" data-action="toggle-output" aria-pressed="' + outPressed + '" title="Toggle execution output drawer" aria-label="Toggle execution output">' + svgIcon('terminal', 13) + '<span class="btn-label">Output</span></button>' +
+                '<button class="btn icon-pill" type="button" data-action="toggle-output" aria-pressed="' + outPressed + '" title="' + esc(run && run.availability && run.availability.executionLogs === 'unsupported' && !(run.lateDiagnostics && run.lateDiagnostics.length > 0) ? 'Execution logs are not supported by this framework' : 'Toggle execution output drawer') + '" aria-label="Toggle execution output">' + svgIcon('terminal', 13) + '<span class="btn-label">Output</span></button>' +
                 (snapshot.isExecutionSidebarVisible === false
                     ? '<button class="btn icon-pill" type="button" data-action="open-execution-sidebar" title="Return to Gherkin Execution analysis sidebar" aria-label="Return to Gherkin Execution sidebar">' + svgIcon('pulse', 13) + '<span class="btn-label">Execution</span></button>'
                     : '<button class="btn icon-pill" type="button" data-action="open-testing-view" title="Switch sidebar to native VS Code Testing view" aria-label="Open Testing view">' + svgIcon('beaker', 13) + '<span class="btn-label">Testing</span></button>') +
@@ -3743,6 +3758,10 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file deleted after run</strong> — historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
         } else if (run.hasStaleSources) {
             bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file edited after run</strong> — historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
+        } else if (!run.isActive && c.unreportedSelected > 0) {
+            bannerHtml = '<div class="banner warning" role="status"><div><strong>Incomplete execution</strong> — ' + c.unreportedSelected + ' of ' + c.selected + ' selected test case' + (c.unreportedSelected === 1 ? ' was' : 's were') + ' never reported by the runner.</div></div>';
+        } else if (run.availability && run.availability.allSourcesMissing && run.scenarios.length > 0) {
+            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source locations unavailable</strong> — this run did not report source file URIs; source navigation and rerun actions are disabled.</div></div>';
         }
 
         // In-session comparison pills + baseline picker
@@ -3803,8 +3822,16 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             }
         }
 
-        const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && failedTotal > 0 && !run.isActive);
-        const canRerunWholeRun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && run.scenarios.length > 0);
+        const avail = run.availability || null;
+        const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && failedTotal > 0 && !run.isActive && (!avail || avail.hasRerunnableFailures));
+        const canRerunWholeRun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && run.scenarios.length > 0 && (!avail || avail.hasRerunnableScenarios));
+        const batchRerunDisabledReason = !snapshot.isWorkspaceTrusted
+            ? 'Disabled in untrusted workspace'
+            : (run.isActive
+                ? 'Unavailable while execution is running'
+                : (avail && !avail.hasRerunnableFailures
+                    ? (avail.allSourcesMissing ? 'Source locations unavailable for failed scenarios' : (!run.capabilities.outlineExampleGranularity ? 'Precise outline example rerun is not supported by this framework' : 'No rerunnable failed scenarios available'))
+                    : 'Unavailable'));
         const topCum = (run.cumulativeStepCosts || []).find(s => s.measuredCount > 0) || null;
 
         // Live "Now Running" strip during active runs
@@ -3856,7 +3883,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '</svg>' +
                     '<div class="ring-center">' +
                         '<div class="ring-pct">' + (passRateNum !== null ? passRateNum + '%' : '—') + '</div>' +
-                        '<div class="ring-sub">Pass Rate</div>' +
+                        '<div class="ring-sub">' + (passRateNum !== null ? 'Pass Rate' : (c.total === 0 ? 'No Tests' : '0 Executed')) + '</div>' +
                     '</div>' +
                 '</div>' +
                 '<div style="min-width:0;">' +
@@ -3882,7 +3909,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         (deltaHtml || '<span></span>') +
                         '<div class="hero-cta-row">' +
                             (failedTotal > 0
-                                ? '<button class="btn compact primary" type="button" data-action="rerun-failed" data-run-id="' + esc(run.id) + '"' + (canBatchRerun ? '' : ' disabled title="Unavailable while running or in untrusted workspace"') + '>' + svgIcon('refresh', 12) + '<span>Rerun Failed (' + failedTotal + ')</span></button>' +
+                                ? '<button class="btn compact primary" type="button" data-action="rerun-failed" data-run-id="' + esc(run.id) + '"' + (canBatchRerun ? '' : ' disabled title="' + esc(batchRerunDisabledReason) + '"') + '>' + svgIcon('refresh', 12) + '<span>Rerun Failed (' + failedTotal + ')</span></button>' +
                                   (canRerunWholeRun ? '<button class="btn compact" type="button" data-action="rerun-run" data-run-id="' + esc(run.id) + '" title="Re-run all targets in this execution">' + svgIcon('play', 11) + '<span>Rerun All</span></button>' : '') +
                                   '<button class="btn compact danger" type="button" data-action="select-tab" data-tab="failures">' + svgIcon('alert', 12) + '<span>Failures</span></button>'
                                 : (canRerunWholeRun ? '<button class="btn compact primary" type="button" data-action="rerun-run" data-run-id="' + esc(run.id) + '" title="Re-run this execution">' + svgIcon('refresh', 12) + '<span>Rerun</span></button>' : '') +
@@ -3907,10 +3934,23 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '</div>' +
                 '</div>' +
                 (function () {
-                    const overheadMs = (!perf.hasParallelOverlap && typeof run.durationMs === 'number' && typeof perf.totalMeasuredStepDurationMs === 'number' && run.durationMs > perf.totalMeasuredStepDurationMs + 20)
+                    const overheadMs = (
+                        !perf.hasParallelOverlap &&
+                        !perf.timingIncomplete &&
+                        run.capabilities.stepDurations &&
+                        perf.totalSteps > 0 &&
+                        perf.measuredSteps === perf.totalSteps &&
+                        typeof run.durationMs === 'number' &&
+                        typeof perf.totalMeasuredStepDurationMs === 'number' &&
+                        run.durationMs > perf.totalMeasuredStepDurationMs + 20
+                    )
                         ? (run.durationMs - perf.totalMeasuredStepDurationMs)
                         : null;
-                    const subParts = [timingProvenanceLabel(perf.wallClockTimingSource)];
+                    const subParts = [
+                        perf.wallClockDurationMs === undefined && !run.capabilities.stepDurations && !run.capabilities.stepTimestamps
+                            ? 'Timing unsupported'
+                            : timingProvenanceLabel(perf.wallClockTimingSource)
+                    ];
                     if (perf.hasParallelOverlap && typeof perf.accumulatedScenarioDurationMs === 'number') {
                         subParts.push('Parallel · ' + fmtMs(perf.accumulatedScenarioDurationMs) + ' acc.');
                     } else if (typeof perf.totalMeasuredStepDurationMs === 'number') {
@@ -3918,7 +3958,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     }
                     if (perf.throughputScenariosPerSec) { subParts.push(perf.throughputScenariosPerSec + ' sc/s'); }
                     if (overheadMs !== null && !run.isActive) { subParts.push(fmtMs(overheadMs) + ' overhead'); }
-                    else if (!perf.throughputScenariosPerSec && !perf.hasParallelOverlap) { subParts.push(perf.measuredScenarios + '/' + perf.totalScenarios + ' measured'); }
+                    else if (!perf.throughputScenariosPerSec && !perf.hasParallelOverlap && perf.totalScenarios > 0) { subParts.push(perf.measuredScenarios + '/' + perf.totalScenarios + ' measured'); }
                     return '<div class="insight-tile" tabindex="0" data-hover-insight="wallclock">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                         '<div class="kpi-value" data-live-wall-clock="1">' + esc(fmtMs(perf.wallClockDurationMs)) + '</div>' +
@@ -3933,7 +3973,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         : 0;
                     const latencySub = perf.measuredScenarios > 0
                         ? (timingProvenanceLabel(perf.scenarioTimingSource) + ' · avg ' + fmtMs(perf.averageScenarioDurationMs) + ' · max ' + fmtMs(perf.maxScenarioDurationMs))
-                        : 'Timing unavailable';
+                        : (c.total === 0
+                            ? 'No test cases selected'
+                            : (!run.capabilities.stepDurations && !run.capabilities.stepTimestamps ? 'Timing unsupported' : 'Timing unavailable'));
                     return '<div class="insight-tile" tabindex="0" data-hover-insight="latency">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-purple);">' + svgIcon('activity', 12) + '</span><span>Latency</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                         '<div class="latency-pair">' +
@@ -3954,11 +3996,24 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '<div class="micro-bar-track"><div class="micro-bar-fill" style="width:' + Math.max(5, Math.min(100, Math.round(topCum.sharePercent))) + '%;background:var(--ei-amber);"></div></div>' +
                         '<div class="kpi-sub">' + topCum.measuredCount + '/' + topCum.callCount + ' measured · ' + esc(topCum.displayLabel || topCum.stepText) + '</div>' +
                       '</button>'
-                    : '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' +
-                        '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
-                        '<div class="kpi-value">' + (run.failureClusters ? run.failureClusters.length : 0) + '</div>' +
-                        '<div class="kpi-sub">' + (failedTotal > 0 ? 'similar failure groups' : 'clean execution') + '</div>' +
-                      '</div>') +
+                    : (function () {
+                        const failTileSub = failedTotal > 0
+                            ? 'similar failure groups'
+                            : (c.total === 0
+                                ? 'no tests selected'
+                                : (c.executed === 0 && run.status === 'errored'
+                                    ? 'process error before tests'
+                                    : (c.executed === 0 && run.status === 'cancelled'
+                                        ? 'cancelled before tests'
+                                        : (c.executed === 0
+                                            ? '0 executed'
+                                            : (avail && avail.isIncompleteRun ? 'incomplete run' : 'clean execution')))));
+                        return '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' +
+                            '<div class="kpi-label"><span class="kpi-label-left"><span style="color:' + (failedTotal > 0 ? 'var(--ei-failed)' : (failTileSub === 'clean execution' ? 'var(--ei-passed)' : 'var(--ei-muted)')) + ';">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
+                            '<div class="kpi-value">' + (run.failureClusters ? run.failureClusters.length : 0) + '</div>' +
+                            '<div class="kpi-sub">' + esc(failTileSub) + '</div>' +
+                        '</div>';
+                    })()) +
             '</div>' +
         '</section>';
 
@@ -4053,7 +4108,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         let mapBodyHtml = '';
         let mapPaginationHtml = '';
         if (sortedFiltered.length === 0) {
-            mapBodyHtml = '<div style="color:var(--ei-muted);font-size:12px;padding:10px 0;">No test cases match the current filter.</div>';
+            const emptyMapMsg = run.scenarios.length === 0
+                ? (c.selected > 0
+                    ? ('No scenario events were reported by the runner (' + c.selected + ' test case' + (c.selected === 1 ? '' : 's') + ' selected).')
+                    : 'No test cases were selected or discovered in this run.')
+                : 'No test cases match the current filter.';
+            mapBodyHtml = '<div style="color:var(--ei-muted);font-size:12px;padding:10px 0;">' + esc(emptyMapMsg) + '</div>';
         } else if (resolvedMapView === 'features') {
             const groups = new Map();
             for (const sc of sortedFiltered) {
@@ -4513,7 +4573,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                                   '</span>'
                                 : '';
 
-                            const canRerunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && sc.featureUri && (!sc.isOutlineExample || run.capabilities.outlineExampleGranularity));
+                            const isDeletedSc = Boolean(sc.sourceFreshness && sc.sourceFreshness.state === 'deleted');
+                            const canRerunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedSc && sc.featureUri && (!sc.isOutlineExample || run.capabilities.outlineExampleGranularity));
                             const canDebugSc = Boolean(canRerunSc && run.capabilities.debugging);
                             const errLoc = (failedStep && failedStep.error && failedStep.error.location) || (sc.error && sc.error.location);
                             const srcUri = (errLoc && errLoc.uri) || sc.featureUri || (failedStep && failedStep.location && failedStep.location.uri);
@@ -4595,11 +4656,20 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         // Performance summary with 3-way segmented switcher
         const cumSteps = run.cumulativeStepCosts || [];
+        const canShowStepsPerf = Boolean(run.capabilities.stepDurations || perf.slowestSteps.length > 0);
         let perfSection = '';
         if (!perf.hasTimingData) {
-            perfSection = '<section class="section-card"><h3 class="section-title">Performance Summary</h3><p style="color:var(--ei-muted);font-size:12px;margin:8px 0 0;">Timing information is unavailable for this execution.</p></section>';
+            const noTimingMsg = c.total === 0
+                ? 'No test cases were selected in this execution.'
+                : (!run.capabilities.stepDurations && !run.capabilities.stepTimestamps
+                    ? 'Timing metrics are not provided by this framework.'
+                    : 'Timing information is unavailable for this execution.');
+            perfSection = '<section class="section-card"><h3 class="section-title">Performance Summary</h3><p style="color:var(--ei-muted);font-size:12px;margin:8px 0 0;">' + esc(noTimingMsg) + '</p></section>';
         } else {
-            const activePerf = (ui.perfView === 'cumulative' && cumSteps.length === 0) ? 'scenarios' : ui.perfView;
+            let activePerf = (ui.perfView === 'cumulative' && cumSteps.length === 0) ? 'scenarios' : ui.perfView;
+            if (activePerf === 'steps' && !canShowStepsPerf) {
+                activePerf = 'scenarios';
+            }
             let perfBodyHtml = '';
             if (activePerf === 'cumulative') {
                 const maxCum = Math.max(1, ...cumSteps.map(s => (s.measuredCount > 0 ? s.totalDurationMs : 0)));
@@ -4743,14 +4813,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         ? '<div class="mini-seg" role="group" aria-label="Performance view">' +
                             (cumSteps.length > 0 ? '<button type="button" class="mini-seg-btn' + (activePerf === 'cumulative' ? ' active' : '') + '" data-action="perf-view" data-view="cumulative">Total Cost</button>' : '') +
                             '<button type="button" class="mini-seg-btn' + (activePerf === 'scenarios' ? ' active' : '') + '" data-action="perf-view" data-view="scenarios">Scenarios</button>' +
-                            '<button type="button" class="mini-seg-btn' + (activePerf === 'steps' ? ' active' : '') + '" data-action="perf-view" data-view="steps">Steps</button>' +
+                            (canShowStepsPerf ? '<button type="button" class="mini-seg-btn' + (activePerf === 'steps' ? ' active' : '') + '" data-action="perf-view" data-view="steps">Steps</button>' : '') +
                           '</div>'
                         : '') +
                 '</div>' +
                 (!perfCollapsed
                     ? perfBodyHtml +
                       '<div class="perf-footer">' +
-                          '<span>Measured ' + perf.measuredScenarios + '/' + perf.totalScenarios + ' scenarios · ' + perf.measuredSteps + '/' + perf.totalSteps + ' steps' + (perf.timingIncomplete ? ' · incomplete' : '') + '</span>' +
+                          '<span>Measured ' + perf.measuredScenarios + '/' + perf.totalScenarios + ' scenarios' + (canShowStepsPerf ? (' · ' + perf.measuredSteps + '/' + perf.totalSteps + ' steps') : ' · step durations unsupported') + (perf.timingIncomplete ? ' · incomplete' : '') + '</span>' +
                           '<span>Click a row to inspect in Timeline</span>' +
                       '</div>'
                     : '') +
@@ -4846,7 +4916,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const unknownSteps = steps.filter(s => s.status === 'unknown').length;
         const cancelledSteps = steps.filter(s => s.status === 'cancelled').length;
         const executedSteps = passedSteps + failedSteps;
-        const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
+        const isDeletedSelected = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedSelected && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
 
         let scFileShort = '';
@@ -4905,7 +4976,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         renderOutlineResultsCard(run, selected);
 
         if (steps.length === 0) {
-            let emptyHeading = 'No Step Events Recorded';
+            let emptyHeading = run.capabilities.stepStatus ? 'No Step Events Recorded' : 'Step Details Unsupported';
             let emptyDesc = run.capabilities.stepStatus
                 ? 'This scenario completed without emitting individual step events.'
                 : 'Step-level execution details are not provided by this framework.';
@@ -4914,7 +4985,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 emptyHeading = 'Scenario Skipped';
                 emptyDesc = selected.skipReason
                     ? 'Reported skip reason from test runner:'
-                    : 'No steps were executed. Scenarios are typically skipped by a tag filter (--tags or default_tags in behave.ini), a lifecycle hook calling scenario.skip(), or an excluded feature.';
+                    : 'No steps were executed. Scenarios are typically skipped by a tag filter, a lifecycle hook calling skip, or an excluded feature.';
             } else if (selected.status === 'not_executed') {
                 emptyHeading = 'Scenario Not Executed';
                 emptyDesc = 'This scenario was selected for execution, but the run ended before reaching it (for example, filtered out or an earlier feature exited early).';
@@ -4929,12 +5000,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             } else if (selected.status === 'cancelled') {
                 emptyHeading = 'Scenario Cancelled';
                 emptyDesc = 'The test run was cancelled before this scenario executed.';
-            } else if (selected.status === 'errored' && selected.error) {
+            } else if (run.capabilities.stepStatus && selected.status === 'errored' && selected.error) {
                 emptyHeading = 'Failed Before Running Steps';
                 emptyDesc = 'The runner reported an error before any steps in this scenario executed:';
             }
 
             const srcDisplay = scFileShort ? (scFileShort + (selected.line ? ':' + selected.line : '')) : '';
+            const emptySourceHtml = !run.capabilities.sourceNavigation
+                ? '<span style="color:var(--ei-muted);">' + esc(srcDisplay ? (srcDisplay + ' (navigation unsupported by framework)') : 'Unsupported by framework') + '</span>'
+                : (selected.featureUri
+                    ? (isDeletedSelected
+                        ? '<span style="color:var(--ei-muted);">' + esc((srcDisplay || selected.featureUri) + ' (deleted on disk)') + '</span>'
+                        : '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + esc(srcDisplay || selected.featureUri) + '</button>')
+                    : '<span style="color:var(--ei-muted);">Unavailable (not reported)</span>');
             const emptyCard = '<section class="section-card timeline-empty-card" aria-label="Scenario execution status">' +
                 '<div class="timeline-empty-banner">' +
                     '<span class="timeline-empty-icon ' + esc(selected.status) + '" aria-hidden="true">' + statusSymbol(selected.status) + '</span>' +
@@ -4947,11 +5025,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '</div>' +
                 '<div class="detail-kv" style="margin-bottom:0;">' +
                     '<div class="detail-k">Feature</div><div>' + esc(selected.featureName) + '</div>' +
-                    '<div class="detail-k">Source</div><div>' +
-                        (selected.featureUri && run.capabilities.sourceNavigation
-                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + esc(srcDisplay || selected.featureUri) + '</button>'
-                            : '<span style="color:var(--ei-muted);">Unavailable</span>') +
-                    '</div>' +
+                    '<div class="detail-k">Source</div><div>' + emptySourceHtml + '</div>' +
                     (selected.tags && selected.tags.length > 0
                         ? '<div class="detail-k">Tags</div><div style="display:flex;flex-wrap:wrap;gap:4px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
                         : '') +
@@ -4998,9 +5072,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         }
         const selectedStepIdx = selectedStep ? steps.findIndex(s => s.id === selectedStep.id) : -1;
 
-        const axisHtml = totalSpanMs < 4
-            ? '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtPerfMs(totalSpanMs)) + ' total</span></div>'
-            : '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div>';
+        // Never fabricate a 0ms -> 1ms axis when no step has measured duration
+        const axisHtml = measuredSteps.length === 0
+            ? ''
+            : (totalSpanMs < 4
+                ? '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtPerfMs(totalSpanMs)) + ' total</span></div>'
+                : '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div>');
 
         let runningOffset = 0;
         const rowsHtml = steps.length === 0
@@ -5048,8 +5125,13 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const stepSources = Array.from(new Set(measuredSteps.map(s => s.timingSource || 'framework').filter(s => s !== 'unavailable')));
         const scenarioStepProv = stepSources.length === 0 ? 'unavailable' : (stepSources.length === 1 ? stepSources[0] : 'mixed');
         const modeNote = measuredSteps.length === 0
-            ? 'Timing unavailable'
+            ? (!run.capabilities.stepDurations ? 'Step timing unsupported' : 'Timing unavailable')
             : (timingProvenanceLabel(scenarioStepProv) + (hasTimestamps ? ' · timestamps' : ' · sequential'));
+        const timelineHint = measuredSteps.length === 0
+            ? (!run.capabilities.stepDurations
+                ? 'Step durations are not provided by this framework. Click a step or press ↑ / ↓ to inspect its details.'
+                : 'Step timing data is unavailable for this scenario. Click a step or press ↑ / ↓ to inspect its details.')
+            : 'Each bar shows when a step ran and how long it took. Click a step or press ↑ / ↓ to inspect its code.';
 
         const waterfallCard = '<section class="section-card" aria-label="Step execution timeline">' +
             '<div class="section-header">' +
@@ -5060,7 +5142,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '</div>' +
                 '<span class="meta-pill">' + esc(modeNote) + '</span>' +
             '</div>' +
-            '<div class="timeline-hint">Each bar shows when a step ran and how long it took. Click a step or press ↑ / ↓ to inspect its code.</div>' +
+            '<div class="timeline-hint">' + esc(timelineHint) + '</div>' +
             rowsHtml +
         '</section>';
 
@@ -5073,6 +5155,24 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             const gherkinLoc = selectedStep.location;
             const implLoc = selectedStep.implementationLocation;
             const cleanStepErr = selectedStep.error ? cleanErrorText(selectedStep.error.message) : '';
+
+            const stepDurProvLabel = selectedStep.durationMs !== undefined
+                ? timingProvenanceLabel(selectedStep.timingSource || 'framework')
+                : (selectedStep.isHook && !run.capabilities.hookDurations
+                    ? 'Hook timing unsupported by framework'
+                    : (!run.capabilities.stepDurations ? 'Unsupported by framework' : 'Timing unavailable'));
+            const gherkinSourceValueHtml = !run.capabilities.sourceNavigation
+                ? '<span style="color:var(--ei-muted);">' + esc(gherkinLoc ? ((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
+                : (gherkinLoc
+                    ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line) + '</button>'
+                    : '<span style="color:var(--ei-muted);">Unavailable (not reported)</span>');
+            const implSourceValueHtml = selectedStep.isHook
+                ? '<span style="color:var(--ei-muted);">' + esc(selectedStep.hookKind ? ('Lifecycle hook (' + selectedStep.hookKind + ')') : 'Lifecycle hook') + '</span>'
+                : (!run.capabilities.sourceNavigation
+                    ? '<span style="color:var(--ei-muted);">' + esc(implLoc ? ((implLoc.displayPath || implLoc.uri) + ':' + implLoc.line + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
+                    : (implLoc
+                        ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line) + '">' + esc((implLoc.displayPath || implLoc.uri) + ':' + implLoc.line) + '</button>'
+                        : '<span style="color:var(--ei-muted);">Not resolved or ambiguous</span>'));
 
             stepDetailCard = '<section class="section-card" aria-label="Selected step details">' +
                 '<div class="section-header">' +
@@ -5096,20 +5196,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                 '<div class="detail-kv">' +
                     '<div class="detail-k">Step</div><div>' + renderStepMarkup(selectedStep) + '</div>' +
                     '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
-                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + esc(sharePct) + ' of measured scenario time · ' + esc(timingProvenanceLabel(selectedStep.durationMs !== undefined ? (selectedStep.timingSource || 'framework') : 'unavailable')) + ')</span></div>' +
-                    '<div class="detail-k">Gherkin Source</div><div>' +
-                        (gherkinLoc
-                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line) + '</button>'
-                            : '<span style="color:var(--ei-muted);">Unavailable</span>') +
-                    '</div>' +
-                    '<div class="detail-k">Implementation</div><div>' +
-                        (implLoc
-                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line) + '">' + esc((implLoc.displayPath || implLoc.uri) + ':' + implLoc.line) + '</button>'
-                            : '<span style="color:var(--ei-muted);">Not resolved or ambiguous</span>') +
-                    '</div>' +
+                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + (selectedStep.durationMs !== undefined ? (esc(sharePct) + ' of measured scenario time · ') : '') + esc(stepDurProvLabel) + ')</span></div>' +
+                    '<div class="detail-k">Gherkin Source</div><div>' + gherkinSourceValueHtml + '</div>' +
+                    '<div class="detail-k">Implementation</div><div>' + implSourceValueHtml + '</div>' +
                 '</div>' +
                 (selectedStep.error ? '<pre class="code-block">' + esc(cleanStepErr || selectedStep.error.message) + '</pre>' : '') +
-                (selectedStep.output ? '<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:12px;">Step Output</summary><pre class="code-block">' + esc(selectedStep.output) + '</pre></details>' : '') +
+                (selectedStep.output && selectedStep.output.trim().length > 0 ? '<details style="margin-top:8px;"><summary style="cursor:pointer;font-size:12px;">Step Output</summary><pre class="code-block">' + esc(selectedStep.output) + '</pre></details>' : '') +
             '</section>';
         }
 
@@ -5161,7 +5253,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const selectedInFiltered = filtered.find(s => s.id === snapshot.selection.scenarioId) || null;
         const selected = selectedInFiltered || filtered[0] || allFailed[0];
         const selIdx = selected ? filtered.findIndex(s => s.id === selected.id) : -1;
-        const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive);
+        const failAvail = run.availability || null;
+        const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && (!failAvail || failAvail.hasRerunnableFailures));
+        const failBatchHint = !snapshot.isWorkspaceTrusted
+            ? 'Disabled in untrusted workspace'
+            : (run.isActive
+                ? 'Unavailable while execution is running'
+                : (failAvail && !failAvail.hasRerunnableFailures
+                    ? (failAvail.allSourcesMissing ? 'Source locations unavailable for failed scenarios' : (!run.capabilities.outlineExampleGranularity ? 'Precise outline example rerun is not supported by this framework' : 'No rerunnable failed scenarios available'))
+                    : 'Rerun all failed scenarios'));
 
         // Similar Failure Cluster Filter Bar with pinned right action
         const maxInlineClusters = ui.clustersExpanded ? clusters.length : 5;
@@ -5184,7 +5284,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
             '<div class="cluster-chips">' + chipsHtml + '</div>' +
             '<div class="failures-top-actions">' +
-                '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
+                '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '" title="' + esc(failBatchHint) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
             '</div>' +
         '</div>';
 
@@ -5235,11 +5335,20 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         const failedStep = selected.steps.find(st => isFail(st.status));
         const activeError = (failedStep && failedStep.error) || selected.error;
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
-        const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
+        const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebug = Boolean(canRerun && run.capabilities.debugging);
         const rerunHint = !snapshot.isWorkspaceTrusted
             ? 'Disabled in untrusted workspace'
-            : (run.isActive ? 'Unavailable while execution is running' : (selected.isOutlineExample && !run.capabilities.outlineExampleGranularity ? 'Precise example-level rerun is not supported by this framework' : 'Rerun this exact test case via native TestController'));
+            : (run.isActive
+                ? 'Unavailable while execution is running'
+                : (isDeletedFailSrc
+                    ? 'Source file was deleted after this execution'
+                    : (!selected.featureUri
+                        ? 'Source location unavailable for this scenario'
+                        : (selected.isOutlineExample && !run.capabilities.outlineExampleGranularity
+                            ? 'Precise example-level rerun is not supported by this framework'
+                            : 'Rerun this exact test case via native TestController'))));
         const debugHint = !run.capabilities.debugging ? 'Debugging is not supported by this framework' : rerunHint;
 
         const errLoc = activeError && activeError.location ? activeError.location : null;
@@ -5258,7 +5367,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
               '</div>'
             : '';
 
-        const assertionHtml = (activeError && activeError.expected !== undefined && activeError.actual !== undefined)
+        const hasStructuredAssertionDiff = Boolean(
+            run.capabilities.structuredAssertionDiff &&
+            activeError &&
+            typeof activeError.expected === 'string' &&
+            activeError.expected.trim().length > 0 &&
+            typeof activeError.actual === 'string' &&
+            activeError.actual.trim().length > 0
+        );
+        const assertionHtml = hasStructuredAssertionDiff
             ? '<div style="margin-top:12px;"><div class="section-title">Assertion Comparison</div>' +
                 '<div class="assertion-grid">' +
                     '<div class="assertion-box expected"><div class="kpi-label">Expected</div><pre style="margin:6px 0 0;font-family:var(--ei-mono);white-space:pre-wrap;">' + esc(activeError.expected) + '</pre></div>' +
@@ -5285,7 +5402,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             ? '<details open style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Stack Trace</summary>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
                     '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
-                        (activeError.stackLinks && activeError.stackLinks.length > 0
+                        (run.capabilities.sourceNavigation && activeError.stackLinks && activeError.stackLinks.length > 0
                             ? activeError.stackLinks.slice(0, 6).map(l =>
                                 '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(l.uri) + '" data-line="' + esc(l.line) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + l.line) + '</span></button>'
                               ).join('')
@@ -5308,6 +5425,19 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             (activeError && activeError.exceptionType && /ParserError/i.test(activeError.exceptionType)) ||
             /ParserError|Failed to parse/i.test(cleanErrMsg)
         );
+        const isHookOrProcessFailure = Boolean((activeError && activeError.isHookOrProcessError) || selected.status === 'errored');
+        const noStepsHeading = isParseErr
+            ? 'Feature Parse Error (Before Steps Executed)'
+            : (!run.capabilities.stepStatus
+                ? 'Step Details Unsupported'
+                : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded'));
+        const noStepsBody = isParseErr
+            ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
+            : (!run.capabilities.stepStatus
+                ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
+                : (isHookOrProcessFailure
+                    ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
+                    : 'The runner reported a scenario failure without emitting individual step events.'));
         const stepSeqHtml = selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
@@ -5321,17 +5451,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             : '<div class="timeline-empty-banner" style="margin-top:14px;">' +
                 '<span class="timeline-empty-icon errored" aria-hidden="true">!</span>' +
                 '<div style="flex:1;min-width:0;">' +
-                    '<div style="font-weight:600;font-size:12.5px;">' + (isParseErr ? 'Feature Parse Error (Before Steps Executed)' : 'Failed Before Running Steps') + '</div>' +
-                    '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">' +
-                        (isParseErr
-                            ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
-                            : 'This failure occurred outside a Gherkin step (such as a lifecycle hook or runner process error).') +
-                    '</div>' +
+                    '<div style="font-weight:600;font-size:12.5px;">' + esc(noStepsHeading) + '</div>' +
+                    '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">' + esc(noStepsBody) + '</div>' +
                     '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
                         (errLoc && run.capabilities.sourceNavigation
                             ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
                             : '') +
-                        '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>' +
+                        ((run.capabilities.executionLogs || (run.output && run.output.trim().length > 0))
+                            ? '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>'
+                            : '') +
                     '</div>' +
                 '</div>' +
               '</div>';
@@ -5388,25 +5516,31 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         if (ui.outputScope === 'scenario' && !selectedScenario) {
             ui.outputScope = 'run';
         }
+        const logsUnsupported = Boolean(run && !run.capabilities.executionLogs);
         const scenarioScopeEmptyMsg = selectedScenario
-            ? (selectedScenario.steps.length === 0 && selectedScenario.status === 'errored'
-                ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because the error occurred before its steps executed. Switch to "Complete Run" to inspect the full runner log.'
-                : (selectedScenario.status === 'skipped'
-                    ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was skipped.'
-                    : (selectedScenario.status === 'not_executed'
-                        ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was never executed before the run ended.'
-                        : (selectedScenario.status === 'unknown'
-                            ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" and its terminal outcome could not be confirmed.'
-                            : (selectedScenario.status === 'pending'
-                                ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it has not executed.'
-                                : 'No stdout/stderr output was emitted while running "' + formatScenarioTitle(selectedScenario) + '". Switch to "Complete Run" to view the full runner output.')))))
+            ? (logsUnsupported
+                ? 'Scenario-scoped execution logs are not supported by this framework.'
+                : (selectedScenario.steps.length === 0 && selectedScenario.status === 'errored'
+                    ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because the error occurred before its steps executed. Switch to "Complete Run" to inspect the full runner log.'
+                    : (selectedScenario.status === 'skipped'
+                        ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was skipped.'
+                        : (selectedScenario.status === 'not_executed'
+                            ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it was never executed before the run ended.'
+                            : (selectedScenario.status === 'unknown'
+                                ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" and its terminal outcome could not be confirmed.'
+                                : (selectedScenario.status === 'pending'
+                                    ? 'No scenario-scoped output was captured for "' + formatScenarioTitle(selectedScenario) + '" because it has not executed.'
+                                    : 'No stdout/stderr output was emitted while running "' + formatScenarioTitle(selectedScenario) + '". Switch to "Complete Run" to view the full runner output.'))))))
             : 'Select a scenario to inspect its captured output.';
 
+        const runOutputEmptyMsg = logsUnsupported
+            ? 'Execution logs are not supported by this framework.'
+            : 'Execution output is empty (0 lines captured).';
         const rawText = !run
             ? 'No execution output available yet.'
             : (ui.outputScope === 'scenario'
                 ? (hasScenarioOutput ? selectedScenario.output : scenarioScopeEmptyMsg)
-                : (run.output || 'No execution output captured for this run.'));
+                : (run.output && run.output.trim().length > 0 ? run.output : runOutputEmptyMsg));
         const rawLines = rawText.split('\\n');
         const q = ui.outputSearch.trim().toLowerCase();
         const matchedLines = q ? rawLines.filter(l => l.toLowerCase().includes(q)) : rawLines;
@@ -5448,7 +5582,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     }
 
     function requestLazyStepResolution(run) {
-        if (!run) { return; }
+        if (!run || !run.capabilities || !run.capabilities.sourceNavigation) { return; }
         let sc = null;
         let step = null;
         if (snapshot.selection.tab === 'timeline') {
@@ -6594,6 +6728,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
             }
 
             case 'openSource': {
+                const selectedRun = this.store.getSelectedRun();
+                if (selectedRun && !selectedRun.capabilities.sourceNavigation) {
+                    vscode.window.showInformationMessage('Source navigation is not supported for this framework.');
+                    return;
+                }
                 await this.openSourceUri(msg.uri, msg.line);
                 return;
             }
@@ -6603,6 +6742,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 const scenario = run?.scenarios.find(s => s.id === msg.scenarioId);
                 const step = scenario?.steps.find(s => s.id === msg.stepId);
                 if (!run || !scenario || !step) {
+                    return;
+                }
+                if (!run.capabilities.sourceNavigation) {
+                    vscode.window.showInformationMessage('Source navigation is not supported for this framework.');
                     return;
                 }
                 const isTerminal = isTerminalRunStatus(run.status);
@@ -6629,7 +6772,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 const run = this.store.getRun(msg.runId);
                 const scenario = run?.scenarios.find(s => s.id === msg.scenarioId);
                 const step = scenario?.steps.find(s => s.id === msg.stepId);
-                if (!run || !scenario || !step || step.implementationLocation || step.isHook) {
+                if (!run || !scenario || !step || !run.capabilities.sourceNavigation || step.implementationLocation || step.isHook) {
                     return;
                 }
                 const isTerminal = isTerminalRunStatus(run.status);

@@ -1366,4 +1366,157 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     });
+
+    test('Capability gating and missing/unsupported metadata: minimal synthetic adapter, incomplete run, missing source, and truthful views', async () => {
+        const localStore = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const rerunCalls: Array<{ uri: string; line?: number }> = [];
+        const debugCalls: Array<{ uri: string; line?: number }> = [];
+        let openDocCalls = 0;
+        let symbolLookupCalls = 0;
+
+        const fakeSymbolCache = {
+            async getStepDefinitions() {
+                symbolLookupCalls++;
+                return [];
+            }
+        } as any;
+
+        const controller = new ExecutionInspectorController(
+            localStore,
+            fakeSymbolCache,
+            {
+                rerunTarget: async (uri: vscode.Uri, line?: number) => {
+                    rerunCalls.push({ uri: uri.toString(), line });
+                    return { executed: true };
+                },
+                debugTarget: async (uri: vscode.Uri, line?: number) => {
+                    debugCalls.push({ uri: uri.toString(), line });
+                    return { executed: true };
+                }
+            }
+        );
+
+        const infos: string[] = [];
+        const warns: string[] = [];
+        const origInfo = vscode.window.showInformationMessage;
+        const origWarn = vscode.window.showWarningMessage;
+        const origOpenDoc = vscode.workspace.openTextDocument;
+        (vscode.window as any).showInformationMessage = (msg: string) => { infos.push(msg); return Promise.resolve(undefined); };
+        (vscode.window as any).showWarningMessage = (msg: string) => { warns.push(msg); return Promise.resolve(undefined); };
+        (vscode.workspace as any).openTextDocument = async () => { openDocCalls++; throw new Error('Should not open'); };
+
+        try {
+            // 1. Minimal synthetic adapter run (only scenarioStatus: true; no source, no steps, no timings, no logs, no structured diff)
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'synth-min',
+                name: 'Synthetic Minimal Runner',
+                framework: 'MinimalBDD',
+                mode: 'run',
+                workspaceId: 'ws://synth',
+                capabilities: createDefaultCapabilities(),
+                totalSelected: 3,
+                timestamp: 1000
+            });
+            localStore.applyEvent({
+                type: 'scenario_started',
+                runId: 'synth-min',
+                scenarioId: 'sc-fail',
+                featureName: 'Payments',
+                scenarioName: 'Declined card'
+            });
+            localStore.applyEvent({
+                type: 'scenario_finished',
+                runId: 'synth-min',
+                scenarioId: 'sc-fail',
+                status: 'failed',
+                error: {
+                    message: 'Payment rejected by gateway',
+                    expected: '200',
+                    actual: '402'
+                }
+            });
+            // Incomplete: only 1 of 3 selected reported
+            localStore.applyEvent({ type: 'run_finished', runId: 'synth-min', timestamp: 1050 });
+
+            const currentProvider = new CurrentExecutionTreeProvider(localStore);
+            const analysisProvider = new ExecutionAnalysisTreeProvider(localStore);
+
+            const currentItems = currentProvider.getChildren();
+            assert.ok(currentItems.some(i => i.label === 'Unreported' && i.description === '2 of 3'), 'Sidebar must surface unreported selected cases on incomplete run');
+
+            const analysisItems = analysisProvider.getChildren();
+            const timelineItem = analysisItems.find(i => i.id === 'analysis:timeline');
+            const outputItem = analysisItems.find(i => i.id === 'analysis:output');
+            assert.strictEqual(timelineItem?.description, 'Scenarios only', 'Timeline sidebar item must note step details are unsupported');
+            assert.strictEqual(outputItem?.description, 'Unsupported', 'Output sidebar item must note logs are unsupported');
+
+            const snap = buildInspectorSnapshot(localStore, undefined, true);
+            assert.strictEqual(snap.selectedRun?.availability.steps, 'unsupported');
+            assert.strictEqual(snap.selectedRun?.availability.executionLogs, 'unsupported');
+            assert.strictEqual(snap.selectedRun?.availability.sourceNavigation, 'unsupported');
+            assert.strictEqual(snap.selectedRun?.availability.structuredAssertionDiff, 'unsupported');
+            assert.strictEqual(snap.selectedRun?.availability.isIncompleteRun, true);
+            assert.strictEqual(snap.selectedRun?.availability.allSourcesMissing, true);
+            assert.strictEqual(snap.selectedRun?.availability.hasRerunnableFailures, false);
+
+            // Generated HTML parses cleanly and contains truthful capability-gated messaging (no fake hook / fake axis)
+            const html = getExecutionInspectorHtml({ nonce: 'capGateNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+            const scriptMatch = html.match(/<script nonce="capGateNonce">([\s\S]*?)<\/script>/);
+            assert.ok(scriptMatch && scriptMatch[1]);
+            assert.doesNotThrow(() => {
+                // eslint-disable-next-line no-new-func
+                new Function(scriptMatch[1]);
+            }, 'Generated webview script must be syntactically valid');
+            assert.ok(html.includes('Step Details Unsupported'));
+            assert.ok(html.includes('Execution logs are not supported by this framework.'));
+            assert.ok(html.includes('Incomplete execution'));
+            assert.ok(html.includes('Source locations unavailable'));
+            assert.ok(html.includes('run.capabilities.structuredAssertionDiff'));
+
+            // Host handlers must gate unsupported sourceNavigation, step resolution, rerun, and debug without leaving inconsistent state
+            await controller.handleWebviewMessage({ type: 'openSource', uri: 'file:///ws/a.feature', line: 5 });
+            assert.strictEqual(openDocCalls, 0, 'openSource must be gated when sourceNavigation is false');
+            assert.ok(infos.some(m => m.includes('Source navigation is not supported')));
+
+            await controller.handleWebviewMessage({ type: 'resolveStepImpl', runId: 'synth-min', scenarioId: 'sc-fail', stepId: 'st-0' });
+            assert.strictEqual(symbolLookupCalls, 0, 'resolveStepImpl must not query symbols when sourceNavigation is false');
+
+            await controller.handleWebviewMessage({ type: 'rerunFailed', runId: 'synth-min' });
+            await controller.handleWebviewMessage({ type: 'rerunScenario', runId: 'synth-min', scenarioId: 'sc-fail' });
+            await controller.handleWebviewMessage({ type: 'debugScenario', runId: 'synth-min', scenarioId: 'sc-fail' });
+            assert.strictEqual(rerunCalls.length, 0, 'Missing source must not invoke runner.rerunTarget');
+            assert.strictEqual(debugCalls.length, 0, 'Unsupported debug/missing source must not invoke runner.debugTarget');
+            assert.ok(warns.length >= 3, 'Gated rerun/debug requests must surface clear warnings');
+            assert.strictEqual(localStore.getSelectedRun()?.id, 'synth-min', 'Failed/gated actions must leave store state consistent');
+
+            // 2. Incomplete run with 0 failures must NOT render a green checkmark on Failures(0) in sidebar
+            localStore.applyEvent({
+                type: 'run_started',
+                runId: 'synth-inc-zero-fail',
+                name: 'Incomplete Zero Fail',
+                framework: 'MinimalBDD',
+                mode: 'run',
+                workspaceId: 'ws://synth',
+                capabilities: createDefaultCapabilities({ executionLogs: true }),
+                totalSelected: 2,
+                timestamp: 2000
+            });
+            localStore.applyEvent({ type: 'run_finished', runId: 'synth-inc-zero-fail', timestamp: 2050 });
+            const incAnalysis = analysisProvider.getChildren();
+            const incFailuresItem = incAnalysis.find(i => i.id === 'analysis:failures');
+            assert.strictEqual((incFailuresItem?.iconPath as vscode.ThemeIcon)?.id, 'circle-outline', '0-executed incomplete run must not show green pass icon on Failures (0)');
+            const incOutputItem = incAnalysis.find(i => i.id === 'analysis:output');
+            assert.notStrictEqual(incOutputItem?.description, 'Unsupported', 'Supported empty logs must not be labeled Unsupported');
+
+            currentProvider.dispose();
+            analysisProvider.dispose();
+        } finally {
+            (vscode.window as any).showInformationMessage = origInfo;
+            (vscode.window as any).showWarningMessage = origWarn;
+            (vscode.workspace as any).openTextDocument = origOpenDoc;
+            controller.dispose();
+            localStore.dispose();
+        }
+    });
 });
