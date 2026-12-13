@@ -21,7 +21,8 @@ import {
     createDefaultCapabilities,
     extractErrorHeadline,
     extractStackTraceLocations,
-    formatExecutionSummaryMarkdown
+    formatExecutionSummaryMarkdown,
+    normalizeCanonicalComparisonUri
 } from '../../executionInspector/models';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 
@@ -1182,6 +1183,7 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         (vscode.window as any).showWarningMessage = (msg: string) => { warns.push(msg); return Promise.resolve(undefined); };
 
         try {
+            const canonicalFeatureUri = normalizeCanonicalComparisonUri(featureUri.toString());
             const seedRun = (runId: string, ts: number) => {
                 boundedStore.applyEvent({
                     type: 'run_started',
@@ -1192,9 +1194,9 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
                     workspaceId: vscode.Uri.file(tmpDir).toString(),
                     capabilities: BEHAVE_CAPABILITIES,
                     sourceSnapshots: {
-                        [featureUri.toString().toLowerCase()]: {
+                        [canonicalFeatureUri]: {
                             uri: featureUri.toString(),
-                            canonicalUri: featureUri.toString().toLowerCase(),
+                            canonicalUri: canonicalFeatureUri,
                             contentHash: origHash,
                             capturedAt: ts
                         }
