@@ -38,6 +38,7 @@ import {
     normalizeStatus,
     normalizeVolatileFailureTokens,
     redactSensitiveFailureText,
+    resolveStepImplementationIdentity,
     sanitizeDurationMs,
     stripAnsi
 } from '../../executionInspector/models';
@@ -2693,5 +2694,275 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         assert.strictEqual(cleanRun.status, 'passed');
         assert.strictEqual(computeFailureClusters(cleanRun).length, 0);
         assert.strictEqual(computeExecutionCounts(cleanRun).passed, 2);
+    });
+
+    test('Step implementation performance aggregation: parameterized steps, ambiguous & unresolved separation, missing durations, single sample, parallel overlap, and normal recovery', () => {
+        // 1. Parameterized steps hitting the same implementation + missing duration + ambiguous + unresolved + skipped
+        const normalizer = new BehaveEventNormalizer('impl-perf-1');
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'impl-perf-1',
+            name: 'Implementation Profiler Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 3,
+            timestamp: 1000
+        });
+
+        const emit = (raw: any, ts: number) => {
+            const evs = normalizer.normalize(
+                raw,
+                (line, name) => ({
+                    id: `file:///repo/features/auth.feature#scenario:${line ?? 1}`,
+                    featureId: 'file:///repo/features/auth.feature',
+                    featureName: 'Auth',
+                    featureUri: 'file:///repo/features/auth.feature',
+                    scenarioId: `file:///repo/features/auth.feature#scenario:${line ?? 1}`,
+                    scenarioName: name || 'Scenario',
+                    isOutlineExample: false,
+                    line
+                }),
+                ts
+            );
+            for (const e of evs) {
+                store.applyEvent(e);
+            }
+        };
+
+        // Scenario 1: 4 parameterized calls with measured durations (100, 200, 300, 1000ms) + 1 call with invalid/missing duration + 1 skipped step
+        emit({ event: 'scenario', data: { line: 3, name: 'Parameterized logins' } }, 1000);
+        const paramCalls = [
+            { line: 4, kw: 'Given', name: 'user "alice" logs in', dur: 0.1 },
+            { line: 5, kw: 'Given', name: 'user "bob" logs in', dur: 0.2 },
+            { line: 6, kw: 'And', name: 'user "charlie" logs in', dur: 0.3 },
+            { line: 7, kw: 'Given', name: 'user "dave" logs in', dur: 1.0 },
+            { line: 8, kw: 'Given', name: 'user "eve" logs in', dur: -1 } // invalid/missing duration -> preserved as missing, NOT dropped or 0ms
+        ];
+        let ts = 1010;
+        for (const p of paramCalls) {
+            emit({
+                event: 'step',
+                data: {
+                    line: p.line,
+                    keyword: p.kw,
+                    name: p.name,
+                    status: 'passed',
+                    duration: p.dur,
+                    impl_file: '/repo/features/steps/auth_steps.py',
+                    impl_line: 14,
+                    impl_name: 'step_user_login',
+                    impl_pattern: 'user "{name}" logs in'
+                }
+            }, ts);
+            ts += 50;
+        }
+        // Skipped step on same implementation must NOT inflate callCount or missingDurationCount
+        emit({
+            event: 'step',
+            data: {
+                line: 9,
+                keyword: 'And',
+                name: 'user "skipped" logs in',
+                status: 'skipped',
+                duration: 0,
+                impl_file: '/repo/features/steps/auth_steps.py',
+                impl_line: 14,
+                impl_name: 'step_user_login',
+                impl_pattern: 'user "{name}" logs in'
+            }
+        }, ts);
+        emit({ event: 'scenario_result', data: { line: 3, status: 'passed' } }, ts + 20);
+
+        // Scenario 2: One-sample resolved step + Ambiguous step + Unresolved step
+        emit({ event: 'scenario', data: { line: 15, name: 'Edge definitions' } }, 2000);
+        // Single sample resolved implementation (150ms)
+        emit({
+            event: 'step',
+            data: {
+                line: 16,
+                keyword: 'When',
+                name: 'the session refreshes',
+                status: 'passed',
+                duration: 0.15,
+                impl_file: '/repo/features/steps/session_steps.py',
+                impl_line: 42,
+                impl_name: 'step_refresh_session'
+            }
+        }, 2150);
+        // Ambiguous definition (even if text or impl_file overlaps, MUST stay separated as 'ambiguous')
+        emit({
+            event: 'step',
+            data: {
+                line: 17,
+                keyword: 'Then',
+                name: 'ambiguous check passes',
+                status: 'ambiguous',
+                duration: 0.05,
+                impl_file: '/repo/features/steps/auth_steps.py',
+                impl_line: 14
+            }
+        }, 2200);
+        // Unresolved step (no impl_file) -> MUST stay separated as 'unresolved'
+        emit({
+            event: 'step',
+            data: {
+                line: 18,
+                keyword: 'Then',
+                name: 'unmapped step runs',
+                status: 'passed',
+                duration: 0.25
+            }
+        }, 2450);
+        emit({ event: 'scenario_result', data: { line: 15, status: 'failed' } }, 2460);
+        store.applyEvent({ type: 'run_finished', runId: 'impl-perf-1', timestamp: 2500 });
+
+        const run1 = store.getRun('impl-perf-1')!;
+        const costs = computeCumulativeStepCosts(run1, 10);
+        assert.strictEqual(costs.length, 4, 'Expected 2 resolved implementations + 1 unresolved + 1 ambiguous');
+
+        // Verify parameterized implementation aggregated strictly by stable implementation identity
+        const loginCost = costs.find(c => c.implementationName === 'step_user_login')!;
+        assert.ok(loginCost, 'Parameterized calls must aggregate under single step_user_login entry');
+        assert.strictEqual(loginCost.resolutionState, 'resolved');
+        assert.strictEqual(loginCost.displayLabel, 'user "{name}" logs in');
+        assert.strictEqual(loginCost.callCount, 5, 'Must include executed call with missing duration, excluding skipped');
+        assert.strictEqual(loginCost.measuredCount, 4);
+        assert.strictEqual(loginCost.missingDurationCount, 1);
+        assert.strictEqual(loginCost.distinctVariantCount, 5);
+        assert.strictEqual(loginCost.totalDurationMs, 1600);
+        assert.strictEqual(loginCost.averageDurationMs, 400, 'Mean must divide by measuredCount (4), not callCount (5)');
+        assert.strictEqual(loginCost.medianDurationMs, 200);
+        assert.strictEqual(loginCost.p95DurationMs, 1000);
+        assert.strictEqual(loginCost.maxDurationMs, 1000);
+        assert.strictEqual(loginCost.hasParallelOverlap, false);
+        assert.strictEqual(loginCost.implementationLocation?.line, 14);
+
+        // Verify one-sample implementation
+        const singleCost = costs.find(c => c.implementationName === 'step_refresh_session')!;
+        assert.strictEqual(singleCost.resolutionState, 'resolved');
+        assert.strictEqual(singleCost.callCount, 1);
+        assert.strictEqual(singleCost.measuredCount, 1);
+        assert.strictEqual(singleCost.missingDurationCount, 0);
+        assert.strictEqual(singleCost.totalDurationMs, 150);
+        assert.strictEqual(singleCost.averageDurationMs, 150);
+        assert.strictEqual(singleCost.medianDurationMs, 150);
+        assert.strictEqual(singleCost.p95DurationMs, 150);
+        assert.strictEqual(singleCost.maxDurationMs, 150);
+
+        // Verify unresolved and ambiguous steps are strictly separated from resolved implementations
+        const unresolvedCost = costs.find(c => c.resolutionState === 'unresolved')!;
+        assert.ok(unresolvedCost);
+        assert.ok(unresolvedCost.implementationId.startsWith('unresolved:'));
+        assert.strictEqual(unresolvedCost.totalDurationMs, 250);
+        assert.strictEqual(unresolvedCost.measuredCount, 1);
+
+        const ambiguousCost = costs.find(c => c.resolutionState === 'ambiguous')!;
+        assert.ok(ambiguousCost);
+        assert.ok(ambiguousCost.implementationId.startsWith('ambiguous:'));
+        assert.strictEqual(ambiguousCost.failedCount, 1);
+        assert.strictEqual(ambiguousCost.totalDurationMs, 50);
+
+        // Identity helper unit verification
+        const ambigId = resolveStepImplementationIdentity({
+            keyword: 'Given',
+            text: 'clash',
+            status: 'ambiguous',
+            implementationLocation: { uri: 'file:///repo/a.py', line: 10 }
+        });
+        assert.strictEqual(ambigId.resolutionState, 'ambiguous');
+
+        // 2. Parallel run: overlapping scenarios calling same implementation disclose hasParallelOverlap
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'impl-perf-parallel',
+            name: 'Parallel Impl Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 2,
+            timestamp: 5000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'impl-perf-parallel', scenarioId: 'p1', featureId: 'f', featureName: 'Par', scenarioName: 'W1', timestamp: 5000 });
+        store.applyEvent({ type: 'scenario_started', runId: 'impl-perf-parallel', scenarioId: 'p2', featureId: 'f', featureName: 'Par', scenarioName: 'W2', timestamp: 5000 });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-perf-parallel',
+            scenarioId: 'p1',
+            stepId: 'p1-s1',
+            keyword: 'When',
+            text: 'worker runs job "A"',
+            status: 'passed',
+            startTime: 5000,
+            endTime: 6800,
+            durationMs: 1800,
+            implementationLocation: { uri: 'file:///repo/steps/worker.py', line: 5, displayPath: 'worker.py' },
+            implementationPattern: 'worker runs job "{job}"'
+        });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-perf-parallel',
+            scenarioId: 'p2',
+            stepId: 'p2-s1',
+            keyword: 'When',
+            text: 'worker runs job "B"',
+            status: 'passed',
+            startTime: 5100,
+            endTime: 6900,
+            durationMs: 1800,
+            implementationLocation: { uri: 'file:///repo/steps/worker.py', line: 5, displayPath: 'worker.py' },
+            implementationPattern: 'worker runs job "{job}"'
+        });
+        store.applyEvent({ type: 'scenario_finished', runId: 'impl-perf-parallel', scenarioId: 'p1', status: 'passed', durationMs: 1800, endTime: 6800 });
+        store.applyEvent({ type: 'scenario_finished', runId: 'impl-perf-parallel', scenarioId: 'p2', status: 'passed', durationMs: 1800, endTime: 6900 });
+        store.applyEvent({ type: 'run_finished', runId: 'impl-perf-parallel', timestamp: 7000 });
+
+        const parCosts = computeCumulativeStepCosts(store.getRun('impl-perf-parallel')!, 5);
+        assert.strictEqual(parCosts.length, 1);
+        assert.strictEqual(parCosts[0].callCount, 2);
+        assert.strictEqual(parCosts[0].measuredCount, 2);
+        assert.strictEqual(parCosts[0].totalDurationMs, 3600);
+        assert.strictEqual(parCosts[0].hasParallelOverlap, true, 'Parallel overlapping invocations must be flagged');
+        assert.strictEqual(parCosts[0].distinctVariantCount, 2);
+
+        // 3. Normal sequential success run afterwards stays clean and accurate
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'impl-perf-clean',
+            name: 'Normal Sequential Impl Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///repo',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 9000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'impl-perf-clean', scenarioId: 'cl-1', featureId: 'f', featureName: 'Clean', scenarioName: 'Ok', timestamp: 9000 });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-perf-clean',
+            scenarioId: 'cl-1',
+            stepId: 'cl-s1',
+            keyword: 'Given',
+            text: 'clean state',
+            status: 'passed',
+            startTime: 9000,
+            endTime: 9080,
+            durationMs: 80,
+            implementationLocation: { uri: 'file:///repo/steps/clean.py', line: 3, displayPath: 'clean.py' }
+        });
+        store.applyEvent({ type: 'scenario_finished', runId: 'impl-perf-clean', scenarioId: 'cl-1', status: 'passed', durationMs: 80, endTime: 9080 });
+        store.applyEvent({ type: 'run_finished', runId: 'impl-perf-clean', timestamp: 9100 });
+
+        const cleanCosts = computeCumulativeStepCosts(store.getRun('impl-perf-clean')!, 5);
+        assert.strictEqual(cleanCosts.length, 1);
+        assert.strictEqual(cleanCosts[0].resolutionState, 'resolved');
+        assert.strictEqual(cleanCosts[0].callCount, 1);
+        assert.strictEqual(cleanCosts[0].measuredCount, 1);
+        assert.strictEqual(cleanCosts[0].missingDurationCount, 0);
+        assert.strictEqual(cleanCosts[0].hasParallelOverlap, false);
+        assert.strictEqual(cleanCosts[0].medianDurationMs, 80);
     });
 });

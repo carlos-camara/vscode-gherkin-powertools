@@ -3670,7 +3670,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
         const canBatchRerun = Boolean(snapshot.isWorkspaceTrusted && failedTotal > 0 && !run.isActive);
         const canRerunWholeRun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && run.scenarios.length > 0);
-        const topCum = (run.cumulativeStepCosts && run.cumulativeStepCosts[0]) || null;
+        const topCum = (run.cumulativeStepCosts || []).find(s => s.measuredCount > 0) || null;
 
         // Live "Now Running" strip during active runs
         let liveRunningStripHtml = '';
@@ -3817,7 +3817,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Top Bottleneck</span></span><span class="bottleneck-pill">' + topCum.sharePercent + '%' + svgIcon('chevronRight', 11) + '</span></div>' +
                         '<div class="kpi-value">' + esc(fmtMs(topCum.totalDurationMs)) + '</div>' +
                         '<div class="micro-bar-track"><div class="micro-bar-fill" style="width:' + Math.max(5, Math.min(100, Math.round(topCum.sharePercent))) + '%;background:var(--ei-amber);"></div></div>' +
-                        '<div class="kpi-sub">' + topCum.callCount + '× · ' + esc(topCum.stepText) + '</div>' +
+                        '<div class="kpi-sub">' + topCum.measuredCount + '/' + topCum.callCount + ' measured · ' + esc(topCum.displayLabel || topCum.stepText) + '</div>' +
                       '</button>'
                     : '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
@@ -4467,34 +4467,50 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
             const activePerf = (ui.perfView === 'cumulative' && cumSteps.length === 0) ? 'scenarios' : ui.perfView;
             let perfBodyHtml = '';
             if (activePerf === 'cumulative') {
-                const maxCum = Math.max(1, ...cumSteps.map(s => s.totalDurationMs));
+                const maxCum = Math.max(1, ...cumSteps.map(s => (s.measuredCount > 0 ? s.totalDurationMs : 0)));
                 perfBodyHtml = '<div class="bar-list">' + cumSteps.map((st, idx) => {
-                    const isSubMs = st.totalDurationMs === 0;
-                    const widthPct = isSubMs ? 0 : Math.max(5, Math.round((st.totalDurationMs / maxCum) * 100));
-                    const isHot = !isSubMs && st.sharePercent >= 25;
+                    const hasMeasured = st.measuredCount > 0;
+                    const isSubMs = hasMeasured && st.totalDurationMs === 0;
+                    const widthPct = (!hasMeasured || isSubMs) ? 0 : Math.max(5, Math.round((st.totalDurationMs / maxCum) * 100));
+                    const isHot = hasMeasured && !isSubMs && st.sharePercent >= 25;
                     const isTopHot = idx === 0 && isHot;
                     const fillCls = st.failedCount > 0 ? ' failed' : (isHot ? ' slow' : '');
-                    const callText = st.callCount + '× call' + (st.callCount === 1 ? '' : 's');
-                    const subParts = [callText];
-                    if (st.callCount > 1 && !isSubMs) { subParts.push('avg ' + fmtPerfMs(st.averageDurationMs)); }
+                    const countText = st.callCount + '× (' + st.measuredCount + ' measured' + (st.missingDurationCount > 0 ? ', ' + st.missingDurationCount + ' missing' : '') + ')';
+                    const subParts = [countText];
+                    if (hasMeasured) {
+                        if (typeof st.medianDurationMs === 'number') { subParts.push('med ' + fmtPerfMs(st.medianDurationMs)); }
+                        if (typeof st.p95DurationMs === 'number') { subParts.push('p95 ' + fmtPerfMs(st.p95DurationMs)); }
+                        if (typeof st.maxDurationMs === 'number') { subParts.push('max ' + fmtPerfMs(st.maxDurationMs)); }
+                    } else {
+                        subParts.push('duration missing');
+                    }
+                    if (st.distinctVariantCount > 1) { subParts.push(st.distinctVariantCount + ' variants'); }
+                    if (st.hasParallelOverlap) { subParts.push('parallel acc.'); }
                     if (st.failedCount > 0) { subParts.push(st.failedCount + ' failed'); }
                     const implLoc = st.implementationLocation;
                     const implLabel = implLoc ? ((implLoc.displayPath || '') + (implLoc.line ? ':' + implLoc.line : '')) : '';
+                    const resBadge = st.resolutionState === 'ambiguous'
+                        ? ' <span class="meta-pill delta-warn" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="Ambiguous step definition — kept separate from resolved implementations">Ambiguous</span>'
+                        : (st.resolutionState === 'unresolved'
+                            ? ' <span class="meta-pill" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="Step implementation unresolved — grouped separately by rendered step text">Unresolved</span>'
+                            : '');
+                    const labelText = st.displayLabel || st.stepText;
                     const shareHtml = isHot
                         ? '<span class="bar-share-pill">' + st.sharePercent + '%</span>'
-                        : (!isSubMs && st.sharePercent >= 1 ? '<span class="bar-share-muted">' + st.sharePercent + '%</span>' : '');
+                        : (hasMeasured && !isSubMs && st.sharePercent >= 1 ? '<span class="bar-share-muted">' + st.sharePercent + '%</span>' : '');
                     const srcBtnHtml = run.capabilities.sourceNavigation
                         ? (implLoc
                             ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line || 1) + '" title="Open step implementation: ' + esc(implLabel) + '" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>'
                             : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(st.sampleScenarioId) + '" data-step-id="' + esc(st.sampleStepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
                         : '';
+                    const rowTitle = labelText + (st.implementationId ? ' [' + st.implementationId + ']' : '');
                     return '<div class="bar-item' + (isTopHot ? ' is-top-hot' : '') + '">' +
-                        '<button type="button" class="bar-row" data-action="open-timeline-scenario" data-scenario-id="' + esc(st.sampleScenarioId) + '" data-step-id="' + esc(st.sampleStepId) + '" title="' + esc(st.stepText) + '">' +
+                        '<button type="button" class="bar-row" data-action="open-timeline-scenario" data-scenario-id="' + esc(st.sampleScenarioId) + '" data-step-id="' + esc(st.sampleStepId) + '" title="' + esc(rowTitle) + '">' +
                             '<span class="bar-rank">' + (idx + 1) + '</span>' +
-                            '<div class="bar-label">' + renderStepTextWithKw(st.stepText) + '<span class="bar-sub">' + esc(subParts.join(' · ')) + (implLabel ? ' · <span class="bar-sub-src">' + esc(implLabel) + '</span>' : '') + '</span></div>' +
+                            '<div class="bar-label">' + renderStepTextWithKw(labelText) + resBadge + '<span class="bar-sub">' + esc(subParts.join(' · ')) + (implLabel ? ' · <span class="bar-sub-src">' + esc(implLabel) + '</span>' : '') + '</span></div>' +
                             '<div class="bar-track">' + (widthPct > 0 ? '<div class="bar-fill' + fillCls + '" style="width:' + widthPct + '%"></div>' : '') + '</div>' +
                             '<span class="bar-share-col">' + shareHtml + '</span>' +
-                            '<span class="bar-val-main' + (isSubMs ? ' subms' : '') + '">' + esc(fmtPerfMs(st.totalDurationMs)) + '</span>' +
+                            '<span class="bar-val-main' + (isSubMs || !hasMeasured ? ' subms' : '') + '">' + esc(hasMeasured ? fmtPerfMs(st.totalDurationMs) : '—') + '</span>' +
                             '<span class="bar-chevron">' + svgIcon('chevronRight', 12) + '</span>' +
                         '</button>' +
                         srcBtnHtml +
@@ -5501,12 +5517,17 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
                     '<li>The bar shows the P50-to-P95 ratio; average <strong>' + esc(fmtMs(perf.averageScenarioDurationMs)) + '</strong>, slowest <strong>' + esc(fmtMs(perf.maxScenarioDurationMs)) + '</strong>.</li>' +
                 '</ul>';
         } else if (kind === 'bottleneck') {
-            const topCum = (run.cumulativeStepCosts && run.cumulativeStepCosts[0]) || null;
+            const topCum = (run.cumulativeStepCosts || []).find(s => s.measuredCount > 0) || null;
             if (!topCum) { return; }
-            html = '<div class="popover-title"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Top Step Bottleneck</span></div>' +
-                '<div class="popover-body">Single step consuming the largest share of measured step time (<strong>' + esc(fmtMs(topCum.totalDurationMs)) + '</strong> · <strong>' + topCum.sharePercent + '%</strong> across <strong>' + topCum.callCount + '×</strong> call' + (topCum.callCount === 1 ? '' : 's') + ').</div>' +
-                '<div class="skip-reason-box" style="margin-top:6px;font-size:11px;">' + esc(topCum.stepText) + '</div>' +
-                '<div style="font-size:10.5px;color:var(--ei-muted);margin-top:5px;">Click this card to inspect the step in Timeline.</div>';
+            html = '<div class="popover-title"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Top Step Implementation Bottleneck</span></div>' +
+                '<div class="popover-body">Step implementation consuming the largest share of measured step time (<strong>' + esc(fmtMs(topCum.totalDurationMs)) + '</strong> · <strong>' + topCum.sharePercent + '%</strong> · <strong>' + topCum.measuredCount + '/' + topCum.callCount + '</strong> measured' + (topCum.missingDurationCount > 0 ? ', ' + topCum.missingDurationCount + ' missing' : '') + ').</div>' +
+                '<ul class="popover-list">' +
+                    '<li><strong>Median (P50):</strong> ' + esc(fmtPerfMs(topCum.medianDurationMs)) + ' · <strong>P95:</strong> ' + esc(fmtPerfMs(topCum.p95DurationMs)) + ' · <strong>Max:</strong> ' + esc(fmtPerfMs(topCum.maxDurationMs)) + '</li>' +
+                    (topCum.distinctVariantCount > 1 ? '<li>Aggregated across <strong>' + topCum.distinctVariantCount + '</strong> parameterized step variants sharing the same implementation.</li>' : '') +
+                    (topCum.hasParallelOverlap ? '<li>Total is accumulated across parallel scenarios (not wall-clock time).</li>' : '') +
+                '</ul>' +
+                '<div class="skip-reason-box" style="margin-top:6px;font-size:11px;">' + esc(topCum.displayLabel || topCum.stepText) + '</div>' +
+                '<div style="font-size:10.5px;color:var(--ei-muted);margin-top:5px;">Click this card to inspect the slowest invocation in Timeline.</div>';
         } else if (kind === 'errors') {
             const count = run.failureClusters ? run.failureClusters.length : 0;
             const iconColor = count > 0 ? 'var(--ei-failed)' : 'var(--ei-passed)';
@@ -5516,9 +5537,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
         } else if (kind === 'perf') {
             html = '<div class="popover-title"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Performance & Bottlenecks</span></div>' +
                 '<ul class="popover-list" style="margin-top:2px;">' +
-                    '<li><strong>Total Cost:</strong> cumulative time of identical steps across all calls.</li>' +
+                    '<li><strong>Total Cost:</strong> aggregates calls by stable step implementation (not rendered text), showing count, measured sample size, missing durations, median, P95, and max. Unresolved and ambiguous steps are kept separate.</li>' +
                     '<li><strong>Scenarios / Steps:</strong> slowest single scenario or step executions.</li>' +
-                    '<li><span class="popover-swatch" style="background:var(--ei-amber);"></span><strong>Amber:</strong> bottleneck (≥25% of step time) · <span class="popover-swatch" style="background:var(--ei-failed);"></span><strong>Red:</strong> failed · <span class="popover-swatch" style="background:var(--ei-running);"></span><strong>Blue:</strong> normal · <strong>Empty:</strong> &lt;1ms.</li>' +
+                    '<li><span class="popover-swatch" style="background:var(--ei-amber);"></span><strong>Amber:</strong> bottleneck (≥25% of step time) · <span class="popover-swatch" style="background:var(--ei-failed);"></span><strong>Red:</strong> failed · <span class="popover-swatch" style="background:var(--ei-running);"></span><strong>Blue:</strong> normal · <strong>Empty:</strong> &lt;1ms or missing duration.</li>' +
                 '</ul>';
         } else if (kind === 'features') {
             html = '<div class="popover-title"><span style="color:var(--ei-running);">' + svgIcon('file', 12) + '</span><span>Feature Breakdown</span></div>' +

@@ -288,6 +288,12 @@ export class BehaveEventNormalizer {
                     };
                 }
             }
+            const implementationName = typeof data.impl_name === 'string' && data.impl_name.trim()
+                ? data.impl_name.trim()
+                : undefined;
+            const implementationPattern = typeof data.impl_pattern === 'string' && data.impl_pattern.trim()
+                ? data.impl_pattern.trim()
+                : undefined;
 
             events.push({
                 type: 'step_finished',
@@ -304,6 +310,8 @@ export class BehaveEventNormalizer {
                 endTime,
                 location: this.buildStepLocation(this.currentFeatureUri, stepLine),
                 implementationLocation,
+                implementationName,
+                implementationPattern,
                 error
             });
 

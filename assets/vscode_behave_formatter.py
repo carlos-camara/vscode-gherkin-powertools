@@ -91,24 +91,48 @@ class VSCodeFormatter(Formatter):
                 "line": current_step.line
             }
             if self._active_step_impl:
-                payload["impl_file"], payload["impl_line"] = self._active_step_impl
+                payload["impl_file"], payload["impl_line"], impl_name, impl_pattern = self._active_step_impl
+                if impl_name:
+                    payload["impl_name"] = impl_name
+                if impl_pattern:
+                    payload["impl_pattern"] = impl_pattern
             self._emit("step_start", payload)
 
     def _extract_match_location(self, match):
         try:
             if not match:
                 return None
+            func = getattr(match, "func", None)
+            impl_name = None
+            if func is not None:
+                impl_name = getattr(func, "__qualname__", None) or getattr(func, "__name__", None)
+            impl_pattern = getattr(match, "pattern", None)
+            if not impl_pattern:
+                definition = getattr(match, "definition", None)
+                impl_pattern = getattr(definition, "pattern", None) if definition else None
+            if impl_pattern is not None:
+                impl_pattern = str(impl_pattern).strip() or None
+
             loc = getattr(match, "location", None)
             filename = getattr(loc, "filename", None) if loc else None
             line = getattr(loc, "line", None) if loc else None
             if filename and not str(filename).startswith("<"):
-                return (os.path.abspath(str(filename)), int(line) if isinstance(line, int) and line > 0 else 1)
-            func = getattr(match, "func", None)
+                return (
+                    os.path.abspath(str(filename)),
+                    int(line) if isinstance(line, int) and line > 0 else 1,
+                    impl_name,
+                    impl_pattern,
+                )
             if func is not None:
                 src_file = inspect.getsourcefile(func)
                 if src_file and not str(src_file).startswith("<"):
                     _, start_line = inspect.getsourcelines(func)
-                    return (os.path.abspath(str(src_file)), int(start_line) if start_line and start_line > 0 else 1)
+                    return (
+                        os.path.abspath(str(src_file)),
+                        int(start_line) if start_line and start_line > 0 else 1,
+                        impl_name,
+                        impl_pattern,
+                    )
         except Exception:
             pass
         return None
@@ -131,7 +155,11 @@ class VSCodeFormatter(Formatter):
             "duration": getattr(step, 'duration', 0)
         }
         if self._active_step_impl:
-            data["impl_file"], data["impl_line"] = self._active_step_impl
+            data["impl_file"], data["impl_line"], impl_name, impl_pattern = self._active_step_impl
+            if impl_name:
+                data["impl_name"] = impl_name
+            if impl_pattern:
+                data["impl_pattern"] = impl_pattern
         self._active_step_impl = None
         
         if data["status"] in ["failed", "error", "hook_error", "undefined"]:

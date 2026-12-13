@@ -1058,4 +1058,82 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
         assert.ok(!html.includes('Shared root cause'), 'UI must not claim Shared root cause');
         assert.ok(!html.includes('distinct root causes'), 'UI must not claim distinct root causes');
     });
+
+    test('Inspector Total Cost chart and snapshot disclose step implementation identity, percentiles, sample size, missing durations, and unresolved separation', () => {
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'impl-ui-run',
+            name: 'Impl Cost UI Run',
+            framework: 'Behave',
+            mode: 'run',
+            workspaceId: 'file:///ws/impl-ui',
+            capabilities: BEHAVE_CAPABILITIES,
+            totalSelected: 1,
+            timestamp: 1000
+        });
+        store.applyEvent({ type: 'scenario_started', runId: 'impl-ui-run', scenarioId: 'sc-1', featureId: 'f', featureName: 'Shop', scenarioName: 'Cart', timestamp: 1000 });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-ui-run',
+            scenarioId: 'sc-1',
+            stepId: 's-1',
+            keyword: 'Given',
+            text: 'item "book" in cart',
+            status: 'passed',
+            durationMs: 120,
+            implementationLocation: { uri: 'file:///ws/impl-ui/steps/cart.py', line: 8, displayPath: 'cart.py' },
+            implementationPattern: 'item "{name}" in cart'
+        });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-ui-run',
+            scenarioId: 'sc-1',
+            stepId: 's-2',
+            keyword: 'Given',
+            text: 'item "pen" in cart',
+            status: 'passed',
+            durationMs: undefined,
+            implementationLocation: { uri: 'file:///ws/impl-ui/steps/cart.py', line: 8, displayPath: 'cart.py' },
+            implementationPattern: 'item "{name}" in cart'
+        });
+        store.applyEvent({
+            type: 'step_finished',
+            runId: 'impl-ui-run',
+            scenarioId: 'sc-1',
+            stepId: 's-3',
+            keyword: 'Then',
+            text: 'unmapped assertion',
+            status: 'passed',
+            durationMs: 60
+        });
+        store.applyEvent({ type: 'scenario_finished', runId: 'impl-ui-run', scenarioId: 'sc-1', status: 'passed', durationMs: 200, endTime: 1200 });
+        store.applyEvent({ type: 'run_finished', runId: 'impl-ui-run', timestamp: 1220 });
+
+        const snap = buildInspectorSnapshot(store);
+        const costs = snap.selectedRun!.cumulativeStepCosts;
+        assert.strictEqual(costs.length, 2);
+        assert.strictEqual(costs[0].resolutionState, 'resolved');
+        assert.strictEqual(costs[0].callCount, 2);
+        assert.strictEqual(costs[0].measuredCount, 1);
+        assert.strictEqual(costs[0].missingDurationCount, 1);
+        assert.strictEqual(costs[0].medianDurationMs, 120);
+        assert.strictEqual(costs[0].p95DurationMs, 120);
+        assert.strictEqual(costs[0].maxDurationMs, 120);
+        assert.strictEqual(costs[1].resolutionState, 'unresolved');
+
+        const html = getExecutionInspectorHtml({ nonce: 'implUiNonce', cspSource: 'vscode-webview://test', initialSnapshot: snap });
+        const scriptMatch = html.match(/<script nonce="implUiNonce">([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch && scriptMatch[1]);
+        assert.doesNotThrow(() => {
+            // eslint-disable-next-line no-new-func
+            new Function(scriptMatch[1]);
+        }, 'Webview script must parse cleanly');
+
+        assert.ok(html.includes("med ' + fmtPerfMs"), 'Total Cost chart must show median');
+        assert.ok(html.includes("p95 ' + fmtPerfMs"), 'Total Cost chart must show P95');
+        assert.ok(html.includes("max ' + fmtPerfMs"), 'Total Cost chart must show max');
+        assert.ok(html.includes('missing'), 'Total Cost chart must disclose missing durations');
+        assert.ok(html.includes('Unresolved'), 'Total Cost chart must badge unresolved steps separately');
+        assert.ok(html.includes('Ambiguous'), 'Total Cost chart must badge ambiguous steps separately');
+    });
 });
