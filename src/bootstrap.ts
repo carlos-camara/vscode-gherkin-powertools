@@ -1,5 +1,15 @@
 import * as vscode from 'vscode';
 import { logger } from './logger';
+import { TypedWorkspaceEventBus, WorkspaceEventType } from './eventBus';
+
+const IMPACT_REFRESH_EVENT_TYPES: ReadonlySet<WorkspaceEventType> = new Set([
+    'featureFileCreated',
+    'featureFileChanged',
+    'featureFileDeleted',
+    'stepFileCreated',
+    'stepDefinitionsUpdated',
+    'stepFileDeleted'
+]);
 
 type CapabilityState = 'pending' | 'running' | 'ready' | 'failed' | 'cancelled';
 type CapabilityCriticality = 'essential' | 'optional' | 'dependent';
@@ -37,10 +47,7 @@ export interface BootstrapComponents {
     featureCache: { ensureInitialized: (token?: vscode.CancellationToken) => Promise<void> };
     workspaceGraph: { initialize: (token?: vscode.CancellationToken) => Promise<void> };
     impactCodeLensProvider: { refresh: () => void };
-    eventBus: {
-        onEvent: (handler: (event: any) => void) => vscode.Disposable;
-        publish: (event: any) => void;
-    };
+    eventBus: TypedWorkspaceEventBus;
     discoveryService: { setupWatchers: () => vscode.Disposable[] };
     featureDiscoveryService: { setupWatchers: () => vscode.Disposable[] };
 }
@@ -298,7 +305,7 @@ export class DeferredBootstrap implements vscode.Disposable {
                 if (this.isInactive(token)) {
                     return;
                 }
-                if (['featureFileCreated', 'featureFileChanged', 'featureFileDeleted', 'stepFileCreated', 'stepDefinitionsUpdated', 'stepFileDeleted'].includes(e.type)) {
+                if (IMPACT_REFRESH_EVENT_TYPES.has(e.type)) {
                     this.components.impactCodeLensProvider.refresh();
                 }
             });

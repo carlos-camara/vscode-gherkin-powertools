@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { BootstrapComponents, DeferredBootstrap } from '../../bootstrap';
+import { WorkspaceEvent } from '../../eventBus';
 import { ExtensionLifecycle } from '../../activation/lifecycle';
 import { activate, deactivate, getExtensionLifecycleSnapshot } from '../../extension';
 
@@ -231,7 +232,7 @@ suite('Bootstrap Cancellation & Lifecycle Management Test Suite', () => {
         let lateWatcherDisposed = false;
         let lateListenerDisposed = false;
         let refreshCalls = 0;
-        let capturedBusHandler: ((e: any) => void) | undefined;
+        let capturedBusHandler: ((e: WorkspaceEvent) => void) | undefined;
 
         const parentCts = new vscode.CancellationTokenSource();
         const components: BootstrapComponents = {
@@ -269,7 +270,7 @@ suite('Bootstrap Cancellation & Lifecycle Management Test Suite', () => {
         assert.strictEqual(bootstrap.getHealthSummary().health, 'cancelled');
 
         // Even if an event fires on a lingering handler reference, it must be a clean no-op
-        capturedBusHandler?.({ type: 'featureFileChanged' });
+        capturedBusHandler?.({ type: 'featureFileChanged', uri: vscode.Uri.file('/late.feature') });
         assert.strictEqual(refreshCalls, 0);
         assert.strictEqual(lateListenerDisposed, false);
         parentCts.dispose();
