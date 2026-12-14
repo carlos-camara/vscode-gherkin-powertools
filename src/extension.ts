@@ -25,7 +25,7 @@ import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
 import { showDiagnosticsReport, disposeDiagnosticsChannel } from './diagnostics';
-import { showOnboardingNotificationIfNeeded, FirstRunExperience } from './onboarding';
+import { FirstRunExperience, runDeferredOnboarding } from './onboarding';
 import { showCommandCenter } from './commandCenter';
 import { GherkinTestController } from './testController';
 import { ExecutionResultStore } from './executionInspector/store';
@@ -61,8 +61,18 @@ export interface ActivateOptions {
     skipOnboarding?: boolean;
 }
 
+export interface StartupMetricsSnapshot {
+    readonly activationGeneration: number;
+    readonly lastActivateMs: number;
+    readonly inspectorInstantiated: boolean;
+    readonly deferredBootstrapState: string;
+}
+
 let activeLifecycle: ExtensionLifecycle | undefined;
 let activationGeneration = 0;
+let lastActivateMs = 0;
+let activeInspectorInstantiated = false;
+let activeBootstrapRef: DeferredBootstrap | undefined;
 
 /**
  * Returns an immutable snapshot of the current (or most recently terminated)
@@ -70,6 +80,18 @@ let activationGeneration = 0;
  */
 export function getExtensionLifecycleSnapshot(): LifecycleSnapshot | undefined {
     return activeLifecycle?.getSnapshot();
+}
+
+/**
+ * Returns lightweight startup and lazy-initialization metrics for activation audits.
+ */
+export function getStartupMetrics(): StartupMetricsSnapshot {
+    return Object.freeze({
+        activationGeneration,
+        lastActivateMs,
+        inspectorInstantiated: activeInspectorInstantiated,
+        deferredBootstrapState: activeBootstrapRef?.state ?? 'idle'
+    });
 }
 
 const GHERKIN_LANGUAGES = ['feature', 'gherkin'];
@@ -109,11 +131,14 @@ class VsCodeConfigurationLoader implements ConfigurationLoader {
 }
 
 export async function activate(context: vscode.ExtensionContext, options: ActivateOptions = {}) {
+    const activateStart = Date.now();
     // Repeated activation safety: cleanly cancel and dispose any prior activation generation
     if (activeLifecycle && !activeLifecycle.isDisposed) {
         logger.debug(`Extension: Repeated activate() detected; disposing prior lifecycle generation ${activeLifecycle.generation}.`);
         activeLifecycle.dispose();
     }
+    activeInspectorInstantiated = false;
+    activeBootstrapRef = undefined;
 
     const lifecycle = new ExtensionLifecycle(++activationGeneration, context.subscriptions, {
         onEssentialErrorNotification: options.onEssentialErrorNotification
@@ -224,8 +249,32 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        const executionInspector = new ExecutionInspectorController(executionStore, symbolCache, testController, 100, executionSidebar);
-        if (!lifecycle.register(executionInspector)) {
+        // Defer optional ExecutionInspectorController instantiation until the user opens
+        // the Execution sidebar or invokes an Execution Inspector command.
+        let executionInspector: ExecutionInspectorController | undefined;
+        const getOrCreateExecutionInspector = (): ExecutionInspectorController => {
+            if (!executionInspector) {
+                executionInspector = new ExecutionInspectorController(
+                    executionStore,
+                    symbolCache,
+                    testController,
+                    100,
+                    executionSidebar
+                );
+                activeInspectorInstantiated = true;
+                lifecycle.register(executionInspector);
+            }
+            return executionInspector;
+        };
+
+        if (!lifecycle.register(
+            executionSidebar.onDidChangeVisibility((visible) => {
+                if (visible && !lifecycle.isCancelledOrDisposed && !executionInspector) {
+                    const inspector = getOrCreateExecutionInspector();
+                    inspector.open({ tab: executionStore.getSelection().tab || 'overview' });
+                }
+            })
+        )) {
             return;
         }
 
@@ -303,6 +352,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 }
             }
         );
+        activeBootstrapRef = bootstrap;
         if (!lifecycle.register(bootstrap)) {
             return;
         }
@@ -344,18 +394,18 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.openInspector', (arg?: { runId?: string; tab?: 'overview' | 'timeline' | 'failures'; scenarioId?: string; showOutput?: boolean }) => {
-                executionInspector.open(arg);
+                getOrCreateExecutionInspector().open(arg);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.inspectLatest', () => {
                 const latest = executionStore.getLatestRun();
-                executionInspector.open({ runId: latest?.id, tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector().open({ runId: latest?.id, tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.inspectTestItem', (testItem?: vscode.TestItem) => {
                 if (testItem && typeof testItem.id === 'string') {
                     const match = executionStore.findScenarioByTestItemId(testItem.id);
                     if (match) {
                         const targetTab = isFailureStatus(match.scenario.status) ? 'failures' : 'timeline';
-                        executionInspector.open({
+                        getOrCreateExecutionInspector().open({
                             runId: match.run.id,
                             scenarioId: match.scenario.id,
                             tab: targetTab,
@@ -364,19 +414,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                         return;
                     }
                 }
-                executionInspector.open({ tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector().open({ tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showOverview', () => {
-                executionInspector.open({ tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector().open({ tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showTimeline', () => {
-                executionInspector.open({ tab: 'timeline', showOutput: false });
+                getOrCreateExecutionInspector().open({ tab: 'timeline', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showFailures', () => {
-                executionInspector.open({ tab: 'failures', showOutput: false });
+                getOrCreateExecutionInspector().open({ tab: 'failures', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showOutput', () => {
-                executionInspector.open({ showOutput: true });
+                getOrCreateExecutionInspector().open({ showOutput: true });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.clearHistory', () => {
                 const removed = executionStore.clearCompletedHistory();
@@ -560,6 +610,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 if (lifecycle.isCancelledOrDisposed) {
                     return;
                 }
+                discoveryService.invalidateScanCache();
+                featureDiscoveryService.invalidateScanCache();
                 for (const removed of e.removed) {
                     discoveryService.removeWorkspaceFolder(removed.uri);
                     featureDiscoveryService.removeWorkspaceFolder(removed.uri);
@@ -581,8 +633,12 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        // Initial state setup
-        vscode.workspace.textDocuments.forEach(doc => { linter.immediateLint(doc); });
+        // Initial state setup: only lint open Gherkin documents at activation
+        for (const doc of vscode.workspace.textDocuments) {
+            if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
+                linter.immediateLint(doc);
+            }
+        }
         if (vscode.window.activeTextEditor) {
             highlighter.highlight(vscode.window.activeTextEditor);
             eventBus.publish({ type: 'activeEditorChanged', editor: vscode.window.activeTextEditor });
@@ -590,21 +646,24 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         bootstrap.start();
         lifecycle.markActive();
+        lastActivateMs = Date.now() - activateStart;
 
         if (!options.skipOnboarding && !lifecycle.isCancelledOrDisposed) {
-            void showOnboardingNotificationIfNeeded(context, configService).catch(err => {
-                if (!lifecycle.isCancelledOrDisposed) {
-                    lifecycle.recordDegraded('onboardingNotification', 'optional', err);
+            // Defer optional onboarding until after bootstrap settles so it reuses cached
+            // workspace scans and never competes with cold activation I/O.
+            void bootstrap.whenFinished().then(() => {
+                if (lifecycle.isCancelledOrDisposed) {
+                    return;
                 }
-            });
-            void FirstRunExperience.checkAndRun(context).catch(err => {
+                return runDeferredOnboarding(context, configService, lifecycle.token);
+            }).catch(err => {
                 if (!lifecycle.isCancelledOrDisposed) {
-                    lifecycle.recordDegraded('firstRunExperience', 'optional', err);
+                    lifecycle.recordDegraded('onboarding', 'optional', err);
                 }
             });
         }
 
-        logger.info('Activation finished successfully.');
+        logger.info(`Activation finished successfully in ${lastActivateMs}ms.`);
     } catch (err) {
         if (lifecycle.isCancelledOrDisposed) {
             lifecycle.dispose();
@@ -619,6 +678,8 @@ export function deactivate() {
     if (activeLifecycle) {
         activeLifecycle.dispose();
     }
+    activeInspectorInstantiated = false;
+    activeBootstrapRef = undefined;
     const teardownSteps: Array<[string, () => void]> = [
         ['disposeProjectHealthDashboard', () => disposeProjectHealthDashboard()],
         ['disposeDiagnosticsChannel', () => disposeDiagnosticsChannel()],

@@ -3,6 +3,7 @@ import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, normalizeGlobForSafeRegex, safeRegexTest } from './utils/safeRegex';
+import { BoundedAsyncProbeCache } from './utils/asyncFs';
 
 interface FeatureFileDiagnostics {
     includedCount: number;
@@ -20,6 +21,12 @@ export class FeatureDiscoveryService {
     private eventBusDisposable?: vscode.Disposable;
     private _lastIncludedCount = 0;
     private _lastIgnoredCount = 0;
+    private readonly scanCache = new BoundedAsyncProbeCache<vscode.Uri[]>(5_000, 16);
+    private lastFindFilesRef: unknown;
+
+    public invalidateScanCache(): void {
+        this.scanCache.clear();
+    }
 
     /**
      * Subscribes to the Workspace Event Bus to receive configuration changes.
@@ -37,6 +44,7 @@ export class FeatureDiscoveryService {
     }
 
     private rebuildWatchers() {
+        this.scanCache.clear();
         this.disposeWatchers();
         this.setupWatchers();
     }
@@ -146,35 +154,33 @@ export class FeatureDiscoveryService {
         return false;
     }
 
+    private buildScanCacheKey(): string {
+        const folders = vscode.workspace.workspaceFolders;
+        if (!folders || folders.length === 0) {
+            return `global::${this.getFeatureGlobs(undefined).join(',')}::${this.getIgnoreGlobs(undefined).join(',')}`;
+        }
+        return folders
+            .map(f => `${ResourceIdentity.getCanonicalUriString(f.uri)}|${this.getFeatureGlobs(f.uri).join(',')}|${this.getIgnoreGlobs(f.uri).join(',')}`)
+            .join(';;');
+    }
+
     public async getFeatureFiles(): Promise<vscode.Uri[]> {
-        const fileMap = new Map<string, vscode.Uri>();
-        let included = 0;
-        let ignored = 0;
-        
-        if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
-            // No workspace folders, fallback to global
-            const featureGlobs = this.getFeatureGlobs(undefined);
-            const excludePattern = this.getExcludePattern(undefined);
-            const ignoreGlobs = this.getIgnoreGlobs(undefined);
-            for (const pattern of featureGlobs) {
-                const files = await vscode.workspace.findFiles(pattern, excludePattern);
-                for (const file of files) {
-                    if (!this.isIgnored(file, ignoreGlobs)) {
-                        fileMap.set(file.toString(), file);
-                        included++;
-                    } else {
-                        ignored++;
-                    }
-                }
-            }
-        } else {
-            for (const folder of vscode.workspace.workspaceFolders) {
-                const featureGlobs = this.getFeatureGlobs(folder.uri);
-                const excludePattern = this.getExcludePattern(folder.uri);
-                const ignoreGlobs = this.getIgnoreGlobs(folder.uri);
+        if (this.lastFindFilesRef !== vscode.workspace.findFiles) {
+            this.scanCache.clear();
+            this.lastFindFilesRef = vscode.workspace.findFiles;
+        }
+        const cacheKey = this.buildScanCacheKey();
+        const cached = await this.scanCache.getOrProbe(cacheKey, async () => {
+            const fileMap = new Map<string, vscode.Uri>();
+            let included = 0;
+            let ignored = 0;
+
+            if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+                const featureGlobs = this.getFeatureGlobs(undefined);
+                const excludePattern = this.getExcludePattern(undefined);
+                const ignoreGlobs = this.getIgnoreGlobs(undefined);
                 for (const pattern of featureGlobs) {
-                    const relativePattern = new vscode.RelativePattern(folder, pattern);
-                    const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
+                    const files = await vscode.workspace.findFiles(pattern, excludePattern);
                     for (const file of files) {
                         if (!this.isIgnored(file, ignoreGlobs)) {
                             fileMap.set(file.toString(), file);
@@ -184,12 +190,31 @@ export class FeatureDiscoveryService {
                         }
                     }
                 }
+            } else {
+                for (const folder of vscode.workspace.workspaceFolders) {
+                    const featureGlobs = this.getFeatureGlobs(folder.uri);
+                    const excludePattern = this.getExcludePattern(folder.uri);
+                    const ignoreGlobs = this.getIgnoreGlobs(folder.uri);
+                    for (const pattern of featureGlobs) {
+                        const relativePattern = new vscode.RelativePattern(folder, pattern);
+                        const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
+                        for (const file of files) {
+                            if (!this.isIgnored(file, ignoreGlobs)) {
+                                fileMap.set(file.toString(), file);
+                                included++;
+                            } else {
+                                ignored++;
+                            }
+                        }
+                    }
+                }
             }
-        }
-        
-        this._lastIncludedCount = included;
-        this._lastIgnoredCount = ignored;
-        return Array.from(fileMap.values());
+
+            this._lastIncludedCount = included;
+            this._lastIgnoredCount = ignored;
+            return Array.from(fileMap.values());
+        });
+        return [...cached];
     }
 
     public debounceEvent(key: string, fn: () => void, delayMs = 100): void {
@@ -209,6 +234,9 @@ export class FeatureDiscoveryService {
      * delete+recreate, atomic saves, and renames never emit out-of-order events.
      */
     public queueEvent(uri: vscode.Uri, type: 'create' | 'change' | 'delete', delayMs = 100): void {
+        if (type === 'create' || type === 'delete') {
+            this.scanCache.clear();
+        }
         const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
         const existing = this.pendingEvents.get(canonicalKey);
 
@@ -324,6 +352,7 @@ export class FeatureDiscoveryService {
     }
 
     public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        this.scanCache.clear();
         for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
             const uriPart = key.slice(key.indexOf(':') + 1);
             if (ResourceIdentity.isUriUnderRoot(uriPart, folderUri)) {
@@ -343,6 +372,7 @@ export class FeatureDiscoveryService {
     }
 
     public dispose() {
+        this.scanCache.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this._eventBus = undefined;

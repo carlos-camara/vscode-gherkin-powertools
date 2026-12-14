@@ -204,6 +204,40 @@ Critical execution, test-discovery, onboarding, diagnostics, and source-navigati
 - **Async Test Parsing, Onboarding, Config & Diagnostics**: File parsing and pre-run source snapshots (`src/testController.ts`), Python step scanning (`findPythonFilesAsync` in `src/onboarding.ts`), and native config discovery (`loadBehaveProjectConfigAsync` with a shared `5 s` bounded cache in `src/behaveConfig.ts`) run asynchronously.
   Workspace diagnostics (`src/diagnostics.ts`) and Inspector source navigation (`src/executionInspector/webview/controller.ts`) also use non-blocking `fs.promises` reads.
 
+## Activation & Startup Performance
+
+The extension keeps `activationEvents` strictly scoped to `["onLanguage:feature"]` (no eager `*` or `onStartupFinished`) so workspaces without Gherkin files never load the extension unprompted.
+When activated, essential editing, IntelliSense, formatting, and Testing commands register synchronously while optional heavy work is deferred until needed:
+
+- **Lazy Execution Inspector Instantiation (`src/extension.ts`)**: `ExecutionInspectorController` is no longer instantiated eagerly during `activate()`.
+  It is created on first demand when a user invokes an Execution Inspector command or opens the **Gherkin Execution** sidebar (`onDidChangeVisibility(true)`), keeping `webviewPanelsCreated = 0` when the panel is never opened.
+- **Hidden Sidebar Refresh Gating (`src/executionInspector/sidebarProvider.ts`)**: `GherkinExecutionSidebar` skips TreeView provider refreshes while all three views are collapsed/hidden (updating only the Activity Bar badge) and runs an immediate catch-up refresh when any view becomes visible.
+- **Coalesced Discovery Scan Cache & Subsumed Glob Deduplication (`src/featureDiscovery.ts`, `src/discovery.ts`)**: `FeatureDiscoveryService.getFeatureFiles()` and `BehaveFileDiscoveryService.getStepFiles()` share a short-TTL (`5 s`, max `16` keys) in-flight coalesced `BoundedAsyncProbeCache` invalidated immediately on watcher create/delete events, workspace folder changes, and disposal.
+  `BehaveFileDiscoveryService` also deduplicates subsumed `**/features/steps/**/*.py` scans whenever `**/steps/**/*.py` is active, halving default step scans per workspace folder.
+- **Deferred Unified Onboarding & Empty-Graph Fast-Path (`src/onboarding.ts`, `src/graph.ts`, `src/extension.ts`)**: Startup onboarding runs once after `DeferredBootstrap.whenFinished()`, reusing the cached feature scan and lightweight manifest probes to skip full `**/*.py` scans in No-Gherkin workspaces.
+  `BehaveDetector.detectBehaveUsage()` also passes `discoveredPyPaths` directly into `checkStepGlobsCoverage()`.
+  `WorkspaceGraph.initialize()` short-circuits immediately when there are zero features and zero step definitions, and initial eager linting skips non-Gherkin open editors.
+
+### Repeatable Activation Benchmark (`v1.8.8` vs `release/1.8.9`)
+
+Run the activation benchmark against the production bundle (`dist/extension.js`) with:
+
+```bash
+npm run bench:activation
+```
+
+Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R) Core(TM) i7-12700H`, median of 3 isolated fresh-process runs):
+
+| Metric / Scenario | `v1.8.8` (`main`) | `1.8.9` Before | `1.8.9` After | Delta vs `v1.8.8` |
+|---|---:|---:|---:|---:|
+| Production bundle (`dist/extension.js`) | `497.63 KB` | `1,063.18 KB` | `1,066.46 KB` | `+568.83 KB` (Execution Inspector + analytics/security) |
+| Cold module `require()` (median of 3) | `23.38 ms` | `34.53 ms` | `33.81 ms` | `+10.43 ms` (expected from bundle growth) |
+| Cold `activate()` — No-Gherkin | `29.11 ms` (`2` scans) | `29.42 ms` (`6` scans) | `29.51 ms` (`2` scans) | Parity (`-66.7%` scans vs pre-fix) |
+| Warm `activate()` — No-Gherkin | `3.10 ms` (`2` scans) | `1.82 ms` (`6` scans) | `1.73 ms` (`2` scans) | `-44.2%` latency, exact scan parity |
+| Activation + Bootstrap — Normal (25F / 10S) | `1.85 ms` (`3` scans) | `1.60 ms` (`7` scans) | `2.02 ms` (`4` scans) | `-42.9%` scans vs pre-fix (`0` webviews) |
+| Activation + Bootstrap — Large (200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
+| `ExecutionInspectorController` eager? | N/A | `true` | `false` (`0` webviews) | Deferred until user opens Inspector/sidebar |
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:
