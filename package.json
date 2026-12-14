@@ -221,7 +221,8 @@
             "**/node_modules/**",
             "**/.venv/**",
             "**/venv/**",
-            "**/env/**"
+            "**/env/**",
+            "**/.git/**"
           ],
           "markdownDescription": "Glob patterns **excluded** from step discovery. Always exclude virtual environments and dependency folders to prevent false IntelliSense matches and performance degradation.\n\nChanges take effect **immediately** — no restart required."
         },

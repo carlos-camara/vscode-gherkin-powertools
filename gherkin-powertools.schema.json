@@ -138,7 +138,7 @@
         "ignoreGlobs": {
           "type": "array",
           "items": { "type": "string" },
-          "default": ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"],
+          "default": ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"],
           "description": "Glob patterns excluded from step discovery. Always exclude virtual environments and dependency folders to prevent false IntelliSense matches. Changes take effect immediately."
         },
         "execution": {

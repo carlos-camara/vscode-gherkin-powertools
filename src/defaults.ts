@@ -20,7 +20,7 @@ export const DEFAULT_CONFIG = {
     rules: defaultRules,
     behave: {
         stepGlobs: ["**/steps/**/*.py", "**/features/steps/**/*.py"],
-        ignoreGlobs: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"],
+        ignoreGlobs: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"],
         additionalArguments: [],
         execution: {
             executable: "behave",

@@ -146,7 +146,7 @@ const expectedSettings = [
     prop: 'ignoreGlobs',
     type: 'array',
     schemaType: 'array',
-    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]
+    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]
   },
   {
     key: 'gherkinPowerTools.behave.additionalArguments',

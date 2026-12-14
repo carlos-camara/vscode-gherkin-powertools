@@ -207,7 +207,7 @@ Core syntax errors cannot be suppressed.
 ### `gherkinPowerTools.behave.ignoreGlobs`
 - **Purpose:** Patterns excluded from step discovery. The extension implements **Zero-Config Virtual Environment Discovery**, which automatically excludes standard virtual environments. Use this setting to exclude additional custom directories to prevent false matches.
 - **Type:** `array` of strings
-- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]`
+- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]`
 
 ### `gherkinPowerTools.behave.execution`
 - **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments (preserved separately without shell splitting).

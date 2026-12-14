@@ -80,7 +80,7 @@ export class BehaveDetector {
             try {
                 const envFiles = await vscode.workspace.findFiles(
                     new vscode.RelativePattern(folderUri, '**/environment.py'),
-                    '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**}',
+                    '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
                     1
                 );
                 const filtered = envFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath));
@@ -99,7 +99,7 @@ export class BehaveDetector {
             try {
                 const pyFiles = await vscode.workspace.findFiles(
                     new vscode.RelativePattern(folderUri, '**/*.py'),
-                    '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**}',
+                    '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
                     50
                 );
                 pyFilePaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
@@ -108,7 +108,7 @@ export class BehaveDetector {
             }
 
             if (pyFilePaths.length === 0 && fs.existsSync(folderUri.fsPath)) {
-                pyFilePaths = findPythonFilesSync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'], 50);
+                pyFilePaths = findPythonFilesSync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'], 50);
             }
 
             for (const pyPath of pyFilePaths) {

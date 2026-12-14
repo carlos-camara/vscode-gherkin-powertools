@@ -185,7 +185,8 @@ If you experience high CPU usage or delayed IntelliSense in massive monorepos, c
        "**/node_modules/**",
        "**/.venv/**",
        "**/venv/**",
-       "**/env/**"
+       "**/env/**",
+       "**/.git/**"
    ]
    ```
 2. **Narrow your Step Globs**: If your steps are isolated to specific directories (e.g., `tests/features/steps`), update `gherkinPowerTools.behave.stepGlobs` to strictly target those folders instead of scanning the entire workspace.

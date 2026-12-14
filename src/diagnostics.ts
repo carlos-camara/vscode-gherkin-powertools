@@ -76,7 +76,7 @@ export class DiagnosticEngine {
         const config = configService ? configService.getConfiguration(mainFolder) : {
             behave: {
                 stepGlobs: ['**/steps/**/*.py', '**/features/steps/**/*.py'],
-                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'],
+                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'],
                 execution: {
                     executable: 'behave',
                     arguments: []
