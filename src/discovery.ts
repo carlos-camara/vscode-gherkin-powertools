@@ -3,6 +3,7 @@ import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { loadBehaveProjectConfig } from './behaveConfig';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { compileSafeRegex, normalizeGlobForSafeRegex, safeRegexTest } from './utils/safeRegex';
 
 export class BehaveFileDiscoveryService {
     private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', uri: vscode.Uri, timer: NodeJS.Timeout }>();
@@ -91,7 +92,7 @@ export class BehaveFileDiscoveryService {
     }
 
     public globToRegex(glob: string): RegExp {
-        const normalized = glob.replace(/\\/g, '/').trim();
+        const normalized = normalizeGlobForSafeRegex(glob);
         let pattern = normalized;
         if (pattern.startsWith('**/')) {
             pattern = pattern.substring(3);
@@ -124,7 +125,11 @@ export class BehaveFileDiscoveryService {
                 regexStr += c;
             }
         }
-        return new RegExp(`(?:^|/)${regexStr}$`, 'i');
+        const compiled = compileSafeRegex(`(?:^|/)${regexStr}$`, {
+            flags: 'i',
+            strictWildcards: true
+        });
+        return compiled.ok && compiled.regex ? compiled.regex : /^(?!)$/;
     }
 
     public isIgnored(uri: vscode.Uri, ignoreGlobs?: string[]): boolean {
@@ -151,7 +156,10 @@ export class BehaveFileDiscoveryService {
             // 2. Check general glob pattern
             try {
                 const regex = this.globToRegex(glob);
-                if (regex.test(pathString) || regex.test(uri.path)) {
+                if (
+                    safeRegexTest(regex, pathString, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched ||
+                    safeRegexTest(regex, uri.path, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched
+                ) {
                     return true;
                 }
             } catch (err) {

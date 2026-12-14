@@ -20,6 +20,8 @@ interface DiagnosticReport {
     featureFilesCount: number;
     stepFilesCount: number;
     indexedDefinitionsCount: number;
+    unsupportedDefinitionsCount: number;
+    unsafeRegexDefinitionsCount: number;
     pythonExtensionInstalled: boolean;
     pythonInterpreterPath?: string;
     behaveExecution: string;
@@ -106,12 +108,24 @@ export class DiagnosticEngine {
         }
 
         let indexedDefinitionsCount = 0;
+        let unsupportedDefinitionsCount = 0;
+        let unsafeRegexDefinitionsCount = 0;
         if (symbolCache) {
             try {
                 const allDefs = await symbolCache.getAllStepDefinitions();
                 indexedDefinitionsCount = allDefs.length;
+                for (const def of allDefs) {
+                    if (!def.evaluable) {
+                        unsupportedDefinitionsCount++;
+                        if (def.regexSafetyIssue && def.regexSafetyIssue.code !== 'syntax_error') {
+                            unsafeRegexDefinitionsCount++;
+                        }
+                    }
+                }
             } catch {
                 indexedDefinitionsCount = 0;
+                unsupportedDefinitionsCount = 0;
+                unsafeRegexDefinitionsCount = 0;
             }
         }
 
@@ -185,6 +199,14 @@ export class DiagnosticEngine {
             recommendations.push('Ensure your Python functions are decorated with @given, @when, @then, or @step decorators using string literals.');
         }
 
+        if (unsafeRegexDefinitionsCount > 0) {
+            warnings.push(`${unsafeRegexDefinitionsCount} step definition(s) were rejected by the ReDoS regex safety guard to protect Extension Host responsiveness.`);
+            recommendations.push('Simplify nested quantifiers, overlapping alternations inside repetitions, or excessive wildcards in your @given/@when/@then regex decorators.');
+        } else if (unsupportedDefinitionsCount > 0) {
+            warnings.push(`${unsupportedDefinitionsCount} step definition(s) use unsupported dynamic expressions or invalid regex syntax and cannot be statically matched.`);
+            recommendations.push('Prefer literal parse, cfparse, or valid regular expression strings in Behave step decorators.');
+        }
+
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
         let nativeBehaveConfigStatus = 'None detected';
@@ -207,6 +229,8 @@ export class DiagnosticEngine {
             featureFilesCount,
             stepFilesCount,
             indexedDefinitionsCount,
+            unsupportedDefinitionsCount,
+            unsafeRegexDefinitionsCount,
             pythonExtensionInstalled,
             pythonInterpreterPath: pythonInterpreterPath ? redactPath(pythonInterpreterPath) : undefined,
             behaveExecution,
@@ -236,6 +260,9 @@ export class DiagnosticEngine {
         lines.push(`Feature Files Found     : ${report.featureFilesCount}`);
         lines.push(`Step Files Discovered   : ${report.stepFilesCount}`);
         lines.push(`Indexed Definitions     : ${report.indexedDefinitionsCount}`);
+        if (report.unsupportedDefinitionsCount > 0) {
+            lines.push(`Unsupported Matchers    : ${report.unsupportedDefinitionsCount} (${report.unsafeRegexDefinitionsCount} rejected for regex safety)`);
+        }
         lines.push(`Configured stepGlobs    : ${JSON.stringify(report.stepGlobs)}`);
         lines.push(`Configured ignoreGlobs  : ${JSON.stringify(report.ignoreGlobs)}`);
         lines.push('');

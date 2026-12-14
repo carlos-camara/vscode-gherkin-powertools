@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { compileSafeRegex, normalizeGlobForSafeRegex, safeRegexTest } from './utils/safeRegex';
 
 interface FeatureFileDiagnostics {
     includedCount: number;
@@ -65,7 +66,7 @@ export class FeatureDiscoveryService {
     }
 
     public globToRegex(glob: string): RegExp {
-        const normalized = glob.replace(/\\/g, '/').trim();
+        const normalized = normalizeGlobForSafeRegex(glob);
         let pattern = normalized;
         if (pattern.startsWith('**/')) {
             pattern = pattern.substring(3);
@@ -98,7 +99,11 @@ export class FeatureDiscoveryService {
                 regexStr += c;
             }
         }
-        return new RegExp(`(?:^|/)${regexStr}$`, 'i');
+        const compiled = compileSafeRegex(`(?:^|/)${regexStr}$`, {
+            flags: 'i',
+            strictWildcards: true
+        });
+        return compiled.ok && compiled.regex ? compiled.regex : /^(?!)$/;
     }
 
     public isIgnored(uri: vscode.Uri, ignoreGlobs?: string[]): boolean {
@@ -125,7 +130,10 @@ export class FeatureDiscoveryService {
             // 2. Check general glob pattern
             try {
                 const regex = this.globToRegex(glob);
-                if (regex.test(pathString) || regex.test(uri.path)) {
+                if (
+                    safeRegexTest(regex, pathString, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched ||
+                    safeRegexTest(regex, uri.path, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched
+                ) {
                     return true;
                 }
             } catch (err) {

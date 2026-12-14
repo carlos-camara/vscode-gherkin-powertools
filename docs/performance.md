@@ -175,6 +175,24 @@ Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: 
 - **10,000 cases:** discovery `<= 3,000 ms`, cold `<= 40,000 ms`, warm `<= 5,000 ms`, incremental `<= 1,500 ms`
 - **Excluded folders:** `0` leaked excluded files, discovery `<= 1,500 ms`, cold `<= 3,000 ms`
 
+## Regular Expression Hardening & ReDoS Protection
+
+User-authored Behave `re` step decorators, `parse`/`cfparse` templates, and custom `ignoreGlobs` patterns are validated and executed through a three-layer defense (`src/utils/safeRegex.ts`) so pathological backtracking cannot stall the VS Code Extension Host:
+
+1. **Compile-Time Static AST Validation (`analyzeRegexSafety` / `compileSafeRegex`)**:
+   - A recursive-descent regular expression parser inspects pattern structure before execution and rejects patterns with nested unbounded quantifiers without a disjoint mandatory delimiter (e.g. `(a+)+`, `([a-z]+)*`, `(\w+\s*)+`, `(\w+,\w+)+`), nullable quantified groups (`(a*)+`, `(a?)+`), or overlapping alternations under unbounded repetition (`(a|aa)+`, `(\w|[a-z])+`).
+   - It also rejects quantified backreferences (`(a+)\1+`), adjacent overlapping unbounded quantifiers (`\w+\w+`, `a+a+`), excessive broad wildcards (`> 3` in user `re` or glob patterns), excessive nesting depth (`> 20`), excessive repetition bounds (`> 1000`), or length `> 2048`.
+   - Valid complex real-world matchers are preserved without false positives, including named capture groups (`(?P<name>...)`), email/UUID/ISO-8601 regexes, disjoint alternations, negative lookaheads, and delimiter-separated linear repetitions (e.g. `cfparse` comma lists and domain labels `(?:[a-z0-9-]+\.)+[a-z]{2,6}`).
+   - Built-in float specifiers (`:Number`, `:f`, `:g`, `:e`, `:F`) in `compileBehavePatternToRegex` use linear `\d+(?:\.\d*)?` instead of quadratic `\d+\.?\d*`.
+2. **`O(N)` Ordered Literal Pre-Filter**:
+   - Top-level mandatory literals are extracted during compilation and verified via `indexOf` before invoking regex matching, rejecting long non-matching step lines in `< 0.1 ms`.
+3. **Bounded V8 VM Timeout Isolation & Runtime Circuit Breaker (`safeRegexTest` / `safeRegexExec`)**:
+   - Inputs exceeding `65,536` characters return `{ matched: false, abortedReason: 'input_too_long' }` without silent false matches.
+   - Long inputs (`>= 512` chars) or multi-wildcard patterns on medium inputs (`>= 128` chars for 2+ wildcards, `>= 64` chars for 3+ wildcards) run inside a reusable V8 `vm.Context` with a `25 ms` execution timeout.
+   - If a cached `StepDefinition` ever times out at runtime, `SymbolCache` trips its per-definition circuit breaker (`evaluable = false`, `regex = undefined`, `regexSafetyIssue.code = 'runtime_timeout'`) so the offending pattern cannot repeatedly stall the host.
+4. **Visible Reporting**:
+   - Rejected or timed-out patterns are logged at `warn` level, annotated in **Hover** and **Completion** popups (`Unsupported Matcher`), exposed via `SymbolCache.getUnsupportedStepDefinitions()`, and summarized in **Gherkin PowerTools: Diagnose Workspace** (`Unsupported Matchers` + actionable warning).
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

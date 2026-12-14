@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { SymbolCache, StepDefinition, extractStepParameters, compileBehavePatternToRegex } from './cache';
 import { dialectService } from './dialect';
+import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 
 export interface ComputedInlayHint {
     line: number;
@@ -9,48 +10,74 @@ export interface ComputedInlayHint {
     tooltip: string;
 }
 
+interface CompiledCapturingRegex {
+    regex: RegExp;
+    unboundedWildcardCount: number;
+    requiredLiterals: string[];
+}
+
 /**
  * Compiles a Behave `parse`/`cfparse` pattern into a capturing RegExp with `d` (hasIndices)
- * or incremental segment matching so exact character offsets of each argument can be located.
+ * using safe static ReDoS validation so exact character offsets of each argument can be located
+ * without risking Extension Host stalls.
  */
-function buildCapturingRegexForParse(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): RegExp | null {
+function buildCapturingRegexForParse(
+    rawPattern: string,
+    matcherType: 'parse' | 'cfparse' | 're'
+): CompiledCapturingRegex | null {
     if (matcherType === 're') {
-        try {
-            // Convert Python named capture groups `(?P<name>...)` to JS named groups `(?<name>...)`
-            // so preceding unnamed capturing groups never shift parameter indices.
-            const source = rawPattern.replace(/\(\?P<([^>]+)>/g, '(?<$1>');
-            return new RegExp('^' + source + '$', 'id');
-        } catch {
+        // Convert Python named capture groups `(?P<name>...)` to JS named groups `(?<name>...)`
+        // so preceding unnamed capturing groups never shift parameter indices.
+        const source = rawPattern.replace(/\(\?P<([^>]+)>/g, '(?<$1>');
+        const compiled = compileSafeRegex(source, {
+            flags: 'id',
+            anchorFullMatch: true,
+            strictWildcards: true
+        });
+        if (!compiled.ok || !compiled.regex) {
             return null;
         }
+        return {
+            regex: compiled.regex,
+            unboundedWildcardCount: compiled.unboundedWildcardCount,
+            requiredLiterals: compiled.requiredLiterals
+        };
     }
 
-    try {
-        // Wrap each placeholder's compiled atom in a capturing group
-        const parts: string[] = [];
-        const tokenRegex = /\{[^}]+\}/g;
-        let lastIdx = 0;
-        let match: RegExpExecArray | null;
+    // Wrap each placeholder's compiled atom in a capturing group
+    const parts: string[] = [];
+    const tokenRegex = /\{[^}]+\}/g;
+    let lastIdx = 0;
+    let match: RegExpExecArray | null;
 
-        while ((match = tokenRegex.exec(rawPattern)) !== null) {
-            const literal = rawPattern.slice(lastIdx, match.index);
-            if (literal) {
-                parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-            }
-            const compiledAtom = compileBehavePatternToRegex(match[0], matcherType);
-            parts.push(`(${compiledAtom})`);
-            lastIdx = match.index + match[0].length;
+    while ((match = tokenRegex.exec(rawPattern)) !== null) {
+        const literal = rawPattern.slice(lastIdx, match.index);
+        if (literal) {
+            parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
         }
+        const compiledAtom = compileBehavePatternToRegex(match[0], matcherType);
+        parts.push(`(${compiledAtom})`);
+        lastIdx = match.index + match[0].length;
+    }
 
-        const tail = rawPattern.slice(lastIdx);
-        if (tail) {
-            parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-        }
+    const tail = rawPattern.slice(lastIdx);
+    if (tail) {
+        parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+    }
 
-        return new RegExp('^' + parts.join('') + '$', 'id');
-    } catch {
+    const compiled = compileSafeRegex(parts.join(''), {
+        flags: 'id',
+        anchorFullMatch: true,
+        strictWildcards: false
+    });
+    if (!compiled.ok || !compiled.regex) {
         return null;
     }
+    return {
+        regex: compiled.regex,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        requiredLiterals: compiled.requiredLiterals
+    };
 }
 
 /**
@@ -63,20 +90,29 @@ export function computeStepInlayHints(
     stepText: string,
     stepDef: StepDefinition
 ): ComputedInlayHint[] {
+    if (stepDef.evaluable === false) {
+        return [];
+    }
+
     const params = extractStepParameters(stepDef.rawPattern, stepDef.matcherType);
     if (params.length === 0) {
         return [];
     }
 
-    const capturingRegex = buildCapturingRegexForParse(stepDef.rawPattern, stepDef.matcherType);
-    if (!capturingRegex) {
+    const compiled = buildCapturingRegexForParse(stepDef.rawPattern, stepDef.matcherType);
+    if (!compiled) {
         return [];
     }
 
-    const match = capturingRegex.exec(stepText) as (RegExpExecArray & {
+    const execResult = safeRegexExec(compiled.regex, stepText, {
+        requiredLiterals: compiled.requiredLiterals,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        caseInsensitive: true
+    });
+    const match = execResult.value as (RegExpExecArray & {
         indices?: Array<[number, number] | undefined> & { groups?: Record<string, [number, number] | undefined> };
     }) | null;
-    if (!match || !match.indices) {
+    if (!execResult.matched || !match || !match.indices) {
         return [];
     }
 

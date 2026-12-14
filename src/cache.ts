@@ -8,6 +8,11 @@ import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { generateStepDefId } from './utils/stepIdentity';
+import {
+    compileSafeRegex,
+    safeRegexTest,
+    RegexSafetyIssue
+} from './utils/safeRegex';
 export interface StepParameterInfo {
     name: string;
     typeHint?: string;
@@ -51,9 +56,9 @@ export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'pa
                 if (baseSpec === 'd' || baseSpec === 'n') {
                     atom = '[+-]?\\d+';
                 } else if (baseSpec === 'Number') {
-                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)';
+                    atom = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)';
                 } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
-                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+                    atom = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
                 } else if (baseSpec === 'w') {
                     atom = '\\w+';
                 } else if (baseSpec === 'S') {
@@ -156,6 +161,9 @@ export interface StepDefinition {
     regex?: RegExp;
     evaluable: boolean;
     compilationError?: string;
+    regexSafetyIssue?: RegexSafetyIssue;
+    unboundedWildcardCount?: number;
+    requiredLiterals?: string[];
     decoratorRange: vscode.Range;
     functionRange?: vscode.Range;
     functionName?: string;
@@ -501,18 +509,36 @@ export class SymbolCache {
                     let regex: RegExp | undefined;
                     let evaluable = true;
                     let compilationError: string | undefined;
+                    let regexSafetyIssue: RegexSafetyIssue | undefined;
+                    let unboundedWildcardCount = 0;
+                    let requiredLiterals: string[] | undefined;
 
                     if (!dec.isStringLiteral) {
                         evaluable = false;
                         compilationError = 'Dynamic Python expression is not supported';
                         logger.debug(`Skipping dynamic expression for step: ${rawPattern}.`);
                     } else {
-                        try {
-                            regex = new RegExp('^' + regexPattern + '$', 'i');
-                        } catch (e: any) {
+                        const compiled = compileSafeRegex(regexPattern, {
+                            flags: 'i',
+                            anchorFullMatch: true,
+                            strictWildcards: matcherType === 're'
+                        });
+                        if (compiled.ok && compiled.regex) {
+                            regex = compiled.regex;
+                            unboundedWildcardCount = compiled.unboundedWildcardCount;
+                            requiredLiterals = compiled.requiredLiterals;
+                        } else {
                             evaluable = false;
-                            compilationError = e.message;
-                            logger.debug(`Skipping regex compilation for step: ${rawPattern}. Error: ${e.message}`);
+                            regexSafetyIssue = compiled.issue;
+                            const isSyntax = compiled.issue?.code === 'syntax_error';
+                            compilationError = isSyntax
+                                ? (compiled.issue?.message || 'Invalid regular expression')
+                                : `Unsafe regular expression rejected (${compiled.issue?.code || 'unsafe'}): ${compiled.issue?.message || 'Potential catastrophic backtracking'}`;
+                            if (isSyntax) {
+                                logger.debug(`Skipping regex compilation for step: ${rawPattern}. Error: ${compilationError}`);
+                            } else {
+                                logger.warn(`Rejected unsafe regex pattern in ${uri.fsPath}:${dec.startLine + 1} (${compiled.issue?.code}): ${rawPattern}`);
+                            }
                         }
                     }
 
@@ -530,6 +556,9 @@ export class SymbolCache {
                         regex,
                         evaluable,
                         compilationError,
+                        regexSafetyIssue,
+                        unboundedWildcardCount,
+                        requiredLiterals,
                         decoratorRange,
                         functionRange,
                         functionName,
@@ -622,8 +651,26 @@ export class SymbolCache {
             if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
                 continue;
             }
-            if (def.evaluable && def.regex && def.regex.test(stepText)) {
-                matches.push(def);
+            if (def.evaluable && def.regex) {
+                const matchResult = safeRegexTest(def.regex, stepText, {
+                    requiredLiterals: def.requiredLiterals,
+                    unboundedWildcardCount: def.unboundedWildcardCount,
+                    caseInsensitive: true
+                });
+                if (matchResult.timedOut) {
+                    def.evaluable = false;
+                    def.regex = undefined;
+                    def.regexSafetyIssue = {
+                        code: 'runtime_timeout',
+                        message: 'Pattern matching exceeded the safe runtime budget and was disabled to keep the Extension Host responsive.'
+                    };
+                    def.compilationError = `Unsafe regular expression rejected (runtime_timeout): ${def.regexSafetyIssue.message}`;
+                    logger.warn(`Disabled slow regex step definition in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} after runtime timeout: ${def.rawPattern}`);
+                    continue;
+                }
+                if (matchResult.matched) {
+                    matches.push(def);
+                }
             }
         }
         return matches;
@@ -641,6 +688,15 @@ export class SymbolCache {
             ...this.semanticBuckets.then,
             ...this.semanticBuckets.step
         ];
+    }
+
+    /**
+     * Returns all indexed step definitions that could not be safely compiled or evaluated
+     * (dynamic expressions, syntax errors, or ReDoS-rejected / timed-out patterns).
+     */
+    public async getUnsupportedStepDefinitions(): Promise<StepDefinition[]> {
+        const all = await this.getAllStepDefinitions();
+        return all.filter(def => !def.evaluable);
     }
 }
 

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceGraph, StepDefNode } from './graph';
 import { SymbolCache, compileBehavePatternToRegex, extractStepParameters } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -78,15 +79,24 @@ export function rewriteStepUsageForRename(
         parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
     }
 
-    let match: RegExpExecArray | null;
-    try {
-        match = new RegExp('^' + parts.join('') + '$', 'i').exec(oldStepText);
-    } catch {
+    const compiled = compileSafeRegex(parts.join(''), {
+        flags: 'i',
+        anchorFullMatch: true,
+        strictWildcards: false
+    });
+    if (!compiled.ok || !compiled.regex) {
         return null;
     }
-    if (!match) {
+
+    const execResult = safeRegexExec(compiled.regex, oldStepText, {
+        requiredLiterals: compiled.requiredLiterals,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        caseInsensitive: true
+    });
+    if (!execResult.matched || !execResult.value) {
         return null;
     }
+    const match = execResult.value;
 
     const capturedByName = new Map<string, string>();
     for (let idx = 0; idx < paramOrder.length; idx++) {
