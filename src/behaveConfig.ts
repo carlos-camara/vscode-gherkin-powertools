@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { BoundedAsyncProbeCache, readTextFileAsync } from './utils/asyncFs';
 
 export interface BehaveProjectConfig {
     sourceFile: string;
@@ -158,33 +159,74 @@ function stripTomlQuotes(val: string): string {
     return cleaned;
 }
 
+const behaveConfigProbeCache = new BoundedAsyncProbeCache<BehaveProjectConfig | null>(5_000, 32);
+
+export function clearBehaveProjectConfigCache(): void {
+    behaveConfigProbeCache.clear();
+}
+
 /**
- * Discovers and parses native Behave configuration files in a workspace root
- * following Behave's precedence (`behave.ini` > `.behaverc` > `setup.cfg` > `pyproject.toml`).
+ * Asynchronously discovers and parses native Behave configuration files in a workspace root
+ * following Behave's strict precedence (`behave.ini` > `.behaverc` > `setup.cfg` > `pyproject.toml`).
+ * Uses a bounded short-TTL probe cache with in-flight coalescing to avoid repeated disk probes.
  */
-export function loadBehaveProjectConfig(workspaceRoot: string): BehaveProjectConfig | null {
-    for (const candidate of INI_CANDIDATES) {
-        const fullPath = path.join(workspaceRoot, candidate);
-        if (fs.existsSync(fullPath)) {
-            try {
-                const parsed = parseBehaveIniContent(fs.readFileSync(fullPath, 'utf8'), fullPath);
+export async function loadBehaveProjectConfigAsync(workspaceRoot: string): Promise<BehaveProjectConfig | null> {
+    return behaveConfigProbeCache.getOrProbe(workspaceRoot, async () => {
+        for (const candidate of INI_CANDIDATES) {
+            const fullPath = path.join(workspaceRoot, candidate);
+            const readRes = await readTextFileAsync(fullPath);
+            if (readRes.ok) {
+                const parsed = parseBehaveIniContent(readRes.value, fullPath);
                 if (parsed) {
                     return parsed;
                 }
-            } catch {
-                // Ignore unreadable files
             }
         }
+
+        const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
+        const pyRes = await readTextFileAsync(pyprojectPath);
+        if (pyRes.ok) {
+            return parsePyprojectBehaveContent(pyRes.value, pyprojectPath);
+        }
+
+        return null;
+    });
+}
+
+/**
+ * Synchronous Behave project config lookup backed by the shared short-TTL probe cache
+ * so synchronous callers (e.g. `getStepGlobs()`) avoid repeated blocking disk probes.
+ * Prefer `loadBehaveProjectConfigAsync()` in async code paths.
+ */
+export function loadBehaveProjectConfig(workspaceRoot: string): BehaveProjectConfig | null {
+    const cached = behaveConfigProbeCache.getCached(workspaceRoot);
+    if (cached.hit) {
+        return cached.value;
     }
 
-    const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
-    if (fs.existsSync(pyprojectPath)) {
+    let result: BehaveProjectConfig | null = null;
+    for (const candidate of INI_CANDIDATES) {
+        const fullPath = path.join(workspaceRoot, candidate);
         try {
-            return parsePyprojectBehaveContent(fs.readFileSync(pyprojectPath, 'utf8'), pyprojectPath);
+            const parsed = parseBehaveIniContent(fs.readFileSync(fullPath, 'utf8'), fullPath);
+            if (parsed) {
+                result = parsed;
+                break;
+            }
         } catch {
-            return null;
+            // Missing or unreadable candidate — continue down precedence chain
         }
     }
 
-    return null;
+    if (!result) {
+        const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
+        try {
+            result = parsePyprojectBehaveContent(fs.readFileSync(pyprojectPath, 'utf8'), pyprojectPath);
+        } catch {
+            result = null;
+        }
+    }
+
+    behaveConfigProbeCache.setCached(workspaceRoot, result);
+    return result;
 }

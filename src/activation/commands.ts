@@ -136,7 +136,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             });
             if (selection) {
                 const uri = vscode.Uri.parse(selection.node.uri);
-                if (isDeletedWorkspaceFeatureFile(uri)) {
+                if (await isDeletedWorkspaceFeatureFile(uri)) {
                     vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
                     return;
                 }
@@ -168,14 +168,14 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         // Behave execution commands
-        vscode.commands.registerCommand('gherkinPowerTools.runFeature', (uri?: vscode.Uri) => {
+        vscode.commands.registerCommand('gherkinPowerTools.runFeature', async (uri?: vscode.Uri) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
             if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
                 vscode.window.showInformationMessage("Open a .feature file to run it.");
                 return;
             }
-            if (isDeletedWorkspaceFeatureFile(finalUri)) {
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
                 return;
             }
@@ -190,7 +190,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 vscode.window.showInformationMessage("Open a .feature file to run a scenario.");
                 return;
             }
-            if (isDeletedWorkspaceFeatureFile(finalUri)) {
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
                 return;
             }
@@ -226,7 +226,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 vscode.window.showInformationMessage("Open a .feature file to debug a scenario.");
                 return false;
             }
-            if (isDeletedWorkspaceFeatureFile(finalUri)) {
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
                 return false;
             }
@@ -241,14 +241,14 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             return debugBehave(finalUri, finalLine, configService, onEvent, token, preSnapshottedAdditionalArgs);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
+        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', async (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
             if (!checkWorkspaceTrust()) return false;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
             if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
                 vscode.window.showInformationMessage("Open a .feature file to debug it.");
                 return false;
             }
-            if (isDeletedWorkspaceFeatureFile(finalUri)) {
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
                 return false;
             }

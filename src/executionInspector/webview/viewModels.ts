@@ -190,14 +190,19 @@ export function buildInspectorSnapshot(
                             exists: true,
                             contentHash: crypto.createHash('sha256').update(openDoc.getText(), 'utf8').digest('hex')
                         };
-                    } else if (fs.existsSync(parsedUri.fsPath)) {
-                        const rawBuf = fs.readFileSync(parsedUri.fsPath);
-                        liveProbe = {
-                            exists: true,
-                            contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex')
-                        };
                     } else {
-                        liveProbe = { exists: false };
+                        try {
+                            const rawBuf = fs.readFileSync(parsedUri.fsPath);
+                            liveProbe = {
+                                exists: true,
+                                contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex')
+                            };
+                        } catch (readErr: unknown) {
+                            const errCode = (readErr as { code?: string } | null)?.code;
+                            liveProbe = (errCode === 'ENOENT' || errCode === 'ENOTDIR')
+                                ? { exists: false }
+                                : undefined;
+                        }
                     }
                 } catch {
                     liveProbe = undefined;

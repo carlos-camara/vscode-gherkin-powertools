@@ -193,6 +193,17 @@ User-authored Behave `re` step decorators, `parse`/`cfparse` templates, and cust
 4. **Visible Reporting**:
    - Rejected or timed-out patterns are logged at `warn` level, annotated in **Hover** and **Completion** popups (`Unsupported Matcher`), exposed via `SymbolCache.getUnsupportedStepDefinitions()`, and summarized in **Gherkin PowerTools: Diagnose Workspace** (`Unsupported Matchers` + actionable warning).
 
+## Non-Blocking Filesystem Operations & Probe Caching
+
+Critical execution, test-discovery, onboarding, diagnostics, and source-navigation paths avoid blocking synchronous filesystem calls on the Extension Host main thread (`src/utils/asyncFs.ts`):
+
+- **Async Interpreter & Execution Probes (`src/execution.ts`)**: `validateExplicitExecutable()`, `detectLocalWorkspaceVenvPython()`, `isDeletedWorkspaceFeatureFile()`, and `debugBehave()` event-file polling all use non-blocking `fs.promises` APIs.
+  `detectLocalWorkspaceVenvPython()` caches outcomes in a bounded short-TTL `BoundedAsyncProbeCache` (`5 s`, max `32` roots) with in-flight coalescing so concurrent or repeated runs do not re-stat `.venv`/`venv`/`env`, while never caching transient I/O errors.
+- **Error & Remote Distinctions**: `probeFileStat()`, `readTextFileAsync()`, and `readFileBufferAsync()` distinguish `missing` (`ENOENT`/`ENOTDIR`), `permission_denied` (`EACCES`/`EPERM`), and transient `error` results cleanly so permission errors are never misclassified as deleted files.
+  Non-`file:` workspace URIs (e.g. `vscode-remote://`) skip local `fs` probes completely.
+- **Async Test Parsing, Onboarding, Config & Diagnostics**: File parsing and pre-run source snapshots (`src/testController.ts`), Python step scanning (`findPythonFilesAsync` in `src/onboarding.ts`), and native config discovery (`loadBehaveProjectConfigAsync` with a shared `5 s` bounded cache in `src/behaveConfig.ts`) run asynchronously.
+  Workspace diagnostics (`src/diagnostics.ts`) and Inspector source navigation (`src/executionInspector/webview/controller.ts`) also use non-blocking `fs.promises` reads.
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

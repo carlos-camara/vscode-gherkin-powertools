@@ -56,7 +56,7 @@ export class BehaveFileDiscoveryService {
 
         // Enrich discovery with paths declared in behave.ini / .behaverc / setup.cfg / pyproject.toml
         const folder = uri ? vscode.workspace.getWorkspaceFolder(uri) : vscode.workspace.workspaceFolders?.[0];
-        if (folder) {
+        if (folder && folder.uri.scheme === 'file') {
             const behaveCfg = loadBehaveProjectConfig(folder.uri.fsPath);
             if (behaveCfg && behaveCfg.paths.length > 0) {
                 for (const p of behaveCfg.paths) {

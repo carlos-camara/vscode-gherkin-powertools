@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import * as fs from 'fs';
 import * as path from 'path';
 import {
     ExecutionRun,
@@ -22,6 +21,7 @@ import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
+import { readFileBufferAsync } from '../../utils/asyncFs';
 import { dialectService } from '../../dialect';
 import {
     ExecutionSidebarVisibilitySource,
@@ -727,7 +727,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     return;
                 }
                 const isTerminal = isTerminalRunStatus(run.status);
-                const staleOrDeleted = isTerminal && this.isScenarioSourceStaleOrDeleted(run, scenario);
+                const staleOrDeleted = isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario);
                 let loc = step.implementationLocation;
                 if (!loc && !step.isHook && !staleOrDeleted) {
                     loc = await this.resolveStepImplementation(step, scenario, isTerminal);
@@ -754,7 +754,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     return;
                 }
                 const isTerminal = isTerminalRunStatus(run.status);
-                if (isTerminal && this.isScenarioSourceStaleOrDeleted(run, scenario)) {
+                if (isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario)) {
                     return; // Never reconstruct historical step locations from modified/deleted feature files
                 }
                 const resolved = await this.resolveStepImplementation(step, scenario, isTerminal);
@@ -912,7 +912,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
-    private isScenarioSourceStaleOrDeleted(run: ExecutionRun, scenario: ScenarioExecution): boolean {
+    private async isScenarioSourceStaleOrDeleted(run: ExecutionRun, scenario: ScenarioExecution): Promise<boolean> {
         if (!scenario.featureUri || !run.sourceSnapshots) {
             return false;
         }
@@ -925,16 +925,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (!parsedUri || parsedUri.scheme !== 'file') {
             return false;
         }
-        try {
-            if (!fs.existsSync(parsedUri.fsPath)) {
-                return true;
-            }
-            const rawBuf = fs.readFileSync(parsedUri.fsPath);
-            const liveHash = crypto.createHash('sha256').update(rawBuf).digest('hex');
-            return Boolean(recorded.contentHash && recorded.contentHash !== liveHash);
-        } catch {
-            return false;
+        const readRes = await readFileBufferAsync(parsedUri.fsPath);
+        if (!readRes.ok) {
+            return readRes.kind === 'missing';
         }
+        const liveHash = crypto.createHash('sha256').update(readRes.value).digest('hex');
+        return Boolean(recorded.contentHash && recorded.contentHash !== liveHash);
     }
 
     private async openSourceUri(rawUri: string, line?: number): Promise<void> {
@@ -942,25 +938,24 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (!uri) {
             return;
         }
-        if (uri.scheme === 'file' && !fs.existsSync(uri.fsPath)) {
-            this.pushUpdateImmediate();
-            vscode.window.showWarningMessage(
-                `Source file no longer exists on disk (${path.basename(uri.fsPath)}). Historical execution results remain preserved.`
-            );
-            return;
-        }
 
         const selectedRun = this.store.getSelectedRun();
         let isStaleHistorical = false;
-        if (selectedRun && isTerminalRunStatus(selectedRun.status) && selectedRun.sourceSnapshots && uri.scheme === 'file') {
-            const canonicalKey = normalizeCanonicalComparisonUri(uri.toString());
-            const recorded = selectedRun.sourceSnapshots[canonicalKey];
-            if (recorded?.contentHash) {
-                try {
-                    const liveHash = crypto.createHash('sha256').update(fs.readFileSync(uri.fsPath)).digest('hex');
+        if (uri.scheme === 'file') {
+            const readRes = await readFileBufferAsync(uri.fsPath);
+            if (!readRes.ok && readRes.kind === 'missing') {
+                this.pushUpdateImmediate();
+                vscode.window.showWarningMessage(
+                    `Source file no longer exists on disk (${path.basename(uri.fsPath)}). Historical execution results remain preserved.`
+                );
+                return;
+            }
+            if (readRes.ok && selectedRun && isTerminalRunStatus(selectedRun.status) && selectedRun.sourceSnapshots) {
+                const canonicalKey = normalizeCanonicalComparisonUri(uri.toString());
+                const recorded = selectedRun.sourceSnapshots[canonicalKey];
+                if (recorded?.contentHash) {
+                    const liveHash = crypto.createHash('sha256').update(readRes.value).digest('hex');
                     isStaleHistorical = liveHash !== recorded.contentHash;
-                } catch {
-                    isStaleHistorical = false;
                 }
             }
         }

@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
+import { probeFileStat, readTextFileAsync } from './utils/asyncFs';
 
 export interface OnboardingAnalysis {
     isBehaveProject: boolean;
@@ -13,14 +14,14 @@ export interface OnboardingAnalysis {
     hasEnvironmentPy: boolean;
 }
 
-function findPythonFilesSync(dir: string, ignoreGlobs: string[], maxFiles: number = 200): string[] {
+async function findPythonFilesAsync(dir: string, ignoreGlobs: string[], maxFiles: number = 200): Promise<string[]> {
     const results: string[] = [];
 
-    function traverse(currentDir: string) {
+    async function traverse(currentDir: string): Promise<void> {
         if (results.length >= maxFiles) return;
         let entries: fs.Dirent[];
         try {
-            entries = fs.readdirSync(currentDir, { withFileTypes: true });
+            entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
         } catch {
             return;
         }
@@ -37,14 +38,14 @@ function findPythonFilesSync(dir: string, ignoreGlobs: string[], maxFiles: numbe
                 if (['node_modules', '.venv', 'venv', 'env', '.git'].includes(entry.name)) {
                     continue;
                 }
-                traverse(fullPath);
+                await traverse(fullPath);
             } else if (entry.isFile() && entry.name.endsWith('.py')) {
                 results.push(fullPath);
             }
         }
     }
 
-    traverse(dir);
+    await traverse(dir);
     return results;
 }
 
@@ -53,27 +54,27 @@ export class BehaveDetector {
         let isBehaveProject = false;
         let hasManifest = false;
         let hasEnvironmentPy = false;
+        const isLocalFile = folderUri.scheme === 'file';
 
-        // 1. Check manifests
-        const manifestNames = ['requirements.txt', 'Pipfile', 'pyproject.toml', 'setup.py', 'setup.cfg'];
-        for (const name of manifestNames) {
-            const filePath = path.join(folderUri.fsPath, name);
-            if (fs.existsSync(filePath)) {
-                try {
-                    const content = fs.readFileSync(filePath, 'utf8');
-                    if (/\bbehave\b/i.test(content)) {
-                        hasManifest = true;
-                        isBehaveProject = true;
-                        break;
-                    }
-                } catch {
-                    // Ignore read errors
+        // 1. Check manifests (non-blocking)
+        if (isLocalFile) {
+            const manifestNames = ['requirements.txt', 'Pipfile', 'pyproject.toml', 'setup.py', 'setup.cfg'];
+            for (const name of manifestNames) {
+                const filePath = path.join(folderUri.fsPath, name);
+                const readRes = await readTextFileAsync(filePath);
+                if (readRes.ok && /\bbehave\b/i.test(readRes.value)) {
+                    hasManifest = true;
+                    isBehaveProject = true;
+                    break;
                 }
             }
         }
 
         // 2. Check environment.py
-        if (fs.existsSync(path.join(folderUri.fsPath, 'environment.py'))) {
+        const rootEnvProbe = isLocalFile
+            ? await probeFileStat(path.join(folderUri.fsPath, 'environment.py'))
+            : { kind: 'missing' as const };
+        if (rootEnvProbe.kind === 'file') {
             hasEnvironmentPy = true;
             isBehaveProject = true;
         } else {
@@ -107,19 +108,18 @@ export class BehaveDetector {
                 pyFilePaths = [];
             }
 
-            if (pyFilePaths.length === 0 && fs.existsSync(folderUri.fsPath)) {
-                pyFilePaths = findPythonFilesSync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'], 50);
+            if (pyFilePaths.length === 0 && isLocalFile) {
+                const dirProbe = await probeFileStat(folderUri.fsPath);
+                if (dirProbe.kind === 'directory') {
+                    pyFilePaths = await findPythonFilesAsync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'], 50);
+                }
             }
 
             for (const pyPath of pyFilePaths) {
-                try {
-                    const content = fs.readFileSync(pyPath, 'utf8');
-                    if (/@(?:given|when|then|step)\b/i.test(content)) {
-                        isBehaveProject = true;
-                        break;
-                    }
-                } catch {
-                    // Ignore read errors
+                const readRes = await readTextFileAsync(pyPath);
+                if (readRes.ok && /@(?:given|when|then|step)\b/i.test(readRes.value)) {
+                    isBehaveProject = true;
+                    break;
                 }
             }
         }
@@ -134,6 +134,7 @@ export class BehaveDetector {
     ): Promise<{ uncoveredStepFiles: string[]; suggestedStepGlobs: string[] }> {
         const uncoveredStepFiles: string[] = [];
         const suggestedDirs = new Set<string>();
+        const isLocalFile = folderUri.scheme === 'file';
 
         let candidatePyPaths: string[] = [];
         try {
@@ -149,13 +150,20 @@ export class BehaveDetector {
             candidatePyPaths = [];
         }
 
-        if (candidatePyPaths.length === 0 && fs.existsSync(folderUri.fsPath)) {
-            candidatePyPaths = findPythonFilesSync(folderUri.fsPath, ignoreGlobs, 200);
+        if (candidatePyPaths.length === 0 && isLocalFile) {
+            const dirProbe = await probeFileStat(folderUri.fsPath);
+            if (dirProbe.kind === 'directory') {
+                candidatePyPaths = await findPythonFilesAsync(folderUri.fsPath, ignoreGlobs, 200);
+            }
         }
 
         for (const pyPath of candidatePyPaths) {
+            const readRes = await readTextFileAsync(pyPath);
+            if (!readRes.ok) {
+                continue;
+            }
             try {
-                const content = fs.readFileSync(pyPath, 'utf8');
+                const content = readRes.value;
                 const pyUri = vscode.Uri.file(pyPath);
                 if (/@(?:given|when|then|step)\b/i.test(content) || path.basename(pyPath) === 'environment.py') {
                     const relativePath = path.relative(folderUri.fsPath, pyPath).replace(/\\/g, '/');
@@ -293,23 +301,18 @@ export async function showOnboardingNotificationIfNeeded(
                 if (selection === '⚙️ Settings') {
                     const vscodeDir = path.join(folder.uri.fsPath, '.vscode');
                     const settingsPath = path.join(vscodeDir, 'settings.json');
-                    let existing = '';
-                    if (fs.existsSync(settingsPath)) {
-                        try { existing = fs.readFileSync(settingsPath, 'utf8'); } catch { existing = ''; }
-                    } else if (!fs.existsSync(vscodeDir)) {
-                        fs.mkdirSync(vscodeDir, { recursive: true });
-                    }
+                    const existingRead = await readTextFileAsync(settingsPath);
+                    const existing = existingRead.ok ? existingRead.value : '';
+                    await fs.promises.mkdir(vscodeDir, { recursive: true });
                     const merged = mergeSettingsJson(existing, analysis.suggestedStepGlobs);
-                    fs.writeFileSync(settingsPath, merged, 'utf8');
+                    await fs.promises.writeFile(settingsPath, merged, 'utf8');
                     vscode.window.showInformationMessage('Workspace settings updated with suggested step definitions pattern.');
                 } else if (selection === '📄 Config') {
                     const configPath = path.join(folder.uri.fsPath, '.gherkin-powertoolsrc.json');
-                    let existing = '';
-                    if (fs.existsSync(configPath)) {
-                        try { existing = fs.readFileSync(configPath, 'utf8'); } catch { existing = ''; }
-                    }
+                    const existingRead = await readTextFileAsync(configPath);
+                    const existing = existingRead.ok ? existingRead.value : '';
                     const merged = mergeProjectConfigFile(existing, analysis.suggestedStepGlobs);
-                    fs.writeFileSync(configPath, merged, 'utf8');
+                    await fs.promises.writeFile(configPath, merged, 'utf8');
                     vscode.window.showInformationMessage('.gherkin-powertoolsrc.json updated with suggested step definitions pattern.');
                 } else if (selection === '🩺 Diagnostics') {
                     vscode.commands.executeCommand('gherkinPowerTools.diagnoseWorkspace');
