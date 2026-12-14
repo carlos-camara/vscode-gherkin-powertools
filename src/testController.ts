@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import * as fs from 'fs';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
@@ -32,6 +31,7 @@ import {
 } from './executionInspector/models';
 import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -511,7 +511,7 @@ export class GherkinTestController {
         return file;
     }
 
-    private captureSourceFileSnapshot(uri: vscode.Uri): SourceFileSnapshot | undefined {
+    private async captureSourceFileSnapshot(uri: vscode.Uri): Promise<SourceFileSnapshot | undefined> {
         try {
             const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
             const openDoc = vscode.workspace.textDocuments.find(
@@ -527,15 +527,29 @@ export class GherkinTestController {
                     capturedAt: Date.now()
                 });
             }
-            if (uri.scheme === 'file' && fs.existsSync(uri.fsPath)) {
-                const rawBuf = fs.readFileSync(uri.fsPath);
-                const stat = fs.statSync(uri.fsPath);
+            if (uri.scheme === 'file') {
+                const [bufRes, statRes] = await Promise.all([
+                    readFileBufferAsync(uri.fsPath),
+                    probeFileStat(uri.fsPath)
+                ]);
+                if (bufRes.ok && statRes.kind === 'file') {
+                    return Object.freeze({
+                        uri: uri.toString(),
+                        canonicalUri,
+                        contentHash: crypto.createHash('sha256').update(bufRes.value).digest('hex'),
+                        byteLength: statRes.size,
+                        mtimeMs: statRes.mtimeMs,
+                        capturedAt: Date.now()
+                    });
+                }
+            } else {
+                const bytes = await vscode.workspace.fs.readFile(uri);
+                const rawBuf = Buffer.from(bytes);
                 return Object.freeze({
                     uri: uri.toString(),
                     canonicalUri,
                     contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex'),
-                    byteLength: stat.size,
-                    mtimeMs: stat.mtimeMs,
+                    byteLength: rawBuf.byteLength,
                     capturedAt: Date.now()
                 });
             }
@@ -554,18 +568,21 @@ export class GherkinTestController {
                 await this.parseTestsInDocumentContent(fileItem, openDoc);
                 return;
             }
-            if (fileItem.uri.scheme === 'file' && fs.existsSync(fileItem.uri.fsPath)) {
-                const diskText = fs.readFileSync(fileItem.uri.fsPath, 'utf8');
-                if (openDoc && openDoc.getText() === diskText) {
-                    await this.parseTestsInDocumentContent(fileItem, openDoc);
+            if (fileItem.uri.scheme === 'file') {
+                const diskRead = await readTextFileAsync(fileItem.uri.fsPath);
+                if (diskRead.ok) {
+                    const diskText = diskRead.value;
+                    if (openDoc && openDoc.getText() === diskText) {
+                        await this.parseTestsInDocumentContent(fileItem, openDoc);
+                        return;
+                    }
+                    await this.parseTestsInDocumentContent(fileItem, {
+                        uri: fileItem.uri,
+                        version: Date.now(),
+                        getText: () => diskText
+                    } as unknown as vscode.TextDocument);
                     return;
                 }
-                await this.parseTestsInDocumentContent(fileItem, {
-                    uri: fileItem.uri,
-                    version: Date.now(),
-                    getText: () => diskText
-                } as unknown as vscode.TextDocument);
-                return;
             }
             const doc = await vscode.workspace.openTextDocument(fileItem.uri);
             await this.parseTestsInDocumentContent(fileItem, doc);
@@ -746,7 +763,7 @@ export class GherkinTestController {
         line: number | undefined,
         refreshedFiles?: Set<string>
     ): Promise<{ ok: true; item: vscode.TestItem } | { ok: false; reason: string }> {
-        if (isDeletedWorkspaceFeatureFile(uri)) {
+        if (await isDeletedWorkspaceFeatureFile(uri)) {
             this.controller.items.delete(getCanonicalId(uri));
             return {
                 ok: false,
@@ -1248,7 +1265,7 @@ export class GherkinTestController {
         const missingFiles: string[] = [];
         const liveExecutionItems: vscode.TestItem[] = [];
         for (const item of executionItems) {
-            if (item.uri && isDeletedWorkspaceFeatureFile(item.uri)) {
+            if (item.uri && await isDeletedWorkspaceFeatureFile(item.uri)) {
                 this.controller.items.delete(getCanonicalId(item.uri));
                 const name = path.basename(item.uri.fsPath);
                 if (!missingFiles.includes(name)) {
@@ -1600,7 +1617,7 @@ export class GherkinTestController {
                         if (!target.uri) { continue; }
                         const canonical = ResourceIdentity.getCanonicalUriString(target.uri);
                         if (sourceSnapshots[canonical]) { continue; }
-                        const snap = this.captureSourceFileSnapshot(target.uri);
+                        const snap = await this.captureSourceFileSnapshot(target.uri);
                         if (snap) {
                             sourceSnapshots[canonical] = snap;
                         }

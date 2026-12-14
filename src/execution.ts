@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { BoundedAsyncProbeCache, probeFileStat } from './utils/asyncFs';
 import { stripAnsi } from './executionInspector/core';
 
 export type ExecutionFrameworkId = 'behave' | string;
@@ -420,10 +421,22 @@ export function terminateOwnedProcessTree(
     return true;
 }
 
+interface LocalVenvProbeOutcome {
+    executable: string | undefined;
+    hadTransientError: boolean;
+}
+
+const localVenvProbeCache = new BoundedAsyncProbeCache<LocalVenvProbeOutcome>(5_000, 32);
+
+export function clearExecutionProbeCaches(): void {
+    localVenvProbeCache.clear();
+}
+
 export function clearAllExecutionReservations(): void {
     activeExecutions.clear();
     reservationTokens.clear();
     reservationMeta.clear();
+    localVenvProbeCache.clear();
 }
 
 /**
@@ -638,11 +651,11 @@ function describeResolutionSource(source: ExecutionResolutionSource): string {
     }
 }
 
-function validateExplicitExecutable(
+async function validateExplicitExecutable(
     executable: string,
     source: ExecutionResolutionSource,
     uri: vscode.Uri
-): void {
+): Promise<void> {
     const label = describeResolutionSource(source);
     if (!executable || executable.trim().length === 0) {
         throw new InvalidExecutionExecutableError(
@@ -659,34 +672,44 @@ function validateExplicitExecutable(
         );
     }
 
-    // Validate explicit local filesystem paths on file:// URIs instead of silently falling back
+    // Validate explicit local filesystem paths on file:// URIs instead of silently falling back.
+    // Remote/virtual schemes skip local fs probes cleanly so remote paths are preserved.
     if (uri.scheme === 'file' && isExplicitFilesystemPath(executable)) {
         let resolvedPath = executable;
         if (!path.isAbsolute(resolvedPath) && !/^[A-Za-z]:[\\/]/.test(resolvedPath)) {
             const folder = vscode.workspace.getWorkspaceFolder(uri);
-            if (folder) {
+            if (folder && folder.uri.scheme === 'file') {
                 resolvedPath = path.resolve(folder.uri.fsPath, resolvedPath);
             }
         }
-        if (!fs.existsSync(resolvedPath)) {
+        const probe = await probeFileStat(resolvedPath);
+        if (probe.kind === 'missing') {
             throw new InvalidExecutionExecutableError(
                 source,
                 executable,
                 `${label} points to a path that does not exist: "${executable}".`
             );
         }
-        try {
-            if (fs.statSync(resolvedPath).isDirectory()) {
-                throw new InvalidExecutionExecutableError(
-                    source,
-                    executable,
-                    `${label} points to a directory instead of an executable file: "${executable}".`
-                );
-            }
-        } catch (err) {
-            if (err instanceof InvalidExecutionExecutableError) {
-                throw err;
-            }
+        if (probe.kind === 'directory') {
+            throw new InvalidExecutionExecutableError(
+                source,
+                executable,
+                `${label} points to a directory instead of an executable file: "${executable}".`
+            );
+        }
+        if (probe.kind === 'permission_denied') {
+            throw new InvalidExecutionExecutableError(
+                source,
+                executable,
+                `${label} cannot be accessed due to insufficient permissions (${probe.code}): "${executable}".`
+            );
+        }
+        if (probe.kind === 'error') {
+            throw new InvalidExecutionExecutableError(
+                source,
+                executable,
+                `${label} could not be verified on disk (${probe.code}): "${executable}".`
+            );
         }
     }
 }
@@ -744,27 +767,46 @@ async function resolveSelectedPythonFromExtension(resource: vscode.Uri): Promise
     return undefined;
 }
 
-function detectLocalWorkspaceVenvPython(workspaceFolder: vscode.WorkspaceFolder): string | undefined {
-    const commonVenvs = ['.venv', 'venv', 'env'];
-    const candidatesPerVenv = process.platform === 'win32'
-        ? [
-              (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe'),
-              (root: string, venv: string) => path.join(root, venv, 'bin', 'python')
-          ]
-        : [
-              (root: string, venv: string) => path.join(root, venv, 'bin', 'python'),
-              (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe')
-          ];
-
-    for (const venv of commonVenvs) {
-        for (const buildPath of candidatesPerVenv) {
-            const candidate = buildPath(workspaceFolder.uri.fsPath, venv);
-            if (fs.existsSync(candidate)) {
-                return candidate;
-            }
-        }
+async function detectLocalWorkspaceVenvPython(workspaceFolder: vscode.WorkspaceFolder): Promise<string | undefined> {
+    // Never probe local filesystem paths for remote/virtual workspace folders
+    if (workspaceFolder.uri.scheme !== 'file') {
+        return undefined;
     }
-    return undefined;
+
+    const cacheKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+    const outcome = await localVenvProbeCache.getOrProbe(
+        cacheKey,
+        async () => {
+            const commonVenvs = ['.venv', 'venv', 'env'];
+            const candidatesPerVenv = process.platform === 'win32'
+                ? [
+                      (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe'),
+                      (root: string, venv: string) => path.join(root, venv, 'bin', 'python')
+                  ]
+                : [
+                      (root: string, venv: string) => path.join(root, venv, 'bin', 'python'),
+                      (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe')
+                  ];
+
+            let hadTransientError = false;
+            for (const venv of commonVenvs) {
+                for (const buildPath of candidatesPerVenv) {
+                    const candidate = buildPath(workspaceFolder.uri.fsPath, venv);
+                    const probe = await probeFileStat(candidate);
+                    if (probe.kind === 'file') {
+                        return { executable: candidate, hadTransientError: false };
+                    }
+                    if (probe.kind === 'error') {
+                        hadTransientError = true;
+                    }
+                }
+            }
+            return { executable: undefined, hadTransientError };
+        },
+        { shouldCache: result => !result.hadTransientError }
+    );
+
+    return outcome.executable;
 }
 
 /**
@@ -805,7 +847,7 @@ export async function resolveBehaveExecutionDetails(
     if (hasLocalExecutable) {
         // Precedence 1A: Machine-specific explicit override (`gherkinPowerTools.behave.localExecutable`)
         const localExe = rawLocalExecutable!.trim();
-        validateExplicitExecutable(localExe, 'localExecutable', uri);
+        await validateExplicitExecutable(localExe, 'localExecutable', uri);
         executable = localExe;
         if (configuredExecution.arguments.length > 0) {
             baseArgs = [...configuredExecution.arguments];
@@ -818,7 +860,7 @@ export async function resolveBehaveExecutionDetails(
     } else if (hasExplicitStructuredExecution) {
         // Precedence 1B: Explicit portable setting (`gherkinPowerTools.behave.execution`)
         const configuredExe = configuredExecution.executable.trim();
-        validateExplicitExecutable(configuredExe, 'behaveExecution', uri);
+        await validateExplicitExecutable(configuredExe, 'behaveExecution', uri);
         executable = configuredExe;
         baseArgs = [...configuredExecution.arguments];
         source = 'behaveExecution';
@@ -827,13 +869,13 @@ export async function resolveBehaveExecutionDetails(
         const pythonExecParts = await resolveSelectedPythonFromExtension(resourceUri);
 
         if (pythonExecParts && pythonExecParts.length > 0) {
-            validateExplicitExecutable(pythonExecParts[0], 'pythonExtension', uri);
+            await validateExplicitExecutable(pythonExecParts[0], 'pythonExtension', uri);
             executable = pythonExecParts[0];
             baseArgs = [...pythonExecParts.slice(1), '-m', 'behave'];
             source = 'pythonExtension';
         } else {
             // Precedence 3: Local virtual environment detection (fallback ONLY when no interpreter is selected)
-            const localVenvPython = workspaceFolder ? detectLocalWorkspaceVenvPython(workspaceFolder) : undefined;
+            const localVenvPython = workspaceFolder ? await detectLocalWorkspaceVenvPython(workspaceFolder) : undefined;
             if (localVenvPython) {
                 executable = localVenvPython;
                 baseArgs = ['-m', 'behave'];
@@ -865,13 +907,14 @@ export async function resolveBehaveExecutionDetails(
 
 /**
  * Returns `true` when `uri` is a local `file:` URI located inside an existing
- * workspace folder on disk, yet the `.feature` file itself no longer exists.
- * Skips remote/virtual schemes and synthetic paths outside the workspace root.
+ * workspace folder on disk, yet the `.feature` file itself no longer exists (`ENOENT`).
+ * Skips remote/virtual schemes, synthetic paths outside the workspace root, and
+ * unreadable files (`EACCES`/`EPERM`) so permission errors are never misclassified as deleted.
  */
-export function isDeletedWorkspaceFeatureFile(
+export async function isDeletedWorkspaceFeatureFile(
     uri: vscode.Uri,
     workspaceFolder?: vscode.WorkspaceFolder
-): boolean {
+): Promise<boolean> {
     if (uri.scheme !== 'file') {
         return false;
     }
@@ -879,14 +922,17 @@ export function isDeletedWorkspaceFeatureFile(
     if (!folder || folder.uri.scheme !== 'file') {
         return false;
     }
-    const folderPath = folder.uri.fsPath;
-    if (!fs.existsSync(folderPath)) {
-        return false;
-    }
     if (!ResourceIdentity.isUriUnderRoot(uri, folder.uri) || ResourceIdentity.areEqual(uri, folder.uri)) {
         return false;
     }
-    return !fs.existsSync(uri.fsPath);
+    const [folderProbe, fileProbe] = await Promise.all([
+        probeFileStat(folder.uri.fsPath),
+        probeFileStat(uri.fsPath)
+    ]);
+    if (folderProbe.kind !== 'directory') {
+        return false;
+    }
+    return fileProbe.kind === 'missing';
 }
 
 export async function runBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
@@ -920,7 +966,7 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
         if (!details) {
             return;
         }
-        if (isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+        if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
             vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
             return;
         }
@@ -1061,7 +1107,7 @@ export async function debugBehave(
         return false;
     }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-    if (isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+    if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
         vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
         return false;
     }
@@ -1115,7 +1161,7 @@ export async function debugBehave(
                 `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
             );
             try {
-                fs.writeFileSync(eventsFilePath, '', { mode: 0o600 });
+                await fs.promises.writeFile(eventsFilePath, '', { mode: 0o600 });
                 if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
                     debugArgs.push('-f', 'pretty');
                 }
@@ -1190,74 +1236,97 @@ export async function debugBehave(
             let lineBuffer = '';
             let cancelDisposable: vscode.Disposable | undefined;
 
-            const drainEvents = () => {
-                if (!eventsFilePath || !onEvent || cleanedUp) { return; }
-                try {
-                    const stat = fs.statSync(eventsFilePath);
-                    if (stat.size <= lastByteOffset) { return; }
-                    const bytesToRead = stat.size - lastByteOffset;
-                    const buf = Buffer.alloc(bytesToRead);
-                    const fd = fs.openSync(eventsFilePath, 'r');
-                    try {
-                        const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, lastByteOffset);
-                        lastByteOffset += bytesRead;
-                        lineBuffer += buf.toString('utf8', 0, bytesRead);
-                    } finally {
-                        fs.closeSync(fd);
-                    }
+            let inFlightDrain: Promise<void> | undefined;
 
-                    const lines = lineBuffer.split(/\r?\n/);
-                    lineBuffer = lines.pop() ?? '';
-                    for (const rawLine of lines) {
-                        const trimmed = rawLine.trim();
-                        if (!trimmed) { continue; }
+            const drainEvents = async (): Promise<void> => {
+                if (!eventsFilePath || !onEvent || cleanedUp) { return; }
+                if (inFlightDrain) {
+                    return inFlightDrain;
+                }
+                const targetPath = eventsFilePath;
+                const task = (async () => {
+                    try {
+                        const stat = await fs.promises.stat(targetPath);
+                        if (stat.size <= lastByteOffset) { return; }
+                        const bytesToRead = stat.size - lastByteOffset;
+                        const buf = Buffer.alloc(bytesToRead);
+                        const handle = await fs.promises.open(targetPath, 'r');
                         try {
-                            onEvent(JSON.parse(trimmed));
-                        } catch {
-                            // Ignore partial or malformed lines
+                            const { bytesRead } = await handle.read(buf, 0, bytesToRead, lastByteOffset);
+                            lastByteOffset += bytesRead;
+                            lineBuffer += buf.toString('utf8', 0, bytesRead);
+                        } finally {
+                            await handle.close();
                         }
+
+                        const lines = lineBuffer.split(/\r?\n/);
+                        lineBuffer = lines.pop() ?? '';
+                        for (const rawLine of lines) {
+                            const trimmed = rawLine.trim();
+                            if (!trimmed) { continue; }
+                            try {
+                                onEvent(JSON.parse(trimmed));
+                            } catch {
+                                // Ignore partial or malformed lines
+                            }
+                        }
+                    } catch {
+                        // Temp file may not exist yet or was cleaned up
                     }
-                } catch {
-                    // Temp file may not exist yet or was cleaned up
+                })();
+                inFlightDrain = task;
+                try {
+                    await task;
+                } finally {
+                    if (inFlightDrain === task) {
+                        inFlightDrain = undefined;
+                    }
                 }
             };
 
-            const cleanup = (flushEvents: boolean = true) => {
-                if (cleanedUp) {
-                    return;
+            let cleanupPromise: Promise<void> | undefined;
+
+            const cleanup = (flushEvents: boolean = true): Promise<void> => {
+                if (cleanupPromise) {
+                    return cleanupPromise;
                 }
-                if (flushEvents) {
-                    drainEvents();
-                }
-                cleanedUp = true;
-                if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
-                if (eventsFilePath) {
-                    try {
-                        fs.rmSync(eventsFilePath, { force: true });
-                    } catch {
-                        // Best-effort temp file cleanup
+                cleanupPromise = (async () => {
+                    if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
+                    if (flushEvents) {
+                        await drainEvents();
+                    } else if (inFlightDrain) {
+                        await inFlightDrain.catch(() => {});
                     }
+                    cleanedUp = true;
+                    const fileToRemove = eventsFilePath;
                     eventsFilePath = undefined;
-                }
-                if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
-                if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
-                startDisposable.dispose();
-                terminateDisposable.dispose();
-                cancelDisposable?.dispose();
-                cancelDisposable = undefined;
-                reservation.release();
+                    if (fileToRemove) {
+                        await fs.promises.rm(fileToRemove, { force: true }).catch(() => {
+                            // Best-effort temp file cleanup
+                        });
+                    }
+                    if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
+                    if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
+                    startDisposable.dispose();
+                    terminateDisposable.dispose();
+                    cancelDisposable?.dispose();
+                    cancelDisposable = undefined;
+                    reservation.release();
+                })();
+                return cleanupPromise;
             };
 
             const cleanupAndResolve = (flushEvents: boolean = true, launched: boolean = didLaunchSession) => {
-                cleanup(flushEvents);
-                if (!isResolved) {
-                    isResolved = true;
-                    resolve(launched);
-                }
+                void cleanup(flushEvents).finally(() => {
+                    if (!isResolved) {
+                        isResolved = true;
+                        resolve(launched);
+                    }
+                });
             };
 
             if (eventsFilePath && onEvent) {
-                pollInterval = setInterval(drainEvents, 100);
+                pollInterval = setInterval(() => { void drainEvents(); }, 100);
             }
 
             const startDisposable = vscode.debug.onDidStartDebugSession(session => {
@@ -1313,7 +1382,7 @@ export async function debugBehave(
                     return;
                 }
             } catch (err) {
-                cleanup(false);
+                await cleanup(false);
                 if (!isResolved) {
                     isResolved = true;
                     reject(err);

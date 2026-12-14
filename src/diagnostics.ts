@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
-import * as fs from 'fs';
 import { SymbolCache, FeatureCache } from './cache';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { ConfigurationService } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
-import { loadBehaveProjectConfig } from './behaveConfig';
+import { loadBehaveProjectConfigAsync } from './behaveConfig';
+import { readTextFileAsync } from './utils/asyncFs';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
@@ -152,16 +152,18 @@ export class DiagnosticEngine {
 
         // Project config file status (.gherkin-powertoolsrc.json)
         let projectConfigStatus = 'Not present';
-        if (mainFolder) {
+        if (mainFolder && mainFolder.scheme === 'file') {
             const configFilePath = path.join(mainFolder.fsPath, '.gherkin-powertoolsrc.json');
-            if (fs.existsSync(configFilePath)) {
+            const cfgRead = await readTextFileAsync(configFilePath);
+            if (cfgRead.ok) {
                 try {
-                    const raw = fs.readFileSync(configFilePath, 'utf8');
-                    JSON.parse(raw);
+                    JSON.parse(cfgRead.value);
                     projectConfigStatus = 'Present & Valid JSON';
                 } catch {
                     projectConfigStatus = 'Present & Invalid JSON (Syntax Error)';
                 }
+            } else if (cfgRead.kind === 'permission_denied') {
+                projectConfigStatus = `Present & Unreadable (${cfgRead.code})`;
             }
         }
 
@@ -210,8 +212,8 @@ export class DiagnosticEngine {
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
         let nativeBehaveConfigStatus = 'None detected';
-        if (workspaceFolders.length > 0) {
-            const nativeCfg = loadBehaveProjectConfig(workspaceFolders[0].uri.fsPath);
+        if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
+            const nativeCfg = await loadBehaveProjectConfigAsync(workspaceFolders[0].uri.fsPath);
             if (nativeCfg) {
                 const baseName = path.basename(nativeCfg.sourceFile);
                 const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
