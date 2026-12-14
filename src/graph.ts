@@ -193,6 +193,7 @@ export class WorkspaceGraph {
 
     private eventBusDisposable?: vscode.Disposable;
     private symbolCache: SymbolCache;
+    private readonly dialectService = new DialectService();
 
     constructor(symbolCache: SymbolCache) {
         this.symbolCache = symbolCache;
@@ -245,23 +246,79 @@ export class WorkspaceGraph {
                 if (this.disposed || token?.isCancellationRequested) {
                     return;
                 }
-                const pythonUris = new Set(allDefs.map(d => d.uri.toString()));
-                for (const uriStr of pythonUris) {
-                    if (this.disposed || token?.isCancellationRequested) {
-                        return;
+
+                // Group step definitions by canonical URI once (O(D)) instead of filtering per file (O(F * D))
+                const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
+                for (const def of allDefs) {
+                    const key = this.getCanonicalUri(def.uri);
+                    let bucket = defsByUri.get(key);
+                    if (!bucket) {
+                        bucket = { uri: def.uri, defs: [] };
+                        defsByUri.set(key, bucket);
                     }
-                    await this.indexPythonFile(vscode.Uri.parse(uriStr));
+                    bucket.defs.push(def);
                 }
 
                 const featureUris = await featureDiscoveryService.getFeatureFiles();
-                for (const uri of featureUris) {
-                    if (this.disposed || token?.isCancellationRequested) {
-                        return;
-                    }
-                    await this.indexFeatureFile(uri);
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
                 }
-                if (!this.disposed && !token?.isCancellationRequested) {
-                    this.isInitialized = true;
+
+                // Build initial generation in a single batched transaction (O(V) instead of O(F * V) map clones)
+                // while yielding periodically to keep extension-host event-loop lag responsive.
+                const previousMutex = this.commitMutex;
+                let resolveMutex: () => void;
+                this.commitMutex = new Promise(r => resolveMutex = r);
+                await previousMutex;
+
+                try {
+                    const tx = new GraphTransaction(this.currentGeneration);
+
+                    let processedCount = 0;
+                    for (const [uriStr, entry] of defsByUri.entries()) {
+                        if (this.disposed || token?.isCancellationRequested) {
+                            return;
+                        }
+                        try {
+                            const content = await this.readTextFile(entry.uri, uriStr);
+                            this.applyPythonFileToTx(tx, uriStr, entry.defs, content);
+                        } catch (err) {
+                            logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
+                        }
+                        if (++processedCount % 15 === 0) {
+                            await new Promise(r => setImmediate(r));
+                        }
+                    }
+
+                    for (const uri of featureUris) {
+                        if (this.disposed || token?.isCancellationRequested) {
+                            return;
+                        }
+                        const uriStr = this.getCanonicalUri(uri);
+                        try {
+                            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+                            const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
+                            const parseResult = await astRepository.getAST({ uri, version: openDoc ? openDoc.version : 0, getText: () => content });
+                            await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
+                        } catch (err) {
+                            logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
+                        }
+                        if (++processedCount % 15 === 0) {
+                            await new Promise(r => setImmediate(r));
+                        }
+                    }
+
+                    // Resolve any steps from execute_steps() blocks in one final pass
+                    if (tx.unresolvedSteps.size > 0) {
+                        await this.resolveImpactedStepsTx(tx);
+                    }
+
+                    if (!this.disposed && !token?.isCancellationRequested) {
+                        this.currentGeneration = tx.commit();
+                        this.isInitialized = true;
+                    }
+                } finally {
+                    resolveMutex!();
                 }
             } catch (err) {
                 if (this.disposed || token?.isCancellationRequested) {
@@ -275,6 +332,15 @@ export class WorkspaceGraph {
         })();
 
         return this.initPromise;
+    }
+
+    private async readTextFile(uri: vscode.Uri, uriStr: string): Promise<string> {
+        const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+        if (openDoc) {
+            return openDoc.getText();
+        }
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        return new TextDecoder('utf8').decode(bytes);
     }
 
     public async executeTransaction(reqId: number, uriStr: string, buildFn: (tx: GraphTransaction) => Promise<void>) {
@@ -380,168 +446,12 @@ export class WorkspaceGraph {
             }
 
             const parseResult = await astRepository.getAST({ uri, version: openDoc ? openDoc.version : 0, getText: () => content });
-            const docAST = parseResult.document;
 
             if (this.updateRequests.get(uriStr) !== reqId) return;
 
             await this.executeTransaction(reqId, uriStr, async (tx) => {
-                this.removeNodesByUriTx(tx, uriStr);
-
-                // Store parse errors
-                if (parseResult.errors && parseResult.errors.length > 0) {
-                    tx.parseErrors.set(uriStr, parseResult.errors);
-                } else {
-                    tx.parseErrors.delete(uriStr);
-                }
-
-                if (!docAST || !docAST.feature) return;
                 await this.symbolCache.ensureInitialized();
-
-                const featureAST = docAST.feature;
-
-                const processTags = (tags: readonly Tag[] | undefined): string[] => {
-                    if (!tags) return [];
-                    const tagNames = tags.map(t => t.name);
-                    tagNames.forEach(t => {
-                        let tagNode = tx.nodes.get(`Tag:${t}`) as TagNode;
-                        if (!tagNode) {
-                            tagNode = { id: `Tag:${t}`, type: 'Tag', uri: '', line: 0, name: t, targets: [] };
-                            tx.setNode(tagNode);
-                        }
-                    });
-                    return tagNames;
-                };
-
-                const featureId = `${uriStr}:${featureAST.location.line}`;
-                const featureTags = processTags(featureAST.tags);
-                const featureNode: FeatureNode = {
-                    id: featureId, type: 'Feature', uri: uriStr, line: featureAST.location.line,
-                    children: [], tags: featureTags, name: featureAST.name
-                };
-
-                const dialectService = new DialectService();
-                const dialect = dialectService.detectDialect(content);
-
-                const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
-                    let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
-                    if (!steps) return [];
-                    const stepIds: string[] = [];
-                    for (const step of steps) {
-                        const stepId = `${uriStr}:${step.location.line}`;
-                        const kw = step.keyword ? step.keyword.trim() : '';
-                        currentSemanticType = dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
-                        const resolved = interpolateOutlineStepText(step.text, scenario);
-
-                        const stepNode: StepNode = {
-                            id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
-                            text: step.text,
-                            resolvedText: resolved !== step.text ? resolved : undefined,
-                            parent: parentId, keyword: step.keyword,
-                            semanticType: currentSemanticType
-                        };
-                        tx.setNode(stepNode);
-                        stepIds.push(stepId);
-
-                        await this.resolveStepDefinitionTx(tx, stepNode);
-                    }
-                    return stepIds;
-                };
-
-                if (featureAST.children) {
-                    for (const child of featureAST.children) {
-                        if (child.background) {
-                            const bgId = `${uriStr}:${child.background.location.line}`;
-                            const bgNode: BackgroundNode = {
-                                id: bgId, type: 'Background', uri: uriStr, line: child.background.location.line,
-                                steps: await traverseSteps(child.background.steps, bgId), parent: featureId
-                            };
-                            tx.setNode(bgNode);
-                            featureNode.children.push(bgId);
-                        } else if (child.scenario) {
-                            const sc = child.scenario;
-                            const scId = `${uriStr}:${sc.location.line}`;
-                            const scTags = processTags(sc.tags);
-                            const scNode: ScenarioNode = {
-                                id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
-                            };
-
-                            if (sc.examples) {
-                                for (const ex of sc.examples) {
-                                    const exId = `${uriStr}:${ex.location.line}`;
-                                    const exTags = processTags(ex.tags);
-                                    const exNode: ExampleNode = {
-                                        id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                        tags: exTags, parent: scId, name: ex.name
-                                    };
-                                    tx.setNode(exNode);
-                                    scNode.examples.push(exId);
-                                }
-                            }
-                            tx.setNode(scNode);
-                            featureNode.children.push(scId);
-
-                            const inheritedTags = [...new Set([...featureTags, ...scTags])];
-                            inheritedTags.forEach(t => {
-                                const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                            });
-                        } else if (child.rule) {
-                            const r = child.rule;
-                            const rId = `${uriStr}:${r.location.line}`;
-                            const rTags = processTags(r.tags);
-                            const rNode: RuleNode = {
-                                id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
-                                children: [], tags: rTags, parent: featureId, name: r.name
-                            };
-
-                            if (r.children) {
-                                for (const rChild of r.children) {
-                                    if (rChild.background) {
-                                        const bgId = `${uriStr}:${rChild.background.location.line}`;
-                                        const bgNode: BackgroundNode = {
-                                            id: bgId, type: 'Background', uri: uriStr, line: rChild.background.location.line,
-                                            steps: await traverseSteps(rChild.background.steps, bgId), parent: rId
-                                        };
-                                        tx.setNode(bgNode);
-                                        rNode.children.push(bgId);
-                                    } else if (rChild.scenario) {
-                                        const sc = rChild.scenario;
-                                        const scId = `${uriStr}:${sc.location.line}`;
-                                        const scTags = processTags(sc.tags);
-                                        const scNode: ScenarioNode = {
-                                            id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                            steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
-                                        };
-                                        if (sc.examples) {
-                                            for (const ex of sc.examples) {
-                                                const exId = `${uriStr}:${ex.location.line}`;
-                                                const exTags = processTags(ex.tags);
-                                                const exNode: ExampleNode = {
-                                                    id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                                    tags: exTags, parent: scId, name: ex.name
-                                                };
-                                                tx.setNode(exNode);
-                                                scNode.examples.push(exId);
-                                            }
-                                        }
-                                        tx.setNode(scNode);
-                                        rNode.children.push(scId);
-
-                                        const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
-                                        inheritedTags.forEach(t => {
-                                            const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                            if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                                        });
-                                    }
-                                }
-                            }
-                            tx.setNode(rNode);
-                            featureNode.children.push(rId);
-                        }
-                    }
-                }
-                tx.setNode(featureNode);
+                await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
             });
         } catch (err: any) {
             if (this.updateRequests.get(uriStr) === reqId) {
@@ -556,6 +466,170 @@ export class WorkspaceGraph {
             }
             logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
         }
+    }
+
+    private async applyFeatureFileToTx(
+        tx: GraphTransaction,
+        uriStr: string,
+        content: string,
+        parseResult: { document?: any; errors?: readonly any[] }
+    ): Promise<void> {
+        this.removeNodesByUriTx(tx, uriStr);
+
+        // Store parse errors
+        if (parseResult.errors && parseResult.errors.length > 0) {
+            tx.parseErrors.set(uriStr, parseResult.errors);
+        } else {
+            tx.parseErrors.delete(uriStr);
+        }
+
+        const docAST = parseResult.document;
+        if (!docAST || !docAST.feature) return;
+
+        const featureAST = docAST.feature;
+
+        const processTags = (tags: readonly Tag[] | undefined): string[] => {
+            if (!tags) return [];
+            const tagNames = tags.map(t => t.name);
+            tagNames.forEach(t => {
+                let tagNode = tx.nodes.get(`Tag:${t}`) as TagNode;
+                if (!tagNode) {
+                    tagNode = { id: `Tag:${t}`, type: 'Tag', uri: '', line: 0, name: t, targets: [] };
+                    tx.setNode(tagNode);
+                }
+            });
+            return tagNames;
+        };
+
+        const featureId = `${uriStr}:${featureAST.location.line}`;
+        const featureTags = processTags(featureAST.tags);
+        const featureNode: FeatureNode = {
+            id: featureId, type: 'Feature', uri: uriStr, line: featureAST.location.line,
+            children: [], tags: featureTags, name: featureAST.name
+        };
+
+        const dialect = this.dialectService.detectDialect(content);
+
+        const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
+            let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
+            if (!steps) return [];
+            const stepIds: string[] = [];
+            for (const step of steps) {
+                const stepId = `${uriStr}:${step.location.line}`;
+                const kw = step.keyword ? step.keyword.trim() : '';
+                currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+                const resolved = interpolateOutlineStepText(step.text, scenario);
+
+                const stepNode: StepNode = {
+                    id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
+                    text: step.text,
+                    resolvedText: resolved !== step.text ? resolved : undefined,
+                    parent: parentId, keyword: step.keyword,
+                    semanticType: currentSemanticType
+                };
+                tx.setNode(stepNode);
+                stepIds.push(stepId);
+
+                await this.resolveStepDefinitionTx(tx, stepNode);
+            }
+            return stepIds;
+        };
+
+        if (featureAST.children) {
+            for (const child of featureAST.children) {
+                if (child.background) {
+                    const bgId = `${uriStr}:${child.background.location.line}`;
+                    const bgNode: BackgroundNode = {
+                        id: bgId, type: 'Background', uri: uriStr, line: child.background.location.line,
+                        steps: await traverseSteps(child.background.steps, bgId), parent: featureId
+                    };
+                    tx.setNode(bgNode);
+                    featureNode.children.push(bgId);
+                } else if (child.scenario) {
+                    const sc = child.scenario;
+                    const scId = `${uriStr}:${sc.location.line}`;
+                    const scTags = processTags(sc.tags);
+                    const scNode: ScenarioNode = {
+                        id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
+                        steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
+                    };
+
+                    if (sc.examples) {
+                        for (const ex of sc.examples) {
+                            const exId = `${uriStr}:${ex.location.line}`;
+                            const exTags = processTags(ex.tags);
+                            const exNode: ExampleNode = {
+                                id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
+                                tags: exTags, parent: scId, name: ex.name
+                            };
+                            tx.setNode(exNode);
+                            scNode.examples.push(exId);
+                        }
+                    }
+                    tx.setNode(scNode);
+                    featureNode.children.push(scId);
+
+                    const inheritedTags = [...new Set([...featureTags, ...scTags])];
+                    inheritedTags.forEach(t => {
+                        const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                        if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
+                    });
+                } else if (child.rule) {
+                    const r = child.rule;
+                    const rId = `${uriStr}:${r.location.line}`;
+                    const rTags = processTags(r.tags);
+                    const rNode: RuleNode = {
+                        id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
+                        children: [], tags: rTags, parent: featureId, name: r.name
+                    };
+
+                    if (r.children) {
+                        for (const rChild of r.children) {
+                            if (rChild.background) {
+                                const bgId = `${uriStr}:${rChild.background.location.line}`;
+                                const bgNode: BackgroundNode = {
+                                    id: bgId, type: 'Background', uri: uriStr, line: rChild.background.location.line,
+                                    steps: await traverseSteps(rChild.background.steps, bgId), parent: rId
+                                };
+                                tx.setNode(bgNode);
+                                rNode.children.push(bgId);
+                            } else if (rChild.scenario) {
+                                const sc = rChild.scenario;
+                                const scId = `${uriStr}:${sc.location.line}`;
+                                const scTags = processTags(sc.tags);
+                                const scNode: ScenarioNode = {
+                                    id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
+                                    steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
+                                };
+                                if (sc.examples) {
+                                    for (const ex of sc.examples) {
+                                        const exId = `${uriStr}:${ex.location.line}`;
+                                        const exTags = processTags(ex.tags);
+                                        const exNode: ExampleNode = {
+                                            id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
+                                            tags: exTags, parent: scId, name: ex.name
+                                        };
+                                        tx.setNode(exNode);
+                                        scNode.examples.push(exId);
+                                    }
+                                }
+                                tx.setNode(scNode);
+                                rNode.children.push(scId);
+
+                                const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
+                                inheritedTags.forEach(t => {
+                                    const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                                    if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
+                                });
+                            }
+                        }
+                    }
+                    tx.setNode(rNode);
+                    featureNode.children.push(rId);
+                }
+            }
+        }
+        tx.setNode(featureNode);
     }
 
     private async indexPythonFile(uri: vscode.Uri) {
@@ -584,51 +658,7 @@ export class WorkspaceGraph {
             if (this.updateRequests.get(uriStr) !== reqId) return;
 
             await this.executeTransaction(reqId, uriStr, async (tx) => {
-                this.removeNodesByUriTx(tx, uriStr);
-
-                const pyFileNode: PythonFileNode = {
-                    id: uriStr, type: 'PythonFile', uri: uriStr, line: 0, definitions: []
-                };
-
-                for (const def of fileDefs) {
-                    const defId = `${uriStr}:${def.decoratorRange.start.line}`;
-                    const defNode: StepDefNode = {
-                        id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
-                        pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type, pythonFile: uriStr, usages: []
-                    };
-                    tx.setNode(defNode);
-                    pyFileNode.definitions.push(defId);
-                }
-
-                const executeSteps = parseExecuteSteps(content);
-                const dialectService = new DialectService();
-                const dialect = dialectService.detectDialect(content);
-
-                for (const exStepBlock of executeSteps) {
-                    let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
-                    for (const exStep of exStepBlock) {
-                        const stepId = `${uriStr}:execute_steps:${exStep.line}:${Math.random().toString(36).substr(2, 5)}`;
-                        const kw = exStep.keyword;
-                        currentSemanticType = dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
-
-                        let parentDefId = uriStr;
-                        for (const def of fileDefs) {
-                            if (def.functionRange && exStep.line >= def.functionRange.start.line && exStep.line <= def.functionRange.end.line) {
-                                parentDefId = `${uriStr}:${def.decoratorRange.start.line}`;
-                                break;
-                            }
-                        }
-
-                        const stepNode: StepNode = {
-                            id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
-                            text: exStep.text, parent: parentDefId, keyword: kw,
-                            semanticType: currentSemanticType
-                        };
-                        tx.setNode(stepNode);
-                    }
-                }
-
-                tx.setNode(pyFileNode);
+                this.applyPythonFileToTx(tx, uriStr, fileDefs, content);
                 await this.resolveImpactedStepsTx(tx);
             });
         } catch (err: any) {
@@ -644,6 +674,60 @@ export class WorkspaceGraph {
             }
             logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
         }
+    }
+
+    private applyPythonFileToTx(
+        tx: GraphTransaction,
+        uriStr: string,
+        fileDefs: Awaited<ReturnType<SymbolCache['getAllStepDefinitions']>>,
+        content: string
+    ): void {
+        this.removeNodesByUriTx(tx, uriStr);
+
+        const pyFileNode: PythonFileNode = {
+            id: uriStr, type: 'PythonFile', uri: uriStr, line: 0, definitions: []
+        };
+
+        for (const def of fileDefs) {
+            const defId = `${uriStr}:${def.decoratorRange.start.line}`;
+            const defNode: StepDefNode = {
+                id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
+                pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type, pythonFile: uriStr, usages: []
+            };
+            tx.setNode(defNode);
+            pyFileNode.definitions.push(defId);
+        }
+
+        const executeSteps = parseExecuteSteps(content);
+        if (executeSteps.length > 0) {
+            const dialect = this.dialectService.detectDialect(content);
+
+            for (const exStepBlock of executeSteps) {
+                let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
+                for (const exStep of exStepBlock) {
+                    const stepId = `${uriStr}:execute_steps:${exStep.line}:${Math.random().toString(36).substr(2, 5)}`;
+                    const kw = exStep.keyword;
+                    currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+
+                    let parentDefId = uriStr;
+                    for (const def of fileDefs) {
+                        if (def.functionRange && exStep.line >= def.functionRange.start.line && exStep.line <= def.functionRange.end.line) {
+                            parentDefId = `${uriStr}:${def.decoratorRange.start.line}`;
+                            break;
+                        }
+                    }
+
+                    const stepNode: StepNode = {
+                        id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
+                        text: exStep.text, parent: parentDefId, keyword: kw,
+                        semanticType: currentSemanticType
+                    };
+                    tx.setNode(stepNode);
+                }
+            }
+        }
+
+        tx.setNode(pyFileNode);
     }
 
     private removeNodesByUriTx(tx: GraphTransaction, uriStr: string) {

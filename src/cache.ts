@@ -307,7 +307,10 @@ export class SymbolCache {
                     }
                     return;
                 }
-                for (const file of stepFiles) {
+                // Cold-start batch indexing: bypass the 300ms interactive typing debounce and
+                // defer global index rebuild until all discovered files finish (O(N) instead of O(F²)).
+                const CONCURRENCY = 12;
+                for (let i = 0; i < stepFiles.length; i += CONCURRENCY) {
                     if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
                         if (this.clearGeneration === initClearGen) {
                             this.state = 'uninitialized';
@@ -315,7 +318,10 @@ export class SymbolCache {
                         }
                         return;
                     }
-                    await this.updateFile(file, token);
+                    const batch = stepFiles.slice(i, i + CONCURRENCY);
+                    await Promise.all(
+                        batch.map(file => this.indexFileImmediate(file, token, true))
+                    );
                 }
 
                 if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
@@ -325,6 +331,8 @@ export class SymbolCache {
                     }
                     return;
                 }
+                this.rebuildIndexes();
+                this.generation++;
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Symbol cache initialized with ${stepFiles.length} files.`);
                 this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: vscode.Uri.parse('file:///symbolCache/ready') });
@@ -343,6 +351,20 @@ export class SymbolCache {
         })();
 
         return this.initPromise;
+    }
+
+    private async indexFileImmediate(
+        uri: vscode.Uri,
+        token?: vscode.CancellationToken,
+        skipRebuildAndEmit: boolean = false
+    ): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
+        await this.processFile(uri, uriString, fileGen, clearGen, token, skipRebuildAndEmit);
     }
 
     private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void>, fileGen: number }> = new Map();
@@ -381,7 +403,8 @@ export class SymbolCache {
         uriString: string = this.getCanonicalUri(uri),
         expectedFileGen: number = this.fileGenerations.get(uriString) ?? 0,
         expectedClearGen: number = this.clearGeneration,
-        token?: vscode.CancellationToken
+        token?: vscode.CancellationToken,
+        skipRebuildAndEmit: boolean = false
     ): Promise<void> {
         if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
             return;
@@ -520,9 +543,11 @@ export class SymbolCache {
                 return;
             }
             this.cache.set(uriString, definitions);
-            this.rebuildIndexes();
-            this.generation++;
-            this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+            if (!skipRebuildAndEmit) {
+                this.rebuildIndexes();
+                this.generation++;
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+            }
         } catch (err) {
             if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
                 return;
@@ -729,7 +754,9 @@ export class FeatureCache {
         this.initPromise = (async () => {
             try {
                 const featureFiles = await featureDiscoveryService.getFeatureFiles();
-                for (const file of featureFiles) {
+                // Cold-start batch indexing: bypass the 300ms interactive typing debounce
+                const CONCURRENCY = 12;
+                for (let i = 0; i < featureFiles.length; i += CONCURRENCY) {
                     if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
                         if (this.clearGeneration === initClearGen) {
                             this.state = 'uninitialized';
@@ -737,7 +764,8 @@ export class FeatureCache {
                         }
                         return;
                     }
-                    await this.updateFile(file, token);
+                    const batch = featureFiles.slice(i, i + CONCURRENCY);
+                    await Promise.all(batch.map(file => this.indexFileImmediate(file, token)));
                 }
                 if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
                     if (this.clearGeneration === initClearGen) {
@@ -763,6 +791,16 @@ export class FeatureCache {
         })();
 
         return this.initPromise;
+    }
+
+    private async indexFileImmediate(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
+        await this.processFile(uri, uriString, fileGen, clearGen, token);
     }
 
     public async updateFile(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
