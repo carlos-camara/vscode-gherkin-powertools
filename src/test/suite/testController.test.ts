@@ -1050,7 +1050,9 @@ Feature: Debug Feature
             await runA2;
             assert.strictEqual(warnings.length, 1);
 
-            await new Promise(r => setTimeout(r, 20));
+            for (let i = 0; i < 60 && spawned.length < 2; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.strictEqual(spawned.length, 2, 'Only 2 processes should spawn (1 for Root A, 1 for Root B; duplicate Root A blocked)');
             assert.strictEqual(store.getAllRuns().length, 2, 'Store should track exactly 2 runs (one per root), never the blocked duplicate');
 
@@ -1295,7 +1297,9 @@ Feature: Debug Feature
             };
 
             const midRunPromise = priv.runHandler(new vscode.TestRunRequest([fileItem]), repeatToken, 'run');
-            await new Promise(r => setTimeout(r, 15));
+            for (let i = 0; i < 60 && !midChild; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.ok(midChild, 'Child should be running');
 
             midChild.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"First scenario"}}\n'));
@@ -1339,7 +1343,9 @@ Feature: Debug Feature
             };
 
             const rerunPromise = cancelController.rerunTarget(featureUri, 2);
-            await new Promise(r => setTimeout(r, 15));
+            for (let i = 0; i < 60 && !disposeChild; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.ok(disposeChild, 'rerunTarget should have spawned a child process');
 
             cancelController.dispose();
@@ -1692,7 +1698,9 @@ Feature: Debug Feature
             const pA = priv.runHandler(new vscode.TestRunRequest([itemA1]), ctsA.token, 'run');
             const pB = priv.runHandler(new vscode.TestRunRequest([itemB]), ctsB.token, 'run');
 
-            await new Promise(r => setTimeout(r, 20));
+            for (let i = 0; i < 60 && spawnedCalls.length < 2; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.strictEqual(spawnedCalls.length, 2);
 
             const callA = spawnedCalls.find(c => c.cwd.toLowerCase() === rootA.toLowerCase())!;
@@ -1719,7 +1727,9 @@ Feature: Debug Feature
             const ctsMulti = new vscode.CancellationTokenSource();
             const pMulti = priv.runHandler(new vscode.TestRunRequest([itemA1, itemA2]), ctsMulti.token, 'run');
 
-            await new Promise(r => setTimeout(r, 20));
+            for (let i = 0; i < 60 && spawnedCalls.length < 1; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.strictEqual(spawnedCalls.length, 1, 'First feature should be running');
             assert.ok(spawnedCalls[0].args.includes('--tags=@launch-v1'));
 
@@ -1732,7 +1742,9 @@ Feature: Debug Feature
             spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario_result","data":{"line":2,"status":"passed"}}\n'));
             spawnedCalls[0].child.emit('close', 0);
 
-            await new Promise(r => setTimeout(r, 20));
+            for (let i = 0; i < 60 && spawnedCalls.length < 2; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.strictEqual(spawnedCalls.length, 2, 'Second feature in same TestRun should now be running');
             assert.ok(spawnedCalls[1].args.includes('--tags=@launch-v1'), 'Second feature in same TestRun must keep launch-time snapshot');
             assert.strictEqual(spawnedCalls[1].args.includes('--tags=@mutated-v2'), false);
@@ -1748,7 +1760,9 @@ Feature: Debug Feature
             spawnedCalls.length = 0;
             const ctsNext = new vscode.CancellationTokenSource();
             const pNext = priv.runHandler(new vscode.TestRunRequest([itemA1]), ctsNext.token, 'run');
-            await new Promise(r => setTimeout(r, 20));
+            for (let i = 0; i < 60 && spawnedCalls.length < 1; i++) {
+                await new Promise(r => setTimeout(r, 15));
+            }
             assert.strictEqual(spawnedCalls.length, 1);
             assert.ok(spawnedCalls[0].args.includes('--tags=@mutated-v2'));
             spawnedCalls[0].child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Login"}}\n'));
@@ -2139,6 +2153,7 @@ Feature: Debug Feature
 
         const runLogs: Array<{
             id: number;
+            targetPath: string;
             outputs: string[];
             outcomes: Map<string, string>;
             ended: number;
@@ -2146,7 +2161,8 @@ Feature: Debug Feature
         const origCreate = priv.controller.createTestRun;
         priv.controller.createTestRun = (req: any) => {
             const run = origCreate.call(priv.controller, req);
-            const record = { id: runLogs.length + 1, outputs: [] as string[], outcomes: new Map<string, string>(), ended: 0 };
+            const targetPath = String(req?.include?.[0]?.uri?.fsPath ?? '');
+            const record = { id: runLogs.length + 1, targetPath, outputs: [] as string[], outcomes: new Map<string, string>(), ended: 0 };
             runLogs.push(record);
             run.appendOutput = (text: string) => { record.outputs.push(text); };
             run.passed = (it: vscode.TestItem) => { record.outcomes.set(it.id, 'passed'); };
@@ -2207,10 +2223,11 @@ Feature: Debug Feature
             const p1B = priv.runHandler(new vscode.TestRunRequest([fileItemB]), cts1B.token, 'run');
             await waitForSpawnCount(2);
 
-            const procA = spawned[0];
-            const procB = spawned[1];
-            const nativeRunA = runLogs[0];
-            const nativeRunB = runLogs[1];
+            const procA = spawned.find(s => s.cwd.toLowerCase() === rootADir.toLowerCase())!;
+            const procB = spawned.find(s => s.cwd.toLowerCase() === rootBDir.toLowerCase())!;
+            const nativeRunA = runLogs.find(r => r.targetPath.toLowerCase().startsWith(rootADir.toLowerCase()))!;
+            const nativeRunB = runLogs.find(r => r.targetPath.toLowerCase().startsWith(rootBDir.toLowerCase()))!;
+            assert.ok(procA && procB && nativeRunA && nativeRunB, 'Both Root A and Root B processes and native TestRuns must be tracked');
 
             // Interleave scenario starts, step events, raw stdout logs, and results across Root A and Root B
             procA.child.stdout.emit('data', Buffer.from('ROOT_A_LOG_1\n'));
@@ -2280,8 +2297,10 @@ Feature: Debug Feature
             const p2B = priv.runHandler(new vscode.TestRunRequest([fileItemB]), cts2B.token, 'run');
             await waitForSpawnCount(4);
 
-            const proc2A = spawned[2];
-            const proc2B = spawned[3];
+            const case2Spawned = spawned.slice(2, 4);
+            const proc2A = case2Spawned.find(s => s.cwd.toLowerCase() === rootADir.toLowerCase())!;
+            const proc2B = case2Spawned.find(s => s.cwd.toLowerCase() === rootBDir.toLowerCase())!;
+            assert.ok(proc2A && proc2B, 'Case 2 must spawn processes for both Root A and Root B');
 
             // Both runs advance into an active step so activeStepByUri holds both URIs
             proc2A.child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT:{"event":"scenario","data":{"line":2,"name":"Sign in"}}\n'));
