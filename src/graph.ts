@@ -264,6 +264,12 @@ export class WorkspaceGraph {
                     return;
                 }
 
+                // Fast path for non-Gherkin / empty workspaces: skip transaction cloning altogether
+                if (defsByUri.size === 0 && featureUris.length === 0) {
+                    this.isInitialized = true;
+                    return;
+                }
+
                 // Build initial generation in a single batched transaction (O(V) instead of O(F * V) map clones)
                 // while yielding periodically to keep extension-host event-loop lag responsive.
                 const previousMutex = this.commitMutex;

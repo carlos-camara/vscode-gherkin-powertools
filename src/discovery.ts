@@ -4,6 +4,7 @@ import { WorkspaceEventBus } from './eventBus';
 import { loadBehaveProjectConfig } from './behaveConfig';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, normalizeGlobForSafeRegex, safeRegexTest } from './utils/safeRegex';
+import { BoundedAsyncProbeCache } from './utils/asyncFs';
 
 export class BehaveFileDiscoveryService {
     private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', uri: vscode.Uri, timer: NodeJS.Timeout }>();
@@ -12,6 +13,12 @@ export class BehaveFileDiscoveryService {
     private fileSystemWatchers = new Map<string, vscode.FileSystemWatcher[]>();
     private watcherSubscriptions = new Map<string, vscode.Disposable[]>();
     public metrics = { totalEventsReceived: 0, totalEventsEmitted: 0 };
+    private readonly scanCache = new BoundedAsyncProbeCache<vscode.Uri[]>(5_000, 16);
+    private lastFindFilesRef: unknown;
+
+    public invalidateScanCache(): void {
+        this.scanCache.clear();
+    }
 
     // Kept for backward compatibility if other classes access it
     private stepWatchers: vscode.FileSystemWatcher[] = [];
@@ -172,41 +179,67 @@ export class BehaveFileDiscoveryService {
         return false;
     }
 
+    private deduplicateStepGlobsForScan(globs: string[]): string[] {
+        const unique = Array.from(new Set(globs));
+        // `**/features/steps/**/*.py` is a strict subset of `**/steps/**/*.py`
+        if (unique.includes('**/steps/**/*.py')) {
+            return unique.filter(g => g !== '**/features/steps/**/*.py');
+        }
+        return unique;
+    }
+
+    private buildScanCacheKey(): string {
+        const folders = vscode.workspace.workspaceFolders;
+        if (!folders || folders.length === 0) {
+            return `global::${this.getStepGlobs(undefined).join(',')}::${this.getIgnoreGlobs(undefined).join(',')}`;
+        }
+        return folders
+            .map(f => `${ResourceIdentity.getCanonicalUriString(f.uri)}|${this.getStepGlobs(f.uri).join(',')}|${this.getIgnoreGlobs(f.uri).join(',')}`)
+            .join(';;');
+    }
+
     public async getStepFiles(): Promise<vscode.Uri[]> {
-        const fileMap = new Map<string, vscode.Uri>();
+        if (this.lastFindFilesRef !== vscode.workspace.findFiles) {
+            this.scanCache.clear();
+            this.lastFindFilesRef = vscode.workspace.findFiles;
+        }
+        const cacheKey = this.buildScanCacheKey();
+        const cached = await this.scanCache.getOrProbe(cacheKey, async () => {
+            const fileMap = new Map<string, vscode.Uri>();
 
-        if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
-            // No workspace folders, fallback to global
-            const stepGlobs = this.getStepGlobs(undefined);
-            const excludePattern = this.getExcludePattern(undefined);
-            const ignoreGlobs = this.getIgnoreGlobs(undefined);
-            for (const pattern of stepGlobs) {
-                const files = await vscode.workspace.findFiles(pattern, excludePattern);
-                for (const file of files) {
-                    if (!this.isIgnored(file, ignoreGlobs)) {
-                        fileMap.set(file.toString(), file);
+            if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+                const stepGlobs = this.deduplicateStepGlobsForScan(this.getStepGlobs(undefined));
+                const excludePattern = this.getExcludePattern(undefined);
+                const ignoreGlobs = this.getIgnoreGlobs(undefined);
+                for (const pattern of stepGlobs) {
+                    const files = await vscode.workspace.findFiles(pattern, excludePattern);
+                    for (const file of files) {
+                        if (!this.isIgnored(file, ignoreGlobs)) {
+                            fileMap.set(file.toString(), file);
+                        }
+                    }
+                }
+                return Array.from(fileMap.values());
+            }
+
+            for (const folder of vscode.workspace.workspaceFolders) {
+                const stepGlobs = this.deduplicateStepGlobsForScan(this.getStepGlobs(folder.uri));
+                const excludePattern = this.getExcludePattern(folder.uri);
+                const ignoreGlobs = this.getIgnoreGlobs(folder.uri);
+                for (const pattern of stepGlobs) {
+                    const relativePattern = new vscode.RelativePattern(folder, pattern);
+                    const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
+                    for (const file of files) {
+                        if (!this.isIgnored(file, ignoreGlobs)) {
+                            fileMap.set(file.toString(), file);
+                        }
                     }
                 }
             }
+
             return Array.from(fileMap.values());
-        }
-
-        for (const folder of vscode.workspace.workspaceFolders) {
-            const stepGlobs = this.getStepGlobs(folder.uri);
-            const excludePattern = this.getExcludePattern(folder.uri);
-            const ignoreGlobs = this.getIgnoreGlobs(folder.uri);
-            for (const pattern of stepGlobs) {
-                const relativePattern = new vscode.RelativePattern(folder, pattern);
-                const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
-                for (const file of files) {
-                    if (!this.isIgnored(file, ignoreGlobs)) {
-                        fileMap.set(file.toString(), file);
-                    }
-                }
-            }
-        }
-
-        return Array.from(fileMap.values());
+        });
+        return [...cached];
     }
 
     public async flushEvent(uriString: string) {
@@ -243,6 +276,9 @@ export class BehaveFileDiscoveryService {
     }
 
     public queueEvent(uri: vscode.Uri, type: 'create' | 'change' | 'delete', delayMs = 150): void {
+        if (type === 'create' || type === 'delete') {
+            this.scanCache.clear();
+        }
         this.metrics.totalEventsReceived++;
         const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
         const existing = this.pendingEvents.get(canonicalKey);
@@ -275,6 +311,7 @@ export class BehaveFileDiscoveryService {
     }
 
     public async rebuildWatchers(folder?: vscode.WorkspaceFolder) {
+        this.scanCache.clear();
         if (this.isRebuildingWatchers) return;
         this.isRebuildingWatchers = true;
 
@@ -366,6 +403,7 @@ export class BehaveFileDiscoveryService {
     }
 
     public dispose() {
+        this.scanCache.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this._eventBus = undefined;

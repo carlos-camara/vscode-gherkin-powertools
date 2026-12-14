@@ -615,6 +615,9 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
                 const next = this.isVisible();
                 if (next !== this.lastVisible) {
                     this.lastVisible = next;
+                    if (next) {
+                        this.refreshImmediate();
+                    }
                     this._onDidChangeVisibility.fire(next);
                 }
             }, 30);
@@ -631,8 +634,20 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
             this.currentView.onDidChangeVisibility(handleVisibilityChange),
             this.analysisView.onDidChangeVisibility(handleVisibilityChange),
             this.recentView.onDidChangeVisibility(handleVisibilityChange),
-            store.onDidChange(() => this.scheduleRefresh()),
-            store.onDidChangeSelection(() => this.refreshImmediate())
+            store.onDidChange(() => {
+                if (this.isVisible()) {
+                    this.scheduleRefresh();
+                } else {
+                    this.updateBadge();
+                }
+            }),
+            store.onDidChangeSelection(() => {
+                if (this.isVisible()) {
+                    this.refreshImmediate();
+                } else {
+                    this.updateBadge();
+                }
+            })
         );
 
         this.updateBadge();

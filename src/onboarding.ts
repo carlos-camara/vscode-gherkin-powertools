@@ -50,10 +50,16 @@ async function findPythonFilesAsync(dir: string, ignoreGlobs: string[], maxFiles
 }
 
 export class BehaveDetector {
-    public static async detectBehaveUsage(folderUri: vscode.Uri): Promise<{ isBehaveProject: boolean; hasManifest: boolean; hasEnvironmentPy: boolean }> {
+    public static async detectBehaveUsage(folderUri: vscode.Uri): Promise<{
+        isBehaveProject: boolean;
+        hasManifest: boolean;
+        hasEnvironmentPy: boolean;
+        discoveredPyPaths?: string[];
+    }> {
         let isBehaveProject = false;
         let hasManifest = false;
         let hasEnvironmentPy = false;
+        let discoveredPyPaths: string[] | undefined;
         const isLocalFile = folderUri.scheme === 'file';
 
         // 1. Check manifests (non-blocking)
@@ -101,7 +107,7 @@ export class BehaveDetector {
                 const pyFiles = await vscode.workspace.findFiles(
                     new vscode.RelativePattern(folderUri, '**/*.py'),
                     '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
-                    50
+                    200
                 );
                 pyFilePaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
             } catch {
@@ -111,8 +117,13 @@ export class BehaveDetector {
             if (pyFilePaths.length === 0 && isLocalFile) {
                 const dirProbe = await probeFileStat(folderUri.fsPath);
                 if (dirProbe.kind === 'directory') {
-                    pyFilePaths = await findPythonFilesAsync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'], 50);
+                    pyFilePaths = await findPythonFilesAsync(folderUri.fsPath, ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'], 200);
                 }
+            }
+
+            if (pyFilePaths.length < 200) {
+                // Full set of workspace Python files already retrieved — reusable by coverage check
+                discoveredPyPaths = pyFilePaths;
             }
 
             for (const pyPath of pyFilePaths) {
@@ -124,36 +135,41 @@ export class BehaveDetector {
             }
         }
 
-        return { isBehaveProject, hasManifest, hasEnvironmentPy };
+        return { isBehaveProject, hasManifest, hasEnvironmentPy, discoveredPyPaths };
     }
 
     public static async checkStepGlobsCoverage(
         folderUri: vscode.Uri,
         currentStepGlobs: string[],
-        ignoreGlobs: string[]
+        ignoreGlobs: string[],
+        preScannedPyPaths?: string[]
     ): Promise<{ uncoveredStepFiles: string[]; suggestedStepGlobs: string[] }> {
         const uncoveredStepFiles: string[] = [];
         const suggestedDirs = new Set<string>();
         const isLocalFile = folderUri.scheme === 'file';
 
         let candidatePyPaths: string[] = [];
-        try {
-            const excludePattern = discoveryService.normalizeGlobs(ignoreGlobs, []).length > 1
-                ? `{${ignoreGlobs.join(',')}}`
-                : (ignoreGlobs[0] || '');
-            const pyFiles = await vscode.workspace.findFiles(
-                new vscode.RelativePattern(folderUri, '**/*.py'),
-                excludePattern
-            );
-            candidatePyPaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
-        } catch {
-            candidatePyPaths = [];
-        }
+        if (preScannedPyPaths !== undefined) {
+            candidatePyPaths = preScannedPyPaths;
+        } else {
+            try {
+                const excludePattern = discoveryService.normalizeGlobs(ignoreGlobs, []).length > 1
+                    ? `{${ignoreGlobs.join(',')}}`
+                    : (ignoreGlobs[0] || '');
+                const pyFiles = await vscode.workspace.findFiles(
+                    new vscode.RelativePattern(folderUri, '**/*.py'),
+                    excludePattern
+                );
+                candidatePyPaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
+            } catch {
+                candidatePyPaths = [];
+            }
 
-        if (candidatePyPaths.length === 0 && isLocalFile) {
-            const dirProbe = await probeFileStat(folderUri.fsPath);
-            if (dirProbe.kind === 'directory') {
-                candidatePyPaths = await findPythonFilesAsync(folderUri.fsPath, ignoreGlobs, 200);
+            if (candidatePyPaths.length === 0 && isLocalFile) {
+                const dirProbe = await probeFileStat(folderUri.fsPath);
+                if (dirProbe.kind === 'directory') {
+                    candidatePyPaths = await findPythonFilesAsync(folderUri.fsPath, ignoreGlobs, 200);
+                }
             }
         }
 
@@ -199,6 +215,89 @@ export class BehaveDetector {
     }
 }
 
+/**
+ * Lightweight manifest-only probe (no `findFiles` workspace scan) used to determine
+ * whether a folder with zero `.feature` files still declares Behave in a manifest.
+ */
+async function hasBehaveManifest(folderUri: vscode.Uri): Promise<boolean> {
+    if (folderUri.scheme !== 'file') {
+        return false;
+    }
+    const manifestNames = ['requirements.txt', 'Pipfile', 'pyproject.toml', 'setup.py', 'setup.cfg'];
+    for (const name of manifestNames) {
+        const readRes = await readTextFileAsync(path.join(folderUri.fsPath, name));
+        if (readRes.ok && /\bbehave\b/i.test(readRes.value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Unified deferred onboarding runner executed after bootstrap settles.
+ * Avoids duplicate `BehaveDetector` scans across uncovered-step notifications and
+ * first-run welcome prompts, and skips expensive Python workspace scans in
+ * workspaces that have neither `.feature` files nor a Behave manifest.
+ */
+export async function runDeferredOnboarding(
+    context: vscode.ExtensionContext,
+    configService: ConfigurationService,
+    token?: vscode.CancellationToken
+): Promise<void> {
+    if (token?.isCancellationRequested) {
+        return;
+    }
+    const workspaceFolders = vscode.workspace.workspaceFolders || [];
+    if (workspaceFolders.length === 0) {
+        return;
+    }
+
+    const firstRunKey = 'gherkinPowerTools.hasRunOnboarding';
+    const firstRunDone = context.globalState.get<boolean>(firstRunKey, false);
+    const foldersNeedingUncoveredCheck = workspaceFolders.filter(
+        f => !context.globalState.get<boolean>(`gherkinPowerTools.dismissOnboarding.${f.uri.fsPath}`, false)
+    );
+
+    if (firstRunDone && foldersNeedingUncoveredCheck.length === 0) {
+        return;
+    }
+
+    // Reuse the cached feature scan from bootstrap instead of starting fresh `**/*.py` scans
+    // in workspaces that contain zero Gherkin files and no Behave manifest.
+    let allFeatureFiles: vscode.Uri[] = [];
+    try {
+        allFeatureFiles = await featureDiscoveryService.getFeatureFiles();
+    } catch {
+        allFeatureFiles = [];
+    }
+    if (token?.isCancellationRequested) {
+        return;
+    }
+
+    let hasAnyGherkinOrBehave = allFeatureFiles.length > 0;
+    if (!hasAnyGherkinOrBehave) {
+        for (const folder of workspaceFolders) {
+            if (token?.isCancellationRequested) {
+                return;
+            }
+            if (await hasBehaveManifest(folder.uri)) {
+                hasAnyGherkinOrBehave = true;
+                break;
+            }
+        }
+    }
+    if (!hasAnyGherkinOrBehave || token?.isCancellationRequested) {
+        return;
+    }
+
+    if (foldersNeedingUncoveredCheck.length > 0) {
+        await showOnboardingNotificationIfNeeded(context, configService);
+    }
+    if (!firstRunDone && !token?.isCancellationRequested) {
+        await FirstRunExperience.checkAndRun(context);
+    }
+}
+
 export class OnboardingEngine {
     public async analyzeWorkspaceFolder(
         folderUri: vscode.Uri,
@@ -216,7 +315,12 @@ export class OnboardingEngine {
             };
         }
 
-        const coverage = await BehaveDetector.checkStepGlobsCoverage(folderUri, currentStepGlobs, ignoreGlobs);
+        const coverage = await BehaveDetector.checkStepGlobsCoverage(
+            folderUri,
+            currentStepGlobs,
+            ignoreGlobs,
+            detection.discoveredPyPaths
+        );
 
         return {
             isBehaveProject: true,
