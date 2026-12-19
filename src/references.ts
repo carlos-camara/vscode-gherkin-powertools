@@ -3,6 +3,7 @@ import { WorkspaceGraph } from './graph';
 import { SymbolCache, StepDefinition, findScenarioForLine, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { toZeroBasedUsageLine } from './utils/sourceNavigation';
 
 export class GherkinReferenceProvider implements vscode.ReferenceProvider {
     private workspaceGraph: WorkspaceGraph;
@@ -80,31 +81,33 @@ export class GherkinReferenceProvider implements vscode.ReferenceProvider {
         const locations: vscode.Location[] = [];
         const seenLocations = new Set<string>();
 
-        const addLocation = (uri: vscode.Uri, line: number) => {
-            const locKey = `${uri.toString()}:${line}`;
+        const addLocation = (uri: vscode.Uri, range: vscode.Range) => {
+            const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+            const locKey = `${canonicalUri}:${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}`;
             if (!seenLocations.has(locKey)) {
                 seenLocations.add(locKey);
-                locations.push(new vscode.Location(uri, new vscode.Position(line, 0)));
+                locations.push(new vscode.Location(uri, range));
             }
         };
 
-        // If includeDeclaration is true, include the Step Definitions themselves
+        // If includeDeclaration is true, include the exact full Step Definition decorator ranges
         if (context.includeDeclaration) {
             for (const def of matchingDefinitions) {
-                addLocation(def.uri, def.decoratorRange.start.line);
+                addLocation(def.uri, def.decoratorRange);
             }
         }
 
-        // Add all usages of the matched definitions
+        // Add all usages of the matched definitions with exact UTF-16 step ranges
         for (const defId of matchingDefIds) {
             const usages = this.workspaceGraph.currentGeneration.getUsages(defId);
             for (const usage of usages) {
-                // StepNode line from Gherkin AST is 1-indexed, we need 0-indexed Position
-                // Python execute_steps StepNode line is 0-indexed.
-                // We can determine by checking if uri ends with .py
-                const isUsagePython = usage.uri.endsWith('.py');
-                const lineIndex = isUsagePython ? usage.line : usage.line - 1;
-                addLocation(vscode.Uri.parse(usage.uri), lineIndex);
+                const lineIndex = toZeroBasedUsageLine(usage);
+                const startCol = typeof usage.column === 'number' && usage.column >= 0 ? usage.column : 0;
+                const endCol = typeof usage.endColumn === 'number' && usage.endColumn >= startCol ? usage.endColumn : startCol;
+                addLocation(
+                    vscode.Uri.parse(usage.uri),
+                    new vscode.Range(lineIndex, startCol, lineIndex, endCol)
+                );
             }
         }
 

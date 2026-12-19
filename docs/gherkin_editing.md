@@ -107,11 +107,16 @@ Gherkin PowerTools ships a native `language-configuration.json` and an AST-backe
   Works seamlessly with native VS Code folding shortcuts such as **Fold All Block Comments** (<kbd>Ctrl+K Ctrl+/</kbd>), **Fold Level 2** (<kbd>Ctrl+K Ctrl+2</kbd>), **Fold All** (<kbd>Ctrl+K Ctrl+0</kbd>), and **Unfold All** (<kbd>Ctrl+K Ctrl+J</kbd>).
 
 ### Find All References
-When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) will instantly resolve all other usages of that step across your entire workspace. It will also link back to the Python `@step` decorator that implements it.
+When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) resolves all usages of that step across your workspace—including Python `context.execute_steps(...)` calls.
+Locations use exact UTF-16 token ranges (safe with emojis, CJK, and accented characters) and canonical resource identity so remote authorities (`vscode-remote://`, `vscode-vfs://`) and distinct roots never collide, while highlighting the full Python `@step` decorator span (including multiline decorators).
 
 ### Impact-Aware Step Rename
-When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step that resolves to an indexed Python definition.
+When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) from a `.feature` step, from any line of a single-line or multiline Python decorator, or from its implementing `def` signature.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
+
+### Stale Reference & Remote Navigation Safety
+Across Go to Definition, Impact Details QuickPick, the Project Health Dashboard, and the Execution Inspector, navigation targets are verified against canonical resource identity and live file availability (both local `file://` and remote `vscode-remote://` / `vscode-vfs://` workspaces).
+If a historical file was renamed, deleted, or modified after a run, the extension reports the stale reference clearly—and rejects unrelated out-of-workspace paths—instead of silently opening a lookalike file with the same basename.
 
 ### AST-Based Parameter Completion & Multi-Row Outline Resolution
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).

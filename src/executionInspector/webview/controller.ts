@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import * as path from 'path';
 import {
     ExecutionRun,
     InspectorTab,
@@ -21,7 +20,7 @@ import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
-import { readFileBufferAsync } from '../../utils/asyncFs';
+import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
 import { dialectService } from '../../dialect';
 import {
     ExecutionSidebarVisibilitySource,
@@ -964,15 +963,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
             return false;
         }
         const parsedUri = isAllowedOpenFileUri(scenario.featureUri);
-        if (!parsedUri || parsedUri.scheme !== 'file') {
+        if (!parsedUri) {
             return false;
         }
-        const readRes = await readFileBufferAsync(parsedUri.fsPath);
-        if (!readRes.ok) {
-            return readRes.kind === 'missing';
-        }
-        const liveHash = crypto.createHash('sha256').update(readRes.value).digest('hex');
-        return Boolean(recorded.contentHash && recorded.contentHash !== liveHash);
+        const probe = await probeNavigationTarget(parsedUri, recorded);
+        return !probe.exists || probe.isStale;
     }
 
     private async openSourceUri(rawUri: string, line?: number): Promise<void> {
@@ -982,25 +977,31 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
 
         const selectedRun = this.store.getSelectedRun();
-        let isStaleHistorical = false;
-        if (uri.scheme === 'file') {
-            const readRes = await readFileBufferAsync(uri.fsPath);
-            if (!readRes.ok && readRes.kind === 'missing') {
-                this.pushUpdateImmediate();
-                vscode.window.showWarningMessage(
-                    `Source file no longer exists on disk (${path.basename(uri.fsPath)}). Historical execution results remain preserved.`
-                );
-                return;
-            }
-            if (readRes.ok && selectedRun && isTerminalRunStatus(selectedRun.status) && selectedRun.sourceSnapshots) {
-                const canonicalKey = normalizeCanonicalComparisonUri(uri.toString());
-                const recorded = selectedRun.sourceSnapshots[canonicalKey];
-                if (recorded?.contentHash) {
-                    const liveHash = crypto.createHash('sha256').update(readRes.value).digest('hex');
-                    isStaleHistorical = liveHash !== recorded.contentHash;
-                }
-            }
+        const baseName = getUriBaseName(uri);
+        if (!isAllowedRunSourceUri(uri, selectedRun)) {
+            vscode.window.showWarningMessage(
+                `Cannot open source outside the current workspace or selected execution run (${baseName}).`
+            );
+            return;
         }
+
+        const recordedSnapshot = selectedRun && isTerminalRunStatus(selectedRun.status) && selectedRun.sourceSnapshots
+            ? selectedRun.sourceSnapshots[normalizeCanonicalComparisonUri(uri.toString())]
+            : undefined;
+        const probe = await probeNavigationTarget(uri, recordedSnapshot);
+        if (!probe.exists) {
+            this.pushUpdateImmediate();
+            const missingDetail = uri.scheme === 'file' && probe.errorKind === 'missing'
+                ? 'Source file no longer exists on disk'
+                : probe.errorKind === 'missing'
+                    ? 'Source file no longer exists'
+                    : 'Source file could not be read';
+            vscode.window.showWarningMessage(
+                `${missingDetail} (${baseName}). Historical execution results remain preserved.`
+            );
+            return;
+        }
+        const isStaleHistorical = probe.isStale;
 
         try {
             const doc = await vscode.workspace.openTextDocument(uri);
@@ -1021,11 +1022,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
             if (requestedLine > maxLine) {
                 vscode.window.showWarningMessage(
-                    `Recorded line ${requestedLine} is beyond the current end of ${path.basename(uri.fsPath)} (${maxLine} line${maxLine === 1 ? '' : 's'}); navigated to line ${clampedLine}.`
+                    `Recorded line ${requestedLine} is beyond the current end of ${baseName} (${maxLine} line${maxLine === 1 ? '' : 's'}); navigated to line ${clampedLine}.`
                 );
             } else if (isStaleHistorical && selectedRun) {
                 vscode.window.showInformationMessage(
-                    `${path.basename(uri.fsPath)} was edited after Run #${selectedRun.sequenceNumber}; line ${requestedLine} reflects the historical location and may have shifted.`
+                    `${baseName} was edited after Run #${selectedRun.sequenceNumber}; line ${requestedLine} reflects the historical location and may have shifted.`
                 );
             }
         } catch (err) {

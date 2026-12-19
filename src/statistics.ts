@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
 import { StepAnalyzer } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
 import { ConfigurationService } from './configuration';
@@ -57,6 +58,7 @@ export interface HealthDashboardMessageHostDeps {
     symbolCache: SymbolCache;
     isPanelActive: () => boolean;
     openFile?: (uri: vscode.Uri, line?: number) => Promise<void>;
+    probeTarget?: (uri: vscode.Uri) => Promise<NavigationProbeResult>;
     batchCreateSteps?: (steps: StepNode[]) => Promise<vscode.Uri | undefined>;
     executeCommand?: (command: string) => Thenable<unknown>;
     isWorkspaceTrusted?: () => boolean;
@@ -88,9 +90,27 @@ export async function handleHealthDashboardMessage(
                 if (!uri || !deps.isPanelActive()) {
                     return false;
                 }
+                if (deps.probeTarget) {
+                    const probe = await deps.probeTarget(uri);
+                    if (!probe.exists) {
+                        vscode.window.showWarningMessage(
+                            `Source file no longer exists or cannot be read (${getUriBaseName(uri)}).`
+                        );
+                        return false;
+                    }
+                }
                 if (deps.openFile) {
                     await deps.openFile(uri, msg.line);
                     return true;
+                }
+                if (!deps.probeTarget) {
+                    const probe = await probeNavigationTarget(uri);
+                    if (!probe.exists) {
+                        vscode.window.showWarningMessage(
+                            `Source file no longer exists or cannot be read (${getUriBaseName(uri)}).`
+                        );
+                        return false;
+                    }
                 }
                 const doc = await vscode.workspace.openTextDocument(uri);
                 if (!deps.isPanelActive()) {

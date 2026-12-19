@@ -7,6 +7,7 @@ import {
     expandOutlineStepCombinations
 } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveLineTokenRange } from './utils/sourceNavigation';
 import { logger } from './logger';
 import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
@@ -53,6 +54,8 @@ export interface StepOutlineExpansionSummary {
 export interface StepNode extends GraphNode {
     readonly type: 'Step';
     readonly text: string;
+    readonly column?: number;
+    readonly endColumn?: number;
     readonly resolvedText?: string;
     readonly resolvedTexts?: readonly string[];
     readonly outlineCombinations?: readonly StepOutlineCombinationSummary[];
@@ -895,6 +898,7 @@ export class WorkspaceGraph {
         };
 
         const dialect = this.dialectService.detectDialect(content);
+        const contentLines = content.split(/\r?\n/);
 
         const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
             let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
@@ -904,6 +908,9 @@ export class WorkspaceGraph {
                 const stepId = `${uriStr}:${step.location.line}`;
                 const kw = step.keyword ? step.keyword.trim() : '';
                 currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+                const zeroLine = Math.max(0, step.location.line - 1);
+                const lineText = contentLines[zeroLine] ?? '';
+                const stepRange = resolveLineTokenRange(lineText, zeroLine, step.text, step.location.column);
                 const expansion = expandOutlineStepCombinations(step.text, scenario);
                 const outlineCombinations: StepOutlineCombinationSummary[] | undefined =
                     expansion.isOutlineStep && expansion.uniqueCombinations.length > 0
@@ -924,6 +931,8 @@ export class WorkspaceGraph {
                 const stepNode: StepNode = {
                     id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
                     text: step.text,
+                    column: stepRange.start.character,
+                    endColumn: stepRange.end.character,
                     resolvedText: resolved !== step.text ? resolved : undefined,
                     resolvedTexts: resolvedTexts && resolvedTexts.length > 0 ? resolvedTexts : undefined,
                     outlineCombinations,
@@ -1195,10 +1204,15 @@ export class WorkspaceGraph {
                     currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
 
                     const parentDefId = findEnclosingStepDefId(exStep.line);
+                    const exLineText = contentLines[Math.max(0, exStep.line)] ?? '';
+                    const exRange = resolveLineTokenRange(exLineText, Math.max(0, exStep.line), exStep.text);
 
                     const stepNode: StepNode = {
                         id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
-                        text: exStep.text, parent: parentDefId, keyword: kw,
+                        text: exStep.text,
+                        column: exRange.start.character,
+                        endColumn: exRange.end.character,
+                        parent: parentDefId, keyword: kw,
                         semanticType: currentSemanticType
                     };
                     tx.setNode(stepNode);
