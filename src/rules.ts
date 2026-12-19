@@ -137,6 +137,17 @@ export const RULES_REGISTRY: Record<string, RuleDefinition> = {
         aliases: ['AMBIGUOUS_STEP', 'ambiguous-steps'],
         documentationAnchor: 'ambiguous-step'
     },
+    'unsupported-step-matcher': {
+        id: 'unsupported-step-matcher',
+        title: 'Unsupported Step Matcher',
+        description: 'Step resolution is uncertain because one or more step definitions in scope use an unsupported custom matcher, dynamic expression, or non-evaluable pattern.',
+        category: 'Behave',
+        defaultSeverity: 'info',
+        enabledByDefault: true,
+        supportsQuickFix: false,
+        aliases: ['UNSUPPORTED_STEP_MATCHER'],
+        documentationAnchor: 'unsupported-step-matcher'
+    },
     'ambiguous-step-definition': {
         id: 'ambiguous-step-definition',
         title: 'Ambiguous Step Definition',

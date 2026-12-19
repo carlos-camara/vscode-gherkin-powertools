@@ -142,6 +142,7 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `unused-example-column` (warning)
   - `undefined-step` (error)
   - `ambiguous-step` (error)
+  - `unsupported-step-matcher` (info)
   - `ambiguous-step-definition` (error)
   - `oversized-scenario` (warning)
   - `oversized-feature` (info)

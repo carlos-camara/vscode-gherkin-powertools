@@ -170,13 +170,38 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 resolution.expansion.isIncomplete ||
                 stepDefs.length > 1);
 
-        if (_token.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary)) {
+        const unsupportedInScope =
+            stepDefs.length === 0 && typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
+                : [];
+
+        if (_token.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length === 0)) {
             return undefined; // No underlying implementation found
         }
 
         // Construct Hover Markdown
         const hoverContent = new vscode.MarkdownString();
         hoverContent.supportThemeIcons = true;
+
+        if (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length > 0) {
+            hoverContent.appendMarkdown(
+                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched \`${stepText}\`, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
+            );
+            for (const uDef of unsupportedInScope.slice(0, 5)) {
+                const uLine = uDef.decoratorRange ? uDef.decoratorRange.start.line + 1 : 1;
+                const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
+                const matcherLabel = uDef.matcherType === 'custom'
+                    ? `custom:${uDef.customMatcherName || 'unknown'}`
+                    : uDef.matcherType;
+                hoverContent.appendMarkdown(
+                    `- \`@${uDef.type}\` (\`${matcherLabel}\`) — ${uLink}: ${uDef.compilationError || 'Unsupported pattern'}\n`
+                );
+            }
+            if (unsupportedInScope.length > 5) {
+                hoverContent.appendMarkdown(`- _...and ${unsupportedInScope.length - 5} more_\n`);
+            }
+            return new vscode.Hover(hoverContent);
+        }
 
         if (hasOutlineSummary) {
             const evaluated = resolution.expansion.evaluatedRowCount;
@@ -204,6 +229,10 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             if (stepDefs.length > 0) {
                 hoverContent.appendMarkdown(`---\n\n`);
             }
+        } else if (stepDefs.length > 1) {
+            hoverContent.appendMarkdown(
+                `> ⚠️ **Ambiguous Step:** Matches **${stepDefs.length}** overlapping definitions (no single deterministic winner).\n\n`
+            );
         }
         
 
@@ -226,6 +255,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             
             if (!stepDef.evaluable) {
                 hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${stepDef.compilationError || 'Dynamic expression is not supported'}\n\n`);
+            } else if (stepDef.opaqueCustomTypes && stepDef.opaqueCustomTypes.length > 0) {
+                const typeNames = stepDef.opaqueCustomTypes.map(t => `\`${t}\``).join(', ');
+                hoverContent.appendMarkdown(`> ℹ️ **Unverified Custom Type(s):** ${typeNames} has no static regex pattern and was matched permissively.\n\n`);
             }
             
             if (stepDef.rawPattern) {

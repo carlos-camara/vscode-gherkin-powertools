@@ -15,12 +15,38 @@ import {
     RegexSafetyIssue
 } from './utils/safeRegex';
 import {
+    StepMatcherType,
+    StepUnsupportedReason,
+    StepResolutionStatus,
+    CustomTypeDefinition,
+    compileBehavePatternDetails,
+    computeStaticPrefix,
+    unescapePythonStringLiteral,
+    parsePythonCustomTypes
+} from './stepMatcher';
+import {
     OutlineExpansionOptions,
     OutlineScenarioLike,
     OutlineStepResolution,
     resolveOutlineStepWithMatcher
 } from './outlineInterpolation';
 
+export {
+    BuiltinStepMatcherType,
+    StepMatcherType,
+    StepUnsupportedReason,
+    StepResolutionStatus,
+    StepParameterInfo,
+    CustomTypeDefinition,
+    compileBehavePatternDetails,
+    compileBehavePatternToRegex,
+    extractStepParameters,
+    tokenizeParsePattern,
+    compileParsePlaceholderToken,
+    computeStaticPrefix,
+    unescapePythonStringLiteral,
+    parsePythonCustomTypes
+} from './stepMatcher';
 export {
     DEFAULT_MAX_OUTLINE_ROWS,
     DEFAULT_MAX_UNIQUE_RENDERED_TEXTS,
@@ -39,125 +65,21 @@ export {
     interpolateOutlineStepText,
     resolveOutlineStepWithMatcher
 } from './outlineInterpolation';
-export interface StepParameterInfo {
-    name: string;
-    typeHint?: string;
-    optional?: boolean;
-}
-
-/**
- * Compiles a Behave step pattern (`parse`, `cfparse`, or `re`) into a JS RegExp source string.
- * Supports typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse`
- * cardinality suffixes (`?`, `+`, `*`) to minimize false-positive ambiguous step collisions.
- */
-export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): string {
-    let regexPattern = rawPattern;
-    if (matcherType === 're') {
-        regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
-    } else {
-        // Escape regex special characters first, then decode escaped \{...\} placeholders
-        regexPattern = regexPattern
-            .replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')
-            .replace(/\\\{([^}]+)\\\}/g, (_match, rawInside: string) => {
-                // Unescape any characters that were escaped inside the placeholder
-                const inside = rawInside.replace(/\\(.)/g, '$1').trim();
-                const colonIdx = inside.indexOf(':');
-                let typeSpec = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : '';
-                let cardinality = '';
-
-                if (matcherType === 'cfparse' || /[?*+]$/.test(typeSpec) || (colonIdx === -1 && /[?*+]$/.test(inside))) {
-                    const target = colonIdx !== -1 ? typeSpec : inside;
-                    const cardMatch = target.match(/([?*+])$/);
-                    if (cardMatch) {
-                        cardinality = cardMatch[1];
-                        if (colonIdx !== -1) {
-                            typeSpec = typeSpec.slice(0, -1).trim();
-                        }
-                    }
-                }
-
-                // Strip alignment/width modifiers from parse specs (e.g. ':02d' -> 'd')
-                const baseSpec = typeSpec.replace(/^[<>=^0-9.,_+-]*/, '');
-                let atom = '.*';
-                if (baseSpec === 'd' || baseSpec === 'n') {
-                    atom = '[+-]?\\d+';
-                } else if (baseSpec === 'Number') {
-                    atom = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)';
-                } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
-                    atom = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
-                } else if (baseSpec === 'w') {
-                    atom = '\\w+';
-                } else if (baseSpec === 'S') {
-                    atom = '\\S+';
-                } else if (baseSpec === 'l') {
-                    atom = '[a-zA-Z]+';
-                } else if (baseSpec === 'b') {
-                    atom = '[01]+';
-                } else if (baseSpec === 'x' || baseSpec === 'X') {
-                    atom = '[0-9a-fA-F]+';
-                }
-
-                // Allow Scenario Outline <placeholder> tokens to match typed specifiers
-                // statically while preserving strict concrete type validation.
-                const typedAtom = atom === '.*' ? atom : `(?:<[^<>]+>|${atom})`;
-
-                if (cardinality === '?') {
-                    return atom === '.*' ? '.*?' : `(?:${typedAtom})?`;
-                }
-                if (cardinality === '+' && atom !== '.*') {
-                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)`;
-                }
-                if (cardinality === '*' && atom !== '.*') {
-                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)?`;
-                }
-                return typedAtom;
-            });
-    }
-
-    // Prevent exponential backtracking
-    return regexPattern.replace(/(?:\.\*)+/g, '.*');
-}
-
-/**
- * Extracts parameter names and optional type hints from a Behave step pattern.
- */
-export function extractStepParameters(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): StepParameterInfo[] {
-    const params: StepParameterInfo[] = [];
-    if (matcherType === 're') {
-        const namedRegex = /\(\?P<([^>]+)>/g;
-        let m: RegExpExecArray | null;
-        while ((m = namedRegex.exec(rawPattern)) !== null) {
-            params.push({ name: m[1] });
-        }
-        return params;
-    }
-
-    const parseRegex = /\{([^}]+)\}/g;
-    let m: RegExpExecArray | null;
-    while ((m = parseRegex.exec(rawPattern)) !== null) {
-        const inside = m[1].trim();
-        const colonIdx = inside.indexOf(':');
-        const rawName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim();
-        const rawType = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : undefined;
-        const optional = rawName.endsWith('?') || (rawType ? rawType.endsWith('?') : false);
-        const name = rawName.replace(/[?*+]$/, '');
-        const typeHint = rawType ? rawType.replace(/[?*+]$/, '') : undefined;
-        if (name) {
-            params.push({ name, typeHint: typeHint || undefined, optional });
-        }
-    }
-    return params;
-}
 
 export interface StepDefinition {
     id: string;
     type: 'given' | 'when' | 'then' | 'step';
     rawPattern: string;
-    matcherType: 'parse' | 'cfparse' | 're';
+    matcherType: StepMatcherType;
+    customMatcherName?: string;
     regex?: RegExp;
+    regexFlags?: string;
     evaluable: boolean;
+    unsupportedReason?: StepUnsupportedReason;
     compilationError?: string;
     regexSafetyIssue?: RegexSafetyIssue;
+    resolvedCustomTypes?: string[];
+    opaqueCustomTypes?: string[];
     unboundedWildcardCount?: number;
     requiredLiterals?: string[];
     decoratorRange: vscode.Range;
@@ -166,6 +88,36 @@ export interface StepDefinition {
     documentation?: string;
     uri: vscode.Uri;
     staticPrefix?: string;
+    hasCustomTypeReferences?: boolean;
+    isStringLiteral?: boolean;
+    isRawString?: boolean;
+    reFlags?: string;
+}
+
+export interface StepResolutionResult {
+    readonly status: StepResolutionStatus;
+    readonly matches: readonly StepDefinition[];
+    readonly unsupportedDefinitions: readonly StepDefinition[];
+    readonly uncertainCustomTypes: readonly string[];
+}
+
+function compareStepDefinitions(a: StepDefinition, b: StepDefinition): number {
+    const uriA = ResourceIdentity.getCanonicalUriString(a.uri);
+    const uriB = ResourceIdentity.getCanonicalUriString(b.uri);
+    if (uriA !== uriB) {
+        return uriA < uriB ? -1 : 1;
+    }
+    const lineA = a.decoratorRange?.start?.line ?? 0;
+    const lineB = b.decoratorRange?.start?.line ?? 0;
+    if (lineA !== lineB) {
+        return lineA - lineB;
+    }
+    const charA = a.decoratorRange?.start?.character ?? 0;
+    const charB = b.decoratorRange?.start?.character ?? 0;
+    if (charA !== charB) {
+        return charA - charB;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 type CacheState = 'uninitialized' | 'initializing' | 'ready' | 'failed';
@@ -173,6 +125,10 @@ type CacheState = 'uninitialized' | 'initializing' | 'ready' | 'failed';
 export class SymbolCache {
     // Map of file URI string to a list of step definitions in that file
     private cache: Map<string, StepDefinition[]> = new Map();
+    // Registered custom Behave types (`register_type(...)`) indexed by canonical file URI
+    private customTypesByFile: Map<string, CustomTypeDefinition[]> = new Map();
+    private customTypes: Map<string, CustomTypeDefinition> = new Map();
+    private customTypesSignature = '';
     // Global indexes for O(1)/fast lookups
     private prefixBuckets: Map<string, StepDefinition[]> = new Map();
     private semanticBuckets: Record<'given'|'when'|'then'|'step', StepDefinition[]> = { given: [], when: [], then: [], step: [] };
@@ -185,6 +141,111 @@ export class SymbolCache {
     private generation = 0;
     private clearGeneration = 0;
     private fileGenerations: Map<string, number> = new Map();
+
+    public getCustomTypes(): ReadonlyMap<string, CustomTypeDefinition> {
+        return this.customTypes;
+    }
+
+    private rebuildCustomTypes(): boolean {
+        const merged = new Map<string, CustomTypeDefinition>();
+        const sortedUris = Array.from(this.customTypesByFile.keys()).sort();
+        for (const uriKey of sortedUris) {
+            const entries = this.customTypesByFile.get(uriKey) || [];
+            for (const entry of entries) {
+                merged.set(entry.name, entry);
+            }
+        }
+        const sig = Array.from(merged.entries())
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+            .join('|');
+        this.customTypes = merged;
+        const changed = sig !== this.customTypesSignature;
+        this.customTypesSignature = sig;
+        return changed;
+    }
+
+    private compileStepDefinition(def: StepDefinition): void {
+        def.regex = undefined;
+        def.regexFlags = undefined;
+        def.evaluable = true;
+        def.unsupportedReason = undefined;
+        def.compilationError = undefined;
+        def.regexSafetyIssue = undefined;
+        def.resolvedCustomTypes = undefined;
+        def.opaqueCustomTypes = undefined;
+        def.unboundedWildcardCount = 0;
+        def.requiredLiterals = undefined;
+        def.hasCustomTypeReferences = false;
+        def.staticPrefix = undefined;
+
+        if (def.isStringLiteral === false) {
+            def.evaluable = false;
+            def.unsupportedReason = 'dynamic_expression';
+            def.compilationError = 'Dynamic Python expression is not supported';
+            return;
+        }
+
+        const effectivePattern = unescapePythonStringLiteral(def.rawPattern, def.isRawString ?? true);
+        const compiledDetails = compileBehavePatternDetails(effectivePattern, def.matcherType, {
+            customTypes: this.customTypes,
+            customMatcherName: def.customMatcherName,
+            reFlags: def.reFlags
+        });
+
+        def.hasCustomTypeReferences = compiledDetails.hasCustomTypeReferences;
+        if (compiledDetails.resolvedCustomTypes.length > 0) {
+            def.resolvedCustomTypes = compiledDetails.resolvedCustomTypes;
+        }
+        if (compiledDetails.opaqueCustomTypes.length > 0) {
+            def.opaqueCustomTypes = compiledDetails.opaqueCustomTypes;
+        }
+
+        if (!compiledDetails.ok || compiledDetails.regexSource === undefined) {
+            def.evaluable = false;
+            def.unsupportedReason = compiledDetails.unsupportedReason || 'invalid_syntax';
+            def.compilationError = compiledDetails.error || 'Unsupported step pattern';
+            def.regexSafetyIssue = compiledDetails.regexSafetyIssue;
+            return;
+        }
+
+        const compiled = compileSafeRegex(compiledDetails.regexSource, {
+            flags: compiledDetails.flags,
+            anchorFullMatch: true,
+            strictWildcards: def.matcherType === 're'
+        });
+
+        if (compiled.ok && compiled.regex) {
+            def.regex = compiled.regex;
+            def.regexFlags = compiledDetails.flags;
+            def.unboundedWildcardCount = compiled.unboundedWildcardCount;
+            def.requiredLiterals = compiled.requiredLiterals;
+            def.staticPrefix = computeStaticPrefix(effectivePattern, def.matcherType);
+        } else {
+            def.evaluable = false;
+            def.regexSafetyIssue = compiled.issue;
+            const isSyntax = compiled.issue?.code === 'syntax_error';
+            def.unsupportedReason = isSyntax ? 'invalid_syntax' : 'unsafe_regex';
+            def.compilationError = isSyntax
+                ? (compiled.issue?.message || 'Invalid regular expression')
+                : `Unsafe regular expression rejected (${compiled.issue?.code || 'unsafe'}): ${compiled.issue?.message || 'Potential catastrophic backtracking'}`;
+            if (isSyntax) {
+                logger.debug(`Skipping regex compilation for step: ${def.rawPattern}. Error: ${def.compilationError}`);
+            } else {
+                logger.warn(`Rejected unsafe regex pattern in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} (${compiled.issue?.code}): ${def.rawPattern}`);
+            }
+        }
+    }
+
+    private recompileCustomTypedDefinitions(): void {
+        for (const defs of this.cache.values()) {
+            for (const def of defs) {
+                if (def.hasCustomTypeReferences) {
+                    this.compileStepDefinition(def);
+                }
+            }
+        }
+    }
 
     public getGeneration(): number {
         return this.generation;
@@ -277,6 +338,9 @@ export class SymbolCache {
         this.updateDebounce.clear();
         this.fileGenerations.clear();
         this.cache.clear();
+        this.customTypesByFile.clear();
+        this.customTypes.clear();
+        this.customTypesSignature = '';
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
@@ -334,6 +398,10 @@ export class SymbolCache {
                         this.initPromise = null;
                     }
                     return;
+                }
+                this.rebuildCustomTypes();
+                if (this.customTypes.size > 0) {
+                    this.recompileCustomTypedDefinitions();
                 }
                 this.rebuildIndexes();
                 this.generation++;
@@ -428,20 +496,28 @@ export class SymbolCache {
             const lines = content.split(/\r?\n/);
             const definitions: StepDefinition[] = [];
 
+            const fileCustomTypes = parsePythonCustomTypes(content);
+            if (fileCustomTypes.length > 0) {
+                this.customTypesByFile.set(uriString, fileCustomTypes);
+            } else {
+                this.customTypesByFile.delete(uriString);
+            }
+            const customTypesChanged = this.rebuildCustomTypes();
+
             const decorators = parsePythonDecorators(content);
 
             for (const dec of decorators) {
                 const stepType = dec.type;
                 const rawPattern = dec.argumentText;
 
-                let matcherType: 'parse' | 'cfparse' | 're' = dec.matcherHint || 'parse';
-                if (dec.rawArg.includes('re.compile') || rawPattern.includes('(?P<')) {
-                    matcherType = 're';
-                } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
-                    matcherType = 'cfparse';
+                let matcherType: StepMatcherType = dec.matcherHint || 'parse';
+                if (matcherType !== 'custom') {
+                    if (dec.rawArg.includes('re.compile') || (!dec.matcherHint && rawPattern.includes('(?P<'))) {
+                        matcherType = 're';
+                    } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
+                        matcherType = 'cfparse';
+                    }
                 }
-
-                const regexPattern = compileBehavePatternToRegex(rawPattern, matcherType);
 
                 const decoratorRange = new vscode.Range(dec.startLine, dec.startCol, dec.endLine, dec.endCol);
 
@@ -502,66 +578,28 @@ export class SymbolCache {
                         }
                     }
 
-                    let regex: RegExp | undefined;
-                    let evaluable = true;
-                    let compilationError: string | undefined;
-                    let regexSafetyIssue: RegexSafetyIssue | undefined;
-                    let unboundedWildcardCount = 0;
-                    let requiredLiterals: string[] | undefined;
-
-                    if (!dec.isStringLiteral) {
-                        evaluable = false;
-                        compilationError = 'Dynamic Python expression is not supported';
-                        logger.debug(`Skipping dynamic expression for step: ${rawPattern}.`);
-                    } else {
-                        const compiled = compileSafeRegex(regexPattern, {
-                            flags: 'i',
-                            anchorFullMatch: true,
-                            strictWildcards: matcherType === 're'
-                        });
-                        if (compiled.ok && compiled.regex) {
-                            regex = compiled.regex;
-                            unboundedWildcardCount = compiled.unboundedWildcardCount;
-                            requiredLiterals = compiled.requiredLiterals;
-                        } else {
-                            evaluable = false;
-                            regexSafetyIssue = compiled.issue;
-                            const isSyntax = compiled.issue?.code === 'syntax_error';
-                            compilationError = isSyntax
-                                ? (compiled.issue?.message || 'Invalid regular expression')
-                                : `Unsafe regular expression rejected (${compiled.issue?.code || 'unsafe'}): ${compiled.issue?.message || 'Potential catastrophic backtracking'}`;
-                            if (isSyntax) {
-                                logger.debug(`Skipping regex compilation for step: ${rawPattern}. Error: ${compilationError}`);
-                            } else {
-                                logger.warn(`Rejected unsafe regex pattern in ${uri.fsPath}:${dec.startLine + 1} (${compiled.issue?.code}): ${rawPattern}`);
-                            }
-                        }
-                    }
-
-                    let staticPrefix: string | undefined;
-                    const firstWordMatch = rawPattern.match(/^([a-zA-Z0-9_\-]+)/);
-                    if (firstWordMatch && firstWordMatch[1].length > 0) {
-                        staticPrefix = firstWordMatch[1].toLowerCase();
-                    }
-
-                    definitions.push({
+                    const stepDef: StepDefinition = {
                         id: generateStepDefId(stepType, matcherType, rawPattern, uri, functionName),
                         type: stepType,
                         rawPattern,
                         matcherType,
-                        regex,
-                        evaluable,
-                        compilationError,
-                        regexSafetyIssue,
-                        unboundedWildcardCount,
-                        requiredLiterals,
+                        customMatcherName: dec.customMatcherName,
+                        evaluable: true,
                         decoratorRange,
                         functionRange,
                         functionName,
                         documentation,
                         uri,
-                        staticPrefix
-                    });
+                        isStringLiteral: dec.isStringLiteral,
+                        isRawString: dec.isRawString,
+                        reFlags: dec.reFlags
+                    };
+                    this.compileStepDefinition(stepDef);
+                    if (!stepDef.evaluable && stepDef.unsupportedReason === 'dynamic_expression') {
+                        logger.debug(`Skipping dynamic expression for step: ${rawPattern}.`);
+                    }
+
+                    definitions.push(stepDef);
             }
 
             if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
@@ -569,6 +607,9 @@ export class SymbolCache {
             }
             this.cache.set(uriString, definitions);
             if (!skipRebuildAndEmit) {
+                if (customTypesChanged) {
+                    this.recompileCustomTypedDefinitions();
+                }
                 this.rebuildIndexes();
                 this.generation++;
                 this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
@@ -592,9 +633,13 @@ export class SymbolCache {
             this.updateDebounce.delete(uriString);
         }
         const existed = this.cache.delete(uriString);
+        const hadCustomTypes = this.customTypesByFile.delete(uriString);
+        if (hadCustomTypes && this.rebuildCustomTypes()) {
+            this.recompileCustomTypedDefinitions();
+        }
         this.rebuildIndexes();
         this.generation++;
-        if (existed && !this.disposed) {
+        if ((existed || hadCustomTypes) && !this.disposed) {
             this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
         }
     }
@@ -651,11 +696,12 @@ export class SymbolCache {
                 const matchResult = safeRegexTest(def.regex, stepText, {
                     requiredLiterals: def.requiredLiterals,
                     unboundedWildcardCount: def.unboundedWildcardCount,
-                    caseInsensitive: true
+                    caseInsensitive: def.regex.ignoreCase
                 });
                 if (matchResult.timedOut) {
                     def.evaluable = false;
                     def.regex = undefined;
+                    def.unsupportedReason = 'runtime_timeout';
                     def.regexSafetyIssue = {
                         code: 'runtime_timeout',
                         message: 'Pattern matching exceeded the safe runtime budget and was disabled to keep the Extension Host responsive.'
@@ -669,7 +715,58 @@ export class SymbolCache {
                 }
             }
         }
+        matches.sort(compareStepDefinitions);
         return matches;
+    }
+
+    /**
+     * Resolves a single concrete step text deterministically, distinguishing
+     * `resolved`, `ambiguous`, `undefined`, and `unsupported` outcomes without
+     * ever picking an arbitrary winner among overlapping definitions.
+     */
+    public async resolveStep(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step'
+    ): Promise<StepResolutionResult> {
+        const matches = await this.getStepDefinitions(stepText, semanticType);
+        const unsupportedDefinitions = await this.getUnsupportedStepDefinitions(semanticType);
+
+        if (matches.length > 1) {
+            const uncertainCustomTypes = Array.from(
+                new Set(matches.flatMap(m => m.opaqueCustomTypes || []))
+            );
+            return {
+                status: 'ambiguous',
+                matches,
+                unsupportedDefinitions,
+                uncertainCustomTypes
+            };
+        }
+
+        if (matches.length === 1) {
+            return {
+                status: 'resolved',
+                matches,
+                unsupportedDefinitions,
+                uncertainCustomTypes: matches[0].opaqueCustomTypes ? [...matches[0].opaqueCustomTypes] : []
+            };
+        }
+
+        if (unsupportedDefinitions.length > 0) {
+            return {
+                status: 'unsupported',
+                matches: [],
+                unsupportedDefinitions,
+                uncertainCustomTypes: []
+            };
+        }
+
+        return {
+            status: 'undefined',
+            matches: [],
+            unsupportedDefinitions: [],
+            uncertainCustomTypes: []
+        };
     }
 
     /**
@@ -708,11 +805,14 @@ export class SymbolCache {
 
     /**
      * Returns all indexed step definitions that could not be safely compiled or evaluated
-     * (dynamic expressions, syntax errors, or ReDoS-rejected / timed-out patterns).
+     * (unsupported custom matchers, dynamic expressions, syntax errors, or ReDoS-rejected / timed-out patterns),
+     * optionally scoped to a semantic keyword (`given` | `when` | `then` | `step`, always including `@step`).
      */
-    public async getUnsupportedStepDefinitions(): Promise<StepDefinition[]> {
-        const all = await this.getAllStepDefinitions();
-        return all.filter(def => !def.evaluable);
+    public async getUnsupportedStepDefinitions(
+        semanticType?: 'given' | 'when' | 'then' | 'step'
+    ): Promise<StepDefinition[]> {
+        const all = await this.getAllStepDefinitions(semanticType);
+        return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
     }
 }
 

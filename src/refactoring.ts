@@ -1,6 +1,14 @@
 import * as vscode from 'vscode';
 import { WorkspaceGraph, StepDefNode } from './graph';
-import { SymbolCache, compileBehavePatternToRegex, extractStepParameters } from './cache';
+import {
+    SymbolCache,
+    StepMatcherType,
+    CustomTypeDefinition,
+    extractStepParameters,
+    tokenizeParsePattern,
+    compileParsePlaceholderToken
+} from './cache';
+import { escapeRegexLiteral } from './stepMatcher';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
@@ -28,9 +36,14 @@ export function formatPythonStringLiteral(value: string, isRaw: boolean = false)
 export function rewriteStepUsageForRename(
     oldPattern: string,
     newPattern: string,
-    matcherType: 'parse' | 'cfparse' | 're',
-    oldStepText: string
+    matcherType: StepMatcherType,
+    oldStepText: string,
+    customTypes?: ReadonlyMap<string, CustomTypeDefinition>
 ): string | null {
+    if (matcherType === 'custom') {
+        return null;
+    }
+
     const oldParams = extractStepParameters(oldPattern, matcherType);
     const newParams = extractStepParameters(newPattern, matcherType);
 
@@ -38,6 +51,13 @@ export function rewriteStepUsageForRename(
     if (oldParams.length === 0 && newParams.length === 0) {
         if (matcherType === 're' && /[\\^$*+?.()|[\]{}]/.test(oldPattern)) {
             return null;
+        }
+        if (matcherType === 'parse' || matcherType === 'cfparse') {
+            const tokenizedNew = tokenizeParsePattern(newPattern, matcherType);
+            if (!tokenizedNew.ok) {
+                return null;
+            }
+            return tokenizedNew.tokens.map(t => (t.kind === 'literal' ? t.text : t.raw)).join('');
         }
         return newPattern;
     }
@@ -55,29 +75,31 @@ export function rewriteStepUsageForRename(
         }
     }
 
+    const tokenizedOld = tokenizeParsePattern(oldPattern, matcherType);
+    const tokenizedNew = tokenizeParsePattern(newPattern, matcherType);
+    if (!tokenizedOld.ok || !tokenizedNew.ok) {
+        return null;
+    }
+
     // Build capturing regex for oldPattern to extract concrete argument values
     const parts: string[] = [];
-    const tokenRegex = /\{[^}]+\}/g;
-    let lastIdx = 0;
-    let m: RegExpExecArray | null;
     const paramOrder: string[] = [];
 
-    while ((m = tokenRegex.exec(oldPattern)) !== null) {
-        const literal = oldPattern.slice(lastIdx, m.index);
-        if (literal) {
-            parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+    for (const token of tokenizedOld.tokens) {
+        if (token.kind === 'literal') {
+            parts.push(escapeRegexLiteral(token.text));
+            continue;
         }
-        const inside = m[0].slice(1, -1).trim();
-        const colonIdx = inside.indexOf(':');
-        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
-        paramOrder.push(paramName);
-        const atom = compileBehavePatternToRegex(m[0], matcherType);
-        parts.push(`(${atom})`);
-        lastIdx = m.index + m[0].length;
-    }
-    const tail = oldPattern.slice(lastIdx);
-    if (tail) {
-        parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+        const compiledAtom = compileParsePlaceholderToken(token, customTypes);
+        if (!compiledAtom.ok || !compiledAtom.atom) {
+            return null;
+        }
+        if (token.name) {
+            paramOrder.push(token.name);
+            parts.push(`(${compiledAtom.atom})`);
+        } else {
+            parts.push(`(?:${compiledAtom.atom})`);
+        }
     }
 
     const compiled = compileSafeRegex(parts.join(''), {
@@ -104,12 +126,14 @@ export function rewriteStepUsageForRename(
         capturedByName.set(paramOrder[idx], match[idx + 1] ?? '');
     }
 
-    return newPattern.replace(/\{([^}]+)\}/g, (full, rawInside: string) => {
-        const inside = rawInside.trim();
-        const colonIdx = inside.indexOf(':');
-        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
-        return capturedByName.has(paramName) ? capturedByName.get(paramName)! : full;
-    });
+    return tokenizedNew.tokens
+        .map(token => {
+            if (token.kind === 'literal') {
+                return token.text;
+            }
+            return capturedByName.has(token.name) ? capturedByName.get(token.name)! : token.raw;
+        })
+        .join('');
 }
 
 export class StepRefactoringService {
@@ -191,7 +215,10 @@ export class StepRefactoringService {
         const uniqueFeatures = new Set<string>();
 
         const oldPattern = defDetails?.rawPattern ?? targetDefNode.pattern;
-        const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as 'parse' | 'cfparse' | 're';
+        const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as StepMatcherType;
+        const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
+            ? this.symbolCache.getCustomTypes()
+            : undefined;
 
         for (const usage of usages) {
             uniqueFeatures.add(usage.uri);
@@ -209,7 +236,7 @@ export class StepRefactoringService {
 
             // Replace the text after the keyword, preserving concrete parameter values when parameterized
             const stepText = usage.text;
-            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText);
+            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText, customTypes);
             if (rewrittenStepText === null) {
                 vscode.window.showWarningMessage(
                     'Safe step rename aborted: parameterized or regex placeholders could not be preserved without overwriting concrete step arguments.'
