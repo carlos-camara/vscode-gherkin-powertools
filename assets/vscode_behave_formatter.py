@@ -14,6 +14,11 @@ class VSCodeFormatter(Formatter):
         self._step_queue = []
         self._scenario_executed_step = False
         self._active_step_impl = None
+        self._current_feature = None
+        self._current_rule = None
+        self._feature_bg_step_keys = set()
+        self._rule_bg_step_keys = set()
+        self._scenario_bg_step_keys = set()
         self._events_fp = None
         events_file = os.environ.get("VSCODE_BEHAVE_EVENTS_FILE")
         if events_file:
@@ -32,6 +37,30 @@ class VSCodeFormatter(Formatter):
     def step(self, step):
         self._step_queue.append(step)
 
+    def _step_origin_info(self, step):
+        step_line = getattr(step, 'line', None)
+        step_name = getattr(step, 'name', '')
+        key = (step_line, step_name)
+        if key in self._rule_bg_step_keys or (step_line is not None and (step_line, None) in self._rule_bg_step_keys):
+            return "rule_background", True
+        if key in self._feature_bg_step_keys or (step_line is not None and (step_line, None) in self._feature_bg_step_keys):
+            return "feature_background", True
+        if key in self._scenario_bg_step_keys:
+            return "feature_background", True
+        return "scenario", False
+
+    def _collect_bg_keys(self, background_obj):
+        keys = set()
+        bg_steps = getattr(background_obj, 'steps', None) if background_obj is not None else None
+        if bg_steps:
+            for st in bg_steps:
+                st_line = getattr(st, 'line', None)
+                st_name = getattr(st, 'name', '')
+                keys.add((st_line, st_name))
+                if st_line is not None:
+                    keys.add((st_line, None))
+        return keys
+
     def _finalize_current_scenario(self):
         if getattr(self, 'current_scenario', None):
             if self._scenario_executed_step and self._step_queue:
@@ -40,12 +69,15 @@ class VSCodeFormatter(Formatter):
                     status_name = status_obj.name if hasattr(status_obj, 'name') else str(status_obj)
                     if status_name == 'untested':
                         status_name = 'not_executed'
+                    origin, is_bg = self._step_origin_info(remaining_step)
                     self._emit("step", {
                         "keyword": getattr(remaining_step, 'keyword', '').strip(),
                         "name": getattr(remaining_step, 'name', ''),
                         "line": getattr(remaining_step, 'line', None),
                         "status": status_name,
-                        "duration": 0
+                        "duration": 0,
+                        "origin": origin,
+                        "is_background": is_bg
                     })
 
             error_msg = getattr(self.current_scenario, "error_message", None)
@@ -68,6 +100,10 @@ class VSCodeFormatter(Formatter):
 
     def feature(self, feature):
         self._finalize_current_scenario()
+        self._current_feature = feature
+        self._current_rule = None
+        self._feature_bg_step_keys = self._collect_bg_keys(getattr(feature, "background", None))
+        self._rule_bg_step_keys = set()
         filename = getattr(feature, "filename", None)
         self._emit("feature", {
             "name": feature.name,
@@ -75,11 +111,25 @@ class VSCodeFormatter(Formatter):
             "line": feature.line
         })
 
+    def rule(self, rule):
+        self._finalize_current_scenario()
+        self._current_rule = rule
+        self._rule_bg_step_keys = self._collect_bg_keys(getattr(rule, "background", None))
+
     def scenario(self, scenario):
         self._finalize_current_scenario()
         self.current_scenario = scenario
         self.scenario_context = None
         self.last_context_snapshot = None
+        sc_rule = getattr(scenario, "rule", None)
+        if sc_rule is not None:
+            self._rule_bg_step_keys = self._collect_bg_keys(getattr(sc_rule, "background", None))
+        elif getattr(scenario, "parent", None) is self._current_feature:
+            self._rule_bg_step_keys = set()
+        sc_bg_steps = getattr(scenario, "background_steps", None) or []
+        self._scenario_bg_step_keys = set(
+            (getattr(st, 'line', None), getattr(st, 'name', '')) for st in sc_bg_steps
+        )
         filename = getattr(scenario, "filename", None)
         self._emit("scenario", {
             "name": scenario.name,
@@ -92,10 +142,13 @@ class VSCodeFormatter(Formatter):
         self._active_step_impl = self._extract_match_location(match)
         if self._step_queue:
             current_step = self._step_queue[0]
+            origin, is_bg = self._step_origin_info(current_step)
             payload = {
                 "keyword": getattr(current_step, 'keyword', '').strip(),
                 "name": current_step.name,
-                "line": current_step.line
+                "line": current_step.line,
+                "origin": origin,
+                "is_background": is_bg
             }
             if self._active_step_impl:
                 payload["impl_file"], payload["impl_line"], impl_name, impl_pattern = self._active_step_impl
@@ -154,12 +207,15 @@ class VSCodeFormatter(Formatter):
 
         self.last_context_snapshot = self._build_context_snapshot()
 
+        origin, is_bg = self._step_origin_info(step)
         data = {
             "keyword": getattr(step, 'keyword', '').strip(),
             "name": step.name,
             "line": getattr(step, 'line', None),
             "status": step.status.name if hasattr(step.status, 'name') else str(step.status),
-            "duration": getattr(step, 'duration', 0)
+            "duration": getattr(step, 'duration', 0),
+            "origin": origin,
+            "is_background": is_bg
         }
         if self._active_step_impl:
             data["impl_file"], data["impl_line"], impl_name, impl_pattern = self._active_step_impl

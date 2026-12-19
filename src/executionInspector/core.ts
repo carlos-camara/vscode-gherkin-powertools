@@ -68,6 +68,8 @@ export interface ExecutionError {
 export type TimingProvenance = 'framework' | 'observed' | 'estimated' | 'unavailable';
 export type AggregateTimingProvenance = TimingProvenance | 'mixed';
 
+export type StepOrigin = 'feature_background' | 'rule_background' | 'scenario';
+
 export interface StepExecution {
     id: string;
     index: number;
@@ -89,6 +91,8 @@ export interface StepExecution {
     outputOmittedChars?: number;
     isHook?: boolean;
     hookKind?: string;
+    origin?: StepOrigin;
+    isBackground?: boolean;
 }
 
 export interface ScenarioExecution {
@@ -691,6 +695,8 @@ export type NormalizedExecutionEvent =
           timestamp?: number;
           isHook?: boolean;
           hookKind?: string;
+          origin?: StepOrigin;
+          isBackground?: boolean;
       }
     | {
           type: 'step_finished';
@@ -714,6 +720,8 @@ export type NormalizedExecutionEvent =
           output?: string;
           isHook?: boolean;
           hookKind?: string;
+          origin?: StepOrigin;
+          isBackground?: boolean;
       }
     | {
           type: 'scenario_finished';
