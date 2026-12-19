@@ -238,6 +238,30 @@ Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R
 | Activation + Bootstrap — Large (200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
 | `ExecutionInspectorController` eager? | N/A | `true` | `false` (`0` webviews) | Deferred until user opens Inspector/sidebar |
 
+## Memory Recovery After Repeated Executions
+
+Long-running VS Code sessions execute dozens of runs, open and close the Execution Inspector repeatedly, cancel in-flight runs, stream large logs, and remove workspace roots.
+To separate **expected bounded history** (`maxCompletedRuns = 5`, `maxTotalRetainedBytes = 8 MB`, `maxTotalRetainedRecords = 20,000`) from **unbounded leaks**, the extension enforces explicit teardown and resource recovery across every execution owner:
+
+- **Workspace-Removal Retention Cleanup (`src/executionInspector/store.ts`, `src/extension.ts`, `src/testController.ts`, `src/execution.ts`)**: `ExecutionResultStore.removeWorkspaceFolder()` purges all retained runs, scenario/test-item lookup maps, and per-run selection state for removed roots while recovering `selection` to any remaining workspace and resynchronizing aggregate memory counters.
+  `GherkinTestController.removeWorkspaceFolder()` also clears `runOriginItems` and visible editor decorations for the removed root, and `registerExecutionListeners()` invalidates both `sessionAdditionalArgs` and `localVenvProbeCache`.
+- **Drift-Free Counter Sync & Stale Reference Release (`src/executionInspector/store.ts`, `src/executionInspector/webview/controller.ts`)**: `ExecutionResultStore.pruneCompletedRuns()` resynchronizes `approxRetainedBytes` and `approxRetainedRecords` immediately whenever completed runs are evicted by count, and `dispose()` resets `selection` cleanly.
+  `ExecutionInspectorController` drops stale `compareRunId`/`dismissedRunId` references whenever runs are evicted or workspace history is purged (even while the panel is closed), and guards `open()` initialization so any HTML setup error disposes the webview panel immediately with zero leaked listeners.
+- **Repeatable GC-Stabilized Verification (`scripts/benchmark-memory-recovery.js`)**: Run with explicit V8 garbage collection (`--expose-gc`) via:
+
+```bash
+npm run bench:memory
+```
+
+Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R) Core(TM) i7-12700H`, explicit `--expose-gc` stabilization; `50` webview panels created and `50` disposed, `0` leaked panel/tree listeners, final post-dispose heap `8.16 MB`):
+
+| Scenario | Warmup Heap (MB) | Stabilized Heap (MB) | Delta (MB) | Retained Runs | Retained Budget (KB) | Evicted | Active Listeners | Result |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| Repeated execution + open/close (40 cycles) | `8.57` | `8.87` | `+0.30` | `5` | `855.5` | `35` | `0` | `PASS` |
+| Cancel loops (40 repeated cancellations) | `8.87` | `8.28` | `-0.59` | `5` | `81.8` | `75` | `0` | `PASS` |
+| Huge logs (~75 MB total across 25 runs) | `8.28` | `8.37` | `+0.09` | `2` | `5,908.7` | `103` | `0` | `PASS` |
+| Workspace removal (purge wsA then wsB) | `8.16` | `8.28` | `+0.12` | `0` | `0.0` | `103` | `0` | `PASS` |
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

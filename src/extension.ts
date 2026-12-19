@@ -618,6 +618,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     environmentIndex.removeWorkspaceFolder(removed.uri);
                     completionContextCache.removeWorkspaceFolder(removed.uri);
                     testController.removeWorkspaceFolder(removed.uri);
+                    executionStore.removeWorkspaceFolder(removed.uri);
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {

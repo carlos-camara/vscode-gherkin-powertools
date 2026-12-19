@@ -188,46 +188,78 @@ export class ExecutionInspectorController implements vscode.Disposable {
         );
 
         this.panel = panel;
-        const nonce = crypto.randomBytes(16).toString('hex');
-        const cspSource = panel.webview.cspSource || '';
-        const initialSnapshot = this.buildSnapshotForPanel();
-        this.updateVersion = 1;
-        this.dirtyData = false;
-        this.dirtySelection = false;
-        this.deliveryDesynced = false;
-        this.retryScheduled = false;
-        this.pendingOutputPatch = undefined;
-        this.panelHasSyncedBaseline = true;
-        this.lastSyncedRunId = initialSnapshot.selectedRun?.id;
-        this.lastSyncedCompareRunId = this.compareRunId;
-        panel.webview.html = getExecutionInspectorHtml({ nonce, cspSource, initialSnapshot });
+        try {
+            const nonce = crypto.randomBytes(16).toString('hex');
+            const cspSource = panel.webview.cspSource || '';
+            const initialSnapshot = this.buildSnapshotForPanel();
+            this.updateVersion = 1;
+            this.dirtyData = false;
+            this.dirtySelection = false;
+            this.deliveryDesynced = false;
+            this.retryScheduled = false;
+            this.pendingOutputPatch = undefined;
+            this.panelHasSyncedBaseline = true;
+            this.lastSyncedRunId = initialSnapshot.selectedRun?.id;
+            this.lastSyncedCompareRunId = this.compareRunId;
+            panel.webview.html = getExecutionInspectorHtml({ nonce, cspSource, initialSnapshot });
 
-        this.panelDisposables.push(
-            panel.onDidDispose(() => {
-                if (!this.disposed) {
-                    this.dismissedRunId = this.store.getSelectedRun()?.id ?? '__empty__';
-                }
-                this.cleanupPanel();
-            }),
-            panel.onDidChangeViewState(({ webviewPanel }) => {
-                if (this.disposed || this.panel !== webviewPanel) {
-                    return;
-                }
-                if (webviewPanel.visible) {
-                    this.handlePanelBecameVisible();
-                }
-            }),
-            panel.webview.onDidReceiveMessage((raw) => {
-                if (this.disposed || this.panel !== panel) {
-                    return;
-                }
-                void this.handleWebviewMessage(raw);
-            })
-        );
+            this.panelDisposables.push(
+                panel.onDidDispose(() => {
+                    if (!this.disposed) {
+                        this.dismissedRunId = this.store.getSelectedRun()?.id ?? '__empty__';
+                    }
+                    this.cleanupPanel();
+                }),
+                panel.onDidChangeViewState(({ webviewPanel }) => {
+                    if (this.disposed || this.panel !== webviewPanel) {
+                        return;
+                    }
+                    if (webviewPanel.visible) {
+                        this.handlePanelBecameVisible();
+                    }
+                }),
+                panel.webview.onDidReceiveMessage((raw) => {
+                    if (this.disposed || this.panel !== panel) {
+                        return;
+                    }
+                    void this.handleWebviewMessage(raw);
+                })
+            );
+        } catch (err) {
+            this.cleanupPanel();
+            try {
+                panel.dispose();
+            } catch {
+                // Ignore secondary disposal errors
+            }
+            throw err;
+        }
     }
 
     public isOpen(): boolean {
         return this.panel !== undefined;
+    }
+
+    public getLifecycleResourceCounts(): Readonly<{
+        isOpen: boolean;
+        panelDisposables: number;
+        controllerDisposables: number;
+        hasUpdateTimer: boolean;
+        hasPendingOutputPatch: boolean;
+        hasCompareRunId: boolean;
+        hasDismissedRunId: boolean;
+        disposed: boolean;
+    }> {
+        return Object.freeze({
+            isOpen: this.panel !== undefined,
+            panelDisposables: this.panelDisposables.length,
+            controllerDisposables: this.disposables.length,
+            hasUpdateTimer: this.updateTimer !== undefined,
+            hasPendingOutputPatch: this.pendingOutputPatch !== undefined,
+            hasCompareRunId: this.compareRunId !== undefined,
+            hasDismissedRunId: this.dismissedRunId !== undefined,
+            disposed: this.disposed
+        });
     }
 
     public getUiState(): InspectorUiState {
@@ -345,7 +377,17 @@ export class ExecutionInspectorController implements vscode.Disposable {
     }
 
     private handleStoreChange(event: ExecutionStoreChangeEvent): void {
-        if (this.disposed || !this.panel) {
+        if (this.disposed) {
+            return;
+        }
+        // Release stale run ID references whenever runs are evicted or workspace history is cleared
+        if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
+            this.compareRunId = undefined;
+        }
+        if (this.dismissedRunId && this.dismissedRunId !== '__empty__' && !this.store.getRun(this.dismissedRunId)) {
+            this.dismissedRunId = undefined;
+        }
+        if (!this.panel) {
             return;
         }
         this.retryScheduled = false;

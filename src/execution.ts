@@ -428,6 +428,22 @@ interface LocalVenvProbeOutcome {
 
 const localVenvProbeCache = new BoundedAsyncProbeCache<LocalVenvProbeOutcome>(5_000, 32);
 
+export function getExecutionResourceCounts(): Readonly<{
+    activeExecutions: number;
+    reservationTokens: number;
+    reservationMeta: number;
+    sessionAdditionalArgs: number;
+    localVenvProbeCacheSize: number;
+}> {
+    return Object.freeze({
+        activeExecutions: activeExecutions.size,
+        reservationTokens: reservationTokens.size,
+        reservationMeta: reservationMeta.size,
+        sessionAdditionalArgs: sessionAdditionalArgs.size,
+        localVenvProbeCacheSize: localVenvProbeCache.getStats().size
+    });
+}
+
 export function clearExecutionProbeCaches(): void {
     localVenvProbeCache.clear();
 }
@@ -449,6 +465,7 @@ export function disposeAllActiveExecutions(): void {
     reservationTokens.clear();
     reservationMeta.clear();
     sessionAdditionalArgs.clear();
+    localVenvProbeCache.clear();
 
     for (const handle of entries) {
         try {
@@ -492,6 +509,7 @@ export function registerExecutionListeners(context?: vscode.ExtensionContext): v
         vscode.workspace.onDidChangeWorkspaceFolders(e => {
             for (const removed of e.removed) {
                 clearWorkspaceSessionArgs(removed.uri);
+                localVenvProbeCache.invalidate(removed.uri.fsPath);
             }
         })
     ];

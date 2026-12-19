@@ -272,6 +272,53 @@ export class GherkinTestController {
                 this.activeStepByUri.delete(key);
             }
         }
+        for (const [runId, origin] of Array.from(this.runOriginItems.entries())) {
+            const remainingTargets = origin.targets.filter(t => !ResourceIdentity.isUriUnderRoot(t.uri, folderUri));
+            if (remainingTargets.length === 0) {
+                this.runOriginItems.delete(runId);
+            } else if (remainingTargets.length !== origin.targets.length) {
+                this.runOriginItems.set(runId, {
+                    targets: remainingTargets,
+                    excludedIds: origin.excludedIds
+                });
+            }
+        }
+        for (const editor of vscode.window.visibleTextEditors) {
+            if (ResourceIdentity.isUriUnderRoot(editor.document.uri, folderUri)) {
+                editor.setDecorations(this.activeStepDecoration, []);
+                editor.setDecorations(this.stepDurationDecoration, []);
+            }
+        }
+    }
+
+    /**
+     * Returns immutable counts of internal maps, timers, and cancellation sources
+     * for memory-recovery and leak verification.
+     */
+    public getInternalResourceCounts(): Readonly<{
+        testItems: number;
+        debounceTimers: number;
+        stepDurationsByUri: number;
+        activeStepByUri: number;
+        exampleMetaById: number;
+        runOriginItems: number;
+        activeCancellationSources: number;
+        disposed: boolean;
+    }> {
+        let testItems = 0;
+        this.controller.items.forEach(() => {
+            testItems++;
+        });
+        return Object.freeze({
+            testItems,
+            debounceTimers: this.debounceTimers.size,
+            stepDurationsByUri: this.stepDurationsByUri.size,
+            activeStepByUri: this.activeStepByUri.size,
+            exampleMetaById: this.exampleMetaById.size,
+            runOriginItems: this.runOriginItems.size,
+            activeCancellationSources: this.activeCancellationSources.size,
+            disposed: this.disposed
+        });
     }
 
     public dispose() {

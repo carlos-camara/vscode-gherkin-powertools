@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { ResourceIdentity } from '../utils/resourceIdentity';
 import {
     ExecutionError,
     ExecutionMemoryBudgetSnapshot,
@@ -60,6 +61,18 @@ export interface ExecutionStoreChangeEvent {
     outputDelta?: string;
     /** True when `output_appended` can be safely applied as a pure append delta without re-syncing buffers. */
     outputIncrementalSafe?: boolean;
+}
+
+export interface ExecutionStoreResourceCounts {
+    readonly runsById: number;
+    readonly runOrder: number;
+    readonly scenarioIndexByRun: number;
+    readonly scenarioByTestItemId: number;
+    readonly lastSelectionByRun: number;
+    readonly approxRetainedBytes: number;
+    readonly approxRetainedRecords: number;
+    readonly evictedCompletedRuns: number;
+    readonly disposed: boolean;
 }
 
 const DEFAULT_MAX_COMPLETED_RUNS = 5;
@@ -1242,6 +1255,89 @@ export class ExecutionResultStore implements vscode.Disposable {
         return undefined;
     }
 
+    /**
+     * Removes all retained runs (active or completed) belonging to a removed
+     * workspace folder so closed roots do not retain history or log buffers.
+     */
+    public removeWorkspaceFolder(folderUri: vscode.Uri | string): number {
+        if (this.disposed) {
+            return 0;
+        }
+        const rawTarget = typeof folderUri === 'string' ? folderUri.trim() : folderUri.toString();
+        if (!rawTarget) {
+            return 0;
+        }
+        const canonicalTarget = ResourceIdentity.getCanonicalUriString(folderUri);
+        const normalizedTarget = normalizeCanonicalComparisonUri(rawTarget);
+        const targetKeys = new Set<string>([rawTarget, canonicalTarget, normalizedTarget].filter(Boolean));
+
+        let removedCount = 0;
+        for (let i = this.runOrder.length - 1; i >= 0; i--) {
+            const id = this.runOrder[i];
+            const run = this.runsById.get(id);
+            if (!run) {
+                continue;
+            }
+            const runWs = run.workspaceId;
+            const runWsNorm = normalizeCanonicalComparisonUri(runWs);
+            const matchesWorkspace =
+                targetKeys.has(runWs) ||
+                (runWsNorm.length > 0 && targetKeys.has(runWsNorm)) ||
+                (runWs.includes('://') && ResourceIdentity.isUriUnderRoot(runWs, folderUri));
+
+            if (matchesWorkspace) {
+                this.runsById.delete(id);
+                this.scenarioIndexByRun.delete(id);
+                this.scenarioByTestItemId.delete(id);
+                this.lastSelectionByRun.delete(id);
+                this.runOrder.splice(i, 1);
+                removedCount++;
+            }
+        }
+
+        if (this.selection.runId && !this.runsById.has(this.selection.runId)) {
+            const nextRun = this.getLatestRun();
+            const remembered = nextRun ? this.lastSelectionByRun.get(nextRun.id) : undefined;
+            const matched = remembered?.scenarioId ? this.resolveScenarioInRun(nextRun, remembered.scenarioId) : undefined;
+            this.selection = {
+                ...this.selection,
+                runId: nextRun?.id,
+                scenarioId: matched?.id,
+                exampleId: matched?.exampleId,
+                stepId: matched && remembered?.stepId && matched.steps.some(st => st.id === remembered.stepId)
+                    ? remembered.stepId
+                    : undefined
+            };
+            this._onDidChangeSelection.fire({ ...this.selection });
+        }
+
+        if (removedCount > 0) {
+            const synced = this.computeAggregateMemory();
+            this.approxRetainedBytes = synced.bytes;
+            this.approxRetainedRecords = synced.records;
+            this._onDidChange.fire({ kind: 'history_cleared', reason: 'history_cleared' });
+        }
+        return removedCount;
+    }
+
+    /**
+     * Returns immutable counts of internal store maps and memory counters for
+     * leak verification and resource recovery diagnostics.
+     */
+    public getInternalResourceCounts(): ExecutionStoreResourceCounts {
+        return Object.freeze({
+            runsById: this.runsById.size,
+            runOrder: this.runOrder.length,
+            scenarioIndexByRun: this.scenarioIndexByRun.size,
+            scenarioByTestItemId: this.scenarioByTestItemId.size,
+            lastSelectionByRun: this.lastSelectionByRun.size,
+            approxRetainedBytes: this.approxRetainedBytes,
+            approxRetainedRecords: this.approxRetainedRecords,
+            evictedCompletedRuns: this.evictedCompletedRuns,
+            disposed: this.disposed
+        });
+    }
+
     public dispose(): void {
         this.disposed = true;
         this.runsById.clear();
@@ -1252,6 +1348,14 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.evictedCompletedRuns = 0;
         this.approxRetainedBytes = 0;
         this.approxRetainedRecords = 0;
+        this.selection = {
+            runId: undefined,
+            tab: 'overview',
+            scenarioId: undefined,
+            exampleId: undefined,
+            stepId: undefined,
+            showOutput: false
+        };
         this._onDidChange.dispose();
         this._onDidChangeSelection.dispose();
     }
@@ -1518,6 +1622,7 @@ export class ExecutionResultStore implements vscode.Disposable {
 
     private pruneCompletedRuns(): void {
         let completedSeen = 0;
+        let evictedAny = false;
         for (let i = 0; i < this.runOrder.length; i++) {
             const id = this.runOrder[i];
             const run = this.runsById.get(id);
@@ -1527,10 +1632,17 @@ export class ExecutionResultStore implements vscode.Disposable {
             if (isTerminalRunStatus(run.status)) {
                 completedSeen++;
                 if (completedSeen > this.maxCompletedRuns) {
-                    this.evictRunById(id, true);
+                    if (this.evictRunById(id, true)) {
+                        evictedAny = true;
+                    }
                     i--;
                 }
             }
+        }
+        if (evictedAny) {
+            const synced = this.computeAggregateMemory();
+            this.approxRetainedBytes = synced.bytes;
+            this.approxRetainedRecords = synced.records;
         }
     }
 
