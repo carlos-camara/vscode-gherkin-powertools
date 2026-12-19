@@ -2,7 +2,11 @@ import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { compileSafeRegex, normalizeGlobForSafeRegex, safeRegexTest } from './utils/safeRegex';
+import {
+    compileGlobPattern,
+    formatVsCodeGlobPattern,
+    matchesAnyGlob
+} from './utils/globMatcher';
 import { BoundedAsyncProbeCache } from './utils/asyncFs';
 
 interface FeatureFileDiagnostics {
@@ -70,88 +74,33 @@ export class FeatureDiscoveryService {
 
     public getExcludePattern(uri?: vscode.Uri): string {
         const globs = this.getIgnoreGlobs(uri);
-        return globs.length > 1 ? `{${globs.join(',')}}` : globs[0] || '';
+        return formatVsCodeGlobPattern(globs);
     }
 
-    public globToRegex(glob: string): RegExp {
-        const normalized = normalizeGlobForSafeRegex(glob);
-        let pattern = normalized;
-        if (pattern.startsWith('**/')) {
-            pattern = pattern.substring(3);
-        }
-        
-        let regexStr = '';
-        for (let i = 0; i < pattern.length; i++) {
-            if (pattern.substring(i, i + 3) === '/**' && (i + 3 === pattern.length || pattern[i + 3] === '/')) {
-                regexStr += '(?:/.*)?';
-                i += 2;
-                if (i + 1 < pattern.length && pattern[i + 1] === '/') {
-                    i++;
-                }
-                continue;
-            }
-
-            const c = pattern[i];
-            if (c === '*') {
-                if (pattern[i + 1] === '*') {
-                    regexStr += '.*';
-                    i++;
-                } else {
-                    regexStr += '[^/]*';
-                }
-            } else if (c === '?') {
-                regexStr += '[^/]';
-            } else if ('./+?^${}()|[]\\'.includes(c)) {
-                regexStr += '\\' + c;
-            } else {
-                regexStr += c;
-            }
-        }
-        const compiled = compileSafeRegex(`(?:^|/)${regexStr}$`, {
-            flags: 'i',
-            strictWildcards: true
-        });
-        return compiled.ok && compiled.regex ? compiled.regex : /^(?!)$/;
+    public globToRegex(glob: string, options?: { caseSensitive?: boolean }): RegExp {
+        return compileGlobPattern(glob, options).combinedRegex;
     }
 
-    public isIgnored(uri: vscode.Uri, ignoreGlobs?: string[]): boolean {
+    public isIgnored(uri: vscode.Uri, ignoreGlobs?: string[], rootUri?: vscode.Uri): boolean {
         const globs = ignoreGlobs || this.getIgnoreGlobs(uri);
-        const pathString = uri.fsPath.replace(/\\/g, '/');
+        return matchesAnyGlob(uri, globs, { rootUri });
+    }
 
-        for (const rawGlob of globs) {
-            if (!rawGlob || typeof rawGlob !== 'string' || rawGlob.trim().length === 0) {
-                continue;
-            }
-            const glob = rawGlob.trim().replace(/\\/g, '/');
-
-            // 1. Check path segment ignores like **/node_modules/**, **/.venv/**, **/venv/**, **/env/**
-            const segmentMatch = glob.match(/^\*\*\/([^/*]+)\/\*\*$/);
-            if (segmentMatch) {
-                const segment = segmentMatch[1];
-                const segmentRegex = new RegExp(`(?:^|/)${segment.replace(/[-[\]{}()+^$.,\\#\s]/g, '\\$&')}(?:/|$)`, 'i');
-                if (segmentRegex.test(pathString)) {
-                    return true;
-                }
-                continue;
-            }
-
-            // 2. Check general glob pattern
-            try {
-                const regex = this.globToRegex(glob);
-                if (
-                    safeRegexTest(regex, pathString, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched ||
-                    safeRegexTest(regex, uri.path, { caseInsensitive: true, unboundedWildcardCount: 2 }).matched
-                ) {
-                    return true;
-                }
-            } catch (err) {
-                if (pathString.includes(glob)) {
-                    return true;
-                }
-            }
+    /**
+     * Canonical eligibility check shared between initial discovery and incremental watcher filtering.
+     */
+    public isEligibleFeatureFile(
+        uri: vscode.Uri,
+        featureGlobs?: readonly string[],
+        ignoreGlobs?: readonly string[],
+        rootUri?: vscode.Uri
+    ): boolean {
+        const includes = featureGlobs || this.getFeatureGlobs(rootUri ?? uri);
+        const excludes = ignoreGlobs || this.getIgnoreGlobs(rootUri ?? uri);
+        if (matchesAnyGlob(uri, excludes, { rootUri })) {
+            return false;
         }
-
-        return false;
+        return matchesAnyGlob(uri, includes, { rootUri });
     }
 
     private buildScanCacheKey(): string {
@@ -182,8 +131,8 @@ export class FeatureDiscoveryService {
                 for (const pattern of featureGlobs) {
                     const files = await vscode.workspace.findFiles(pattern, excludePattern);
                     for (const file of files) {
-                        if (!this.isIgnored(file, ignoreGlobs)) {
-                            fileMap.set(file.toString(), file);
+                        if (this.isEligibleFeatureFile(file, featureGlobs, ignoreGlobs)) {
+                            fileMap.set(ResourceIdentity.getCanonicalUriString(file), file);
                             included++;
                         } else {
                             ignored++;
@@ -199,8 +148,8 @@ export class FeatureDiscoveryService {
                         const relativePattern = new vscode.RelativePattern(folder, pattern);
                         const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
                         for (const file of files) {
-                            if (!this.isIgnored(file, ignoreGlobs)) {
-                                fileMap.set(file.toString(), file);
+                            if (this.isEligibleFeatureFile(file, featureGlobs, ignoreGlobs, folder.uri)) {
+                                fileMap.set(ResourceIdentity.getCanonicalUriString(file), file);
                                 included++;
                             } else {
                                 ignored++;
@@ -299,19 +248,19 @@ export class FeatureDiscoveryService {
 
         const wrapCreated = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
-            if (this.isIgnored(uri, ignoreGlobs)) return;
+            if (this.isIgnored(uri, ignoreGlobs, folderUri)) return;
             this.queueEvent(uri, 'create');
         };
 
         const wrapChanged = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
-            if (this.isIgnored(uri, ignoreGlobs)) return;
+            if (this.isIgnored(uri, ignoreGlobs, folderUri)) return;
             this.queueEvent(uri, 'change');
         };
 
         const wrapDeleted = (uri: vscode.Uri, folderUri?: vscode.Uri) => {
             const ignoreGlobs = this.getIgnoreGlobs(folderUri);
-            if (this.isIgnored(uri, ignoreGlobs)) return;
+            if (this.isIgnored(uri, ignoreGlobs, folderUri)) return;
             this.queueEvent(uri, 'delete');
         };
         
