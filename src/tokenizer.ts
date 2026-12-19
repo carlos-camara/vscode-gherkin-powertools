@@ -5,6 +5,7 @@ export interface TokenizedDecorator {
     argumentText: string;
     isStringLiteral: boolean;
     isRawString?: boolean;
+    isInterpolatedFString?: boolean;
     startLine: number;
     startCol: number;
     endLine: number;
@@ -13,6 +14,15 @@ export interface TokenizedDecorator {
     matcherHint?: StepMatcherType;
     customMatcherName?: string;
     reFlags?: string;
+}
+
+/**
+ * Returns true when a Python f-string body contains unescaped runtime `{expr}` interpolation
+ * (escaped `{{` and `}}` represent literal braces and remain statically evaluable).
+ */
+function hasFStringInterpolation(text: string): boolean {
+    const strippedEscapes = text.replace(/\{\{|\}\}/g, '');
+    return strippedEscapes.includes('{') || strippedEscapes.includes('}');
 }
 
 export function parsePythonDecorators(content: string): TokenizedDecorator[] {
@@ -126,7 +136,7 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                     // Parse until we hit matching ')'
                     let parens = 1;
                     const argStartIndex = i;
-                    let stringsFound: Array<{ text: string; isRaw: boolean }> = [];
+                    let stringsFound: Array<{ text: string; isRaw: boolean; isFString: boolean }> = [];
                     let nonWhitespaceEncounteredOutsideString = false;
 
                     while (i < len && parens > 0) {
@@ -146,6 +156,7 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                             let isQuote = c === '\'' || c === '"';
                             let quoteIndex = i;
                             let isRawLiteral = false;
+                            let isFStringLiteral = false;
                             if (!isQuote) {
                                 const p1 = content.substring(i, i + 1).toLowerCase();
                                 const p2 = content.substring(i, i + 2).toLowerCase();
@@ -153,10 +164,12 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                                     isQuote = true;
                                     quoteIndex = i + 1;
                                     isRawLiteral = p1 === 'r';
+                                    isFStringLiteral = p1 === 'f';
                                 } else if (['fr', 'rf', 'br', 'rb'].includes(p2) && (content[i + 2] === '\'' || content[i + 2] === '"')) {
                                     isQuote = true;
                                     quoteIndex = i + 2;
                                     isRawLiteral = p2.includes('r');
+                                    isFStringLiteral = p2.includes('f');
                                 }
                             }
 
@@ -196,7 +209,7 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                                     }
                                 }
 
-                                stringsFound.push({ text: strContent, isRaw: isRawLiteral });
+                                stringsFound.push({ text: strContent, isRaw: isRawLiteral, isFString: isFStringLiteral });
                             } else {
                                 if (c !== ' ' && c !== '\t' && c !== '\r' && c !== '\n' && c !== '#' && c !== ',') {
                                     nonWhitespaceEncounteredOutsideString = true;
@@ -219,34 +232,45 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                         let argumentText = rawArg;
                         let isStringLiteral = false;
                         let isRawString = false;
+                        let isInterpolatedFString = false;
                         let reFlags: string | undefined;
 
                         if (stringsFound.length === 1 && !nonWhitespaceEncounteredOutsideString) {
-                            argumentText = stringsFound[0].text;
-                            isStringLiteral = true;
-                            isRawString = stringsFound[0].isRaw;
+                            if (stringsFound[0].isFString && hasFStringInterpolation(stringsFound[0].text)) {
+                                isStringLiteral = false;
+                                isInterpolatedFString = true;
+                            } else {
+                                argumentText = stringsFound[0].text;
+                                isStringLiteral = true;
+                                isRawString = stringsFound[0].isRaw;
+                            }
                         } else if (stringsFound.length === 1) {
                             const trimmed = rawArg.trim();
                             const matchReCompile = /^re\.compile\s*\(\s*(?:r|u|f|b|fr|rf|br|rb)?(?:'''|"""|'|")[\s\S]*(?:'''|"""|'|")\s*(?:,\s*(?:flags\s*=\s*)?([a-zA-Z0-9_.|\s]+))?\s*\)$/i;
                             const reMatch = matchReCompile.exec(trimmed);
 
                             if (reMatch) {
-                                argumentText = stringsFound[0].text;
-                                isStringLiteral = true;
-                                isRawString = stringsFound[0].isRaw;
-                                const rawFlagExpr = reMatch[1]?.trim();
-                                if (rawFlagExpr) {
-                                    let parsedFlags = '';
-                                    if (/\bre\.(?:IGNORECASE|I)\b/.test(rawFlagExpr)) {
-                                        parsedFlags += 'i';
+                                if (stringsFound[0].isFString && hasFStringInterpolation(stringsFound[0].text)) {
+                                    isStringLiteral = false;
+                                    isInterpolatedFString = true;
+                                } else {
+                                    argumentText = stringsFound[0].text;
+                                    isStringLiteral = true;
+                                    isRawString = stringsFound[0].isRaw;
+                                    const rawFlagExpr = reMatch[1]?.trim();
+                                    if (rawFlagExpr) {
+                                        let parsedFlags = '';
+                                        if (/\bre\.(?:IGNORECASE|I)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 'i';
+                                        }
+                                        if (/\bre\.(?:MULTILINE|M)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 'm';
+                                        }
+                                        if (/\bre\.(?:DOTALL|S)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 's';
+                                        }
+                                        reFlags = parsedFlags;
                                     }
-                                    if (/\bre\.(?:MULTILINE|M)\b/.test(rawFlagExpr)) {
-                                        parsedFlags += 'm';
-                                    }
-                                    if (/\bre\.(?:DOTALL|S)\b/.test(rawFlagExpr)) {
-                                        parsedFlags += 's';
-                                    }
-                                    reFlags = parsedFlags;
                                 }
                             }
                         }
@@ -256,6 +280,7 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                             argumentText: argumentText,
                             isStringLiteral: isStringLiteral,
                             isRawString,
+                            ...(isInterpolatedFString ? { isInterpolatedFString: true } : {}),
                             startLine,
                             startCol,
                             endLine: line,

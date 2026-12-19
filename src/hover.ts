@@ -11,6 +11,7 @@ import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService } from './environmentIndex';
 import { astRepository } from './ast';
 import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
+import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
@@ -173,11 +174,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             for (const uDef of unsupportedInScope.slice(0, 5)) {
                 const uLine = uDef.decoratorRange ? uDef.decoratorRange.start.line + 1 : 1;
                 const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
-                const matcherLabel = uDef.matcherType === 'custom'
-                    ? `custom:${uDef.customMatcherName || 'unknown'}`
-                    : uDef.matcherType;
+                const diagnosis = describeUnsupportedMatcher(uDef);
                 hoverContent.appendMarkdown(
-                    `- \`@${uDef.type}\` (\`${matcherLabel}\`) — ${uLink}: ${uDef.compilationError || 'Unsupported pattern'}\n`
+                    `- \`@${uDef.type}\` (**${diagnosis.shortLabel}**) — ${uLink}: ${diagnosis.explanation}\n`
                 );
             }
             if (unsupportedInScope.length > 5) {

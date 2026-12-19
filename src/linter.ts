@@ -8,6 +8,10 @@ import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import {
+    buildFeatureUncertainStepMessage,
+    describeUnsupportedMatcher
+} from './unsupportedMatcherDiagnostics';
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -1191,9 +1195,11 @@ export class GherkinLinter {
         document: vscode.TextDocument,
         scenario?: any
     ) {
-        if (this.symbolCache.state !== 'ready') {
+        const cacheState = this.symbolCache.state;
+        if (cacheState !== 'ready' && cacheState !== 'failed') {
             return;
         }
+        const isCacheIncomplete = cacheState === 'failed';
         let currentContext: 'given' | 'when' | 'then' | 'step' = 'step';
         const dialect = dialectService.getDialect(document);
 
@@ -1203,6 +1209,32 @@ export class GherkinLinter {
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
+
+            if (isCacheIncomplete) {
+                const lineIndex = Math.max(0, step.location.line - 1);
+                const lineText = document.lineAt(lineIndex).text;
+                let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+                const textIndex = lineText.indexOf(stepText, startChar);
+                if (textIndex !== -1) {
+                    startChar = textIndex;
+                }
+                const endChar = startChar + stepText.length;
+                const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    buildFeatureUncertainStepMessage({
+                        stepText,
+                        unsupportedDefs: [],
+                        incompleteCacheAnalysis: true
+                    }),
+                    vscode.DiagnosticSeverity.Information,
+                    'unsupported-step-matcher',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+                continue;
+            }
 
             const resolution = await resolveOutlineStepWithMatcher(
                 stepText,
@@ -1227,6 +1259,15 @@ export class GherkinLinter {
                 ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
                 : [];
 
+            const buildUnsupportedRelatedInfo = () =>
+                unsupportedInScope.slice(0, 5).map(def => {
+                    const diagnosis = describeUnsupportedMatcher(def);
+                    return new vscode.DiagnosticRelatedInformation(
+                        new vscode.Location(def.uri, def.decoratorRange),
+                        `@${def.type} (${diagnosis.shortLabel}): ${diagnosis.explanation}`
+                    );
+                });
+
             if (resolution.rowOutcomes.length === 0) {
                 const defs = resolution.uniqueDefinitions;
                 if (defs.length === 0) {
@@ -1241,24 +1282,23 @@ export class GherkinLinter {
                             )
                         );
                     }
-                    if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
-                        const reasons = Array.from(
-                            new Set(
-                                unsupportedInScope.map(d =>
-                                    d.matcherType === 'custom'
-                                        ? `custom matcher '${d.customMatcherName || 'unknown'}'`
-                                        : (d.unsupportedReason || 'non-evaluable pattern')
-                                )
-                            )
-                        ).join(', ');
+                    if (unsupportedInScope.length > 0 || isCacheIncomplete) {
                         const diagnostic = new RuleDiagnostic(
                             range,
-                            `ℹ️ Step match uncertain: no evaluable definition matched "${stepText}", and ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                            buildFeatureUncertainStepMessage({
+                                stepText,
+                                unsupportedDefs: unsupportedInScope,
+                                matchingOtherTypes,
+                                incompleteCacheAnalysis: isCacheIncomplete
+                            }),
                             vscode.DiagnosticSeverity.Information,
                             'unsupported-step-matcher',
                             document.version
                         );
                         diagnostic.source = 'Gherkin Definition';
+                        if (unsupportedInScope.length > 0) {
+                            diagnostic.relatedInformation = buildUnsupportedRelatedInfo();
+                        }
                         diagnostics.push(diagnostic);
                     } else {
                         const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
@@ -1313,27 +1353,29 @@ export class GherkinLinter {
                     );
                 }
                 const locationHint = sampleLine ? `line ${sampleLine}: ` : '';
-                if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
-                    const reasons = Array.from(
-                        new Set(
-                            unsupportedInScope.map(d =>
-                                d.matcherType === 'custom'
-                                    ? `custom matcher '${d.customMatcherName || 'unknown'}'`
-                                    : (d.unsupportedReason || 'non-evaluable pattern')
-                            )
-                        )
-                    ).join(', ');
-                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
-                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} uncertain`
-                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows uncertain`;
+                if (unsupportedInScope.length > 0 || isCacheIncomplete) {
                     const diagnostic = new RuleDiagnostic(
                         range,
-                        `ℹ️ Step match uncertain — ${rowSummary} (e.g. ${locationHint}"${sampleText}"); ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                        buildFeatureUncertainStepMessage({
+                            stepText,
+                            unsupportedDefs: unsupportedInScope,
+                            matchingOtherTypes,
+                            incompleteCacheAnalysis: isCacheIncomplete,
+                            outlineSummary: {
+                                unresolvedRowCount: resolution.unresolvedRowCount,
+                                evaluatedRowCount: evaluatedCount,
+                                sampleText,
+                                sampleLine
+                            }
+                        }),
                         vscode.DiagnosticSeverity.Information,
                         'unsupported-step-matcher',
                         document.version
                     );
                     diagnostic.source = 'Gherkin Definition';
+                    if (unsupportedInScope.length > 0) {
+                        diagnostic.relatedInformation = buildUnsupportedRelatedInfo();
+                    }
                     diagnostics.push(diagnostic);
                 } else {
                     const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');

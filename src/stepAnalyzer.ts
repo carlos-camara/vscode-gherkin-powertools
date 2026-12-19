@@ -32,8 +32,10 @@ export class StepAnalyzer {
         const stepDefs = this.graph.currentGeneration.getAllStepDefNodes();
         const steps = this.graph.currentGeneration.getAllStepNodes();
 
-        // 1. Unused steps
-        const unusedSteps = stepDefs.filter(d => d.usages.length === 0).map(d => ({ stepDef: d }));
+        // 1. Unused steps (never claim non-evaluable/unsupported definitions are unused)
+        const unusedSteps = stepDefs
+            .filter(d => d.evaluable !== false && d.usages.length === 0)
+            .map(d => ({ stepDef: d }));
 
         // 2. Duplicated steps
         const groupedByMatcher = new Map<string, Map<string, Map<string, StepDefNode[]>>>();

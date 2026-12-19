@@ -91,6 +91,7 @@ export interface StepDefinition {
     hasCustomTypeReferences?: boolean;
     isStringLiteral?: boolean;
     isRawString?: boolean;
+    isInterpolatedFString?: boolean;
     reFlags?: string;
 }
 
@@ -182,7 +183,9 @@ export class SymbolCache {
         if (def.isStringLiteral === false) {
             def.evaluable = false;
             def.unsupportedReason = 'dynamic_expression';
-            def.compilationError = 'Dynamic Python expression is not supported';
+            def.compilationError = def.isInterpolatedFString
+                ? 'Dynamic Python f-string decorator contains runtime interpolation and cannot be statically evaluated.'
+                : 'Dynamic Python expression in step decorator cannot be statically evaluated.';
             return;
         }
 
@@ -592,6 +595,7 @@ export class SymbolCache {
                         uri,
                         isStringLiteral: dec.isStringLiteral,
                         isRawString: dec.isRawString,
+                        isInterpolatedFString: dec.isInterpolatedFString,
                         reFlags: dec.reFlags
                     };
                     this.compileStepDefinition(stepDef);

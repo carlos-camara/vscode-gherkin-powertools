@@ -7,6 +7,7 @@ import {
     getRuleParams,
     resolveRuleOverride
 } from './rules';
+import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 
 type AntiPatternSeverity = RuleSeverity;
 type AntiPatternCategory = 'Correctness' | 'Reliability' | 'Maintainability' | 'Style';
@@ -473,6 +474,75 @@ class SyntaxErrorsRule implements AntiPatternRule {
     }
 }
 
+class UnsupportedStepMatcherRule implements AntiPatternRule {
+    metadata: RuleMetadata = {
+        id: 'unsupported-step-matcher',
+        title: 'Unsupported Step Matcher',
+        category: 'Reliability',
+        rationale:
+            'Dynamic decorators, malformed or unsafe regular expressions, unsupported custom matchers, and unverified custom types prevent complete static verification of Gherkin steps.',
+        defaultSeverity: 'info'
+    };
+
+    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity): AntiPattern[] {
+        if (severity === 'off') return [];
+        const stepDefs =
+            typeof graph?.currentGeneration?.getAllStepDefNodes === 'function'
+                ? graph.currentGeneration.getAllStepDefNodes()
+                : [];
+        const flagged = stepDefs.filter(
+            d => d.evaluable === false || (Array.isArray(d.opaqueCustomTypes) && d.opaqueCustomTypes.length > 0)
+        );
+        if (flagged.length === 0) {
+            return [];
+        }
+
+        const affectedItems = flagged.map(def => {
+            const diagnosis = describeUnsupportedMatcher({
+                matcherType: def.matcherType,
+                customMatcherName: def.customMatcherName,
+                unsupportedReason: def.unsupportedReason,
+                compilationError: def.compilationError,
+                opaqueCustomTypes: def.opaqueCustomTypes,
+                rawPattern: def.pattern,
+                isInterpolatedFString: def.isInterpolatedFString
+            });
+            return {
+                label: `@${def.semanticType || 'step'}(${def.pattern}) — ${diagnosis.shortLabel}`,
+                description: `${diagnosis.explanation} ${diagnosis.suggestedFix}`,
+                uri: def.uri,
+                line: def.line + 1,
+                scopeType: 'step' as const,
+                scopeValue: def.pattern
+            };
+        });
+
+        const firstDiagnosis = describeUnsupportedMatcher({
+            matcherType: flagged[0].matcherType,
+            customMatcherName: flagged[0].customMatcherName,
+            unsupportedReason: flagged[0].unsupportedReason,
+            compilationError: flagged[0].compilationError,
+            opaqueCustomTypes: flagged[0].opaqueCustomTypes,
+            rawPattern: flagged[0].pattern,
+            isInterpolatedFString: flagged[0].isInterpolatedFString
+        });
+
+        return [
+            {
+                id: this.metadata.id,
+                title: this.metadata.title,
+                category: this.metadata.category,
+                rationale: this.metadata.rationale,
+                explanation: `Found ${flagged.length} step definition(s) using unsupported, dynamic, malformed, or unverified matcher syntax.`,
+                severity,
+                affectedFiles: Array.from(new Set(flagged.map(d => d.uri))),
+                affectedItems,
+                suggestedFix: firstDiagnosis.suggestedFix
+            }
+        ];
+    }
+}
+
 type TeamProfile = 'default' | 'strict' | 'relaxed';
 
 export interface AntiPatternConfiguration {
@@ -495,6 +565,7 @@ export class AntiPatternEngine {
 
         this.registerRule(new InconsistentFormattingRule());
         this.registerRule(new SyntaxErrorsRule());
+        this.registerRule(new UnsupportedStepMatcherRule());
     }
 
     registerRule(rule: AntiPatternRule) {
