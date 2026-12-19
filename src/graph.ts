@@ -67,7 +67,20 @@ export interface StepNode extends GraphNode {
 }
 interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
-export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly evaluable?: boolean; readonly unsupportedReason?: string; readonly pythonFile: string; usages: string[]; }
+export interface StepDefNode extends GraphNode {
+    readonly type: 'StepDefinition';
+    readonly pattern: string;
+    readonly matcherType: string;
+    readonly semanticType?: 'given' | 'when' | 'then' | 'step';
+    readonly evaluable?: boolean;
+    readonly unsupportedReason?: string;
+    readonly compilationError?: string;
+    readonly customMatcherName?: string;
+    readonly opaqueCustomTypes?: readonly string[];
+    readonly isInterpolatedFString?: boolean;
+    readonly pythonFile: string;
+    usages: string[];
+}
 interface PythonFileNode extends GraphNode { readonly type: 'PythonFile'; definitions: string[]; }
 
 export class WorkspaceGraphGeneration {
@@ -1095,6 +1108,10 @@ export class WorkspaceGraph {
                 id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
                 pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type,
                 evaluable: def.evaluable, unsupportedReason: def.unsupportedReason,
+                compilationError: def.compilationError,
+                customMatcherName: def.customMatcherName,
+                opaqueCustomTypes: def.opaqueCustomTypes ? [...def.opaqueCustomTypes] : undefined,
+                isInterpolatedFString: def.isInterpolatedFString,
                 pythonFile: uriStr, usages: []
             };
             tx.setNode(defNode);
