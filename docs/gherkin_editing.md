@@ -44,11 +44,13 @@ flowchart LR
   It only expands your selection to the nearest safe boundaries, ensuring editing two steps doesn't inadvertently format the rest of the document.
 - **Syntax Error Handling:** The formatter requires a valid Gherkin AST. If your document contains syntax errors or incomplete input (such as a missing colon or an unclosed `"""` DocString), automatic formatting (like Format on Save) returns zero edits silently without leaving partial state.
   If you trigger the Format Document command explicitly via the Command Palette or keyboard shortcut, you will receive a single concise actionable warning.
-- **Tables:** Data Tables and Examples align dynamically to the preceding step text (by default) and preserve unified column widths even when `#` comments appear between rows.
+- **Semantic Preservation Safety Guard:** Formatting changes layout only (whitespace, alignment, and blank lines), except when explicitly configured via `tags.sort: "alphabetical"` or lossless `docStrings.formatJson`.
+  Before applying document or range edits, the formatter re-parses the result and verifies semantic AST equivalence (feature metadata, comments, tags, Rules, Backgrounds, Scenarios, Examples, unescaped Data Table cells, and DocString content), aborting non-destructively if any semantic drift or syntax error is detected.
+- **Tables:** Data Tables and Examples align dynamically to the preceding step text (by default), preserve escaped values (`\|`, `\\`, `\n`), preserve trailing inline `#` comments on rows, and keep unified column widths even when `#` comments appear between rows.
 - **Doc Strings:** Content inside `"""` or ```` ``` ```` doc strings is aligned to the step keyword (or preserved according to configuration), empty DocStrings stay empty without extra blank lines, and escaped delimiters (`\"\"\"` / ```` \`\`\` ````) are preserved safely.
-  - **JSON Formatting:** If your DocString contains valid JSON, the formatter will automatically parse, align, and format the JSON payload natively. This can be configured or disabled via `gherkinPowerTools.docStrings.formatJson`.
-- **Tags:** Long lines of tags are wrapped or kept on a single line depending on your settings, and stray blank lines inside multi-line tag blocks are collapsed cleanly.
-- **Comments:** Comments (including comment-only files with no `Feature:` header yet) are preserved and aligned properly.
+  - **Lossless JSON Formatting:** When `gherkinPowerTools.docStrings.formatJson` is `auto` or `tagged`, valid JSON payloads are pretty-printed only when round-tripping is lossless (preserving 64-bit integers beyond `Number.MAX_SAFE_INTEGER`, exact decimal formatting such as `10.00`, and duplicate JSON keys verbatim).
+- **Tags:** Long lines of tags are wrapped or kept on a single line depending on your settings, inline `#` comments on tag lines are preserved, and stray blank lines inside multi-line tag blocks are collapsed cleanly.
+- **Comments & Encoding:** Comments (including comment-only files with no `Feature:` header yet) and leading UTF-8 BOMs (`\uFEFF`) are preserved properly.
 - **Blank Lines:** Standardizes blank lines between Scenarios, Rules, and Backgrounds.
 
 See the [Configuration](configuration.md#formatting-settings) section for adjusting spacing, table alignment, and tag wrapping.
