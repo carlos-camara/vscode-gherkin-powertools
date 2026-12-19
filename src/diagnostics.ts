@@ -205,7 +205,7 @@ export class DiagnosticEngine {
             warnings.push(`${unsafeRegexDefinitionsCount} step definition(s) were rejected by the ReDoS regex safety guard to protect Extension Host responsiveness.`);
             recommendations.push('Simplify nested quantifiers, overlapping alternations inside repetitions, or excessive wildcards in your @given/@when/@then regex decorators.');
         } else if (unsupportedDefinitionsCount > 0) {
-            warnings.push(`${unsupportedDefinitionsCount} step definition(s) use unsupported dynamic expressions or invalid regex syntax and cannot be statically matched.`);
+            warnings.push(`${unsupportedDefinitionsCount} step definition(s) use unsupported custom matchers, dynamic expressions, or invalid syntax and cannot be statically matched.`);
             recommendations.push('Prefer literal parse, cfparse, or valid regular expression strings in Behave step decorators.');
         }
 

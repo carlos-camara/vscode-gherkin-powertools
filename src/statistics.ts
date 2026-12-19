@@ -356,7 +356,13 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     });
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
-    const undefinedSteps = steps.filter(s => !s.definitionId);
+    const undefinedSteps = steps.filter(
+        s =>
+            !s.definitionId &&
+            !(s.ambiguousCandidates && s.ambiguousCandidates.length > 1) &&
+            s.resolutionStatus !== 'ambiguous' &&
+            s.resolutionStatus !== 'unsupported'
+    );
 
     const tagFrequencies = tags.map(t => ({
         name: t.name,

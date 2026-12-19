@@ -1206,6 +1206,10 @@ export class GherkinLinter {
             const endChar = startChar + stepText.length;
             const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
+            const unsupportedInScope = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
+                : [];
+
             if (resolution.rowOutcomes.length === 0) {
                 const defs = resolution.uniqueDefinitions;
                 if (defs.length === 0) {
@@ -1220,24 +1224,45 @@ export class GherkinLinter {
                             )
                         );
                     }
-                    const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
-                    const message = matchingOtherTypes.length > 0
-                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
-                        : `⚠️ Undefined step: "${stepText}"`;
-                    const diagnostic = new RuleDiagnostic(
-                        range,
-                        message,
-                        vscode.DiagnosticSeverity.Warning,
-                        'undefined-step',
-                        document.version,
-                        {
-                            stepText,
-                            stepKeyword: keyword,
-                            ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
-                        }
-                    );
-                    diagnostic.source = 'Gherkin Definition';
-                    diagnostics.push(diagnostic);
+                    if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
+                        const reasons = Array.from(
+                            new Set(
+                                unsupportedInScope.map(d =>
+                                    d.matcherType === 'custom'
+                                        ? `custom matcher '${d.customMatcherName || 'unknown'}'`
+                                        : (d.unsupportedReason || 'non-evaluable pattern')
+                                )
+                            )
+                        ).join(', ');
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            `ℹ️ Step match uncertain: no evaluable definition matched "${stepText}", and ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                            vscode.DiagnosticSeverity.Information,
+                            'unsupported-step-matcher',
+                            document.version
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        diagnostics.push(diagnostic);
+                    } else {
+                        const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                        const message = matchingOtherTypes.length > 0
+                            ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                            : `⚠️ Undefined step: "${stepText}"`;
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            message,
+                            vscode.DiagnosticSeverity.Warning,
+                            'undefined-step',
+                            document.version,
+                            {
+                                stepText,
+                                stepKeyword: keyword,
+                                ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                            }
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        diagnostics.push(diagnostic);
+                    }
                 } else if (defs.length > 1) {
                     const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
                     const diagnostic = new RuleDiagnostic(
@@ -1270,28 +1295,52 @@ export class GherkinLinter {
                         )
                     );
                 }
-                const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
                 const locationHint = sampleLine ? `line ${sampleLine}: ` : '';
-                const rowSummary = resolution.unresolvedRowCount === evaluatedCount
-                    ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} unresolved`
-                    : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows unresolved`;
-                const message = matchingOtherTypes.length > 0
-                    ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}) — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`
-                    : `⚠️ Undefined step — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`;
-                const diagnostic = new RuleDiagnostic(
-                    range,
-                    message,
-                    vscode.DiagnosticSeverity.Warning,
-                    'undefined-step',
-                    document.version,
-                    {
-                        stepText,
-                        stepKeyword: keyword,
-                        ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
-                    }
-                );
-                diagnostic.source = 'Gherkin Definition';
-                diagnostics.push(diagnostic);
+                if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
+                    const reasons = Array.from(
+                        new Set(
+                            unsupportedInScope.map(d =>
+                                d.matcherType === 'custom'
+                                    ? `custom matcher '${d.customMatcherName || 'unknown'}'`
+                                    : (d.unsupportedReason || 'non-evaluable pattern')
+                            )
+                        )
+                    ).join(', ');
+                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} uncertain`
+                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows uncertain`;
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        `ℹ️ Step match uncertain — ${rowSummary} (e.g. ${locationHint}"${sampleText}"); ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                        vscode.DiagnosticSeverity.Information,
+                        'unsupported-step-matcher',
+                        document.version
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    diagnostics.push(diagnostic);
+                } else {
+                    const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} unresolved`
+                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows unresolved`;
+                    const message = matchingOtherTypes.length > 0
+                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}) — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`
+                        : `⚠️ Undefined step — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`;
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        message,
+                        vscode.DiagnosticSeverity.Warning,
+                        'undefined-step',
+                        document.version,
+                        {
+                            stepText,
+                            stepKeyword: keyword,
+                            ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                        }
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    diagnostics.push(diagnostic);
+                }
             }
 
             if (resolution.ambiguousRowCount > 0) {

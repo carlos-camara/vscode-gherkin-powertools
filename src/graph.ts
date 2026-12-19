@@ -51,13 +51,15 @@ export interface StepNode extends GraphNode {
     readonly definitionId?: string;
     readonly definitionIds?: readonly string[];
     readonly ambiguousCandidates?: string[];
+    readonly unsupportedCandidates?: string[];
+    readonly resolutionStatus?: 'resolved' | 'ambiguous' | 'undefined' | 'unsupported';
     readonly parent: string;
     readonly keyword: string;
     readonly semanticType?: 'given' | 'when' | 'then' | 'step';
 }
 interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
-export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly pythonFile: string; usages: string[]; }
+export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly evaluable?: boolean; readonly unsupportedReason?: string; readonly pythonFile: string; usages: string[]; }
 interface PythonFileNode extends GraphNode { readonly type: 'PythonFile'; definitions: string[]; }
 
 export class WorkspaceGraphGeneration {
@@ -178,6 +180,7 @@ class GraphTransaction {
             if (cloned.definitions) cloned.definitions = [...cloned.definitions];
             if (cloned.definitionIds) cloned.definitionIds = [...cloned.definitionIds];
             if (cloned.ambiguousCandidates) cloned.ambiguousCandidates = [...cloned.ambiguousCandidates];
+            if (cloned.unsupportedCandidates) cloned.unsupportedCandidates = [...cloned.unsupportedCandidates];
 
             this.nodes.set(id, cloned as T);
             this.modified.add(id);
@@ -424,6 +427,9 @@ export class WorkspaceGraph {
         await this.executeTransaction(reqId, uriStr, async (tx) => {
             this.removeNodesByUriTx(tx, uriStr);
             tx.parseErrors.delete(uriStr);
+            if (uriStr.toLowerCase().endsWith('.py')) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
         });
     }
 
@@ -742,7 +748,7 @@ export class WorkspaceGraph {
 
             await this.executeTransaction(reqId, uriStr, async (tx) => {
                 this.applyPythonFileToTx(tx, uriStr, fileDefs, content);
-                await this.resolveImpactedStepsTx(tx);
+                await this.resolveImpactedStepsTx(tx, true);
             });
         } catch (err: any) {
             if (this.updateRequests.get(uriStr) === reqId) {
@@ -775,7 +781,9 @@ export class WorkspaceGraph {
             const defId = `${uriStr}:${def.decoratorRange.start.line}`;
             const defNode: StepDefNode = {
                 id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
-                pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type, pythonFile: uriStr, usages: []
+                pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type,
+                evaluable: def.evaluable, unsupportedReason: def.unsupportedReason,
+                pythonFile: uriStr, usages: []
             };
             tx.setNode(defNode);
             pyFileNode.definitions.push(defId);
@@ -864,8 +872,30 @@ export class WorkspaceGraph {
         toDelete.forEach(id => tx.deleteNode(id));
     }
 
+    private detachStepUsagesTx(tx: GraphTransaction, stepNode: StepNode): void {
+        const linkedDefIds = new Set<string>();
+        if (stepNode.definitionId) linkedDefIds.add(stepNode.definitionId);
+        if (stepNode.definitionIds) stepNode.definitionIds.forEach(dId => linkedDefIds.add(dId));
+        if (stepNode.ambiguousCandidates) stepNode.ambiguousCandidates.forEach(cId => linkedDefIds.add(cId));
+        for (const linkedId of linkedDefIds) {
+            const defNode = tx.getNodeForMutation<StepDefNode>(linkedId);
+            if (defNode && defNode.usages.includes(stepNode.id)) {
+                defNode.usages = defNode.usages.filter(uId => uId !== stepNode.id);
+                tx.setNode(defNode);
+            }
+        }
+    }
+
     private async resolveStepDefinitionTx(tx: GraphTransaction, stepNode: StepNode) {
         if (!stepNode.text) return;
+
+        // Clear any previous definition usage edges before recomputing resolution
+        this.detachStepUsagesTx(tx, stepNode);
+
+        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType)
+            : [];
+        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
 
         // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
         if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
@@ -913,11 +943,22 @@ export class WorkspaceGraph {
                 ambiguousRowCount === 0 &&
                 resolvedDefIds.length > 0;
 
+            const resolutionStatus: StepNode['resolutionStatus'] = allRowsUnambiguouslyResolved
+                ? 'resolved'
+                : ambiguousRowCount > 0
+                  ? 'ambiguous'
+                  : unresolvedRowCount > 0 && unsupportedIds.length > 0
+                    ? 'unsupported'
+                    : 'undefined';
+
             const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
             if (stepMut) {
                 (stepMut as any).definitionId = allRowsUnambiguouslyResolved ? resolvedDefIds[0] : undefined;
                 (stepMut as any).definitionIds = resolvedDefIds.length > 0 ? resolvedDefIds : undefined;
                 (stepMut as any).ambiguousCandidates = ambiguousDefIds.length > 0 ? ambiguousDefIds : undefined;
+                (stepMut as any).unsupportedCandidates =
+                    resolutionStatus === 'unsupported' ? unsupportedIds : undefined;
+                (stepMut as any).resolutionStatus = resolutionStatus;
                 if (stepMut.outlineExpansion) {
                     (stepMut as any).outlineExpansion = {
                         ...stepMut.outlineExpansion,
@@ -951,6 +992,8 @@ export class WorkspaceGraph {
                 (stepMut as any).definitionId = defId;
                 (stepMut as any).definitionIds = [defId];
                 (stepMut as any).ambiguousCandidates = undefined;
+                (stepMut as any).unsupportedCandidates = undefined;
+                (stepMut as any).resolutionStatus = 'resolved';
                 tx.setNode(stepMut); // Triggers unresolvedSteps.delete(stepNode.id)
             }
 
@@ -965,6 +1008,8 @@ export class WorkspaceGraph {
                 (stepMut as any).definitionId = undefined;
                 (stepMut as any).definitionIds = undefined;
                 (stepMut as any).ambiguousCandidates = defs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
+                (stepMut as any).unsupportedCandidates = undefined;
+                (stepMut as any).resolutionStatus = 'ambiguous';
                 tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepNode.id)
             }
             
@@ -977,12 +1022,25 @@ export class WorkspaceGraph {
                     tx.setNode(defNode);
                 }
             }
+        } else {
+            const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
+            if (stepMut) {
+                (stepMut as any).definitionId = undefined;
+                (stepMut as any).definitionIds = undefined;
+                (stepMut as any).ambiguousCandidates = undefined;
+                (stepMut as any).unsupportedCandidates = unsupportedIds.length > 0 ? unsupportedIds : undefined;
+                (stepMut as any).resolutionStatus = unsupportedIds.length > 0 ? 'unsupported' : 'undefined';
+                tx.setNode(stepMut);
+            }
         }
     }
 
-    private async resolveImpactedStepsTx(tx: GraphTransaction) {
-        // Only resolve steps that are currently unresolved
-        const stepIds = Array.from(tx.unresolvedSteps);
+    private async resolveImpactedStepsTx(tx: GraphTransaction, includeResolved: boolean = false) {
+        const stepIds = includeResolved
+            ? Array.from(tx.nodes.values())
+                  .filter((n): n is StepNode => n.type === 'Step')
+                  .map(n => n.id)
+            : Array.from(tx.unresolvedSteps);
         for (const id of stepIds) {
             const step = tx.nodes.get(id) as StepNode;
             if (step) {
