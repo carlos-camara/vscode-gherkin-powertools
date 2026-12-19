@@ -143,6 +143,7 @@
         },
         "execution": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "executable": { "type": "string", "default": "behave" },
             "arguments": { "type": "array", "items": { "type": "string" }, "default": [] }
@@ -204,8 +205,10 @@
         "unused-example-column": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "undefined-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "ambiguous-step": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "unsupported-step-matcher": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "ambiguous-step-definition": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "oversized-scenario": { "$ref": "#/properties/rules/definitions/ruleConfig" },
+        "oversized-feature": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "oversized-feature": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "duplicated-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "unused-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },

@@ -4,7 +4,13 @@ import * as path from 'path';
 import { SymbolCache, FeatureCache } from './cache';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
-import { ConfigurationService, validateAndMergeConfig } from './configuration';
+import {
+    ConfigurationService,
+    formatConfigResourceLabel,
+    openConfigurationSafely,
+    redactConfigErrorText,
+    validateAndMergeConfig
+} from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
 import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
 import { resolveVsCodeProjectConfig } from './projectConfigResolution';
@@ -31,6 +37,8 @@ interface DiagnosticReport {
     behaveExecution: string;
     behaveExecutableStatus: string;
     projectConfigStatus: string;
+    projectConfigUri?: vscode.Uri;
+    projectConfigHasError?: boolean;
     nativeBehaveConfigStatus?: string;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
@@ -159,6 +167,7 @@ export class DiagnosticEngine {
         // Project config file status (all canonical filenames across local & remote workspaces)
         let projectConfigStatus = 'Not present';
         let activeProjectConfigName = '.gherkin-powertoolsrc.json';
+        let activeProjectConfigUri: vscode.Uri | undefined;
         let projectConfigErrorCategory: 'ok' | 'not_found' | 'permission' | 'io_error' | 'invalid_json' | 'schema_error' = 'not_found';
         let projectConfigSchemaErrors: string[] = [];
         let projectConfigIsRemote = false;
@@ -166,8 +175,10 @@ export class DiagnosticEngine {
         if (mainFolder) {
             const resolvedProjectConfig = await resolveVsCodeProjectConfig(mainFolder);
             if (resolvedProjectConfig) {
+                activeProjectConfigUri = resolvedProjectConfig.uri;
                 activeProjectConfigName = resolvedProjectConfig.fileName
                     || (resolvedProjectConfig.uri ? getUriBaseName(resolvedProjectConfig.uri) : activeProjectConfigName);
+                const projectConfigResource = formatConfigResourceLabel(workspaceFolders[0], activeProjectConfigName);
                 projectConfigIsRemote = Boolean(resolvedProjectConfig.isRemoteError || mainFolder.scheme !== 'file');
                 if (resolvedProjectConfig.shadowedUris && resolvedProjectConfig.shadowedUris.length > 0) {
                     shadowedConfigNames = resolvedProjectConfig.shadowedUris.map(u => getUriBaseName(u));
@@ -186,10 +197,10 @@ export class DiagnosticEngine {
                     projectConfigErrorCategory = 'invalid_json';
                     projectConfigStatus = `Present & Invalid JSON (Syntax Error)${aliasSuffix}${shadowedSuffix}`;
                 } else if (resolvedProjectConfig.parsed !== null || resolvedProjectConfig.content.trim() === 'null') {
-                    const validation = validateAndMergeConfig(resolvedProjectConfig.parsed);
+                    const validation = validateAndMergeConfig(resolvedProjectConfig.parsed, undefined, { resource: projectConfigResource });
                     if (validation.errors.length > 0) {
                         projectConfigErrorCategory = 'schema_error';
-                        projectConfigSchemaErrors = validation.errors.map(e => e.message);
+                        projectConfigSchemaErrors = validation.errors.map(e => redactConfigErrorText(e.message));
                         projectConfigStatus = `Present & Schema Errors (${validation.errors.length} issue${validation.errors.length === 1 ? '' : 's'})${aliasSuffix}${shadowedSuffix}`;
                     } else {
                         projectConfigErrorCategory = 'ok';
@@ -241,8 +252,10 @@ export class DiagnosticEngine {
             warnings.push(`Your project ${activeProjectConfigName} file contains syntax errors.`);
             recommendations.push(`Fix JSON syntax errors in ${activeProjectConfigName} to enable team configuration overrides.`);
         } else if (projectConfigErrorCategory === 'schema_error') {
-            warnings.push(`Your project ${activeProjectConfigName} file has ${projectConfigSchemaErrors.length} schema validation error(s): ${projectConfigSchemaErrors[0]}`);
-            recommendations.push(`Fix invalid keys or value types in ${activeProjectConfigName} (check the Problems panel for details).`);
+            const listedErrors = projectConfigSchemaErrors.slice(0, 3).join(' ');
+            const extraCount = projectConfigSchemaErrors.length > 3 ? ` (+${projectConfigSchemaErrors.length - 3} more)` : '';
+            warnings.push(`Your project ${activeProjectConfigName} file has ${projectConfigSchemaErrors.length} schema validation error(s): ${listedErrors}${extraCount}`);
+            recommendations.push(`Fix invalid keys or value types in ${activeProjectConfigName} (use "Open Config" or the Problems panel to jump directly to each key).`);
         } else if (projectConfigErrorCategory === 'permission') {
             warnings.push(`Permission denied reading project configuration ${activeProjectConfigName}.`);
             recommendations.push(`Verify file permissions for ${activeProjectConfigName} to enable team configuration overrides.`);
@@ -305,6 +318,8 @@ export class DiagnosticEngine {
             behaveExecution,
             behaveExecutableStatus,
             projectConfigStatus,
+            ...(activeProjectConfigUri ? { projectConfigUri: activeProjectConfigUri } : {}),
+            projectConfigHasError: projectConfigErrorCategory !== 'ok' && projectConfigErrorCategory !== 'not_found',
             nativeBehaveConfigStatus,
             bootstrapCapabilities,
             warnings,
@@ -413,13 +428,19 @@ export async function showDiagnosticsReport(
     diagnosticOutputChannel.appendLine(sanitizedMarkdown);
     diagnosticOutputChannel.show(true);
 
+    const actions = report.projectConfigHasError && report.projectConfigUri
+        ? ['📋 Copy Sanitized Report', 'Open Config']
+        : ['📋 Copy Sanitized Report'];
+
     vscode.window.showInformationMessage(
         'Gherkin: Diagnostic report generated in Output Channel.',
-        '📋 Copy Sanitized Report'
+        ...actions
     ).then(selection => {
         if (selection === '📋 Copy Sanitized Report') {
             vscode.env.clipboard.writeText(sanitizedMarkdown);
             vscode.window.showInformationMessage('Sanitized report copied to clipboard.');
+        } else if (selection === 'Open Config' && report.projectConfigUri) {
+            void openConfigurationSafely(report.projectConfigUri);
         }
     });
 

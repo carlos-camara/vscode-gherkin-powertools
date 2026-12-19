@@ -15,6 +15,20 @@ export type ConfigLoadErrorCategory =
     | 'schema_error';
 
 /**
+ * Structured validation error for a single invalid or unknown configuration key.
+ * Always includes the full dotted key path, expected type/range/values, and a safe
+ * type label (never raw configuration values, preventing secret disclosure).
+ */
+export interface ConfigValidationError {
+    readonly key: string;
+    readonly path: string;
+    readonly expected: string;
+    readonly receivedType?: string;
+    readonly resource?: string;
+    readonly message: string;
+}
+
+/**
  * Structured per-workspace configuration loading status exposed for diagnostics,
  * notifications, CLI warnings, and tests.
  */
@@ -22,9 +36,11 @@ export interface ConfigLoadStatus {
     readonly category: ConfigLoadErrorCategory;
     readonly uri?: vscode.Uri;
     readonly fileName?: string;
+    readonly resource?: string;
     readonly code?: string;
     readonly message?: string;
     readonly schemaErrorCount?: number;
+    readonly validationErrors?: readonly ConfigValidationError[];
     readonly isRemote?: boolean;
     readonly usingLastValidSnapshot?: boolean;
     readonly lastValidUri?: vscode.Uri;
