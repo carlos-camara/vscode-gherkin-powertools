@@ -19,7 +19,7 @@ export interface ProjectHealthMetrics {
     averageScenarioLength: number;
     averageBackgroundLength: number;
 
-    largestFeatures: { uri: string; name: string; size: number }[];
+    largestFeatures: { uri: string; name: string; size: number; line?: number }[];
     largestScenarios: { uri: string; line: number; name: string; size: number }[];
 
     undefinedSteps: StepNode[];

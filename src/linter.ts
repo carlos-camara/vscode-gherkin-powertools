@@ -6,13 +6,68 @@ import type { Step } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
-import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
+import { RuleDiagnostic, RULES_REGISTRY, diagnosticRegistry, getRuleSeverity, resolveRuleOverride } from './rules';
+import { SuppressionEngine } from './suppressions';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { logger } from './logger';
 import {
     buildFeatureUncertainStepMessage,
     describeUnsupportedMatcher
 } from './unsupportedMatcherDiagnostics';
+
+const COMMON_PROSE_WORDS = new Set([
+    // English articles, prepositions, pronouns, conjunctions, and common prose plurals
+    'the', 'an', 'in', 'as', 'so', 'at', 'on', 'to', 'of', 'or', 'if', 'is', 'it', 'we', 'be', 'by', 'no', 'for',
+    'all', 'are', 'can', 'may', 'per', 'via', 'this', 'that', 'with', 'from', 'into', 'where', 'while', 'what',
+    'rules', 'features', 'backgrounds', 'steps', 'users', 'system',
+    // Spanish common prose words (excludes exact Gherkin keywords like 'y', 'e', 'dado', 'cuando', 'entonces', 'pero')
+    'en', 'un', 'el', 'la', 'de', 'es', 'si', 'se', 'al', 'lo', 'su', 'ya', 'por', 'con', 'los', 'las', 'del',
+    'una', 'para', 'como', 'esta', 'este', 'reglas',
+    // French common prose words (excludes exact Gherkin keywords like 'et', 'soit', 'quand', 'alors', 'mais')
+    'le', 'les', 'des', 'une', 'du', 'au', 'ou', 'ce', 'ne', 'dans', 'pour', 'avec', 'sur', 'par',
+    // German common prose words (excludes exact Gherkin keywords like 'und', 'aber', 'wenn', 'dann')
+    'da', 'zu', 'am', 'im', 'ab', 'er', 'sie', 'wir', 'der', 'die', 'das', 'ein', 'eine', 'den', 'dem', 'des',
+    'mit', 'von', 'auf', 'aus', 'regeln'
+]);
+
+const PROSE_FOLLOWING_WORDS = new Set([
+    'is', 'are', 'was', 'were', 'has', 'have', 'can', 'may', 'will', 'should', 'must', 'of', 'for', 'about',
+    'on', 'in', 'to', 'with', 'details', 'information', 'notes', 'context', 'overview', 'usage', 'behavior',
+    'behaviour', 'description', 'es', 'son', 'de', 'del', 'para', 'sobre', 'en', 'est', 'sont', 'pour', 'ist', 'sind', 'für'
+]);
+
+function startsWithWholeKeyword(normalizedTrimmed: string, kwLower: string): boolean {
+    if (!kwLower) {
+        return false;
+    }
+    if (kwLower.endsWith("'")) {
+        return normalizedTrimmed.startsWith(kwLower);
+    }
+    if (!normalizedTrimmed.startsWith(kwLower)) {
+        return false;
+    }
+    if (normalizedTrimmed.length === kwLower.length) {
+        return true;
+    }
+    const nextChar = normalizedTrimmed[kwLower.length];
+    return nextChar === ' ' || nextChar === '\t' || nextChar === ':';
+}
+
+function looksLikeNarrativeBlockProse(trimmed: string, kwLower: string): boolean {
+    if (trimmed.length <= kwLower.length) {
+        return false;
+    }
+    const remainder = trimmed.slice(kwLower.length).trim();
+    if (!remainder || remainder.startsWith(':')) {
+        return false;
+    }
+    if (/[.!?]$/.test(remainder)) {
+        return true;
+    }
+    const nextWord = remainder.split(/\s+/)[0]?.toLowerCase() ?? '';
+    return PROSE_FOLLOWING_WORDS.has(nextWord);
+}
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -46,6 +101,7 @@ export class GherkinLinter {
     private invalidationQueue: Map<string, InvalidationReason> = new Map();
     private flushDebounceTimer?: NodeJS.Timeout;
     private isFlushing = false;
+    private suppressionEnginesByRoot: Map<string, SuppressionEngine> = new Map();
 
     constructor(symbolCache: SymbolCache, private configService: ConfigurationService) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin');
@@ -87,6 +143,9 @@ export class GherkinLinter {
             } else if (e.type === 'textDocumentClosed') {
                 this.clearUri(e.document.uri);
             } else if (e.type === 'diagnosticsConfigChanged' || e.type === 'suppressionsChanged') {
+                if (e.type === 'suppressionsChanged') {
+                    this.suppressionEnginesByRoot.clear();
+                }
                 this.queueInvalidation({ type: 'configurationChanged', affectsLinter: true });
             } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
                 let affected: vscode.Uri[] | undefined = undefined;
@@ -479,7 +538,7 @@ export class GherkinLinter {
                                 const scenarioKeyword = dialect?.scenario?.[0] || 'Scenario';
                                 message = `'${startsWithBlockKeyword}:' is not allowed in this context. Did you mean '${scenarioKeyword}:'?`;
                                 suggestedEdit = scenarioKeyword + ':';
-                                const firstNonWhitespace = lineText.search(/\\S/);
+                                const firstNonWhitespace = lineText.search(/\S/);
                                 startChar = firstNonWhitespace !== -1 ? firstNonWhitespace : 0;
                                 endChar = startChar + startsWithBlockKeyword.length + 1; // Cover the colon too
                             } else {
@@ -497,28 +556,30 @@ export class GherkinLinter {
 
                             let prefixMatch = '';
 
-                            for (const kw of validKeywords) {
-                                const normalizedKw = kw.toLowerCase();
+                            if (!COMMON_PROSE_WORDS.has(normalizedFirst)) {
+                                for (const kw of validKeywords) {
+                                    const normalizedKw = kw.toLowerCase();
 
-                                // Direct prefix match (e.g. 'whe' -> 'When', 'give' -> 'Given')
-                                if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
-                                    if (!prefixMatch || kw.length < prefixMatch.length) {
-                                        prefixMatch = kw;
+                                    // Direct prefix match (e.g. 'whe' -> 'When', 'give' -> 'Given')
+                                    if (normalizedFirst.length >= 3 && normalizedKw.startsWith(normalizedFirst)) {
+                                        if (!prefixMatch || kw.length < prefixMatch.length) {
+                                            prefixMatch = kw;
+                                        }
                                     }
-                                }
 
-                                // Typo match (e.g. 'Givn' -> 'Given')
-                                const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
-                                // Allow up to 2 typos for longer words, 1 typo for medium words, 0 for short words
-                                const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
-                                if (dist < lowestDistance && dist <= threshold) {
-                                    lowestDistance = dist;
-                                    bestMatch = kw;
-                                } else if (dist === lowestDistance && dist <= threshold) {
-                                    const currentLenDiff = Math.abs(normalizedFirst.length - bestMatch.length);
-                                    const newLenDiff = Math.abs(normalizedFirst.length - normalizedKw.length);
-                                    if (newLenDiff < currentLenDiff) {
+                                    // Typo match (e.g. 'Givn' -> 'Given')
+                                    const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
+                                    // Allow up to 2 typos for longer words, 1 typo for medium words, 0 for short words
+                                    const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
+                                    if (dist < lowestDistance && dist <= threshold) {
+                                        lowestDistance = dist;
                                         bestMatch = kw;
+                                    } else if (dist === lowestDistance && dist <= threshold) {
+                                        const currentLenDiff = Math.abs(normalizedFirst.length - bestMatch.length);
+                                        const newLenDiff = Math.abs(normalizedFirst.length - normalizedKw.length);
+                                        if (newLenDiff < currentLenDiff) {
+                                            bestMatch = kw;
+                                        }
                                     }
                                 }
                             }
@@ -624,14 +685,14 @@ export class GherkinLinter {
 
             const blockKeywords = dialectService.getBlockKeywords(dialect);
 
-            this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+            this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'feature');
             if (gherkinDocument.feature.children) {
                 for (const child of gherkinDocument.feature.children) {
                     if (isStale()) {
                         return;
                     }
                     if (child.rule) {
-                        this.checkDescription(child.rule, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                        this.checkDescription(child.rule, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'rule');
                         if (child.rule.children) {
                             for (const ruleChild of child.rule.children) {
                                 if (isStale()) {
@@ -644,7 +705,7 @@ export class GherkinLinter {
                                         return;
                                     }
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
-                                    this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                                    this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');
                                 }
                             }
                         }
@@ -656,7 +717,7 @@ export class GherkinLinter {
                                 return;
                             }
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
-                            this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                            this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');
                         }
                     }
                 }
@@ -668,9 +729,11 @@ export class GherkinLinter {
             this.fallbackCheckScenarioExamples(document, diagnostics, dialect, docStringLines);
         }
 
-        // Always run the fallback misspelled keyword check because Gherkin's forgiving parser
-        // often swallows misspelled keywords (like 'Whn') into scenario descriptions without throwing a parse error.
-        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
+        // Only run the document-wide fallback keyword scanner when parsing failed or produced errors;
+        // for cleanly parsed documents, checkDescription already validates description lines with node context.
+        if (!gherkinDocument?.feature || errors.length > 0) {
+            this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
+        }
 
         // Before publishing, verify we are still the most recent request/generation/version
         // and the document has not been modified, closed, deleted, cancelled, or superseded.
@@ -688,32 +751,42 @@ export class GherkinLinter {
             return;
         }
 
+        const suppressionEngine = this.getSuppressionEngineForUri(document.uri);
         let finalDiagnostics: vscode.Diagnostic[] = [];
 
         for (const d of diagnostics) {
             const ruleCode = d.code as string;
 
-            // syntax-error is always an error, cannot be disabled
+            // syntax-error is always an error, cannot be disabled or suppressed
             if (ruleCode === 'syntax-error') {
                 finalDiagnostics.push(d);
                 continue;
             }
 
-            const rawRuleConfig = config.rules[ruleCode];
-            if (rawRuleConfig !== undefined) {
-                const severityStr = getRuleSeverity(rawRuleConfig);
-                if (severityStr === 'off') {
-                    continue;
-                }
+            const rawRuleConfig = resolveRuleOverride(config.rules, ruleCode);
+            const effectiveSeverity =
+                getRuleSeverity(rawRuleConfig) ??
+                RULES_REGISTRY[ruleCode]?.defaultSeverity;
 
-                if (severityStr === 'warning') {
-                    d.severity = vscode.DiagnosticSeverity.Warning;
-                } else if (severityStr === 'info') {
-                    d.severity = vscode.DiagnosticSeverity.Information;
-                } else if (severityStr === 'hint') {
-                    d.severity = vscode.DiagnosticSeverity.Hint;
-                } else {
-                    d.severity = vscode.DiagnosticSeverity.Error;
+            if (effectiveSeverity === 'off') {
+                continue;
+            }
+            if (effectiveSeverity === 'warning') {
+                d.severity = vscode.DiagnosticSeverity.Warning;
+            } else if (effectiveSeverity === 'info') {
+                d.severity = vscode.DiagnosticSeverity.Information;
+            } else if (effectiveSeverity === 'hint') {
+                d.severity = vscode.DiagnosticSeverity.Hint;
+            } else if (effectiveSeverity === 'error') {
+                d.severity = vscode.DiagnosticSeverity.Error;
+            }
+
+            if (suppressionEngine) {
+                const payload = d instanceof RuleDiagnostic ? d.actionPayload : undefined;
+                const scopeType = payload?.scopeType ?? (payload?.stepText ? 'step' : undefined);
+                const scopeValue = payload?.scopeValue ?? payload?.stepText;
+                if (suppressionEngine.isSuppressed(ruleCode, document.uri, scopeType, scopeValue)) {
+                    continue;
                 }
             }
 
@@ -849,15 +922,19 @@ export class GherkinLinter {
                 continue;
             }
 
-            let bestMatch = '';
-            let lowestDistance = 999;
             const normalizedFirst = firstWord.toLowerCase();
             const normalizedTrimmed = trimmed.toLowerCase();
+            if (COMMON_PROSE_WORDS.has(normalizedFirst)) {
+                continue;
+            }
+
+            let bestMatch = '';
+            let lowestDistance = 999;
 
             const sortedKeywords = [...expectedKeywords].sort((a, b) => b.length - a.length);
 
             for (const kw of sortedKeywords) {
-                if (normalizedTrimmed.startsWith(kw.toLowerCase())) {
+                if (startsWithWholeKeyword(normalizedTrimmed, kw.toLowerCase())) {
                     bestMatch = kw;
                     break;
                 }
@@ -867,7 +944,7 @@ export class GherkinLinter {
                 let prefixMatch = '';
                 for (const kw of sortedKeywords) {
                     const normalizedKw = kw.toLowerCase();
-                    if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
+                    if (normalizedFirst.length >= 3 && normalizedKw.startsWith(normalizedFirst)) {
                         if (!prefixMatch || kw.length < prefixMatch.length) {
                             prefixMatch = kw;
                         }
@@ -902,7 +979,7 @@ export class GherkinLinter {
                 let message = '';
                 let suggestedEdit = '';
 
-                const isExactMatch = normalizedTrimmed.startsWith(bestMatch.toLowerCase());
+                const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
 
                 if (isExactMatch || normalizedFirst === bestMatch.toLowerCase()) {
                     if (isBlockKeyword) {
@@ -969,7 +1046,15 @@ export class GherkinLinter {
         }
     }
 
-    private checkDescription(node: any, diagnostics: vscode.Diagnostic[], document: vscode.TextDocument, expectedKeywords: string[], blockKeywords: string[], dialect: any) {
+    private checkDescription(
+        node: any,
+        diagnostics: vscode.Diagnostic[],
+        document: vscode.TextDocument,
+        expectedKeywords: string[],
+        blockKeywords: string[],
+        dialect: any,
+        nodeKind: 'feature' | 'rule' | 'scenario' = 'scenario'
+    ) {
         if (!node || !node.description) return;
 
         const descLines = node.description.split('\n');
@@ -992,30 +1077,32 @@ export class GherkinLinter {
                 }
 
                 const firstWord = trimmed.split(/\s+/)[0];
-
-                let bestMatch = '';
-                let lowestDistance = 999;
                 const normalizedFirst = firstWord.toLowerCase();
                 const normalizedTrimmed = trimmed.toLowerCase();
 
-                const sortedKeywords = [...expectedKeywords].sort((a, b) => b.length - a.length);
+                if (COMMON_PROSE_WORDS.has(normalizedFirst)) {
+                    currentLineIdx++;
+                    continue;
+                }
+
+                let bestMatch = '';
+                let lowestDistance = 999;
+
+                const candidateKeywords = (nodeKind === 'feature' || nodeKind === 'rule')
+                    ? blockKeywords
+                    : expectedKeywords;
+                const sortedKeywords = [...candidateKeywords].sort((a, b) => b.length - a.length);
 
                 for (const kw of sortedKeywords) {
-                    if (normalizedTrimmed.startsWith(kw.toLowerCase())) {
+                    if (startsWithWholeKeyword(normalizedTrimmed, kw.toLowerCase())) {
                         bestMatch = kw;
                         break;
                     }
                 }
 
                 if (!bestMatch) {
-                    let prefixMatch = '';
                     for (const kw of sortedKeywords) {
                         const normalizedKw = kw.toLowerCase();
-                        if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
-                            if (!prefixMatch || kw.length < prefixMatch.length) {
-                                prefixMatch = kw;
-                            }
-                        }
                         const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
                         const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
                         if (dist < lowestDistance && dist <= threshold) {
@@ -1041,8 +1128,17 @@ export class GherkinLinter {
                     let message = `Misspelled or incomplete keyword: '${firstWord}'. Did you mean '${bestMatch}'?`;
                     let suggestedEdit = bestMatch;
 
-                    const isExactMatch = normalizedTrimmed.startsWith(bestMatch.toLowerCase());
+                    const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
                     const isBlockKeyword = blockKeywords.includes(bestMatch);
+
+                    if (
+                        isBlockKeyword &&
+                        (nodeKind === 'feature' || nodeKind === 'rule') &&
+                        looksLikeNarrativeBlockProse(trimmed, bestMatch.toLowerCase())
+                    ) {
+                        currentLineIdx++;
+                        continue;
+                    }
 
                     if (isExactMatch || normalizedFirst === bestMatch.toLowerCase()) {
                         if (isBlockKeyword) {
@@ -1716,6 +1812,20 @@ export class GherkinLinter {
         this.diagnosticCollection.delete(rootUri);
     }
 
+    private getSuppressionEngineForUri(uri: vscode.Uri): SuppressionEngine | undefined {
+        const rootUri = resolveWorkspaceRootForUri(uri);
+        if (!rootUri || rootUri.scheme !== 'file') {
+            return undefined;
+        }
+        const key = ResourceIdentity.getCanonicalUriString(rootUri);
+        let engine = this.suppressionEnginesByRoot.get(key);
+        if (!engine) {
+            engine = new SuppressionEngine(rootUri.fsPath);
+            this.suppressionEnginesByRoot.set(key, engine);
+        }
+        return engine;
+    }
+
     private disposed = false;
 
     /**
@@ -1741,6 +1851,7 @@ export class GherkinLinter {
         this.pendingRequests.clear();
         this.latestRequestIdByUri.clear();
         this.latestVersionByUri.clear();
+        this.suppressionEnginesByRoot.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();

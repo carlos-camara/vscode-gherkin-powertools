@@ -28,7 +28,7 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
   ReDoS-rejected or timed-out regexes, custom `use_step_matcher(...)` names, unsafe custom types, and incomplete step indexing.
   On `.feature` files, diagnostics include human-readable reasons, actionable fix hints, and clickable `relatedInformation` links to the offending Python decorators; on Python step files (`steps/*.py`), `UnsupportedStepMatcherRule` surfaces inline diagnostics directly on non-evaluable or opaque-custom-type decorators, and non-evaluable definitions are excluded from `unused-steps`.
 - **Missing Colon (`missing-colon`)**: A required trailing colon is missing after a keyword (e.g. Feature, Scenario).
-- **Invalid Keyword (`invalid-keyword`)**: The keyword used is not valid for the current Gherkin dialect (short words require an exact match to prevent false positives).
+- **Invalid Keyword (`invalid-keyword`)**: The keyword used is not valid for the current Gherkin dialect. Narrative description prose inside `Feature:`, `Rule:`, and `Scenario:` blocks (including common words across English, Spanish, French, and German) is preserved without false positives, and keyword matching requires whole-word boundaries.
 - **Table Inconsistency (`table-inconsistency`)**: Rows in a Data Table or Examples block have an inconsistent number of cells.
 - **Scenario with Examples (`scenario-with-examples`)**: A "Scenario" keyword is used instead of "Scenario Outline" when Examples are present.
 - **Missing Examples Column (`missing-example-column`)**: A `<placeholder>` used in a `Scenario Outline` title, step, or step DataTable has no matching column in one or more `Examples:` tables.
@@ -58,12 +58,12 @@ The Anti-Pattern Engine runs on a 500ms debounce to conserve system resources. I
 These rules evaluate the design of your test suite. Their severity and thresholds are fully configurable in `gherkinPowerTools.rules`.
 
 - **Oversized Scenario (`oversized-scenario`)**: The Scenario exceeds the step threshold (default: `15` steps), suggesting it is testing too much.
-- **Oversized Feature (`oversized-feature`)**: The Feature file exceeds the total step threshold (default: `50` steps), making it hard to maintain.
-- **Ambiguous Step Definition (`ambiguous-step-definition`)**: A Python step definition pattern overlaps with other definitions, causing ambiguity during execution.
-- **Duplicated Steps (`duplicated-steps`)**: Duplicate Python step definitions share the same matcher type, semantic keyword, and pattern across your step library.
+- **Oversized Feature (`oversized-feature`)**: The Feature file exceeds the total step threshold (default: `50` steps), pointing directly to the `Feature:` header line.
+- **Ambiguous Step Definition (`ambiguous-step-definition`)**: A Python step definition pattern overlaps with other definitions within the same workspace root, causing ambiguity during execution.
+- **Duplicated Steps (`duplicated-steps`)**: Duplicate evaluable Python step definitions share the same matcher type, semantic keyword, and pattern within the same workspace root (non-evaluable dynamic decorators and sibling workspace roots are excluded to avoid false positives).
 - **Unused Steps (`unused-steps`)**: Python step definitions exist but are not used anywhere. The engine uses a robust `uri:line` deterministic identity within the WorkspaceGraph to guarantee 100% accuracy in blast-radius analysis, preventing false "Unused" positives for steps with identical regex patterns.
-- **Excessive Tags (`excessive-tags`)**: Too many tags are applied to a single Feature or Scenario (default: `5` tags).
-- **Inconsistent Formatting (`inconsistent-formatting`)**: Detects trailing whitespace on Gherkin step lines.
+- **Excessive Tags (`excessive-tags`)**: Too many tags are applied to a single Feature or Scenario (default: `5` tags, default severity: `info`).
+- **Inconsistent Formatting (`inconsistent-formatting`)**: Detects trailing spaces and tabs on Gherkin step lines (default severity: `info`) and highlights the exact offending step line.
 
 ---
 
@@ -113,4 +113,4 @@ If a heuristic anti-pattern finding is deliberate or unavoidable (e.g., a massiv
     The suppression engine is fully multi-root workspace aware. Suppressions are stored locally relative to each workspace folder.
     The engine automatically canonicalizes paths, safely ignoring casing differences on macOS and Windows, ensuring that your suppressions reliably silence diagnostics regardless of how your operating system passes paths to VS Code.
 
-The diagnostic is immediately removed from the editor. Note that core parsing errors like `syntax-error` cannot be suppressed.
+The diagnostic is immediately removed from the editor across both the Real-Time Linter and the Anti-Pattern Engine. Note that core parsing errors like `syntax-error` cannot be disabled or suppressed.

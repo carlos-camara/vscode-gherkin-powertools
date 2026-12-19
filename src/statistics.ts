@@ -372,7 +372,7 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
 
     const featureSizes = features.map(f => {
         const fSteps = steps.filter(s => s.uri === f.uri);
-        return { uri: f.uri, name: f.name, size: fSteps.length };
+        return { uri: f.uri, name: f.name, size: fSteps.length, line: f.line };
     });
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 

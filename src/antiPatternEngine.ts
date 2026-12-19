@@ -71,7 +71,7 @@ class OversizedFeatureRule implements AntiPatternRule<OversizedFeatureParams> {
                     label: `${f.name || 'Unnamed'} (${f.size} steps)`,
                     description: `This feature contains ${f.size} steps, exceeding the threshold of ${limit}.`,
                     uri: f.uri,
-                    line: 0,
+                    line: f.line ?? 0,
                     scopeType: 'feature',
                     scopeValue: f.name || 'Unnamed'
                 })),
@@ -291,7 +291,7 @@ class AmbiguousStepDefinitionsRule implements AntiPatternRule {
                         ...steps.map(s => ({
                             label: `[Trigger] ${s.text}`,
                             uri: s.uri || '',
-                            line: s.line !== undefined ? s.line + 1 : 1
+                            line: s.line !== undefined ? (s.uri?.endsWith('.py') ? s.line + 1 : s.line) : 1
                         }))
                     ]
                 }],
@@ -341,7 +341,7 @@ class ExcessiveTagsRule implements AntiPatternRule<ExcessiveTagsParams> {
         title: 'Excessive Tags',
         category: 'Style',
         rationale: 'Heavy tagging is often a sign of over-categorization, which clutters the test suite and makes execution filtering difficult.',
-        defaultSeverity: 'hint',
+        defaultSeverity: 'info',
         defaultParams: { maxFeatureTags: 5, maxScenarioTags: 5 }
     };
 
@@ -411,7 +411,7 @@ class InconsistentFormattingRule implements AntiPatternRule {
         title: 'Inconsistent Formatting: Trailing Spaces',
         category: 'Style',
         rationale: 'Trailing whitespaces cause parsing issues and degrade the readability of source control diffs.',
-        defaultSeverity: 'hint'
+        defaultSeverity: 'info'
     };
 
     analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity): AntiPattern[] {
@@ -420,7 +420,7 @@ class InconsistentFormattingRule implements AntiPatternRule {
         const allNodes = graph.currentGeneration.getAllNodes();
         const steps = allNodes.filter(n => n.type === 'Step') as StepNode[];
         
-        const stepsWithTrailingSpaces = steps.filter(s => s.text.endsWith(' '));
+        const stepsWithTrailingSpaces = steps.filter(s => /[ \t]+$/.test(s.text));
         if (stepsWithTrailingSpaces.length > 0) {
             const uris = Array.from(new Set(stepsWithTrailingSpaces.map(s => s.uri)));
             antiPatterns.push({
@@ -431,6 +431,14 @@ class InconsistentFormattingRule implements AntiPatternRule {
                 explanation: `Found ${stepsWithTrailingSpaces.length} step(s) with trailing spaces.`,
                 severity,
                 affectedFiles: uris,
+                affectedItems: stepsWithTrailingSpaces.map(s => ({
+                    label: `${s.keyword || ''} ${s.text.trim()}`.trim() || 'Step',
+                    description: 'This step line ends with trailing whitespace.',
+                    uri: s.uri,
+                    line: s.line,
+                    scopeType: 'step' as const,
+                    scopeValue: s.text
+                })),
                 suggestedFix: 'Format the Gherkin documents to remove trailing whitespaces.'
             });
         }
