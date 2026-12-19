@@ -133,4 +133,7 @@ Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed 
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
 
 ### Dialect Support
-The extension supports 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.
+The extension supports all 70+ official Cucumber Gherkin dialects (including English, Spanish `# language: es`, German `# language: de`, and French `# language: fr`) using the parser's `@cucumber/gherkin` dialect registry consistently across matching, formatting, diagnostics, refactoring, navigation, and native Test Explorer discovery:
+- **Language Directives (`# language: <code>`):** Recognized in leading blank/comment lines (tolerating UTF-8 BOM), preserved at column 0 during formatting, ignored when placed after `Feature:` content per the Gherkin specification, and safely fallen back to English (`en`) when an unknown code is specified.
+- **Localized Semantics & Continuation Keywords:** Multi-word keywords (`Gegeben sei`, `Étant donné que`, `Esquema del escenario`), elided keywords (`Lorsqu'`, `Et qu'`), and `And`/`But`/`*` continuations (`Y`/`Pero`, `Und`/`Aber`, `Et`/`Mais`) resolve identically across matching, `GherkinLinter`, `WorkspaceGraph`, Go to Definition, and Hover.
+  **Rename Symbol** (`F2`), **Extract Step**, `scenario-with-examples` Quick Fixes, fallback tag parsing, and Test Explorer `Examples` row discovery all use the document's active dialect rather than English-only keywords.
