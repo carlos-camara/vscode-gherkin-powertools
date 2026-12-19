@@ -37,6 +37,11 @@ import { StepRefactoringService } from './refactoring';
 import { GherkinRenameProvider } from './renameProvider';
 import { GherkinReferenceProvider } from './references';
 import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from './configuration';
+import {
+    PROJECT_CONFIG_WATCHER_GLOB,
+    isProjectConfigUriForRoot,
+    resolveVsCodeProjectConfig
+} from './projectConfigResolution';
 import { ContextualFeatureDiscoveryService } from './contextualDiscovery';
 import { ImpactCodeLensProvider } from './impactCodeLens';
 import { AntiPatternDiagnosticsManager } from './antiPatternDiagnostics';
@@ -100,34 +105,7 @@ const GHERKIN_LANGUAGES = ['feature', 'gherkin'];
 class VsCodeConfigurationLoader implements ConfigurationLoader {
     async load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null> {
         if (!workspaceFolder) return null;
-
-        try {
-            const configUri = vscode.Uri.joinPath(workspaceFolder.uri, '.gherkin-powertoolsrc.json');
-
-            try {
-                // Try to stat first to avoid throwing if not found, since readFile throws
-                await vscode.workspace.fs.stat(configUri);
-            } catch (e) {
-                return null; // File doesn't exist
-            }
-
-            const fileData = await vscode.workspace.fs.readFile(configUri);
-            const content = new TextDecoder('utf-8').decode(fileData);
-            let parsed = null;
-            try {
-                parsed = JSON.parse(content);
-            } catch (e) {
-                // Return content anyway for diagnostics
-            }
-
-            return {
-                content,
-                parsed,
-                uri: configUri
-            };
-        } catch (e) {
-            return null;
-        }
+        return resolveVsCodeProjectConfig(workspaceFolder.uri);
     }
 }
 
@@ -194,7 +172,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        const configWatcher = vscode.workspace.createFileSystemWatcher('**/.gherkin-powertoolsrc.json');
+        const configWatcher = vscode.workspace.createFileSystemWatcher(PROJECT_CONFIG_WATCHER_GLOB);
         if (!lifecycle.register(configWatcher)) {
             return;
         }
@@ -579,18 +557,24 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             }),
             configWatcher.onDidChange(uri => {
                 if (lifecycle.isCancelledOrDisposed) { return; }
+                const folder = vscode.workspace.getWorkspaceFolder(uri);
+                if (!folder || !isProjectConfigUriForRoot(uri, folder.uri)) { return; }
                 void configService.loadConfiguration(uri).catch(err => {
                     logger.error(`Error reloading configuration: ${err}`);
                 });
             }),
             configWatcher.onDidCreate(uri => {
                 if (lifecycle.isCancelledOrDisposed) { return; }
+                const folder = vscode.workspace.getWorkspaceFolder(uri);
+                if (!folder || !isProjectConfigUriForRoot(uri, folder.uri)) { return; }
                 void configService.loadConfiguration(uri).catch(err => {
                     logger.error(`Error loading created configuration: ${err}`);
                 });
             }),
             configWatcher.onDidDelete(uri => {
                 if (lifecycle.isCancelledOrDisposed) { return; }
+                const folder = vscode.workspace.getWorkspaceFolder(uri);
+                if (!folder || !isProjectConfigUriForRoot(uri, folder.uri)) { return; }
                 void configService.loadConfiguration(uri).catch(err => {
                     logger.error(`Error handling deleted configuration: ${err}`);
                 });
@@ -661,9 +645,17 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 discoveryService.invalidateScanCache();
                 featureDiscoveryService.invalidateScanCache();
                 if (e.removed.length > 0) {
+                    for (const removed of e.removed) {
+                        configService.removeWorkspaceFolder(removed.uri);
+                    }
                     void fileLifecycle.handleWorkspaceFoldersRemoved(e.removed.map(r => r.uri));
                 }
                 if (e.added.length > 0) {
+                    for (const added of e.added) {
+                        void configService.loadConfiguration(added.uri).catch(err => {
+                            logger.error(`Error loading configuration for added folder: ${err}`);
+                        });
+                    }
                     discoveryService.setupWatchers();
                     featureDiscoveryService.setupWatchers();
                 }

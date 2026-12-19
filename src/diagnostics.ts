@@ -7,7 +7,8 @@ import { featureDiscoveryService } from './featureDiscovery';
 import { ConfigurationService } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
 import { loadBehaveProjectConfigAsync } from './behaveConfig';
-import { readTextFileAsync } from './utils/asyncFs';
+import { resolveVsCodeProjectConfig } from './projectConfigResolution';
+import { getUriBaseName } from './utils/sourceNavigation';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
@@ -150,20 +151,32 @@ export class DiagnosticEngine {
             behaveExecutableStatus = 'Not configured';
         }
 
-        // Project config file status (.gherkin-powertoolsrc.json)
+        // Project config file status (all canonical filenames across local & remote workspaces)
         let projectConfigStatus = 'Not present';
-        if (mainFolder && mainFolder.scheme === 'file') {
-            const configFilePath = path.join(mainFolder.fsPath, '.gherkin-powertoolsrc.json');
-            const cfgRead = await readTextFileAsync(configFilePath);
-            if (cfgRead.ok) {
-                try {
-                    JSON.parse(cfgRead.value);
-                    projectConfigStatus = 'Present & Valid JSON';
-                } catch {
-                    projectConfigStatus = 'Present & Invalid JSON (Syntax Error)';
+        let activeProjectConfigName = '.gherkin-powertoolsrc.json';
+        let shadowedConfigNames: string[] = [];
+        if (mainFolder) {
+            const resolvedProjectConfig = await resolveVsCodeProjectConfig(mainFolder);
+            if (resolvedProjectConfig) {
+                activeProjectConfigName = resolvedProjectConfig.fileName
+                    || (resolvedProjectConfig.uri ? getUriBaseName(resolvedProjectConfig.uri) : activeProjectConfigName);
+                if (resolvedProjectConfig.shadowedUris && resolvedProjectConfig.shadowedUris.length > 0) {
+                    shadowedConfigNames = resolvedProjectConfig.shadowedUris.map(u => getUriBaseName(u));
                 }
-            } else if (cfgRead.kind === 'permission_denied') {
-                projectConfigStatus = `Present & Unreadable (${cfgRead.code})`;
+                const aliasSuffix = activeProjectConfigName !== '.gherkin-powertoolsrc.json'
+                    ? ` [${activeProjectConfigName}]`
+                    : '';
+                const shadowedSuffix = shadowedConfigNames.length > 0
+                    ? ` (shadowed: ${shadowedConfigNames.join(', ')})`
+                    : '';
+                if (resolvedProjectConfig.readError) {
+                    const code = resolvedProjectConfig.readErrorCode || 'UNKNOWN';
+                    projectConfigStatus = `Present & Unreadable (${code})${aliasSuffix}${shadowedSuffix}`;
+                } else if (resolvedProjectConfig.parsed !== null) {
+                    projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
+                } else {
+                    projectConfigStatus = `Present & Invalid JSON (Syntax Error)${aliasSuffix}${shadowedSuffix}`;
+                }
             }
         }
 
@@ -192,8 +205,15 @@ export class DiagnosticEngine {
         }
 
         if (projectConfigStatus.includes('Invalid JSON')) {
-            warnings.push('Your project .gherkin-powertoolsrc.json file contains syntax errors.');
-            recommendations.push('Fix JSON syntax errors in .gherkin-powertoolsrc.json to enable team configuration overrides.');
+            warnings.push(`Your project ${activeProjectConfigName} file contains syntax errors.`);
+            recommendations.push(`Fix JSON syntax errors in ${activeProjectConfigName} to enable team configuration overrides.`);
+        } else if (projectConfigStatus.includes('Unreadable')) {
+            warnings.push(`Your project ${activeProjectConfigName} file could not be read.`);
+            recommendations.push(`Verify file permissions for ${activeProjectConfigName} to enable team configuration overrides.`);
+        }
+        if (shadowedConfigNames.length > 0) {
+            warnings.push(`Multiple project configuration aliases detected in workspace root (${activeProjectConfigName} shadows ${shadowedConfigNames.join(', ')}).`);
+            recommendations.push(`Consolidate settings into ${activeProjectConfigName} and remove shadowed alias file(s): ${shadowedConfigNames.join(', ')}.`);
         }
 
         if (indexedDefinitionsCount === 0 && stepFilesCount > 0) {

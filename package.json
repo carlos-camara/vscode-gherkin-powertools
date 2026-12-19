@@ -897,10 +897,10 @@
     "jsonValidation": [
       {
         "fileMatch": [
-          "**/.gherkin-powertoolsrc.json",
-          "**/.gherkin-powertoolsrc",
-          "**/.gherkin.json",
-          "**/.gherkin"
+          "/.gherkin-powertoolsrc.json",
+          "/.gherkin-powertoolsrc",
+          "/.gherkin.json",
+          "/.gherkin"
         ],
         "url": "./gherkin-powertools.schema.json"
       },

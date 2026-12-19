@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 interface Configuration {
     indentation: { steps: number; };
@@ -244,6 +245,10 @@ export interface ProjectConfiguration {
     content: string;
     parsed: any | null;
     uri?: vscode.Uri;
+    fileName?: string;
+    readError?: string;
+    readErrorCode?: string;
+    shadowedUris?: readonly vscode.Uri[];
 }
 
 export interface ConfigurationLoader {
@@ -253,6 +258,8 @@ export interface ConfigurationLoader {
 export class ConfigurationService {
     private cache = new Map<string, Configuration>();
     private projectConfigs = new Map<string, ProjectConfiguration>();
+    private trackedDiagnosticUris = new Map<string, vscode.Uri[]>();
+    private loadGenerations = new Map<string, number>();
     private diagnosticCollection: vscode.DiagnosticCollection;
     private loader: ConfigurationLoader;
     private eventBus?: WorkspaceEventBus;
@@ -260,6 +267,20 @@ export class ConfigurationService {
     constructor(diagnosticCollection: vscode.DiagnosticCollection, loader: ConfigurationLoader) {
         this.diagnosticCollection = diagnosticCollection;
         this.loader = loader;
+    }
+
+    private getFolderKey(workspaceFolder: vscode.WorkspaceFolder | undefined): string {
+        return workspaceFolder ? ResourceIdentity.getCanonicalUriString(workspaceFolder.uri) : 'global';
+    }
+
+    private clearFolderDiagnostics(folderKey: string): void {
+        const previousUris = this.trackedDiagnosticUris.get(folderKey);
+        if (previousUris) {
+            for (const uri of previousUris) {
+                this.diagnosticCollection.delete(uri);
+            }
+            this.trackedDiagnosticUris.delete(folderKey);
+        }
     }
 
     public setEventBus(eventBus: WorkspaceEventBus) {
@@ -278,32 +299,54 @@ export class ConfigurationService {
 
     public async loadConfiguration(uri?: vscode.Uri): Promise<void> {
         const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
-        const folderUri = workspaceFolder ? workspaceFolder.uri.toString() : 'global';
+        const folderKey = this.getFolderKey(workspaceFolder);
+        const gen = (this.loadGenerations.get(folderKey) ?? 0) + 1;
+        this.loadGenerations.set(folderKey, gen);
 
         try {
             const projectConfig = await this.loader.load(workspaceFolder);
-            if (projectConfig) {
-                this.projectConfigs.set(folderUri, projectConfig);
-            } else {
-                this.projectConfigs.delete(folderUri);
+            if (this.loadGenerations.get(folderKey) !== gen) {
+                return;
             }
-        } catch (e) {
-            this.projectConfigs.delete(folderUri);
+            if (projectConfig) {
+                this.projectConfigs.set(folderKey, projectConfig);
+            } else {
+                this.projectConfigs.delete(folderKey);
+            }
+        } catch {
+            if (this.loadGenerations.get(folderKey) !== gen) {
+                return;
+            }
+            this.projectConfigs.delete(folderKey);
         }
 
         this.recalculateAndEmit(workspaceFolder, uri);
     }
 
+    public getActiveProjectConfig(uri?: vscode.Uri): ProjectConfiguration | undefined {
+        const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        return this.projectConfigs.get(this.getFolderKey(workspaceFolder));
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        const folderKey = ResourceIdentity.getCanonicalUriString(folderUri);
+        const gen = (this.loadGenerations.get(folderKey) ?? 0) + 1;
+        this.loadGenerations.set(folderKey, gen);
+        this.cache.delete(folderKey);
+        this.projectConfigs.delete(folderKey);
+        this.clearFolderDiagnostics(folderKey);
+    }
+
     public getConfiguration(uri: vscode.Uri | undefined): Configuration {
         const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
-        const folderUri = workspaceFolder ? workspaceFolder.uri.toString() : 'global';
+        const folderKey = this.getFolderKey(workspaceFolder);
 
-        if (this.cache.has(folderUri)) {
-            return this.cache.get(folderUri)!;
+        if (this.cache.has(folderKey)) {
+            return this.cache.get(folderKey)!;
         }
 
         const config = this.resolveConfiguration(workspaceFolder, uri);
-        this.cache.set(folderUri, config);
+        this.cache.set(folderKey, config);
         return config;
     }
 
@@ -324,29 +367,29 @@ export class ConfigurationService {
     }
 
     private recalculateAndEmit(workspaceFolder: vscode.WorkspaceFolder | undefined, uri: vscode.Uri | undefined) {
-        const folderUriStr = workspaceFolder ? workspaceFolder.uri.toString() : 'global';
-        const oldConfig = this.cache.get(folderUriStr);
-        
+        const folderKey = this.getFolderKey(workspaceFolder);
+        const oldConfig = this.cache.get(folderKey);
+
         // Re-resolve
         const newConfig = this.resolveConfiguration(workspaceFolder, uri);
-        this.cache.set(folderUriStr, newConfig);
-        
+        this.cache.set(folderKey, newConfig);
+
         if (!oldConfig || !this.eventBus) return;
-        
+
         if (JSON.stringify(oldConfig.behave.stepGlobs) !== JSON.stringify(newConfig.behave.stepGlobs) ||
             JSON.stringify(oldConfig.behave.ignoreGlobs) !== JSON.stringify(newConfig.behave.ignoreGlobs)) {
             this.eventBus.publish({ type: 'stepDiscoveryConfigChanged', folder: workspaceFolder });
         }
-        
+
         if (JSON.stringify(oldConfig.featureGlobs) !== JSON.stringify(newConfig.featureGlobs)) {
             this.eventBus.publish({ type: 'featureDiscoveryConfigChanged', folder: workspaceFolder });
         }
-        
+
         if (JSON.stringify(oldConfig.linter) !== JSON.stringify(newConfig.linter) ||
             JSON.stringify(oldConfig.rules) !== JSON.stringify(newConfig.rules)) {
             this.eventBus.publish({ type: 'diagnosticsConfigChanged', folder: workspaceFolder });
         }
-        
+
         if (JSON.stringify(oldConfig.indentation) !== JSON.stringify(newConfig.indentation) ||
             JSON.stringify(oldConfig.tables) !== JSON.stringify(newConfig.tables) ||
             JSON.stringify(oldConfig.docStrings) !== JSON.stringify(newConfig.docStrings) ||
@@ -355,7 +398,7 @@ export class ConfigurationService {
             oldConfig.formatter.enabled !== newConfig.formatter.enabled) {
             this.eventBus.publish({ type: 'formattingConfigChanged', folder: workspaceFolder });
         }
-        
+
         if (JSON.stringify(oldConfig.behave.execution) !== JSON.stringify(newConfig.behave.execution) ||
             JSON.stringify(oldConfig.behave.additionalArguments) !== JSON.stringify(newConfig.behave.additionalArguments) ||
             oldConfig.behave.localExecutable !== newConfig.behave.localExecutable) {
@@ -364,8 +407,12 @@ export class ConfigurationService {
     }
 
     private resolveConfiguration(workspaceFolder: vscode.WorkspaceFolder | undefined, uri: vscode.Uri | undefined): Configuration {
-        const folderUriStr = workspaceFolder ? workspaceFolder.uri.toString() : 'global';
-        const projectConfig = this.projectConfigs.get(folderUriStr);
+        const folderKey = this.getFolderKey(workspaceFolder);
+        const projectConfig = this.projectConfigs.get(folderKey);
+
+        // Always clear previously tracked diagnostics for this folder so deleted or
+        // superseded config files never retain stale Problems entries.
+        this.clearFolderDiagnostics(folderKey);
 
         let parsedProjectConfig: any = null;
         let projectProfile: string | undefined = undefined;
@@ -380,14 +427,49 @@ export class ConfigurationService {
         }
 
         const vsCodeConfig = this.getVsCodeSettings(uri, projectProfile);
+        const nextTrackedUris: vscode.Uri[] = [];
+
+        if (projectConfig?.shadowedUris && projectConfig.shadowedUris.length > 0) {
+            const activeLabel = projectConfig.fileName || '.gherkin-powertoolsrc.json';
+            for (const shadowedUri of projectConfig.shadowedUris) {
+                const warnDiag = new vscode.Diagnostic(
+                    new vscode.Range(0, 0, 0, 100),
+                    `Ignored project configuration alias: "${activeLabel}" takes higher precedence in this workspace root.`,
+                    vscode.DiagnosticSeverity.Warning
+                );
+                this.diagnosticCollection.set(shadowedUri, [warnDiag]);
+                nextTrackedUris.push(shadowedUri);
+            }
+        }
+
+        if (projectConfig?.readError) {
+            if (projectConfig.uri) {
+                const range = new vscode.Range(0, 0, 0, 100);
+                const diag = new vscode.Diagnostic(
+                    range,
+                    `Unable to read project configuration: ${projectConfig.readError}`,
+                    vscode.DiagnosticSeverity.Error
+                );
+                this.diagnosticCollection.set(projectConfig.uri, [diag]);
+                nextTrackedUris.push(projectConfig.uri);
+            }
+            if (nextTrackedUris.length > 0) {
+                this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
+            }
+            return vsCodeConfig;
+        }
 
         if (!parsedProjectConfig) {
             if (projectConfig && projectConfig.uri && fileContent.trim() !== '') {
                 const range = new vscode.Range(0, 0, 0, 100);
                 const diag = new vscode.Diagnostic(range, `Invalid JSON`, vscode.DiagnosticSeverity.Error);
                 this.diagnosticCollection.set(projectConfig.uri, [diag]);
+                nextTrackedUris.push(projectConfig.uri);
             } else if (projectConfig && projectConfig.uri) {
                 this.diagnosticCollection.delete(projectConfig.uri);
+            }
+            if (nextTrackedUris.length > 0) {
+                this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
             }
             return vsCodeConfig;
         }
@@ -404,8 +486,13 @@ export class ConfigurationService {
                 return new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
             });
             this.diagnosticCollection.set(projectConfig.uri, diagnostics);
+            nextTrackedUris.push(projectConfig.uri);
         } else if (projectConfig && projectConfig.uri) {
             this.diagnosticCollection.delete(projectConfig.uri);
+        }
+
+        if (nextTrackedUris.length > 0) {
+            this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
         }
 
         return config;
