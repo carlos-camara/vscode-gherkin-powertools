@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SymbolCache, interpolateOutlineStepText } from './cache';
+import { SymbolCache, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { astRepository } from './ast';
 import type { Step } from '@cucumber/messages';
@@ -516,19 +516,22 @@ export class GherkinLinter {
                 continue;
             }
 
-            const severityStr = getRuleSeverity(config.rules[ruleCode]);
-            if (severityStr === 'off') {
-                continue;
-            }
+            const rawRuleConfig = config.rules[ruleCode];
+            if (rawRuleConfig !== undefined) {
+                const severityStr = getRuleSeverity(rawRuleConfig);
+                if (severityStr === 'off') {
+                    continue;
+                }
 
-            if (severityStr === 'warning') {
-                d.severity = vscode.DiagnosticSeverity.Warning;
-            } else if (severityStr === 'info') {
-                d.severity = vscode.DiagnosticSeverity.Information;
-            } else if (severityStr === 'hint') {
-                d.severity = vscode.DiagnosticSeverity.Hint;
-            } else {
-                d.severity = vscode.DiagnosticSeverity.Error;
+                if (severityStr === 'warning') {
+                    d.severity = vscode.DiagnosticSeverity.Warning;
+                } else if (severityStr === 'info') {
+                    d.severity = vscode.DiagnosticSeverity.Information;
+                } else if (severityStr === 'hint') {
+                    d.severity = vscode.DiagnosticSeverity.Hint;
+                } else {
+                    d.severity = vscode.DiagnosticSeverity.Error;
+                }
             }
 
             finalDiagnostics.push(d);
@@ -1166,33 +1169,36 @@ export class GherkinLinter {
 
         for (const step of steps) {
             const stepText = step.text.trim();
-            const matchText = interpolateOutlineStepText(stepText, scenario);
             const keyword = step.keyword ? step.keyword.trim() : '';
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
 
-            const defs = await this.symbolCache.getStepDefinitions(matchText, semanticType);
-            if (defs.length !== 1) {
-                const lineIndex = Math.max(0, step.location.line - 1);
-                const lineText = document.lineAt(lineIndex).text;
+            const resolution = await resolveOutlineStepWithMatcher(
+                stepText,
+                semanticType,
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+                scenario
+            );
 
-                // Highlight just the step text (after the keyword)
-                let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+            const lineIndex = Math.max(0, step.location.line - 1);
+            const lineText = document.lineAt(lineIndex).text;
 
-                // Adjust start character to skip keyword and following space if possible
-                const textIndex = lineText.indexOf(stepText, startChar);
-                if (textIndex !== -1) {
-                    startChar = textIndex;
-                }
+            // Highlight just the step text (after the keyword)
+            let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+            const textIndex = lineText.indexOf(stepText, startChar);
+            if (textIndex !== -1) {
+                startChar = textIndex;
+            }
+            const endChar = startChar + stepText.length;
+            const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
-                const endChar = startChar + stepText.length;
-                const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
-
+            if (resolution.rowOutcomes.length === 0) {
+                const defs = resolution.uniqueDefinitions;
                 if (defs.length === 0) {
                     let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     if (semanticType !== 'step') {
-                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(matchText, 'step');
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step');
                         matchingOtherTypes = Array.from(
                             new Set(
                                 anyTypeDefs
@@ -1218,7 +1224,6 @@ export class GherkinLinter {
                         }
                     );
                     diagnostic.source = 'Gherkin Definition';
-
                     diagnostics.push(diagnostic);
                 } else if (defs.length > 1) {
                     const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
@@ -1232,6 +1237,76 @@ export class GherkinLinter {
                     diagnostic.source = 'Gherkin Definition';
                     diagnostics.push(diagnostic);
                 }
+                continue;
+            }
+
+            // Scenario Outline with expanded Examples rows: preserve row-level outcomes across all blocks
+            const evaluatedCount = resolution.expansion.evaluatedRowCount;
+            if (resolution.unresolvedRowCount > 0) {
+                const firstUnresolved = resolution.rowOutcomes.find(o => o.status === 'unresolved');
+                const sampleText = firstUnresolved?.renderedText ?? stepText;
+                const sampleLine = firstUnresolved?.row.line;
+                let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                if (semanticType !== 'step' && firstUnresolved) {
+                    const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step');
+                    matchingOtherTypes = Array.from(
+                        new Set(
+                            anyTypeDefs
+                                .map(d => d.type)
+                                .filter((t): t is 'given' | 'when' | 'then' => t !== 'step' && t !== semanticType)
+                        )
+                    );
+                }
+                const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                const locationHint = sampleLine ? `line ${sampleLine}: ` : '';
+                const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                    ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} unresolved`
+                    : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows unresolved`;
+                const message = matchingOtherTypes.length > 0
+                    ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}) — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`
+                    : `⚠️ Undefined step — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`;
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    message,
+                    vscode.DiagnosticSeverity.Warning,
+                    'undefined-step',
+                    document.version,
+                    {
+                        stepText,
+                        stepKeyword: keyword,
+                        ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                    }
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+            }
+
+            if (resolution.ambiguousRowCount > 0) {
+                const firstAmbiguous = resolution.rowOutcomes.find(o => o.status === 'ambiguous');
+                const patterns = (firstAmbiguous?.definitions ?? []).map(d => `'${d.rawPattern}'`).join(', ');
+                const sampleLine = firstAmbiguous?.row.line;
+                const locationHint = sampleLine ? ` (e.g. line ${sampleLine}: "${firstAmbiguous?.renderedText}")` : '';
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `⚠️ Ambiguous step — ${resolution.ambiguousRowCount} of ${evaluatedCount} Examples rows match multiple definitions (${patterns})${locationHint}`,
+                    vscode.DiagnosticSeverity.Warning,
+                    'ambiguous-step',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+            }
+
+            if (resolution.expansion.isIncomplete) {
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `ℹ️ Outline step analysis bounded: evaluated ${resolution.expansion.evaluatedRowCount} of ${resolution.expansion.totalRowCount} Examples rows (${resolution.expansion.skippedRowCount} skipped).`,
+                    vscode.DiagnosticSeverity.Information,
+                    'incomplete-outline-analysis',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
             }
         }
     }

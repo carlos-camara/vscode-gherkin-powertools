@@ -2,7 +2,10 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
-import { SymbolCache, interpolateOutlineStepText } from './cache';
+import {
+    SymbolCache,
+    expandOutlineStepCombinations
+} from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { logger } from './logger';
 import { DialectService } from './dialect';
@@ -22,7 +25,36 @@ export interface FeatureNode extends GraphNode { readonly type: 'Feature'; child
 interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface ScenarioNode extends GraphNode { readonly type: 'Scenario'; steps: string[]; examples: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface BackgroundNode extends GraphNode { readonly type: 'Background'; steps: string[]; readonly parent: string; }
-export interface StepNode extends GraphNode { readonly type: 'Step'; readonly text: string; readonly resolvedText?: string; readonly definitionId?: string; readonly ambiguousCandidates?: string[]; readonly parent: string; readonly keyword: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; }
+export interface StepOutlineCombinationSummary {
+    readonly renderedText: string;
+    readonly missingPlaceholders: readonly string[];
+    readonly rowCount: number;
+}
+
+export interface StepOutlineExpansionSummary {
+    readonly totalRowCount: number;
+    readonly evaluatedRowCount: number;
+    readonly skippedRowCount: number;
+    readonly isIncomplete: boolean;
+    readonly missingPlaceholderRowCount: number;
+    readonly unresolvedRowCount: number;
+    readonly ambiguousRowCount: number;
+}
+
+export interface StepNode extends GraphNode {
+    readonly type: 'Step';
+    readonly text: string;
+    readonly resolvedText?: string;
+    readonly resolvedTexts?: readonly string[];
+    readonly outlineCombinations?: readonly StepOutlineCombinationSummary[];
+    readonly outlineExpansion?: StepOutlineExpansionSummary;
+    readonly definitionId?: string;
+    readonly definitionIds?: readonly string[];
+    readonly ambiguousCandidates?: string[];
+    readonly parent: string;
+    readonly keyword: string;
+    readonly semanticType?: 'given' | 'when' | 'then' | 'step';
+}
 interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
 export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly pythonFile: string; usages: string[]; }
@@ -55,6 +87,23 @@ export class WorkspaceGraphGeneration {
         const stepNode = this.nodes.get(stepId) as StepNode | undefined;
         if (!stepNode || !stepNode.definitionId) return undefined;
         return this.nodes.get(stepNode.definitionId) as StepDefNode | undefined;
+    }
+
+    public getAllReferences(stepId: string): StepDefNode[] {
+        const stepNode = this.nodes.get(stepId) as StepNode | undefined;
+        if (!stepNode) return [];
+        const ids = stepNode.definitionIds && stepNode.definitionIds.length > 0
+            ? stepNode.definitionIds
+            : (stepNode.definitionId ? [stepNode.definitionId] : []);
+        const defs: StepDefNode[] = [];
+        const seen = new Set<string>();
+        for (const id of ids) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const node = this.nodes.get(id) as StepDefNode | undefined;
+            if (node) defs.push(node);
+        }
+        return defs;
     }
 
     public getImpactedScenarios(tagId: string): ScenarioNode[] {
@@ -127,6 +176,7 @@ class GraphTransaction {
             if (cloned.examples) cloned.examples = [...cloned.examples];
             if (cloned.steps) cloned.steps = [...cloned.steps];
             if (cloned.definitions) cloned.definitions = [...cloned.definitions];
+            if (cloned.definitionIds) cloned.definitionIds = [...cloned.definitionIds];
             if (cloned.ambiguousCandidates) cloned.ambiguousCandidates = [...cloned.ambiguousCandidates];
 
             this.nodes.set(id, cloned as T);
@@ -524,12 +574,39 @@ export class WorkspaceGraph {
                 const stepId = `${uriStr}:${step.location.line}`;
                 const kw = step.keyword ? step.keyword.trim() : '';
                 currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
-                const resolved = interpolateOutlineStepText(step.text, scenario);
+                const expansion = expandOutlineStepCombinations(step.text, scenario);
+                const outlineCombinations: StepOutlineCombinationSummary[] | undefined =
+                    expansion.isOutlineStep && expansion.uniqueCombinations.length > 0
+                        ? expansion.uniqueCombinations.map(c => ({
+                              renderedText: c.renderedText,
+                              missingPlaceholders: c.missingPlaceholders,
+                              rowCount: c.rows.length
+                          }))
+                        : undefined;
+                const firstCompleteCombo = expansion.uniqueCombinations.find(c => c.missingPlaceholders.length === 0)
+                    ?? expansion.uniqueCombinations[0];
+                const resolved = firstCompleteCombo?.renderedText ?? step.text;
+                const resolvedTexts = outlineCombinations
+                    ? outlineCombinations.filter(c => c.missingPlaceholders.length === 0).map(c => c.renderedText)
+                    : undefined;
 
                 const stepNode: StepNode = {
                     id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
                     text: step.text,
                     resolvedText: resolved !== step.text ? resolved : undefined,
+                    resolvedTexts: resolvedTexts && resolvedTexts.length > 0 ? resolvedTexts : undefined,
+                    outlineCombinations,
+                    outlineExpansion: expansion.isOutlineStep && expansion.totalRowCount > 0
+                        ? {
+                              totalRowCount: expansion.totalRowCount,
+                              evaluatedRowCount: expansion.evaluatedRowCount,
+                              skippedRowCount: expansion.skippedRowCount,
+                              isIncomplete: expansion.isIncomplete,
+                              missingPlaceholderRowCount: 0,
+                              unresolvedRowCount: 0,
+                              ambiguousRowCount: 0
+                          }
+                        : undefined,
                     parent: parentId, keyword: step.keyword,
                     semanticType: currentSemanticType
                 };
@@ -758,21 +835,16 @@ export class WorkspaceGraph {
                 }
                 if (node.type === 'Step') {
                     const stNode = node as StepNode;
-                    if (stNode.definitionId) {
-                        const defNode = tx.getNodeForMutation<StepDefNode>(stNode.definitionId);
+                    const linkedDefIds = new Set<string>();
+                    if (stNode.definitionId) linkedDefIds.add(stNode.definitionId);
+                    if (stNode.definitionIds) stNode.definitionIds.forEach(dId => linkedDefIds.add(dId));
+                    if (stNode.ambiguousCandidates) stNode.ambiguousCandidates.forEach(cId => linkedDefIds.add(cId));
+                    for (const linkedId of linkedDefIds) {
+                        const defNode = tx.getNodeForMutation<StepDefNode>(linkedId);
                         if (defNode) {
                             defNode.usages = defNode.usages.filter(uId => uId !== id);
                             tx.setNode(defNode);
                         }
-                    }
-                    if (stNode.ambiguousCandidates) {
-                        stNode.ambiguousCandidates.forEach(candId => {
-                            const defNode = tx.getNodeForMutation<StepDefNode>(candId);
-                            if (defNode) {
-                                defNode.usages = defNode.usages.filter(uId => uId !== id);
-                                tx.setNode(defNode);
-                            }
-                        });
                     }
                 }
                 if (node.type === 'StepDefinition') {
@@ -781,6 +853,8 @@ export class WorkspaceGraph {
                         const stepMut = tx.getNodeForMutation<StepNode>(stepId);
                         if (stepMut) {
                             (stepMut as any).definitionId = undefined;
+                            (stepMut as any).definitionIds = undefined;
+                            (stepMut as any).ambiguousCandidates = undefined;
                             tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepId)
                         }
                     });
@@ -792,6 +866,79 @@ export class WorkspaceGraph {
 
     private async resolveStepDefinitionTx(tx: GraphTransaction, stepNode: StepNode) {
         if (!stepNode.text) return;
+
+        // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
+        if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
+            const resolvedDefIds: string[] = [];
+            const seenResolvedIds = new Set<string>();
+            const ambiguousDefIds: string[] = [];
+            const seenAmbiguousIds = new Set<string>();
+            const allLinkedDefIds = new Set<string>();
+            let unresolvedRowCount = 0;
+            let ambiguousRowCount = 0;
+            let missingPlaceholderRowCount = 0;
+
+            for (const combo of stepNode.outlineCombinations) {
+                if (combo.missingPlaceholders.length > 0) {
+                    missingPlaceholderRowCount += combo.rowCount;
+                    continue;
+                }
+                const defs = await this.symbolCache.getStepDefinitions(combo.renderedText, stepNode.semanticType);
+                if (defs.length === 1) {
+                    const def = defs[0];
+                    const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
+                    allLinkedDefIds.add(defId);
+                    if (!seenResolvedIds.has(defId)) {
+                        seenResolvedIds.add(defId);
+                        resolvedDefIds.push(defId);
+                    }
+                } else if (defs.length > 1) {
+                    ambiguousRowCount += combo.rowCount;
+                    for (const def of defs) {
+                        const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
+                        allLinkedDefIds.add(defId);
+                        if (!seenAmbiguousIds.has(defId)) {
+                            seenAmbiguousIds.add(defId);
+                            ambiguousDefIds.push(defId);
+                        }
+                    }
+                } else {
+                    unresolvedRowCount += combo.rowCount;
+                }
+            }
+
+            const allRowsUnambiguouslyResolved =
+                unresolvedRowCount === 0 &&
+                missingPlaceholderRowCount === 0 &&
+                ambiguousRowCount === 0 &&
+                resolvedDefIds.length > 0;
+
+            const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
+            if (stepMut) {
+                (stepMut as any).definitionId = allRowsUnambiguouslyResolved ? resolvedDefIds[0] : undefined;
+                (stepMut as any).definitionIds = resolvedDefIds.length > 0 ? resolvedDefIds : undefined;
+                (stepMut as any).ambiguousCandidates = ambiguousDefIds.length > 0 ? ambiguousDefIds : undefined;
+                if (stepMut.outlineExpansion) {
+                    (stepMut as any).outlineExpansion = {
+                        ...stepMut.outlineExpansion,
+                        missingPlaceholderRowCount,
+                        unresolvedRowCount,
+                        ambiguousRowCount
+                    };
+                }
+                tx.setNode(stepMut);
+            }
+
+            for (const defId of allLinkedDefIds) {
+                const defNode = tx.getNodeForMutation<StepDefNode>(defId);
+                if (defNode && !defNode.usages.includes(stepNode.id)) {
+                    defNode.usages.push(stepNode.id);
+                    tx.setNode(defNode);
+                }
+            }
+            return;
+        }
+
         const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType);
         
         if (defs.length === 1) {
@@ -802,6 +949,7 @@ export class WorkspaceGraph {
             const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
             if (stepMut) {
                 (stepMut as any).definitionId = defId;
+                (stepMut as any).definitionIds = [defId];
                 (stepMut as any).ambiguousCandidates = undefined;
                 tx.setNode(stepMut); // Triggers unresolvedSteps.delete(stepNode.id)
             }
@@ -815,6 +963,7 @@ export class WorkspaceGraph {
             const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
             if (stepMut) {
                 (stepMut as any).definitionId = undefined;
+                (stepMut as any).definitionIds = undefined;
                 (stepMut as any).ambiguousCandidates = defs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
                 tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepNode.id)
             }

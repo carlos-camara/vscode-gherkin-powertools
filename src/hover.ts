@@ -1,5 +1,11 @@
 import * as vscode from 'vscode';
-import { SymbolCache, FeatureCache, StepDefinition } from './cache';
+import {
+    SymbolCache,
+    FeatureCache,
+    StepDefinition,
+    findScenarioForLine,
+    resolveOutlineStepWithMatcher
+} from './cache';
 import { dialectService } from './dialect';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService } from './environmentIndex';
@@ -143,16 +149,62 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
 
         const stepText = match[2].trim();
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+        const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
+        if (_token.isCancellationRequested) {
+            return undefined;
+        }
 
-        const stepDefs: StepDefinition[] = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+        const resolution = await resolveOutlineStepWithMatcher(
+            stepText,
+            semanticType,
+            (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+            scenario
+        );
+        const stepDefs: StepDefinition[] = [...resolution.uniqueDefinitions];
 
-        if (_token.isCancellationRequested || stepDefs.length === 0) {
+        const hasOutlineSummary =
+            resolution.rowOutcomes.length > 0 &&
+            (resolution.unresolvedRowCount > 0 ||
+                resolution.ambiguousRowCount > 0 ||
+                resolution.missingPlaceholderRowCount > 0 ||
+                resolution.expansion.isIncomplete ||
+                stepDefs.length > 1);
+
+        if (_token.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary)) {
             return undefined; // No underlying implementation found
         }
 
         // Construct Hover Markdown
         const hoverContent = new vscode.MarkdownString();
         hoverContent.supportThemeIcons = true;
+
+        if (hasOutlineSummary) {
+            const evaluated = resolution.expansion.evaluatedRowCount;
+            const summaryParts: string[] = [];
+            if (resolution.resolvedRowCount > 0) {
+                summaryParts.push(`${resolution.resolvedRowCount}/${evaluated} rows resolved`);
+            }
+            if (resolution.unresolvedRowCount > 0) {
+                const sample = resolution.rowOutcomes.find(o => o.status === 'unresolved');
+                const sampleHint = sample ? ` (e.g. "${sample.renderedText}")` : '';
+                summaryParts.push(`⚠️ ${resolution.unresolvedRowCount} unresolved${sampleHint}`);
+            }
+            if (resolution.ambiguousRowCount > 0) {
+                summaryParts.push(`⚠️ ${resolution.ambiguousRowCount} ambiguous`);
+            }
+            if (resolution.missingPlaceholderRowCount > 0) {
+                summaryParts.push(`⚠️ ${resolution.missingPlaceholderRowCount} missing placeholder`);
+            }
+            if (resolution.expansion.isIncomplete) {
+                summaryParts.push(
+                    `ℹ️ analysis bounded (${evaluated}/${resolution.expansion.totalRowCount} rows evaluated)`
+                );
+            }
+            hoverContent.appendMarkdown(`**Scenario Outline Resolution:** ${summaryParts.join(' · ')}\n\n`);
+            if (stepDefs.length > 0) {
+                hoverContent.appendMarkdown(`---\n\n`);
+            }
+        }
         
 
         for (let i = 0; i < stepDefs.length; i++) {

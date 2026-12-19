@@ -72,14 +72,35 @@ export class StepAnalyzer {
         // 3. Ambiguous steps
         const ambiguousSteps: AmbiguousStep[] = [];
         for (const step of steps) {
-            if (step.text) {
-                const matches = await this.symbolCache.getStepDefinitions(step.resolvedText || step.text, step.semanticType);
+            if (!step.text) {
+                continue;
+            }
+            const candidateTexts =
+                step.outlineCombinations && step.outlineCombinations.length > 0
+                    ? step.outlineCombinations
+                          .filter(c => c.missingPlaceholders.length === 0)
+                          .map(c => c.renderedText)
+                    : [step.resolvedText || step.text];
+
+            const matchedDefMap = new Map<string, StepDefNode>();
+            let hasAmbiguousCombination = false;
+            for (const candidateText of candidateTexts) {
+                const matches = await this.symbolCache.getStepDefinitions(candidateText, step.semanticType);
                 if (matches.length > 1) {
-                    const matchingDefs = matches.map(m => stepDefs.find(n => ResourceIdentity.getCanonicalUriString(n.uri) === ResourceIdentity.getCanonicalUriString(m.uri.toString()) && n.line === m.decoratorRange.start.line)).filter(n => !!n) as StepDefNode[];
-                    if (matchingDefs.length > 1) {
-                        ambiguousSteps.push({ step, matchingDefs });
+                    hasAmbiguousCombination = true;
+                    for (const m of matches) {
+                        const canonUri = ResourceIdentity.getCanonicalUriString(m.uri.toString());
+                        const defNode = stepDefs.find(
+                            n => ResourceIdentity.getCanonicalUriString(n.uri) === canonUri && n.line === m.decoratorRange.start.line
+                        );
+                        if (defNode) {
+                            matchedDefMap.set(defNode.id, defNode);
+                        }
                     }
                 }
+            }
+            if (hasAmbiguousCombination && matchedDefMap.size > 1) {
+                ambiguousSteps.push({ step, matchingDefs: Array.from(matchedDefMap.values()) });
             }
         }
 

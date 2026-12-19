@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { SymbolCache } from './cache';
+import { SymbolCache, findScenarioForLine, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { EnvironmentIndexService } from './environmentIndex';
 
@@ -47,7 +47,17 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
         }
 
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
-        const matches = await this.cache.getStepDefinitions(stepText, semanticType);
+        const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
+        if (token.isCancellationRequested) {
+            return null;
+        }
+        const resolution = await resolveOutlineStepWithMatcher(
+            stepText,
+            semanticType,
+            (rendered, sem) => this.cache.getStepDefinitions(rendered, sem),
+            scenario
+        );
+        const matches = resolution.uniqueDefinitions;
         
         if (token.isCancellationRequested || matches.length === 0) {
             return null;

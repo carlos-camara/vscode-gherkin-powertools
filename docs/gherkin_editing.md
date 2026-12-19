@@ -113,10 +113,15 @@ When using Python Behave, placing your cursor on a Gherkin step and pressing <kb
 When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step that resolves to an indexed Python definition.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
-### AST-Based Parameter Completion
+### AST-Based Parameter Completion & Multi-Row Outline Resolution
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).
 This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
 During mid-flight typing where the syntax tree is temporarily broken, it uses an instantaneous, constrained regex fallback to guarantee fluid keystroke responses.
+
+Diagnostics, `WorkspaceGraph`, **Go to Definition**, **Hover**, and **Find All References** expand every `Examples:` block and row rather than generalizing only the first row:
+- **Row-Level Accuracy:** If row 1 matches a typed step definition (e.g., `{amount:d}`) but row 2 or a second `Examples:` block does not match (or matches ambiguously), the linter flags the exact failing rows and the workspace graph keeps the step unresolved while still linking all valid step definitions matched by other rows.
+- **Deduplication & Missing Placeholders:** Duplicate rendered step texts across rows are matched only once while preserving per-row line outcomes, and rows missing a `<placeholder>` column are explicitly marked `missing_placeholder` instead of falsely matching typed patterns.
+- **Bounded Large Tables:** Expansion is bounded (`500` rows / `100` unique rendered texts per step by default). When an outline exceeds these caps, analysis stops cleanly and reports an explicit informational diagnostic (`incomplete-outline-analysis`) and hover note showing how many rows were evaluated and skipped.
 
 ### Tag & `@fixture.*` Autocompletion (`@`)
 Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:

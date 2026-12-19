@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { WorkspaceGraph } from './graph';
-import { SymbolCache, StepDefinition } from './cache';
+import { SymbolCache, StepDefinition, findScenarioForLine, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { ResourceIdentity } from './utils/resourceIdentity';
 
@@ -53,8 +53,18 @@ export class GherkinReferenceProvider implements vscode.ReferenceProvider {
 
             const stepText = match[2].trim();
             const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
-            
-            const defs = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+            const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
+            if (token.isCancellationRequested) {
+                return null;
+            }
+
+            const resolution = await resolveOutlineStepWithMatcher(
+                stepText,
+                semanticType,
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+                scenario
+            );
+            const defs = [...resolution.uniqueDefinitions];
             matchingDefinitions = defs;
             
             for (const def of defs) {

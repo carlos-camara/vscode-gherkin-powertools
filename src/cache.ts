@@ -13,6 +13,31 @@ import {
     safeRegexTest,
     RegexSafetyIssue
 } from './utils/safeRegex';
+import {
+    OutlineExpansionOptions,
+    OutlineScenarioLike,
+    OutlineStepResolution,
+    resolveOutlineStepWithMatcher
+} from './outlineInterpolation';
+
+export {
+    DEFAULT_MAX_OUTLINE_ROWS,
+    DEFAULT_MAX_UNIQUE_RENDERED_TEXTS,
+    OutlineExpansionOptions,
+    OutlineExpansionResult,
+    OutlineRenderedCombination,
+    OutlineRowMatchOutcome,
+    OutlineRowMatchStatus,
+    OutlineRowReference,
+    OutlineScenarioLike,
+    OutlineStepResolution,
+    OutlineStepResolutionStatus,
+    expandOutlineStepCombinations,
+    extractOutlinePlaceholders,
+    findScenarioForLine,
+    interpolateOutlineStepText,
+    resolveOutlineStepWithMatcher
+} from './outlineInterpolation';
 export interface StepParameterInfo {
     name: string;
     typeHint?: string;
@@ -90,36 +115,6 @@ export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'pa
 
     // Prevent exponential backtracking
     return regexPattern.replace(/(?:\.\*)+/g, '.*');
-}
-
-/**
- * Interpolates Scenario Outline `<placeholder>` tokens using the first Examples row
- * when available, enabling accurate matcher resolution (including typed `parse` and `re`
- * patterns) without false-positive undefined or ambiguous diagnostics.
- */
-export function interpolateOutlineStepText(
-    stepText: string,
-    scenario?: { readonly examples?: readonly { readonly tableHeader?: { readonly cells?: readonly { readonly value: string }[] }; readonly tableBody?: readonly { readonly cells?: readonly { readonly value: string }[] }[] }[] }
-): string {
-    if (!stepText.includes('<') || !scenario?.examples || scenario.examples.length === 0) {
-        return stepText;
-    }
-    for (const ex of scenario.examples) {
-        const headers = (ex.tableHeader?.cells || []).map(c => c.value);
-        const firstRow = ex.tableBody?.[0];
-        if (headers.length > 0 && firstRow?.cells) {
-            let resolved = stepText;
-            for (let i = 0; i < headers.length; i++) {
-                const header = headers[i];
-                const val = firstRow.cells[i]?.value;
-                if (header && val !== undefined) {
-                    resolved = resolved.split(`<${header}>`).join(val);
-                }
-            }
-            return resolved;
-        }
-    }
-    return stepText;
 }
 
 /**
@@ -674,6 +669,26 @@ export class SymbolCache {
             }
         }
         return matches;
+    }
+
+    /**
+     * Resolves a step across all deduplicated Scenario Outline `Examples` combinations
+     * (falling back to matching `stepText` directly for non-outline steps or empty tables).
+     */
+    public async resolveOutlineStep(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scenario?: OutlineScenarioLike,
+        options?: OutlineExpansionOptions
+    ): Promise<OutlineStepResolution<StepDefinition>> {
+        await this.ensureInitialized();
+        return resolveOutlineStepWithMatcher(
+            stepText,
+            semanticType,
+            (rendered, sem) => this.getStepDefinitions(rendered, sem),
+            scenario,
+            options
+        );
     }
 
     public async getAllStepDefinitions(semanticType?: 'given' | 'when' | 'then' | 'step'): Promise<StepDefinition[]> {
