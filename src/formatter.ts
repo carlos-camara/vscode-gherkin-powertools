@@ -105,24 +105,24 @@ export class GherkinFormattingEditProvider
         let startLineOriginal = range.start.line + 1; // 1-indexed
         let endLineOriginal = range.end.line + 1; // 1-indexed
 
-        // Expand Start if inside a multi-line safe unit
+        // Expand Start if inside a multi-line safe unit (including tables/tags with intervening comments)
         const startNode = astMap.get(startLineOriginal);
         if (startNode && startNode.groupId) {
-            let i = startLineOriginal;
-            while (i > 1 && astMap.get(i - 1)?.groupId === startNode.groupId) {
-                i--;
+            for (const [ln, info] of astMap.entries()) {
+                if (info.groupId === startNode.groupId && ln < startLineOriginal) {
+                    startLineOriginal = ln;
+                }
             }
-            startLineOriginal = i;
         }
 
-        // Expand End if inside a multi-line safe unit
+        // Expand End if inside a multi-line safe unit (including tables/tags with intervening comments)
         const endNode = astMap.get(endLineOriginal);
         if (endNode && endNode.groupId) {
-            let i = endLineOriginal;
-            while (i < document.lineCount && astMap.get(i + 1)?.groupId === endNode.groupId) {
-                i++;
+            for (const [ln, info] of astMap.entries()) {
+                if (info.groupId === endNode.groupId && ln > endLineOriginal) {
+                    endLineOriginal = ln;
+                }
             }
-            endLineOriginal = i;
         }
 
         const filteredLines = formattedLines.filter(l => l.originalLine >= startLineOriginal && l.originalLine <= endLineOriginal);
@@ -341,12 +341,15 @@ export class GherkinFormattingEditProvider
             return null;
         }
 
-        const astMap = new Map<number, NodeInfo>();
-        this.buildASTMap(gherkinDocument, options, astMap);
-
         const lines = text.split(/\r?\n/);
+        const astMap = new Map<number, NodeInfo>();
+        this.buildASTMap(gherkinDocument, options, astMap, lines);
+
+        // Precompute unified column widths per table group so comments between rows
+        // never split a DataTable or Examples table into misaligned fragments.
+        const tableColWidthsByGroup = this.computeTableColumnWidths(astMap);
+
         const out: FormattedLine[] = [];
-        let tableRows: { cells: readonly TableCell[], indent: number, originalLine: number }[] = [];
 
         for (let i = 0; i < lines.length; i++) {
             if (token.isCancellationRequested) return null;
@@ -384,15 +387,11 @@ export class GherkinFormattingEditProvider
                 continue;
             }
 
-            // 4. Handle Tables
+            // 4. Handle Tables (using precomputed per-group column widths)
             if (node && node.type === 'TableRow' && node.cells) {
-                tableRows.push({ cells: node.cells, indent: node.indent, originalLine: lineNum });
-                const nextNode = astMap.get(lineNum + 1);
-                if (!nextNode || nextNode.type !== 'TableRow') {
-                    const aligned = this.alignTable(tableRows);
-                    aligned.forEach((text, idx) => out.push({ text, originalLine: tableRows[idx].originalLine }));
-                    tableRows.length = 0;
-                }
+                const colWidths = node.groupId ? tableColWidthsByGroup.get(node.groupId) : undefined;
+                const formattedRow = this.formatTableRow(node.cells, node.indent, colWidths);
+                out.push({ text: formattedRow, originalLine: lineNum });
                 continue;
             }
 
@@ -408,7 +407,8 @@ export class GherkinFormattingEditProvider
                     const mediaType = node.mediaType ? node.mediaType : '';
                     out.push({ text: ' '.repeat(node.indent) + node.keyword + mediaType, originalLine: lineNum });
                     node.lines.forEach((cl, idx) => {
-                        out.push({ text: cl === '' ? '' : ' '.repeat(node.indent) + cl, originalLine: lineNum + 1 + idx });
+                        const escaped = this.escapeDocStringLine(cl, node.keyword!);
+                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: lineNum + 1 + idx });
                     });
 
                     const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
@@ -464,43 +464,57 @@ export class GherkinFormattingEditProvider
 
 
 
-    private buildASTMap(document: GherkinDocument, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private buildASTMap(
+        document: GherkinDocument,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[]
+    ) {
+        // Always map standalone comments first so comment-only files (no Feature keyword yet)
+        // stay at column 0 instead of being misclassified as indented descriptions.
+        document.comments?.forEach(c => {
+            map.set(c.location.line, { type: 'Comment', indent: -1 });
+        });
+
         if (!document.feature) return;
 
-        this.processTags(document.feature.tags, 0, options, map);
+        this.processTags(document.feature.tags, 0, options, map, sourceLines);
         this.markEmptyLinesBefore(document.feature.tags, document.feature.location.line, 0, map);
 
         map.set(document.feature.location.line, { type: 'Feature', indent: 0, keyword: document.feature.keyword, emptyLinesBefore: map.get(document.feature.location.line)?.emptyLinesBefore });
 
         document.feature.children?.forEach(child => {
             if (child.rule) {
-                this.processTags(child.rule.tags, 2, options, map);
+                this.processTags(child.rule.tags, 2, options, map, sourceLines);
                 this.markEmptyLinesBefore(child.rule.tags, child.rule.location.line, options.emptyLinesBetweenScenarios, map);
                 map.set(child.rule.location.line, { type: 'Rule', indent: 2, keyword: child.rule.keyword, emptyLinesBefore: map.get(child.rule.location.line)?.emptyLinesBefore });
 
                 child.rule.children?.forEach(rc => {
-                    this.mapScenario(rc.background || rc.scenario, 4, options, map);
+                    this.mapScenario(rc.background || rc.scenario, 4, options, map, sourceLines, Boolean(rc.background));
                 });
             } else {
-                this.mapScenario(child.background || child.scenario, 2, options, map);
+                this.mapScenario(child.background || child.scenario, 2, options, map, sourceLines, Boolean(child.background));
             }
-        });
-
-        document.comments?.forEach(c => {
-            map.set(c.location.line, { type: 'Comment', indent: -1 });
         });
     }
 
-    private mapScenario(scenario: Scenario | Background | undefined, indent: number, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private mapScenario(
+        scenario: Scenario | Background | undefined,
+        indent: number,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[],
+        isBackground: boolean
+    ) {
         if (!scenario) return;
 
         const tags = 'tags' in scenario ? scenario.tags : undefined;
 
-        this.processTags(tags, indent, options, map);
+        this.processTags(tags, indent, options, map, sourceLines);
         this.markEmptyLinesBefore(tags, scenario.location.line, options.emptyLinesBetweenScenarios, map);
 
         map.set(scenario.location.line, {
-            type: 'Background' in scenario ? 'Background' : 'Scenario',
+            type: isBackground ? 'Background' : 'Scenario',
             indent,
             keyword: scenario.keyword,
             emptyLinesBefore: map.get(scenario.location.line)?.emptyLinesBefore
@@ -517,9 +531,25 @@ export class GherkinFormattingEditProvider
             }
             if (step.docString) {
                 const startLine = step.docString.location.line;
+                const delimiter = step.docString.delimiter;
 
-                let contentLines = step.docString.content.split(/\r?\n/);
-                if (options.docStrings?.formatJson !== 'off') {
+                // Locate the actual closing delimiter line in the source text so empty DocStrings
+                // ("""\n""") never overshoot originalEndLine and swallow the line after them.
+                let originalEndLine: number | undefined;
+                for (let j = startLine + 1; j <= sourceLines.length; j++) {
+                    if (sourceLines[j - 1].trim() === delimiter) {
+                        originalEndLine = j;
+                        break;
+                    }
+                }
+                if (originalEndLine === undefined) {
+                    const fallbackLineCount = step.docString.content === '' ? 0 : step.docString.content.split(/\r?\n/).length;
+                    originalEndLine = startLine + fallbackLineCount + 1;
+                }
+
+                const isTrulyEmpty = step.docString.content === '' && originalEndLine === startLine + 1;
+                let contentLines = isTrulyEmpty ? [] : step.docString.content.split(/\r?\n/);
+                if (!isTrulyEmpty && options.docStrings?.formatJson !== 'off') {
                     const isTagged = step.docString.mediaType?.trim().toLowerCase() === 'json';
                     const isAuto = options.docStrings?.formatJson === 'auto';
                     if (isTagged || (isAuto && !step.docString.mediaType && (step.docString.content.trim().startsWith('{') || step.docString.content.trim().startsWith('[')))) {
@@ -532,15 +562,12 @@ export class GherkinFormattingEditProvider
                     }
                 }
 
-                // Keep the original endLine to properly skip original lines in the document map
-                const originalEndLine = startLine + step.docString.content.split(/\r?\n/).length + 1;
-
                 const docStringIndent = options.docStrings?.alignToKeyword ? stepIndent + (step.keyword?.length || 6) : stepIndent + 2;
                 const groupId = `docstring-${startLine}`;
                 map.set(startLine, {
                     type: 'DocString',
                     indent: docStringIndent,
-                    keyword: step.docString.delimiter,
+                    keyword: delimiter,
                     mediaType: step.docString.mediaType,
                     lines: contentLines,
                     originalEndLine: originalEndLine,
@@ -556,7 +583,7 @@ export class GherkinFormattingEditProvider
         if ('examples' in scenario && scenario.examples) {
             scenario.examples.forEach(ex => {
                 const examplesIndent = indent + options.stepIndentation;
-                this.processTags(ex.tags, examplesIndent, options, map);
+                this.processTags(ex.tags, examplesIndent, options, map, sourceLines);
                 this.markEmptyLinesBefore(ex.tags, ex.location.line, options.emptyLinesBetweenScenarios, map);
 
                 map.set(ex.location.line, { type: 'Examples', indent: examplesIndent, keyword: ex.keyword, emptyLinesBefore: map.get(ex.location.line)?.emptyLinesBefore });
@@ -571,7 +598,13 @@ export class GherkinFormattingEditProvider
         }
     }
 
-    private processTags(tags: readonly Tag[] | undefined, indent: number, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private processTags(
+        tags: readonly Tag[] | undefined,
+        indent: number,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[]
+    ) {
         if (!tags || tags.length === 0) return;
 
         const tagLines = Array.from(new Set(tags.map(t => t.location.line))).sort((a,b) => a - b);
@@ -609,6 +642,27 @@ export class GherkinFormattingEditProvider
                 map.set(line, { type: 'Skip', indent: 0, groupId });
             }
         }
+        // Collapse blank lines strictly between multi-line tag blocks so merged tags
+        // never leave an unintended gap before the tagged Scenario, Rule, or Feature.
+        if (tagLines.length > 1) {
+            const firstTagLine = tagLines[0];
+            const lastTagLine = tagLines[tagLines.length - 1];
+            for (let line = firstTagLine + 1; line < lastTagLine; line++) {
+                if (!map.has(line) && (sourceLines[line - 1] ?? '').trim() === '') {
+                    map.set(line, { type: 'Skip', indent: 0, groupId });
+                }
+            }
+        }
+    }
+
+    private escapeDocStringLine(line: string, delimiter: string): string {
+        if (delimiter === '"""') {
+            return line.replace(/"""/g, '\\"\\"\\"');
+        }
+        if (delimiter === '```') {
+            return line.replace(/```/g, '\\`\\`\\`');
+        }
+        return line;
     }
 
     private markEmptyLinesBefore(tags: readonly Tag[] | undefined, keywordLine: number, lines: number, map: Map<number, NodeInfo>) {
@@ -618,26 +672,37 @@ export class GherkinFormattingEditProvider
         map.set(firstLine, existing);
     }
 
-    private alignTable(tableRows: { cells: readonly TableCell[], indent: number }[]): string[] {
-        const colWidths: number[] = [];
-        const escapedRows = tableRows.map(r => {
-            return r.cells.map(c => {
-                return c.value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, '\\n');
-            });
-        });
+    private escapeTableCell(value: string): string {
+        return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, '\\n');
+    }
 
-        escapedRows.forEach(row => {
-            row.forEach((cellStr, idx) => {
-                if (!colWidths[idx] || cellStr.length > colWidths[idx]) {
-                    colWidths[idx] = cellStr.length;
+    private computeTableColumnWidths(astMap: Map<number, NodeInfo>): Map<string, number[]> {
+        const widthsByGroup = new Map<string, number[]>();
+        for (const node of astMap.values()) {
+            if (node.type !== 'TableRow' || !node.cells || !node.groupId) {
+                continue;
+            }
+            let colWidths = widthsByGroup.get(node.groupId);
+            if (!colWidths) {
+                colWidths = [];
+                widthsByGroup.set(node.groupId, colWidths);
+            }
+            node.cells.forEach((cell, idx) => {
+                const escapedLen = this.escapeTableCell(cell.value).length;
+                if (!colWidths![idx] || escapedLen > colWidths![idx]) {
+                    colWidths![idx] = escapedLen;
                 }
             });
-        });
+        }
+        return widthsByGroup;
+    }
 
-        return escapedRows.map((row, rowIdx) => {
-            const indentStr = ' '.repeat(tableRows[rowIdx].indent);
-            const paddedCells = row.map((cellStr, idx) => cellStr.padEnd(colWidths[idx], ' '));
-            return indentStr + '| ' + paddedCells.join(' | ') + ' |';
+    private formatTableRow(cells: readonly TableCell[], indent: number, colWidths?: readonly number[]): string {
+        const indentStr = ' '.repeat(indent);
+        const paddedCells = cells.map((cell, idx) => {
+            const escaped = this.escapeTableCell(cell.value);
+            return escaped.padEnd(colWidths?.[idx] ?? escaped.length, ' ');
         });
+        return indentStr + '| ' + paddedCells.join(' | ') + ' |';
     }
 }

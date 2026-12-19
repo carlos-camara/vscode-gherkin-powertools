@@ -38,17 +38,17 @@ flowchart LR
 
 ### Formatter Behavior
 
-- **Idempotence & Range Formatting:** The formatter is 100% idempotent.
+- **Idempotence & Range Formatting:** Document formatting, range formatting, and live on-type table alignment are strictly idempotent (`format(format(x)) === format(x)` with zero second-pass edits) across supported settings, CRLF/LF line endings, and 70+ Gherkin dialects.
   When formatting a specific selection (Range Formatting), the extension employs a **Safe-Unit Grouping Model** to minimize formatting blast radius.
-  Instead of unexpectedly expanding to format an entire Scenario, it groups contiguous structural elements (e.g., data tables, doc strings, tag blocks) into safe, atomic units.
+  Instead of unexpectedly expanding to format an entire Scenario, it groups contiguous structural elements (such as data tables with or without intervening comments, doc strings, and tag blocks) into safe, atomic units.
   It only expands your selection to the nearest safe boundaries, ensuring editing two steps doesn't inadvertently format the rest of the document.
-- **Syntax Error Handling:** The formatter requires a valid Gherkin AST. If your document contains syntax errors (like a missing colon on a `Scenario`), automatic formatting (like Format on Save) will be completely **silent** to prevent intrusive toast warnings from interrupting your typing flow.
+- **Syntax Error Handling:** The formatter requires a valid Gherkin AST. If your document contains syntax errors or incomplete input (such as a missing colon or an unclosed `"""` DocString), automatic formatting (like Format on Save) returns zero edits silently without leaving partial state.
   If you trigger the Format Document command explicitly via the Command Palette or keyboard shortcut, you will receive a single concise actionable warning.
-- **Tables:** Data Tables and Examples are dynamically aligned to the preceding step text (by default) to keep everything visually clean.
-- **Doc Strings:** Content inside `"""` doc strings is dynamically padded to align with the step keyword (or preserved exactly, based on configuration).
+- **Tables:** Data Tables and Examples align dynamically to the preceding step text (by default) and preserve unified column widths even when `#` comments appear between rows.
+- **Doc Strings:** Content inside `"""` or ```` ``` ```` doc strings is aligned to the step keyword (or preserved according to configuration), empty DocStrings stay empty without extra blank lines, and escaped delimiters (`\"\"\"` / ```` \`\`\` ````) are preserved safely.
   - **JSON Formatting:** If your DocString contains valid JSON, the formatter will automatically parse, align, and format the JSON payload natively. This can be configured or disabled via `gherkinPowerTools.docStrings.formatJson`.
-- **Tags:** Long lines of tags are intelligently wrapped or can be kept on a single line depending on your settings.
-- **Comments:** Comments are preserved and aligned properly.
+- **Tags:** Long lines of tags are wrapped or kept on a single line depending on your settings, and stray blank lines inside multi-line tag blocks are collapsed cleanly.
+- **Comments:** Comments (including comment-only files with no `Feature:` header yet) are preserved and aligned properly.
 - **Blank Lines:** Standardizes blank lines between Scenarios, Rules, and Backgrounds.
 
 See the [Configuration](configuration.md#formatting-settings) section for adjusting spacing, table alignment, and tag wrapping.
