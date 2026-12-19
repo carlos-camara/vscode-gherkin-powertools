@@ -12,6 +12,7 @@ import { escapeRegexLiteral } from './stepMatcher';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
+import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -165,17 +166,20 @@ export class StepRefactoringService {
             if (stepNode && stepNode.definitionId) {
                 targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(n => n.id === stepNode.definitionId);
             }
-        } else if (uriStr.endsWith('.py')) {
-            const allDefs = this.graph.currentGeneration.getAllStepDefNodes().filter(n => n.uri === uriStr);
-            targetDefNode = allDefs.find(n => position.line === n.line || position.line === n.line + 1); // rough check
-            if (!targetDefNode) {
-                const cachedDefs = await this.symbolCache.getAllStepDefinitions();
-                const matched = cachedDefs.find(d => ResourceIdentity.getCanonicalUriString(d.uri) === uriStr && 
-                    (d.decoratorRange.contains(position) || (d.functionRange && d.functionRange.contains(position)))
+        } else if (isPythonResourceUri(document.uri)) {
+            const cachedDefs = await this.symbolCache.getAllStepDefinitions();
+            const sameFileDefs = cachedDefs.filter(d => ResourceIdentity.getCanonicalUriString(d.uri) === uriStr);
+            const matched = sameFileDefs.find(d => d.decoratorRange.contains(position))
+                ?? sameFileDefs.find(d => d.functionRange && d.functionRange.contains(position));
+            if (matched) {
+                targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(
+                    n => n.id === `${uriStr}:${matched.decoratorRange.start.line}`
                 );
-                if (matched) {
-                    targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(n => n.id === `${uriStr}:${matched.decoratorRange.start.line}`);
-                }
+            }
+            if (!targetDefNode) {
+                const allDefs = this.graph.currentGeneration.getAllStepDefNodes().filter(n => n.uri === uriStr);
+                targetDefNode = allDefs.find(n => position.line === n.line)
+                    ?? allDefs.find(n => position.line === n.line + 1);
             }
         }
 
@@ -228,7 +232,7 @@ export class StepRefactoringService {
 
             const usageUri = vscode.Uri.parse(usage.uri);
             const usageDoc = await vscode.workspace.openTextDocument(usageUri);
-            const lineIdx = usage.line - 1;
+            const lineIdx = toZeroBasedUsageLine(usage);
             if (lineIdx < 0 || (typeof usageDoc.lineCount === 'number' && lineIdx >= usageDoc.lineCount)) {
                 continue;
             }

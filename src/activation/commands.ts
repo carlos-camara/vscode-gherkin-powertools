@@ -15,6 +15,7 @@ import { createStepDefinition } from '../codeAction';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { ImpactReport } from '../impactAnalysis';
 import { parseGherkin } from '../parser';
+import { getUriBaseName, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
 
 /**
  * Resolves the exact 1-based Behave target line (Scenario, Scenario Outline, or
@@ -140,7 +141,8 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             }
             const items = report.usages.map(usage => {
                 const parsedUri = vscode.Uri.parse(usage.uri);
-                const description = `${SourceLocationPresenter.formatShort(parsedUri)}:${usage.line}`;
+                const zeroLine = toZeroBasedUsageLine(usage);
+                const description = `${SourceLocationPresenter.formatShort(parsedUri)}:${zeroLine + 1}`;
                 let icon = 'symbol-event';
                 if (usage.semanticType === 'when') icon = 'symbol-method';
                 else if (usage.semanticType === 'then') icon = 'symbol-constant';
@@ -167,18 +169,29 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             });
             if (selection) {
                 const uri = vscode.Uri.parse(selection.node.uri);
-                if (await isDeletedWorkspaceFeatureFile(uri)) {
-                    vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
+                const probe = await probeNavigationTarget(uri);
+                if (!probe.exists) {
+                    vscode.window.showWarningMessage(`Source file no longer exists or is unreadable: ${getUriBaseName(uri)}.`);
                     return;
                 }
                 try {
                     const doc = await vscode.workspace.openTextDocument(uri);
                     const editor = await vscode.window.showTextDocument(doc);
-                    const pos = new vscode.Position(Math.max(0, selection.node.line - 1), 0);
-                    editor.selection = new vscode.Selection(pos, pos);
-                    editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+                    const zeroLine = toZeroBasedUsageLine(selection.node);
+                    const clampedLine = Math.min(zeroLine, Math.max(0, doc.lineCount - 1));
+                    const lineLen = doc.lineAt(clampedLine).text.length;
+                    const startCol = typeof selection.node.column === 'number' && selection.node.column >= 0
+                        ? Math.min(selection.node.column, lineLen)
+                        : 0;
+                    const endCol = typeof selection.node.endColumn === 'number' && selection.node.endColumn >= startCol
+                        ? Math.min(selection.node.endColumn, lineLen)
+                        : startCol;
+                    const startPos = new vscode.Position(clampedLine, startCol);
+                    const endPos = new vscode.Position(clampedLine, endCol);
+                    editor.selection = new vscode.Selection(startPos, endPos);
+                    editor.revealRange(new vscode.Range(startPos, endPos), vscode.TextEditorRevealType.InCenter);
                 } catch {
-                    vscode.window.showWarningMessage(`Could not open ${path.basename(uri.fsPath)} (the file may have been deleted or moved).`);
+                    vscode.window.showWarningMessage(`Could not open ${getUriBaseName(uri)} (the file may have been deleted or moved).`);
                 }
             }
         }),

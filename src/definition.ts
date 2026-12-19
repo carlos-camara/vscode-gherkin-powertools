@@ -63,6 +63,6 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
             return null;
         }
 
-        return matches.map(def => new vscode.Location(def.uri, def.decoratorRange.start));
+        return matches.map(def => new vscode.Location(def.uri, def.decoratorRange));
     }
 }
