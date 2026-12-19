@@ -455,6 +455,55 @@ export function clearAllExecutionReservations(): void {
     localVenvProbeCache.clear();
 }
 
+function terminateActiveExecutionHandle(handle: ActiveExecutionHandle): void {
+    try {
+        if (handle && typeof handle === 'object' && 'kind' in handle) {
+            if (handle.kind === 'process') {
+                terminateOwnedProcessTree(handle.child);
+            }
+        } else if (handle && typeof (handle as vscode.TaskExecution).terminate === 'function') {
+            (handle as vscode.TaskExecution).terminate();
+        } else if (handle && 'configuration' in handle) {
+            void vscode.debug.stopDebugging(handle as vscode.DebugSession);
+        }
+    } catch {
+        // Best-effort teardown
+    }
+}
+
+/**
+ * Cancels and cleans up only the active executions (child processes, tasks, debug
+ * sessions, and reservations) belonging to `folderUri`, leaving executions in
+ * other workspace roots completely untouched.
+ */
+export function cancelExecutionsUnderRoot(folderUri: vscode.Uri): number {
+    const canonicalRoot = ResourceIdentity.getCanonicalUriString(folderUri);
+    const matchingKeys: string[] = [];
+
+    for (const [key, meta] of reservationMeta.entries()) {
+        if (
+            ResourceIdentity.areEqual(meta.rootScope, canonicalRoot) ||
+            ResourceIdentity.isUriUnderRoot(meta.rootScope, canonicalRoot) ||
+            ResourceIdentity.isUriUnderRoot(meta.targetUri, canonicalRoot)
+        ) {
+            matchingKeys.push(key);
+        }
+    }
+
+    let cancelled = 0;
+    for (const key of matchingKeys) {
+        const handle = activeExecutions.get(key);
+        activeExecutions.delete(key);
+        reservationTokens.delete(key);
+        reservationMeta.delete(key);
+        if (handle) {
+            terminateActiveExecutionHandle(handle);
+        }
+        cancelled++;
+    }
+    return cancelled;
+}
+
 /**
  * Stops all currently owned active child processes, VS Code tasks, and debug
  * sessions tracked by this extension (invoked during extension deactivation).
@@ -468,19 +517,7 @@ export function disposeAllActiveExecutions(): void {
     localVenvProbeCache.clear();
 
     for (const handle of entries) {
-        try {
-            if (handle && typeof handle === 'object' && 'kind' in handle) {
-                if (handle.kind === 'process') {
-                    terminateOwnedProcessTree(handle.child);
-                }
-            } else if (handle && typeof (handle as vscode.TaskExecution).terminate === 'function') {
-                (handle as vscode.TaskExecution).terminate();
-            } else if (handle && 'configuration' in handle) {
-                void vscode.debug.stopDebugging(handle as vscode.DebugSession);
-            }
-        } catch {
-            // Best-effort teardown during deactivation
-        }
+        terminateActiveExecutionHandle(handle);
     }
 }
 
@@ -508,6 +545,7 @@ export function registerExecutionListeners(context?: vscode.ExtensionContext): v
         }),
         vscode.workspace.onDidChangeWorkspaceFolders(e => {
             for (const removed of e.removed) {
+                cancelExecutionsUnderRoot(removed.uri);
                 clearWorkspaceSessionArgs(removed.uri);
                 localVenvProbeCache.invalidate(removed.uri.fsPath);
             }

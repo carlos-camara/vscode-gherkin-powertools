@@ -1239,7 +1239,7 @@ export class GherkinLinter {
             const resolution = await resolveOutlineStepWithMatcher(
                 stepText,
                 semanticType,
-                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
                 scenario
             );
 
@@ -1256,7 +1256,7 @@ export class GherkinLinter {
             const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
             const unsupportedInScope = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
-                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType, document.uri)
                 : [];
 
             const buildUnsupportedRelatedInfo = () =>
@@ -1273,7 +1273,7 @@ export class GherkinLinter {
                 if (defs.length === 0) {
                     let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     if (semanticType !== 'step') {
-                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step');
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step', document.uri);
                         matchingOtherTypes = Array.from(
                             new Set(
                                 anyTypeDefs
@@ -1343,7 +1343,7 @@ export class GherkinLinter {
                 const sampleLine = firstUnresolved?.row.line;
                 let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                 if (semanticType !== 'step' && firstUnresolved) {
-                    const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step');
+                    const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step', document.uri);
                     matchingOtherTypes = Array.from(
                         new Set(
                             anyTypeDefs

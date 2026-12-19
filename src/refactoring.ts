@@ -13,6 +13,7 @@ import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
 import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -213,8 +214,12 @@ export class StepRefactoringService {
             edit.replace(defDetails.uri, new vscode.Range(startLine, 0, endLine, endCol), newDecorator);
         }
 
-        // 2. Update Feature Usages
-        const usages = this.graph.currentGeneration.getUsages(targetDefNode.id);
+        // 2. Update Feature Usages (strictly scoped to the same workspace root)
+        const isAllowed = createWorkspaceScopePredicate(document.uri);
+        const rawUsages = this.graph.currentGeneration.getUsages(targetDefNode.id);
+        const usages = isAllowed
+            ? rawUsages.filter(u => isAllowed(vscode.Uri.parse(u.uri)))
+            : rawUsages;
         const uniqueScenarios = new Set<string>();
         const uniqueFeatures = new Set<string>();
 

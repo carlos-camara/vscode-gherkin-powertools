@@ -217,7 +217,7 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
             if (!stepText) continue;
 
             const semanticType = dialectService.resolveDocumentLineSemanticType(document, lineNum);
-            const defs = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+            const defs = await this.symbolCache.getStepDefinitions(stepText, semanticType, document.uri);
             // Only show hints for unambiguously resolved step definitions
             if (defs.length !== 1) continue;
 

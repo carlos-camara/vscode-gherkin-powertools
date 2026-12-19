@@ -99,7 +99,7 @@ export class GherkinTestController {
         targets: ReadonlyArray<{ uri: vscode.Uri; line?: number }>;
         excludedIds: ReadonlySet<string>;
     }>();
-    private activeCancellationSources = new Set<vscode.CancellationTokenSource>();
+    private activeCancellationSources = new Map<vscode.CancellationTokenSource, ReadonlySet<string>>();
     private disposed = false;
 
     constructor(
@@ -281,6 +281,22 @@ export class GherkinTestController {
             return;
         }
         const canonicalRoot = getCanonicalId(rootUri);
+        for (const [cts, scopedUris] of Array.from(this.activeCancellationSources.entries())) {
+            let matchesRoot = false;
+            for (const scoped of scopedUris) {
+                if (ResourceIdentity.isUriUnderRoot(scoped, canonicalRoot)) {
+                    matchesRoot = true;
+                    break;
+                }
+            }
+            if (matchesRoot) {
+                try {
+                    cts.cancel();
+                } catch {
+                    // Best-effort cancellation on root removal
+                }
+            }
+        }
         this.bumpFileParseGeneration(canonicalRoot);
         for (const key of Array.from(this.fileParseGeneration.keys())) {
             if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
@@ -400,7 +416,7 @@ export class GherkinTestController {
             return;
         }
         this.disposed = true;
-        for (const cts of this.activeCancellationSources) {
+        for (const cts of Array.from(this.activeCancellationSources.keys())) {
             try {
                 cts.cancel();
             } finally {
@@ -1031,7 +1047,10 @@ export class GherkinTestController {
         }
 
         const cts = new vscode.CancellationTokenSource();
-        this.activeCancellationSources.add(cts);
+        const scopedUris = new Set<string>(
+            resolvedItems.map(it => it.uri ? getCanonicalId(it.uri) : it.id)
+        );
+        this.activeCancellationSources.set(cts, scopedUris);
         try {
             const request = new vscode.TestRunRequest(resolvedItems);
             const ran = await this.runHandler(request, cts.token, 'run');
@@ -1098,7 +1117,10 @@ export class GherkinTestController {
         }
 
         const cts = new vscode.CancellationTokenSource();
-        this.activeCancellationSources.add(cts);
+        const scopedUris = new Set<string>(
+            liveItems.map(it => it.uri ? getCanonicalId(it.uri) : it.id)
+        );
+        this.activeCancellationSources.set(cts, scopedUris);
         try {
             const request = new vscode.TestRunRequest(liveItems, liveExcluded.length > 0 ? liveExcluded : undefined);
             const ran = await this.runHandler(request, cts.token, 'run');
@@ -1159,7 +1181,8 @@ export class GherkinTestController {
         }
 
         const cts = new vscode.CancellationTokenSource();
-        this.activeCancellationSources.add(cts);
+        const scopedUris = new Set<string>([getCanonicalId(target.uri ?? uri)]);
+        this.activeCancellationSources.set(cts, scopedUris);
         try {
             const request = new vscode.TestRunRequest([target]);
             const ran = await this.runHandler(request, cts.token, mode);
@@ -1676,6 +1699,22 @@ export class GherkinTestController {
                 const folder = batch.folder;
                 const batchItems = batch.items;
                 const firstUri = batchItems.find(i => i.uri)?.uri;
+                const batchScopeUris = new Set<string>();
+                if (folder) {
+                    batchScopeUris.add(getCanonicalId(folder.uri));
+                }
+                for (const bi of batchItems) {
+                    if (bi.uri) {
+                        batchScopeUris.add(getCanonicalId(bi.uri));
+                    }
+                }
+                const batchCts = new vscode.CancellationTokenSource();
+                const parentCancelSub = token.onCancellationRequested(() => batchCts.cancel());
+                if (token.isCancellationRequested) {
+                    batchCts.cancel();
+                }
+                this.activeCancellationSources.set(batchCts, batchScopeUris);
+                const batchToken = batchCts.token;
                 const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
                 const runId = store ? invocationRunId : undefined;
                 const leafItems = store ? this.collectExecutableLeafItems(batchItems) : [];
@@ -1840,18 +1879,18 @@ export class GherkinTestController {
                 }
 
                 // Immediately lock terminal cancellation in the store as soon as VS Code signals cancel
-                // so late process exit codes or buffered stdout frames can never override cancellation.
-                const cancelDisposable = token.onCancellationRequested(() => {
+                // or the owning workspace folder is removed during execution.
+                const cancelDisposable = batchToken.onCancellationRequested(() => {
                     finalizeRun('cancelled');
                 });
-                if (token.isCancellationRequested) {
+                if (batchToken.isCancellationRequested) {
                     finalizeRun('cancelled');
                 }
 
                 let batchDebugAborted = false;
                 try {
                     for (const item of batchItems) {
-                        if (token.isCancellationRequested || runFinalized) break;
+                        if (batchToken.isCancellationRequested || runFinalized) break;
                         if (!item.uri) continue;
 
                         const line = resolveTargetLine(item);
@@ -1885,7 +1924,7 @@ export class GherkinTestController {
                                     workspaceFolder: folder,
                                     configService: this.configService,
                                     additionalArgs: launchAdditionalArgsByItem.get(item),
-                                    token,
+                                    token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
                                     onOutput: (text) => {
                                         if (store && runId) {
@@ -2148,7 +2187,7 @@ export class GherkinTestController {
                                     configService: this.configService,
                                     additionalArgs: launchAdditionalArgsByItem.get(item),
                                     reservation: itemReservation,
-                                    token,
+                                    token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
                                     onOutput: (text) => {
                                         capturedOutput += text;
@@ -2169,7 +2208,7 @@ export class GherkinTestController {
                                         itemDiagnostics.push(diag);
                                     },
                                     onContextSnapshot: (scenarioId, snapshot) => {
-                                        if (token.isCancellationRequested || runFinalized || nativeRunEnded) {
+                                        if (batchToken.isCancellationRequested || runFinalized || nativeRunEnded) {
                                             return;
                                         }
                                         const keys = Object.keys(snapshot);
@@ -2206,7 +2245,7 @@ export class GherkinTestController {
                             const totalEventsReceived = Math.max(itemEventsReceived, adapterResult.executionEventsEmitted);
 
                             // 1. Cancellation ALWAYS takes precedence over late non-zero exit codes / process errors.
-                            if (token.isCancellationRequested || runFinalized) {
+                            if (batchToken.isCancellationRequested || runFinalized) {
                                 this.clearActiveStepDecoration(item.uri, invocationRunId);
                                 finalizeRun('cancelled');
                                 if (exitCode !== 0 && exitCode !== null && store && runId) {
@@ -2432,13 +2471,16 @@ export class GherkinTestController {
                     }
                 } finally {
                     cancelDisposable.dispose();
-                    if (token.isCancellationRequested || batchDebugAborted) {
+                    parentCancelSub.dispose();
+                    this.activeCancellationSources.delete(batchCts);
+                    if (batchToken.isCancellationRequested || batchDebugAborted) {
                         finalizeRun('cancelled');
                     } else if (featureProcessErrors.length > 0) {
                         finalizeRun('errored', featureProcessErrors.join('\n\n'));
                     } else {
                         finalizeRun('finished');
                     }
+                    batchCts.dispose();
                     this.clearActiveStepDecoration(undefined, invocationRunId);
                 }
             }

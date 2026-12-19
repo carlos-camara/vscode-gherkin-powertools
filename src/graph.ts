@@ -1316,6 +1316,9 @@ export class WorkspaceGraph {
         const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
 
         // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
+        const stepScopeUri = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
+            ? vscode.Uri.parse(stepNode.uri)
+            : undefined;
         if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
             const resolvedDefIds: string[] = [];
             const seenResolvedIds = new Set<string>();
@@ -1343,7 +1346,7 @@ export class WorkspaceGraph {
                     missingPlaceholderRowCount += combo.rowCount;
                     continue;
                 }
-                const defs = await this.symbolCache.getStepDefinitions(combo.renderedText, stepNode.semanticType);
+                const defs = await this.symbolCache.getStepDefinitions(combo.renderedText, stepNode.semanticType, stepScopeUri);
                 if (defs.length === 1) {
                     const def = defs[0];
                     const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
@@ -1423,7 +1426,7 @@ export class WorkspaceGraph {
             return;
         }
 
-        const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType);
+        const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType, stepScopeUri);
         
         if (defs.length === 1) {
             const def = defs[0];

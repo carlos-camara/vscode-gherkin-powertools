@@ -23,7 +23,7 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
             const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
             if (tagRange) {
                 const tagName = document.getText(tagRange);
-                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName);
+                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
                 if (!token.isCancellationRequested && envSymbols.length > 0) {
                     return envSymbols.map(sym => new vscode.Location(sym.uri, new vscode.Position(sym.line, 0)));
                 }
@@ -54,7 +54,7 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
         const resolution = await resolveOutlineStepWithMatcher(
             stepText,
             semanticType,
-            (rendered, sem) => this.cache.getStepDefinitions(rendered, sem),
+            (rendered, sem) => this.cache.getStepDefinitions(rendered, sem, document.uri),
             scenario
         );
         const matches = resolution.uniqueDefinitions;

@@ -8,6 +8,7 @@ import { GherkinLinter } from './linter';
 import { GherkinHighlighter } from './highlighter';
 import { showProjectHealthDashboard, disposeProjectHealthDashboard } from './statistics';
 import { MetricsHistory } from './history';
+import { clearBehaveProjectConfigCache } from './behaveConfig';
 import { GherkinDefinitionProvider } from './definition';
 import { SymbolCache, FeatureCache } from './cache';
 import { logger } from './logger';
@@ -645,12 +646,16 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 discoveryService.invalidateScanCache();
                 featureDiscoveryService.invalidateScanCache();
                 if (e.removed.length > 0) {
+                    clearBehaveProjectConfigCache();
+                    const history = new MetricsHistory(context);
                     for (const removed of e.removed) {
                         configService.removeWorkspaceFolder(removed.uri);
+                        history.removeWorkspaceFolder(removed.uri);
                     }
                     void fileLifecycle.handleWorkspaceFoldersRemoved(e.removed.map(r => r.uri));
                 }
                 if (e.added.length > 0) {
+                    clearBehaveProjectConfigCache();
                     for (const added of e.added) {
                         void configService.loadConfiguration(added.uri).catch(err => {
                             logger.error(`Error loading configuration for added folder: ${err}`);
