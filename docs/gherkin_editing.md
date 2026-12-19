@@ -69,6 +69,12 @@ The real-time AST linter validates your Gherkin structure **as you type**. It gr
 
 *Note: For Python Behave projects, the linter also flags Undefined and Ambiguous steps (default severity: `error`). See [Python Behave](python_behave.md).*
 
+### Diagnostic Freshness & Resource Cleanup Policy
+- **Generation and Version Guards:** Real-time lint runs track per-URI request IDs, document versions, workspace/configuration generations, `SymbolCache` generations, and cooperative cancellation tokens.
+  When rapid edits, step definition updates, or configuration changes arrive while a slower analysis is in flight, superseded passes are cancelled and discarded so only the latest document state can publish diagnostics.
+- **Closed, Deleted, and Renamed Resources:** Real-time linter diagnostics (`gherkin`) are cleared immediately when a document is closed, deleted, renamed (clearing the old URI before re-linting open targets), or when its workspace folder is removed or linting is disabled.
+  Workspace-level anti-pattern diagnostics (`gherkin-antipatterns`) reflect the disk-backed workspace graph, immediately clear deleted/renamed resources and disabled states, and invalidate in-flight analyses so deleted or renamed findings are never resurrected.
+
 ### Quick Fixes
 For common structural errors (like a missing colon or misspelled keyword), place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
 
