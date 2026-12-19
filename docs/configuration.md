@@ -303,6 +303,13 @@ Project configuration load outcomes are explicitly classified so access failures
 
 Deleting or fixing a failing file immediately clears stale diagnostics and restores normal resolution.
 
+### Last-Valid Snapshot Preservation
+Once a workspace folder has loaded a valid project configuration, `ConfigurationService` retains an immutable per-folder snapshot of those parsed project settings:
+- **Transient Invalid Edits & Partial Saves:** If a subsequent reload encounters malformed JSON, an empty/0-byte partial save, schema validation errors, or a transient read/access error, the last valid project configuration remains active (`usingLastValidSnapshot: true`) layered over live VS Code settings.
+  This prevents unexpected formatting/linter resets or spurious cache invalidation storms while still displaying actionable error diagnostics.
+- **First Load Invalid:** If the very first load for a workspace folder is invalid (no prior valid snapshot exists), the extension safely falls back to VS Code settings and defaults.
+- **Explicit Deletion & Automatic Recovery:** Deleting the project configuration file (`not_found`) or removing the workspace folder clears the retained snapshot and reverts cleanly to VS Code settings and defaults. Saving valid JSON again automatically replaces the snapshot and clears all error diagnostics.
+
 ### Precedence Hierarchy
 Configuration settings are resolved in the following order of precedence (highest to lowest):
 1. **Machine-Specific Overrides**: User Settings (`behave.localExecutable`).

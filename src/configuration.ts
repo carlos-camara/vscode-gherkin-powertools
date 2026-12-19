@@ -253,6 +253,14 @@ export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration):
     return { errors, config };
 }
 
+export interface LastValidProjectConfigSnapshot {
+    readonly uri?: vscode.Uri;
+    readonly fileName?: string;
+    readonly parsed: Record<string, unknown>;
+    readonly profile?: string;
+    readonly capturedAt: number;
+}
+
 export interface ConfigurationLoader {
     load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null>;
 }
@@ -260,6 +268,7 @@ export interface ConfigurationLoader {
 export class ConfigurationService {
     private cache = new Map<string, Configuration>();
     private projectConfigs = new Map<string, ProjectConfiguration>();
+    private lastValidProjectConfigs = new Map<string, LastValidProjectConfigSnapshot>();
     private loadStatuses = new Map<string, ConfigLoadStatus>();
     private lastNotifiedAccessError = new Map<string, string>();
     private trackedDiagnosticUris = new Map<string, vscode.Uri[]>();
@@ -380,10 +389,22 @@ export class ConfigurationService {
         return this.projectConfigs.get(this.getFolderKey(workspaceFolder));
     }
 
+    public getLastValidProjectConfig(uri?: vscode.Uri): LastValidProjectConfigSnapshot | undefined {
+        const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        const snapshot = this.lastValidProjectConfigs.get(this.getFolderKey(workspaceFolder));
+        if (!snapshot) {
+            return undefined;
+        }
+        return {
+            ...snapshot,
+            parsed: JSON.parse(JSON.stringify(snapshot.parsed))
+        };
+    }
+
     public getLoadStatus(uri?: vscode.Uri): ConfigLoadStatus {
         const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
         const folderKey = this.getFolderKey(workspaceFolder);
-        return this.loadStatuses.get(folderKey) ?? { category: 'not_found' };
+        return this.loadStatuses.get(folderKey) ?? { category: 'not_found', usingLastValidSnapshot: false };
     }
 
     public removeWorkspaceFolder(folderUri: vscode.Uri): void {
@@ -392,9 +413,28 @@ export class ConfigurationService {
         this.loadGenerations.set(folderKey, gen);
         this.cache.delete(folderKey);
         this.projectConfigs.delete(folderKey);
+        this.lastValidProjectConfigs.delete(folderKey);
         this.loadStatuses.delete(folderKey);
         this.lastNotifiedAccessError.delete(folderKey);
         this.clearFolderDiagnostics(folderKey);
+    }
+
+    private applyLastValidSnapshotOrFallback(
+        folderKey: string,
+        uri: vscode.Uri | undefined,
+        fallbackVsCodeConfig: Configuration
+    ): { config: Configuration; usingLastValidSnapshot: boolean; lastValidUri?: vscode.Uri } {
+        const snapshot = this.lastValidProjectConfigs.get(folderKey);
+        if (!snapshot) {
+            return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
+        }
+        const baseWithProfile = this.getVsCodeSettings(uri, snapshot.profile);
+        const { config } = validateAndMergeConfig(snapshot.parsed, baseWithProfile);
+        return {
+            config,
+            usingLastValidSnapshot: true,
+            lastValidUri: snapshot.uri
+        };
     }
 
     public getConfiguration(uri: vscode.Uri | undefined): Configuration {
@@ -505,8 +545,11 @@ export class ConfigurationService {
         }
 
         if (!projectConfig) {
+            // Explicit deletion / missing file: clear retained snapshot so workspace cleanly
+            // reverts to VS Code settings and defaults instead of retaining a deleted file.
+            this.lastValidProjectConfigs.delete(folderKey);
             this.lastNotifiedAccessError.delete(folderKey);
-            this.loadStatuses.set(folderKey, { category: 'not_found' });
+            this.loadStatuses.set(folderKey, { category: 'not_found', usingLastValidSnapshot: false });
             return vsCodeConfig;
         }
 
@@ -518,9 +561,13 @@ export class ConfigurationService {
             const code = projectConfig.readErrorCode || (category === 'permission' ? 'EACCES' : 'EIO');
             const detail = projectConfig.readError || code;
             const isRemote = Boolean(projectConfig.isRemoteError || (projectConfig.uri && projectConfig.uri.scheme !== 'file'));
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const fallbackSuffix = resolved.usingLastValidSnapshot
+                ? 'keeping the last valid project configuration active.'
+                : 'falling back to VS Code settings and defaults.';
             const diagMessage = category === 'permission'
-                ? `Unable to read project configuration "${activeLabel}" (${code}): ${detail}. Check file permissions; falling back to VS Code settings and defaults.`
-                : `Unable to read ${isRemote ? 'remote ' : ''}project configuration "${activeLabel}" (${code}): ${detail}. Verify ${isRemote ? 'remote workspace connection' : 'filesystem availability'}; falling back to VS Code settings and defaults.`;
+                ? `Unable to read project configuration "${activeLabel}" (${code}): ${detail}. Check file permissions; ${fallbackSuffix}`
+                : `Unable to read ${isRemote ? 'remote ' : ''}project configuration "${activeLabel}" (${code}): ${detail}. Verify ${isRemote ? 'remote workspace connection' : 'filesystem availability'}; ${fallbackSuffix}`;
 
             if (projectConfig.uri) {
                 const range = new vscode.Range(0, 0, 0, 100);
@@ -540,11 +587,13 @@ export class ConfigurationService {
                 code,
                 message: diagMessage,
                 isRemote,
+                usingLastValidSnapshot: resolved.usingLastValidSnapshot,
+                ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
                 shadowedUris: projectConfig.shadowedUris
             };
             this.loadStatuses.set(folderKey, status);
             this.notifyAccessFailureOnce(folderKey, status);
-            return vsCodeConfig;
+            return resolved.config;
         }
 
         const trimmedContent = fileContent.trim();
@@ -554,9 +603,13 @@ export class ConfigurationService {
 
         if (isInvalidJson) {
             this.lastNotifiedAccessError.delete(folderKey);
-            const detail = projectConfig.parseError
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const baseDetail = projectConfig.parseError
                 ? `Invalid JSON in ${activeLabel}: ${projectConfig.parseError}`
                 : `Invalid JSON in ${activeLabel}. Fix JSON syntax to enable team configuration overrides.`;
+            const detail = resolved.usingLastValidSnapshot
+                ? `${baseDetail} Keeping last valid project configuration active until fixed.`
+                : baseDetail;
             if (projectConfig.uri) {
                 const loc = extractJsonParseLocation(fileContent, projectConfig.parseError);
                 const lineText = fileContent.split(/\r?\n/)[loc.line] ?? '';
@@ -577,13 +630,44 @@ export class ConfigurationService {
                 uri: projectConfig.uri,
                 fileName: activeLabel,
                 message: detail,
+                usingLastValidSnapshot: resolved.usingLastValidSnapshot,
+                ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
                 shadowedUris: projectConfig.shadowedUris
             });
-            return vsCodeConfig;
+            return resolved.config;
         }
 
         if (parsedProjectConfig === null && trimmedContent === '') {
             this.lastNotifiedAccessError.delete(folderKey);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            if (resolved.usingLastValidSnapshot) {
+                // Empty/0-byte file after a previously valid snapshot indicates a partial/truncated save
+                const detail = `Project configuration "${activeLabel}" is temporarily empty (partial save); keeping last valid project configuration active until valid JSON is saved.`;
+                if (projectConfig.uri) {
+                    const diag = new vscode.Diagnostic(
+                        new vscode.Range(0, 0, 0, 100),
+                        detail,
+                        vscode.DiagnosticSeverity.Warning
+                    );
+                    diag.source = 'Gherkin PowerTools';
+                    diag.code = 'config-invalid-json';
+                    this.diagnosticCollection.set(projectConfig.uri, [diag]);
+                    nextTrackedUris.push(projectConfig.uri);
+                }
+                if (nextTrackedUris.length > 0) {
+                    this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
+                }
+                this.loadStatuses.set(folderKey, {
+                    category: 'invalid_json',
+                    uri: projectConfig.uri,
+                    fileName: activeLabel,
+                    message: detail,
+                    usingLastValidSnapshot: true,
+                    ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
+                    shadowedUris: projectConfig.shadowedUris
+                });
+                return resolved.config;
+            }
             if (projectConfig.uri) {
                 this.diagnosticCollection.delete(projectConfig.uri);
             }
@@ -594,6 +678,7 @@ export class ConfigurationService {
                 category: 'ok',
                 uri: projectConfig.uri,
                 fileName: activeLabel,
+                usingLastValidSnapshot: false,
                 shadowedUris: projectConfig.shadowedUris
             });
             return vsCodeConfig;
@@ -602,41 +687,64 @@ export class ConfigurationService {
         const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig);
         this.lastNotifiedAccessError.delete(folderKey);
 
-        if (errors.length > 0 && projectConfig.uri) {
-            const diagnostics = errors.map(err => {
-                let line = 0;
-                const lines = fileContent.split('\n');
-                const idx = lines.findIndex(l => l.includes(`"${err.key}"`));
-                if (idx >= 0) { line = idx; }
-                const range = new vscode.Range(line, 0, line, 100);
-                const diag = new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
-                diag.source = 'Gherkin PowerTools';
-                diag.code = 'config-schema-error';
-                return diag;
-            });
-            this.diagnosticCollection.set(projectConfig.uri, diagnostics);
-            nextTrackedUris.push(projectConfig.uri);
+        if (errors.length > 0) {
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config);
+            if (projectConfig.uri) {
+                const diagnostics = errors.map(err => {
+                    let line = 0;
+                    const lines = fileContent.split('\n');
+                    const idx = lines.findIndex(l => l.includes(`"${err.key}"`));
+                    if (idx >= 0) { line = idx; }
+                    const range = new vscode.Range(line, 0, line, 100);
+                    const diag = new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
+                    diag.source = 'Gherkin PowerTools';
+                    diag.code = 'config-schema-error';
+                    return diag;
+                });
+                this.diagnosticCollection.set(projectConfig.uri, diagnostics);
+                nextTrackedUris.push(projectConfig.uri);
+            }
+            if (nextTrackedUris.length > 0) {
+                this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
+            }
             this.loadStatuses.set(folderKey, {
                 category: 'schema_error',
                 uri: projectConfig.uri,
                 fileName: activeLabel,
                 schemaErrorCount: errors.length,
-                message: `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'}: ${errors[0].message}`,
+                message: resolved.usingLastValidSnapshot
+                    ? `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'} (${errors[0].message}); keeping last valid project configuration active.`
+                    : `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'}: ${errors[0].message}`,
+                usingLastValidSnapshot: resolved.usingLastValidSnapshot,
+                ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
                 shadowedUris: projectConfig.shadowedUris
             });
-        } else if (projectConfig.uri) {
+            return resolved.config;
+        }
+
+        // Valid configuration: capture immutable last-valid snapshot for this workspace root
+        this.lastValidProjectConfigs.set(folderKey, {
+            uri: projectConfig.uri,
+            fileName: activeLabel,
+            parsed: JSON.parse(JSON.stringify(parsedProjectConfig)),
+            profile: projectProfile,
+            capturedAt: Date.now()
+        });
+
+        if (projectConfig.uri) {
             this.diagnosticCollection.delete(projectConfig.uri);
             this.loadStatuses.set(folderKey, {
                 category: 'ok',
                 uri: projectConfig.uri,
                 fileName: activeLabel,
+                usingLastValidSnapshot: false,
                 shadowedUris: projectConfig.shadowedUris
             });
         } else {
             this.loadStatuses.set(folderKey, {
-                category: errors.length > 0 ? 'schema_error' : 'ok',
+                category: 'ok',
                 fileName: activeLabel,
-                ...(errors.length > 0 ? { schemaErrorCount: errors.length, message: errors[0].message } : {})
+                usingLastValidSnapshot: false
             });
         }
 
