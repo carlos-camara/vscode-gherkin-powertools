@@ -8,6 +8,7 @@ import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { logger } from './logger';
 import {
     buildFeatureUncertainStepMessage,
     describeUnsupportedMatcher
@@ -34,7 +35,10 @@ export class GherkinLinter {
     private symbolCache: SymbolCache;
     private pendingRequests: Map<string, { timer?: NodeJS.Timeout, requestId: number }> = new Map();
     private latestRequestIdByUri: Map<string, number> = new Map();
+    private latestVersionByUri: Map<string, number> = new Map();
+    private activeCancellationByUri: Map<string, vscode.CancellationTokenSource> = new Map();
     private nextRequestId: number = 0;
+    private globalGeneration: number = 0;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private workspaceGraph?: WorkspaceGraph;
@@ -74,8 +78,9 @@ export class GherkinLinter {
                 const affected = vscode.workspace.textDocuments.map(d => d.uri);
                 this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
             } else if (e.type === 'filesRenamed') {
-                for (const { oldUri } of e.files) {
+                for (const { oldUri, newUri } of e.files) {
                     this.clearUnderRoot(oldUri);
+                    this.clearUnderRoot(newUri);
                 }
                 const affected = vscode.workspace.textDocuments.map(d => d.uri);
                 this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
@@ -96,15 +101,89 @@ export class GherkinLinter {
         });
     }
 
+    private cancelInFlightForUri(canonicalUri: string): void {
+        const active = this.activeCancellationByUri.get(canonicalUri);
+        if (active) {
+            this.activeCancellationByUri.delete(canonicalUri);
+            active.cancel();
+            active.dispose();
+        }
+    }
+
+    private cancelAllInFlight(): void {
+        for (const [key, cts] of Array.from(this.activeCancellationByUri.entries())) {
+            this.activeCancellationByUri.delete(key);
+            cts.cancel();
+            cts.dispose();
+        }
+    }
+
+    private bumpGlobalGeneration(): number {
+        this.globalGeneration++;
+        this.cancelAllInFlight();
+        return this.globalGeneration;
+    }
+
+    private deleteDiagnosticsByCanonical(uri: vscode.Uri, canonicalUri: string): void {
+        const urisToDelete: vscode.Uri[] = [];
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(existingUri => {
+                    if (ResourceIdentity.areEqual(existingUri, canonicalUri)) {
+                        urisToDelete.push(existingUri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
+            }
+        }
+        for (const existingUri of urisToDelete) {
+            this.diagnosticCollection.delete(existingUri);
+        }
+        this.diagnosticCollection.delete(uri);
+        for (const key of Array.from(diagnosticRegistry.keys())) {
+            if (ResourceIdentity.areEqual(key, canonicalUri)) {
+                diagnosticRegistry.delete(key);
+            }
+        }
+    }
+
     private queueInvalidation(reason: InvalidationReason) {
         if (this.disposed) {
             return;
         }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-            this.invalidationQueue.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason);
+            if (reason.document.languageId !== 'feature' && reason.document.languageId !== 'gherkin') {
+                return;
+            }
+            const canonicalUri = ResourceIdentity.getCanonicalUriString(reason.document.uri);
+            // Immediately supersede and cancel any slower in-flight analysis for this URI
+            // so stale results cannot publish during the debounce window.
+            this.cancelInFlightForUri(canonicalUri);
+            this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+            if (reason.type === 'documentOpened') {
+                if (typeof reason.document.version === 'number') {
+                    this.latestVersionByUri.set(canonicalUri, reason.document.version);
+                } else {
+                    this.latestVersionByUri.delete(canonicalUri);
+                }
+            } else if (typeof reason.document.version === 'number') {
+                const prevVersion = this.latestVersionByUri.get(canonicalUri) ?? -Infinity;
+                if (reason.document.version > prevVersion) {
+                    this.latestVersionByUri.set(canonicalUri, reason.document.version);
+                }
+            }
+            const config = this.configService.getConfiguration(reason.document.uri);
+            if (!config.linter.enabled) {
+                this.clear(reason.document);
+                return;
+            }
+            this.invalidationQueue.set(canonicalUri, reason);
         } else if (reason.type === 'configurationChanged') {
+            this.bumpGlobalGeneration();
             this.invalidationQueue.set(`config:global`, reason);
         } else if (reason.type === 'stepDefinitionsUpdated') {
+            this.bumpGlobalGeneration();
             this.invalidationQueue.set('stepDefs', reason);
         }
 
@@ -177,6 +256,10 @@ export class GherkinLinter {
                 if (this.disposed) {
                     break;
                 }
+                if (doc.isClosed) {
+                    metrics.skippedDocs++;
+                    continue;
+                }
                 const config = this.configService.getConfiguration(doc.uri);
                 if (!config.linter.enabled) {
                     this.clear(doc);
@@ -186,6 +269,9 @@ export class GherkinLinter {
 
                 const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
                     metrics.lintedDocs++;
+                }).catch(err => {
+                    metrics.skippedDocs++;
+                    logger.error(`GherkinLinter: Error linting ${doc.uri.toString()}:`, err);
                 }).finally(() => {
                     activePromises.delete(p);
                 });
@@ -224,9 +310,20 @@ export class GherkinLinter {
      * @param document The VS Code text document to lint.
      * @param requestId The execution request ID to track stale runs.
      * @param version The document version at the time of the request.
+     * @param isExplicitCommand Whether invoked explicitly by a user command.
+     * @param cancellationToken Optional external cancellation token.
      */
-    public async lint(document: vscode.TextDocument, requestId: number = ++this.nextRequestId, version: number = document.version, isExplicitCommand: boolean = false) {
-        if (this.disposed || (document.languageId !== 'feature' && document.languageId !== 'gherkin')) {
+    public async lint(
+        document: vscode.TextDocument,
+        requestId: number = ++this.nextRequestId,
+        version: number = document.version,
+        isExplicitCommand: boolean = false,
+        cancellationToken?: vscode.CancellationToken
+    ) {
+        if (this.disposed || document.isClosed || cancellationToken?.isCancellationRequested) {
+            return;
+        }
+        if (document.languageId !== 'feature' && document.languageId !== 'gherkin') {
             return;
         }
 
@@ -235,8 +332,12 @@ export class GherkinLinter {
         if (requestId < prevLatest) {
             return;
         }
-        this.latestRequestIdByUri.set(canonicalUri, requestId);
-        const startSymbolCacheGen = this.symbolCache.getGeneration();
+        if (typeof version === 'number') {
+            const latestSeenVersion = this.latestVersionByUri.get(canonicalUri);
+            if (latestSeenVersion !== undefined && version < latestSeenVersion) {
+                return;
+            }
+        }
 
         const config = this.configService.getConfiguration(document.uri);
         if (!config.linter.enabled) {
@@ -247,8 +348,59 @@ export class GherkinLinter {
             return;
         }
 
-        const dialect = dialectService.getDialect(document);
-        const { document: gherkinDocument, errors } = await astRepository.getAST(document);
+        if (typeof document.version === 'number' && document.version !== version) {
+            return;
+        }
+
+        this.latestRequestIdByUri.set(canonicalUri, requestId);
+        if (typeof version === 'number') {
+            this.latestVersionByUri.set(canonicalUri, version);
+        }
+
+        // Cancel any older in-flight lint execution for this URI
+        this.cancelInFlightForUri(canonicalUri);
+        const runCts = new vscode.CancellationTokenSource();
+        this.activeCancellationByUri.set(canonicalUri, runCts);
+
+        const startGlobalGen = this.globalGeneration;
+        const startSymbolCacheGen = this.symbolCache.getGeneration();
+
+        const isStale = (): boolean => {
+            if (
+                this.disposed ||
+                document.isClosed ||
+                runCts.token.isCancellationRequested ||
+                cancellationToken?.isCancellationRequested ||
+                document.version !== version ||
+                this.globalGeneration !== startGlobalGen ||
+                this.latestRequestIdByUri.get(canonicalUri) !== requestId
+            ) {
+                return true;
+            }
+            if (typeof version === 'number') {
+                const latestSeenVersion = this.latestVersionByUri.get(canonicalUri);
+                if (latestSeenVersion !== undefined && latestSeenVersion > version) {
+                    return true;
+                }
+            }
+            const pending = this.pendingRequests.get(document.uri.toString());
+            if (pending && pending.requestId !== requestId) {
+                return true;
+            }
+            return false;
+        };
+
+        try {
+            if (isStale()) {
+                return;
+            }
+
+            const dialect = dialectService.getDialect(document);
+            const { document: gherkinDocument, errors } = await astRepository.getAST(document);
+
+            if (isStale()) {
+                return;
+            }
 
         if (errors && errors.length > 0) {
             // Error handling below
@@ -475,13 +627,22 @@ export class GherkinLinter {
             this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
             if (gherkinDocument.feature.children) {
                 for (const child of gherkinDocument.feature.children) {
+                    if (isStale()) {
+                        return;
+                    }
                     if (child.rule) {
                         this.checkDescription(child.rule, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                         if (child.rule.children) {
                             for (const ruleChild of child.rule.children) {
+                                if (isStale()) {
+                                    return;
+                                }
                                 const ruleScenario = ruleChild.scenario || ruleChild.background;
                                 if (ruleScenario) {
-                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario);
+                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario, isStale);
+                                    if (isStale()) {
+                                        return;
+                                    }
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
                                     this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                                 }
@@ -490,7 +651,10 @@ export class GherkinLinter {
                     } else {
                         const scenario = child.scenario || child.background;
                         if (scenario) {
-                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario);
+                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario, isStale);
+                            if (isStale()) {
+                                return;
+                            }
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
                             this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
                         }
@@ -508,24 +672,22 @@ export class GherkinLinter {
         // often swallows misspelled keywords (like 'Whn') into scenario descriptions without throwing a parse error.
         this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
 
-        // Before publishing, verify we are still the most recent request for this document,
-        // and the document hasn't been modified, closed, deleted, or superseded during our async parse.
-        if (this.disposed || document.isClosed || document.version !== version) {
-            process.stdout.write(`\n--- LINTER ABORT: version mismatch or closed. doc=${document.uri.toString()} ---\n`);
+        // Before publishing, verify we are still the most recent request/generation/version
+        // and the document has not been modified, closed, deleted, cancelled, or superseded.
+        if (isStale()) {
+            process.stdout.write(`\n--- LINTER ABORT: stale or cancelled analysis. doc=${document.uri.toString()} ---\n`);
             return;
         }
 
-        if (this.latestRequestIdByUri.get(canonicalUri) !== requestId) {
-            process.stdout.write(`\n--- LINTER ABORT: superseded request. doc=${document.uri.toString()} ---\n`);
+        // If SymbolCache changed while this lint pass was in flight, discard outdated step
+        // diagnostics and schedule one converging re-check instead of flashing stale results.
+        if (this.symbolCache.getGeneration() !== startSymbolCacheGen) {
+            if (!this.disposed && !document.isClosed) {
+                this.queueInvalidation({ type: 'documentChanged', document });
+            }
             return;
         }
 
-        const uriStr = document.uri.toString();
-        const pending = this.pendingRequests.get(uriStr);
-        if (pending && pending.requestId !== requestId) {
-            process.stdout.write(`\n--- LINTER ABORT: pending request mismatch. doc=${document.uri.toString()} ---\n`);
-            return;
-        }
         let finalDiagnostics: vscode.Diagnostic[] = [];
 
         for (const d of diagnostics) {
@@ -560,10 +722,11 @@ export class GherkinLinter {
 
         diagnosticRegistry.set(document.uri.toString(), finalDiagnostics as RuleDiagnostic[]);
         this.diagnosticCollection.set(document.uri, finalDiagnostics);
-
-        // If SymbolCache changed while this lint pass was in flight, schedule one converging re-check
-        if (!this.disposed && !document.isClosed && this.symbolCache.getGeneration() !== startSymbolCacheGen) {
-            this.queueInvalidation({ type: 'documentChanged', document });
+        } finally {
+            if (this.activeCancellationByUri.get(canonicalUri) === runCts) {
+                this.activeCancellationByUri.delete(canonicalUri);
+            }
+            runCts.dispose();
         }
     }
 
@@ -1193,7 +1356,8 @@ export class GherkinLinter {
         steps: readonly Step[],
         diagnostics: vscode.Diagnostic[],
         document: vscode.TextDocument,
-        scenario?: any
+        scenario?: any,
+        isStale?: () => boolean
     ) {
         const cacheState = this.symbolCache.state;
         if (cacheState !== 'ready' && cacheState !== 'failed') {
@@ -1204,6 +1368,9 @@ export class GherkinLinter {
         const dialect = dialectService.getDialect(document);
 
         for (const step of steps) {
+            if (isStale?.()) {
+                return;
+            }
             const stepText = step.text.trim();
             const keyword = step.keyword ? step.keyword.trim() : '';
 
@@ -1242,6 +1409,9 @@ export class GherkinLinter {
                 (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
                 scenario
             );
+            if (isStale?.()) {
+                return;
+            }
 
             const lineIndex = Math.max(0, step.location.line - 1);
             const lineText = document.lineAt(lineIndex).text;
@@ -1258,6 +1428,9 @@ export class GherkinLinter {
             const unsupportedInScope = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
                 ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType, document.uri)
                 : [];
+            if (isStale?.()) {
+                return;
+            }
 
             const buildUnsupportedRelatedInfo = () =>
                 unsupportedInScope.slice(0, 5).map(def => {
@@ -1274,6 +1447,9 @@ export class GherkinLinter {
                     let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     if (semanticType !== 'step') {
                         const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step', document.uri);
+                        if (isStale?.()) {
+                            return;
+                        }
                         matchingOtherTypes = Array.from(
                             new Set(
                                 anyTypeDefs
@@ -1344,6 +1520,9 @@ export class GherkinLinter {
                 let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                 if (semanticType !== 'step' && firstUnresolved) {
                     const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step', document.uri);
+                    if (isStale?.()) {
+                        return;
+                    }
                     matchingOtherTypes = Array.from(
                         new Set(
                             anyTypeDefs
@@ -1436,18 +1615,22 @@ export class GherkinLinter {
      * Clears diagnostics for a specific document.
      */
     public clear(document: vscode.TextDocument) {
+        if (this.disposed) {
+            return;
+        }
         const uriStr = document.uri.toString();
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        this.cancelInFlightForUri(canonicalUri);
         this.invalidationQueue.delete(uriStr);
+        this.invalidationQueue.delete(canonicalUri);
         const pending = this.pendingRequests.get(uriStr);
         if (pending?.timer) {
             clearTimeout(pending.timer);
         }
         this.pendingRequests.delete(uriStr);
-        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
         this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
-        this.invalidationQueue.delete(canonicalUri);
-        diagnosticRegistry.delete(document.uri.toString());
-        this.diagnosticCollection.delete(document.uri);
+        this.latestVersionByUri.delete(canonicalUri);
+        this.deleteDiagnosticsByCanonical(document.uri, canonicalUri);
     }
 
     public clearUri(uri: vscode.Uri) {
@@ -1456,20 +1639,20 @@ export class GherkinLinter {
         }
         const uriStr = uri.toString();
         const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+        this.cancelInFlightForUri(canonicalUri);
         this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.latestVersionByUri.delete(canonicalUri);
+        this.invalidationQueue.delete(uriStr);
         this.invalidationQueue.delete(canonicalUri);
-        const pending = this.pendingRequests.get(uriStr);
-        if (pending?.timer) {
-            clearTimeout(pending.timer);
-        }
-        this.pendingRequests.delete(uriStr);
-        diagnosticRegistry.delete(uriStr);
-        for (const key of Array.from(diagnosticRegistry.keys())) {
-            if (ResourceIdentity.areEqual(key, canonicalUri)) {
-                diagnosticRegistry.delete(key);
+        for (const [key, pending] of Array.from(this.pendingRequests.entries())) {
+            if (key === uriStr || ResourceIdentity.areEqual(key, canonicalUri)) {
+                if (pending.timer) {
+                    clearTimeout(pending.timer);
+                }
+                this.pendingRequests.delete(key);
             }
         }
-        this.diagnosticCollection.delete(uri);
+        this.deleteDiagnosticsByCanonical(uri, canonicalUri);
     }
 
     /**
@@ -1481,10 +1664,20 @@ export class GherkinLinter {
             return;
         }
         const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        for (const key of Array.from(this.activeCancellationByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.cancelInFlightForUri(key);
+            }
+        }
         this.latestRequestIdByUri.set(canonicalRoot, ++this.nextRequestId);
         for (const key of Array.from(this.latestRequestIdByUri.keys())) {
             if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
                 this.latestRequestIdByUri.set(key, ++this.nextRequestId);
+            }
+        }
+        for (const key of Array.from(this.latestVersionByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.latestVersionByUri.delete(key);
             }
         }
         for (const key of Array.from(this.invalidationQueue.keys())) {
@@ -1506,11 +1699,17 @@ export class GherkinLinter {
             }
         }
         const urisToDelete: vscode.Uri[] = [];
-        this.diagnosticCollection.forEach(uri => {
-            if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
-                urisToDelete.push(uri);
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(uri => {
+                    if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
+                        urisToDelete.push(uri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
             }
-        });
+        }
         for (const uri of urisToDelete) {
             this.diagnosticCollection.delete(uri);
         }
@@ -1528,6 +1727,7 @@ export class GherkinLinter {
             return;
         }
         this.disposed = true;
+        this.bumpGlobalGeneration();
         if (this.flushDebounceTimer) {
             clearTimeout(this.flushDebounceTimer);
             this.flushDebounceTimer = undefined;
@@ -1540,6 +1740,7 @@ export class GherkinLinter {
         }
         this.pendingRequests.clear();
         this.latestRequestIdByUri.clear();
+        this.latestVersionByUri.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();
