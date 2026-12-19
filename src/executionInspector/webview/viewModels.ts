@@ -24,6 +24,7 @@ import {
 import { ExecutionResultStore } from '../store';
 import { isAllowedOpenFileUri } from '../../webview/security';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
+import { resolvePathUnderWorkspaceUri } from '../../utils/remoteEnvironment';
 import {
     InspectorErrorView,
     InspectorRunDetail,
@@ -32,7 +33,7 @@ import {
     InspectorStackLink
 } from './types';
 
-function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?: string): InspectorErrorView | undefined {
+function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: string | vscode.Uri): InspectorErrorView | undefined {
     if (!err) {
         return undefined;
     }
@@ -44,17 +45,28 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRootPath?:
     ];
     const stackLinks: InspectorStackLink[] = [];
     const seen = new Set<string>();
+    const isRemoteRoot = workspaceRoot instanceof vscode.Uri && workspaceRoot.scheme !== 'file';
+    const workspaceRootFsPath = typeof workspaceRoot === 'string'
+        ? workspaceRoot
+        : (workspaceRoot && workspaceRoot.scheme === 'file' ? workspaceRoot.fsPath : undefined);
     for (const loc of rawLocations) {
         try {
             const isWinAbs = /^[A-Za-z]:[\\/]/.test(loc.filePath);
-            const isAbs = isWinAbs || path.isAbsolute(loc.filePath);
+            const isAbs = isWinAbs || path.isAbsolute(loc.filePath) || loc.filePath.startsWith('/');
             const resolvedPath = isAbs
                 ? loc.filePath
-                : (workspaceRootPath ? path.resolve(workspaceRootPath, loc.filePath) : loc.filePath);
-            if (!isAbs && !path.isAbsolute(resolvedPath)) {
+                : (workspaceRootFsPath
+                    ? path.resolve(workspaceRootFsPath, loc.filePath)
+                    : (isRemoteRoot
+                        ? path.posix.resolve(workspaceRoot.path || '/', loc.filePath.replace(/\\/g, '/'))
+                        : loc.filePath));
+            if (!isAbs && !isRemoteRoot && !path.isAbsolute(resolvedPath)) {
                 continue;
             }
-            const uri = vscode.Uri.file(resolvedPath).toString();
+            const uri = resolvePathUnderWorkspaceUri(loc.filePath, workspaceRoot);
+            if (!uri) {
+                continue;
+            }
             const key = `${uri}:${loc.line}`;
             if (seen.has(key)) {
                 continue;
@@ -217,12 +229,12 @@ export function buildInspectorSnapshot(
             }
         }
 
-        let workspaceRootPath: string | undefined;
-        if (selectedRun.workspaceId && selectedRun.workspaceId.startsWith('file:')) {
+        let workspaceRoot: vscode.Uri | undefined;
+        if (selectedRun.workspaceId && /^(?:file|vscode-remote):/i.test(selectedRun.workspaceId)) {
             try {
-                workspaceRootPath = vscode.Uri.parse(selectedRun.workspaceId).fsPath;
+                workspaceRoot = vscode.Uri.parse(selectedRun.workspaceId);
             } catch {
-                workspaceRootPath = undefined;
+                workspaceRoot = undefined;
             }
         }
         const deletedCanonicalUris = new Set<string>();
@@ -293,9 +305,9 @@ export function buildInspectorSnapshot(
                     steps: sc.steps.map(st => ({
                         ...st,
                         output: st.output ? stripAnsi(st.output) : undefined,
-                        error: enrichErrorForView(st.error, workspaceRootPath)
+                        error: enrichErrorForView(st.error, workspaceRoot)
                     })),
-                    error: enrichErrorForView(sc.error, workspaceRootPath),
+                    error: enrichErrorForView(sc.error, workspaceRoot),
                     output: stripAnsi(sc.output)
                 };
             }),
@@ -303,7 +315,7 @@ export function buildInspectorSnapshot(
             outputTruncated: selectedRun.outputTruncated,
             outputOmittedChars: selectedRun.outputOmittedChars,
             memoryTrimmed: selectedRun.memoryTrimmed,
-            processError: enrichErrorForView(selectedRun.processError, workspaceRootPath),
+            processError: enrichErrorForView(selectedRun.processError, workspaceRoot),
             lateDiagnostics: selectedRun.lateDiagnostics ? [...selectedRun.lateDiagnostics] : undefined
         };
     }

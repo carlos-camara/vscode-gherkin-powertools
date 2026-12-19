@@ -9,12 +9,15 @@ import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
 import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
 import { resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
+import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
     extensionVersion: string;
     vscodeVersion: string;
     operatingSystem: string;
+    remoteEnvironment: string;
+    workspaceSchemes: string[];
     workspaceFolderCount: number;
     stepGlobs: string[];
     ignoreGlobs: string[];
@@ -76,6 +79,8 @@ export class DiagnosticEngine {
         const workspaceFolderCount = workspaceFolders.length;
 
         const mainFolder = workspaceFolders[0]?.uri;
+        const remoteEnvironment = getRemoteEnvironmentLabel(mainFolder);
+        const workspaceSchemes = Array.from(new Set(workspaceFolders.map(f => f.uri.scheme))).sort();
         const config = configService ? configService.getConfiguration(mainFolder) : {
             behave: {
                 stepGlobs: ['**/steps/**/*.py', '**/features/steps/**/*.py'],
@@ -206,6 +211,17 @@ export class DiagnosticEngine {
             recommendations.push('Open a project folder containing .feature and Python step files.');
         }
 
+        if (workspaceFolders.some(f => isVirtualWorkspaceUri(f.uri))) {
+            warnings.push(`Virtual workspace detected (${workspaceSchemes.join(', ')}): Behave test execution and debugging are unavailable without a local or remote OS host.`);
+            recommendations.push('Open this repository locally or in WSL, Remote-SSH, Dev Containers, or GitHub Codespaces to run or debug Behave scenarios.');
+        }
+
+        const configuredLocalExe = (config.behave as { localExecutable?: string }).localExecutable;
+        if (configuredLocalExe && isCrossPlatformPathMismatch(configuredLocalExe, mainFolder)) {
+            warnings.push(`Configured localExecutable uses a Windows drive path inside a remote (${remoteEnvironment}) workspace.`);
+            recommendations.push('Update gherkinPowerTools.behave.localExecutable to a path that exists inside the remote host environment.');
+        }
+
         if (featureFilesCount === 0 && workspaceFolderCount > 0) {
             warnings.push('No .feature files were found in the workspace.');
             recommendations.push('Ensure your Gherkin feature files end with .feature extension.');
@@ -274,6 +290,8 @@ export class DiagnosticEngine {
             extensionVersion,
             vscodeVersion,
             operatingSystem,
+            remoteEnvironment,
+            workspaceSchemes,
             workspaceFolderCount,
             stepGlobs,
             ignoreGlobs,
@@ -305,6 +323,7 @@ export class DiagnosticEngine {
         lines.push(`Extension Version : ${report.extensionVersion}`);
         lines.push(`VS Code Version   : ${report.vscodeVersion}`);
         lines.push(`OS & Architecture : ${report.operatingSystem}`);
+        lines.push(`Remote Context    : ${report.remoteEnvironment}${report.workspaceSchemes.length > 0 ? ` [${report.workspaceSchemes.join(', ')}]` : ''}`);
         lines.push(`Workspace Folders : ${report.workspaceFolderCount}`);
         lines.push('');
         lines.push('--- DISCOVERY & INDEXING ---');

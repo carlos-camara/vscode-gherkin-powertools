@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ConfigurationService } from '../configuration';
+import { resolvePathUnderWorkspaceUri } from '../utils/remoteEnvironment';
+import { getUriBaseName } from '../utils/sourceNavigation';
 import {
     classifyRunnerOutputFailure,
     runBehaveForTestRun
@@ -70,7 +72,7 @@ export class BehaveEventNormalizer {
 
     constructor(
         private readonly runId: string,
-        private readonly workspaceRootFsPath?: string
+        private readonly workspaceRoot?: string | vscode.Uri
     ) {}
 
     public getActiveScenarioId(): string | undefined {
@@ -432,7 +434,7 @@ export class BehaveEventNormalizer {
         return {
             uri: featureUri,
             line,
-            displayPath: path.basename(vscode.Uri.parse(featureUri).fsPath)
+            displayPath: getUriBaseName(vscode.Uri.parse(featureUri))
         };
     }
 
@@ -489,20 +491,7 @@ export class BehaveEventNormalizer {
     }
 
     private toFileUriString(filePath: string): string | undefined {
-        const trimmed = filePath.trim();
-        if (!trimmed) {
-            return undefined;
-        }
-        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
-            return trimmed;
-        }
-        if (path.isAbsolute(trimmed)) {
-            return vscode.Uri.file(trimmed).toString();
-        }
-        if (this.workspaceRootFsPath) {
-            return vscode.Uri.file(path.resolve(this.workspaceRootFsPath, trimmed)).toString();
-        }
-        return undefined;
+        return resolvePathUnderWorkspaceUri(filePath, this.workspaceRoot);
     }
 }
 
@@ -527,7 +516,7 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
     }
 
     public async runTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
-        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri.fsPath);
+        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri);
         let capturedOutput = '';
         let executionEventsEmitted = 0;
 
@@ -608,7 +597,7 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
     }
 
     public async debugTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
-        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri.fsPath);
+        const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri);
         let executionEventsEmitted = 0;
 
         const onDebugEvent = (rawEvent: BehaveRawEvent) => {

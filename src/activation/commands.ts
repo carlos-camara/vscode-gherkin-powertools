@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
 import { GherkinPowerToolsCommands } from '../commands';
 import { ConfigurationService } from '../configuration';
 import { StepRefactoringService } from '../refactoring';
@@ -15,7 +14,7 @@ import { createStepDefinition } from '../codeAction';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { ImpactReport } from '../impactAnalysis';
 import { parseGherkin } from '../parser';
-import { getUriBaseName, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
+import { getUriBaseName, isFeatureResourceUri, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
 
 /**
  * Resolves the exact 1-based Behave target line (Scenario, Scenario Outline, or
@@ -215,12 +214,12 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         vscode.commands.registerCommand('gherkinPowerTools.runFeature', async (uri?: vscode.Uri) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to run it.");
                 return;
             }
             if (await isDeletedWorkspaceFeatureFile(finalUri)) {
-                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
                 return;
             }
             return runBehave(finalUri, undefined, configService);
@@ -230,12 +229,12 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (!checkWorkspaceTrust()) return;
             const activeEditor = vscode.window.activeTextEditor;
             const finalUri = uri || activeEditor?.document.uri;
-            if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to run a scenario.");
                 return;
             }
             if (await isDeletedWorkspaceFeatureFile(finalUri)) {
-                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
                 return;
             }
             let finalLine = line;
@@ -266,12 +265,12 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (!checkWorkspaceTrust()) return false;
             const activeEditor = vscode.window.activeTextEditor;
             const finalUri = uri || activeEditor?.document.uri;
-            if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to debug a scenario.");
                 return false;
             }
             if (await isDeletedWorkspaceFeatureFile(finalUri)) {
-                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
                 return false;
             }
             let finalLine = line;
@@ -288,12 +287,12 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         vscode.commands.registerCommand('gherkinPowerTools.debugFeature', async (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
             if (!checkWorkspaceTrust()) return false;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (!finalUri || !finalUri.fsPath.endsWith('.feature')) {
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to debug it.");
                 return false;
             }
             if (await isDeletedWorkspaceFeatureFile(finalUri)) {
-                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(finalUri.fsPath)}.`);
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
                 return false;
             }
             return debugBehave(finalUri, undefined, configService, onEvent, token, preSnapshottedAdditionalArgs);
@@ -304,7 +303,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (!checkWorkspaceTrust()) return;
             const activeEditor = vscode.window.activeTextEditor;
             const uri = activeEditor?.document.uri;
-            if (uri && (activeEditor.document.languageId === 'feature' || uri.fsPath.endsWith('.feature'))) {
+            if (uri && (activeEditor.document.languageId === 'feature' || isFeatureResourceUri(uri))) {
                 await runBehaveWithPrompt(uri, undefined, configService);
             } else {
                 const folders = vscode.workspace.workspaceFolders;

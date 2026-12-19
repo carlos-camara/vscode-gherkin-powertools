@@ -7,6 +7,13 @@ import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { BoundedAsyncProbeCache, probeFileStat } from './utils/asyncFs';
+import {
+    getRemoteEnvironmentLabel,
+    isCrossPlatformPathMismatch,
+    resolveRelativeExecutionTargetPath,
+    validateExecutionWorkspaceHost
+} from './utils/remoteEnvironment';
+import { getUriBaseName } from './utils/sourceNavigation';
 import { stripAnsi } from './executionInspector/core';
 
 export type ExecutionFrameworkId = 'behave' | string;
@@ -590,17 +597,21 @@ export interface ProcessFailureDiagnostic {
 
 export function classifySpawnError(
     err: unknown,
-    executable: string
+    executable: string,
+    remoteName: string | undefined = vscode.env.remoteName
 ): ProcessFailureDiagnostic {
     const errObj = err as (Error & { code?: string }) | undefined;
     const rawMsg = errObj instanceof Error ? errObj.message : String(err ?? 'Unknown spawn error');
     const code = typeof errObj?.code === 'string' ? errObj.code : undefined;
+    const remoteHint = remoteName && remoteName.trim().length > 0
+        ? ` In remote "${remoteName.trim()}" workspaces, ensure the interpreter is installed on the remote host rather than your local machine.`
+        : '';
 
     if (code === 'ENOENT' || /\bENOENT\b/i.test(rawMsg)) {
         return {
             kind: 'missing_executable',
             code: 'ENOENT',
-            message: `Executable "${executable}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".`,
+            message: `Executable "${executable}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".${remoteHint}`,
             rawDetail: rawMsg
         };
     }
@@ -610,7 +621,7 @@ export function classifySpawnError(
         return {
             kind: 'permission_denied',
             code: permCode,
-            message: `Permission denied when launching "${executable}" (${permCode}). Verify execute permissions or OS security policy for this executable.`,
+            message: `Permission denied when launching "${executable}" (${permCode}). Verify execute permissions or OS security policy for this executable.${remoteHint}`,
             rawDetail: rawMsg
         };
     }
@@ -618,7 +629,7 @@ export function classifySpawnError(
     return {
         kind: 'spawn_error',
         code,
-        message: `Failed to start Behave with "${executable}": ${rawMsg}`,
+        message: `Failed to start Behave with "${executable}": ${rawMsg}${remoteHint}`,
         rawDetail: rawMsg
     };
 }
@@ -728,6 +739,15 @@ async function validateExplicitExecutable(
         );
     }
 
+    if (isCrossPlatformPathMismatch(executable, uri)) {
+        const envLabel = getRemoteEnvironmentLabel(uri);
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} uses a Windows drive path ("${executable}") that is unavailable on the remote ${envLabel} host. Configure an interpreter path that exists inside the remote environment.`
+        );
+    }
+
     // Validate explicit local filesystem paths on file:// URIs instead of silently falling back.
     // Remote/virtual schemes skip local fs probes cleanly so remote paths are preserved.
     if (uri.scheme === 'file' && isExplicitFilesystemPath(executable)) {
@@ -738,12 +758,15 @@ async function validateExplicitExecutable(
                 resolvedPath = path.resolve(folder.uri.fsPath, resolvedPath);
             }
         }
+        const remoteSuffix = vscode.env.remoteName
+            ? ` in the remote "${vscode.env.remoteName}" environment. Verify that the interpreter is installed on the remote host.`
+            : '.';
         const probe = await probeFileStat(resolvedPath);
         if (probe.kind === 'missing') {
             throw new InvalidExecutionExecutableError(
                 source,
                 executable,
-                `${label} points to a path that does not exist: "${executable}".`
+                `${label} points to a path that does not exist: "${executable}"${remoteSuffix}`
             );
         }
         if (probe.kind === 'directory') {
@@ -947,10 +970,7 @@ export async function resolveBehaveExecutionDetails(
 
     const additionalArgs = [...additionalArgsSnapshot];
 
-    let pathArg = uri.fsPath;
-    if (workspaceFolder) {
-        pathArg = './' + vscode.workspace.asRelativePath(uri, false);
-    }
+    let pathArg = resolveRelativeExecutionTargetPath(uri, workspaceFolder);
 
     if (line !== undefined) {
         pathArg = `${pathArg}:${line}`;
@@ -997,6 +1017,11 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
         vscode.window.showErrorMessage('Open a workspace to execute tests.');
         return;
     }
+    const hostCheck = validateExecutionWorkspaceHost(workspaceFolder, uri);
+    if (!hostCheck.supported) {
+        vscode.window.showErrorMessage(hostCheck.reason);
+        return;
+    }
 
     const reservation = tryReserveExecution(uri, line, 'task', workspaceFolder);
     if (!reservation) {
@@ -1023,7 +1048,7 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
             return;
         }
         if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
-            vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
+            vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
             return;
         }
 
@@ -1163,8 +1188,13 @@ export async function debugBehave(
         return false;
     }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+    const hostCheck = validateExecutionWorkspaceHost(workspaceFolder, uri);
+    if (!hostCheck.supported) {
+        vscode.window.showErrorMessage(hostCheck.reason);
+        return false;
+    }
     if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
-        vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${path.basename(uri.fsPath)}.`);
+        vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
         return false;
     }
     const reservation = tryReserveExecution(uri, line, 'debug', workspaceFolder);
@@ -1201,7 +1231,7 @@ export async function debugBehave(
 
         const additionalArgs = [...launchAdditionalArgs];
 
-        let pathArg = './' + vscode.workspace.asRelativePath(uri, false);
+        let pathArg = resolveRelativeExecutionTargetPath(uri, workspaceFolder);
         if (line !== undefined) {
             pathArg = `${pathArg}:${line}`;
         }
@@ -1491,6 +1521,16 @@ export async function runBehaveForTestRun(
         onOutput('\r\n\x1b[31mError: Cannot run Behave against a file outside of a workspace folder.\x1b[0m\r\n');
         return null;
     }
+    const hostCheck = validateExecutionWorkspaceHost(workspaceFolder, uri);
+    if (!hostCheck.supported) {
+        onDiagnostic?.({
+            kind: 'spawn_error',
+            code: 'ERR_UNSUPPORTED_WORKSPACE_HOST',
+            message: hostCheck.reason
+        });
+        onOutput(`\r\n\x1b[31m[Gherkin PowerTools] ${hostCheck.reason}\x1b[0m\r\n`);
+        return null;
+    }
 
     // Reserve scoped execution slot synchronously before any async setup (interpreter lookup / activation)
     const ownsReservation = !existingReservation;
@@ -1511,6 +1551,11 @@ export async function runBehaveForTestRun(
             details = await resolveBehaveExecutionDetails(uri, line, configService, launchAdditionalArgs);
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            onDiagnostic?.({
+                kind: err instanceof InvalidExecutionExecutableError ? 'missing_executable' : 'spawn_error',
+                code: err instanceof InvalidExecutionExecutableError ? 'ENOENT' : undefined,
+                message: msg
+            });
             onOutput(`\r\n\x1b[31m[Gherkin PowerTools] Failed to resolve Python/Behave execution details: ${msg}\x1b[0m\r\n`);
             return null;
         }
