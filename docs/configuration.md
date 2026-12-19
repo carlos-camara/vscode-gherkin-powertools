@@ -297,9 +297,11 @@ Only files located directly at the workspace folder root are loaded (and directo
 ### Error Handling & Safe Fallback
 Project configuration load outcomes are explicitly classified so access failures never look like a missing file:
 - **Not Found (`not_found`):** Normal state when no project config file exists; VS Code settings and defaults apply silently.
-- **Permission Denied (`permission`) / I/O or Remote Error (`io_error`):** Emits an actionable error diagnostic (`config-permission-error` / `config-io-error`), logs a warning, surfaces a deduplicated warning notification (or `stderr` warning in the CLI), and safely falls back to VS Code settings and defaults without falling through to shadowed aliases.
-- **Invalid JSON (`invalid_json`):** Emits an inline error diagnostic (`config-invalid-json`) with parser details and approximate line/column location, safely falling back to VS Code settings and defaults.
-- **Schema Validation Error (`schema_error`):** Emits per-property error diagnostics (`config-schema-error`); valid properties still apply while invalid fields fall back safely to VS Code settings and defaults.
+- **Permission Denied (`permission`) / I/O or Remote Error (`io_error`):** Emits an actionable error diagnostic (`config-permission-error` / `config-io-error`), logs a warning, surfaces a deduplicated warning notification with an **Open Config** button (or `stderr` warning in the CLI), and safely falls back without falling through to shadowed aliases.
+- **Invalid JSON (`invalid_json`):** Emits an inline error diagnostic (`config-invalid-json`) with redacted parser details and approximate line/column location, safely falling back to VS Code settings and defaults.
+- **Schema Validation Error (`schema_error`):** Emits section-accurate per-property error diagnostics (`config-schema-error`) with the workspace resource label (e.g. `my-project/.gherkin-powertoolsrc.json`), the full dotted invalid key (e.g. `indentation.steps`), the expected type/range/allowed values, and the safe received type without ever echoing raw secret values.
+  Multiple errors are summarized concisely across Problems, Diagnostics Reports (with an **Open Config** button), and CLI warnings, while valid properties still apply cleanly.
+- **Safe Navigation:** Opening configuration files from error notifications or diagnostics validates the URI scheme (`file:`, `vscode-remote:`, `vscode-vfs:`, `untitled:`) and jumps directly to the offending key range without executing untrusted URIs.
 
 Deleting or fixing a failing file immediately clears stale diagnostics and restores normal resolution.
 

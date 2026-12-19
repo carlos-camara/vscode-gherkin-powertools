@@ -1,10 +1,12 @@
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { isAllowedOpenFileUri } from './webview/security';
 import { logger } from './logger';
 import {
     ConfigLoadErrorCategory,
     ConfigLoadStatus,
+    ConfigValidationError,
     PRIMARY_PROJECT_CONFIG_FILENAME,
     ProjectConfiguration,
     classifyConfigFsError,
@@ -12,7 +14,7 @@ import {
     joinConfigChildUri
 } from './projectConfigResolution';
 
-export type { ConfigLoadErrorCategory, ConfigLoadStatus, ProjectConfiguration };
+export type { ConfigLoadErrorCategory, ConfigLoadStatus, ConfigValidationError, ProjectConfiguration };
 
 interface Configuration {
     indentation: { steps: number; };
@@ -54,9 +56,284 @@ const PROFILES: Record<string, Partial<Configuration>> = {
         docStrings: { alignToKeyword: true, formatJson: 'auto' }
     }
 };
-interface ConfigError {
+export type ConfigError = ConfigValidationError;
+
+const VALID_ROOT_SECTIONS = [
+    'profile',
+    'indentation',
+    'tables',
+    'docStrings',
+    'tags',
+    'emptyLines',
+    'formatter',
+    'linter',
+    'rules',
+    'behave'
+] as const;
+
+const VALID_PROFILE_NAMES = ['custom', 'strict', 'team', 'minimal', 'legacy'] as const;
+const VALID_LINTER_ENABLED_RULES = [
+    'MISSING_COLON',
+    'INVALID_KEYWORD',
+    'SEMANTIC_ERROR',
+    'TABLE_INCONSISTENCY',
+    'UNDEFINED_STEP',
+    'AMBIGUOUS_STEP'
+] as const;
+
+/**
+ * Returns a safe, non-sensitive type label for any JSON value without ever
+ * echoing the raw value itself (preventing accidental exposure of secrets).
+ */
+export function describeConfigValueType(value: unknown): string {
+    if (value === null) {
+        return 'null';
+    }
+    if (Array.isArray(value)) {
+        return 'array';
+    }
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) {
+            return 'non-finite number';
+        }
+        return Number.isInteger(value) ? 'integer' : 'number';
+    }
+    return typeof value;
+}
+
+/**
+ * Redacts secret-like tokens, credentials, and private-key snippets that could
+ * appear in raw JSON parse errors or filesystem messages before surfacing them
+ * to users or logs.
+ */
+export function redactConfigErrorText(text: string): string {
+    if (!text) {
+        return text;
+    }
+    return text
+        .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '<redacted-private-key>')
+        .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 <redacted>')
+        .replace(/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g, '<redacted-key>')
+        .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b/g, '<redacted-token>')
+        .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}\b/g, '<redacted-token>')
+        .replace(
+            /("(?:[^"]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)[^"]*)"\s*:\s*)"[^"]*"/gi,
+            '$1"<redacted>"'
+        )
+        .replace(
+            /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+            '$1<redacted>'
+        );
+}
+
+/**
+ * Formats a safe, workspace-relative resource label (e.g. `my-app/.gherkin-powertoolsrc.json`)
+ * without exposing local user home directories or full filesystem paths.
+ */
+export function formatConfigResourceLabel(
+    workspaceFolder?: vscode.WorkspaceFolder,
+    fileName: string = PRIMARY_PROJECT_CONFIG_FILENAME
+): string {
+    const cleanFile = (fileName || PRIMARY_PROJECT_CONFIG_FILENAME).trim();
+    const folderName = workspaceFolder?.name?.trim();
+    return folderName ? `${folderName}/${cleanFile}` : cleanFile;
+}
+
+/**
+ * Safely opens a configuration URI in VS Code after validating its scheme via
+ * `isAllowedOpenFileUri` (`file:`, `vscode-remote:`, `vscode-vfs:`, `untitled:`).
+ * Never throws or opens disallowed schemes (such as `http:`, `javascript:`, or `command:`).
+ */
+export async function openConfigurationSafely(
+    uri: vscode.Uri | undefined,
+    range?: vscode.Range
+): Promise<boolean> {
+    if (!uri) {
+        return false;
+    }
+    const allowedUri = isAllowedOpenFileUri(uri.toString());
+    if (!allowedUri) {
+        logger.warn(`ConfigurationService: Blocked navigation to disallowed configuration URI scheme "${uri.scheme}".`);
+        return false;
+    }
+    try {
+        const doc = await vscode.workspace.openTextDocument(allowedUri);
+        const maxLine = Math.max(0, doc.lineCount - 1);
+        let selection: vscode.Range | undefined;
+        if (range) {
+            const startLine = Math.min(Math.max(0, range.start.line), maxLine);
+            const endLine = Math.min(Math.max(startLine, range.end.line), maxLine);
+            const startLineLen = doc.lineAt(startLine).text.length;
+            const endLineLen = doc.lineAt(endLine).text.length;
+            selection = new vscode.Range(
+                startLine,
+                Math.min(Math.max(0, range.start.character), startLineLen),
+                endLine,
+                Math.min(Math.max(0, range.end.character), endLineLen)
+            );
+        }
+        await vscode.window.showTextDocument(doc, {
+            preview: false,
+            ...(selection ? { selection } : {})
+        });
+        return true;
+    } catch (err) {
+        logger.warn(`ConfigurationService: Unable to open configuration file safely: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+    }
+}
+
+/**
+ * Locates the line and character span of a dotted configuration key path (e.g. `linter.enabled`
+ * or `behave.execution.executable`) inside raw JSON text by matching parent section context
+ * before falling back to the leaf key or line 0.
+ */
+export function findConfigKeyRange(
+    fileContent: string,
+    dottedPath: string,
+    fallbackKey?: string
+): vscode.Range {
+    const lines = fileContent.split(/\r?\n/);
+    const segments = dottedPath.split('.').filter(s => s.length > 0 && s !== 'root');
+
+    const findQuotedKeyInRange = (keyName: string, startLine: number, endLine: number): { line: number; col: number; endCol: number } | undefined => {
+        const token = `"${keyName}"`;
+        for (let i = startLine; i <= endLine && i < lines.length; i++) {
+            const idx = lines[i].indexOf(token);
+            if (idx >= 0) {
+                const after = lines[i].slice(idx + token.length);
+                if (/^\s*:/.test(after)) {
+                    return { line: i, col: idx, endCol: idx + token.length };
+                }
+            }
+        }
+        return undefined;
+    };
+
+    let searchStart = 0;
+    let searchEnd = Math.max(0, lines.length - 1);
+
+    // Narrow down through parent object sections (`linter` -> `enabled`, `behave` -> `execution` -> `executable`)
+    for (let s = 0; s < segments.length - 1; s++) {
+        const parentHit = findQuotedKeyInRange(segments[s], searchStart, searchEnd);
+        if (!parentHit) {
+            break;
+        }
+        // Estimate enclosing block end via brace depth starting at parentHit.line
+        let depth = 0;
+        let sawOpenBrace = false;
+        let blockEnd = searchEnd;
+        for (let i = parentHit.line; i <= searchEnd && i < lines.length; i++) {
+            const lineText = lines[i];
+            let inString = false;
+            let escaped = false;
+            for (let c = 0; c < lineText.length; c++) {
+                const ch = lineText[c];
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (ch === '\\' && inString) {
+                    escaped = true;
+                    continue;
+                }
+                if (ch === '"') {
+                    inString = !inString;
+                    continue;
+                }
+                if (inString) {
+                    continue;
+                }
+                if (ch === '{') {
+                    depth++;
+                    sawOpenBrace = true;
+                } else if (ch === '}') {
+                    depth--;
+                    if (sawOpenBrace && depth <= 0) {
+                        blockEnd = i;
+                        break;
+                    }
+                }
+            }
+            if (sawOpenBrace && depth <= 0) {
+                break;
+            }
+        }
+        searchStart = parentHit.line;
+        searchEnd = blockEnd;
+    }
+
+    const leafKey = segments.length > 0 ? segments[segments.length - 1] : fallbackKey;
+    if (leafKey) {
+        const scopedHit = findQuotedKeyInRange(leafKey, searchStart, searchEnd);
+        if (scopedHit) {
+            return new vscode.Range(scopedHit.line, scopedHit.col, scopedHit.line, scopedHit.endCol);
+        }
+        const globalHit = findQuotedKeyInRange(leafKey, 0, Math.max(0, lines.length - 1));
+        if (globalHit) {
+            return new vscode.Range(globalHit.line, globalHit.col, globalHit.line, globalHit.endCol);
+        }
+    }
+
+    const firstLineLen = Math.min((lines[0] ?? '').length || 100, 100);
+    return new vscode.Range(0, 0, 0, firstLineLen);
+}
+
+function buildConfigError(params: {
     key: string;
-    message: string;
+    path: string;
+    expected: string;
+    receivedType?: string;
+    resource?: string;
+    customMessage?: string;
+}): ConfigValidationError {
+    const safeKey = redactConfigErrorText(params.key);
+    const safePath = redactConfigErrorText(params.path);
+    const prefix = params.resource ? `[${params.resource}] ` : '';
+    const baseMessage = params.customMessage
+        ? redactConfigErrorText(params.customMessage)
+        : params.receivedType
+            ? `Invalid "${safePath}": expected ${params.expected} (received ${params.receivedType}).`
+            : `Invalid "${safePath}": expected ${params.expected}.`;
+
+    return {
+        key: safeKey,
+        path: safePath,
+        expected: params.expected,
+        ...(params.receivedType ? { receivedType: params.receivedType } : {}),
+        ...(params.resource ? { resource: params.resource } : {}),
+        message: `${prefix}${baseMessage}`
+    };
+}
+
+function formatMultiValidationSummary(
+    resourceLabel: string,
+    errors: readonly ConfigValidationError[],
+    usingLastValidSnapshot: boolean
+): string {
+    const suffix = usingLastValidSnapshot
+        ? ' Keeping last valid project configuration active.'
+        : '';
+    if (errors.length === 1) {
+        return `${errors[0].message}${suffix}`;
+    }
+    const maxListed = 3;
+    const keysPreview = errors
+        .slice(0, maxListed)
+        .map(e => e.path)
+        .join(', ');
+    const extraKeys = errors.length > maxListed ? `, +${errors.length - maxListed} more` : '';
+    const detailsPreview = errors
+        .slice(0, maxListed)
+        .map(e => {
+            const stripped = e.resource && e.message.startsWith(`[${e.resource}] `)
+                ? e.message.slice(e.resource.length + 3)
+                : e.message;
+            return stripped;
+        })
+        .join(' ');
+    const moreDetails = errors.length > maxListed ? ` (+${errors.length - maxListed} more error${errors.length - maxListed === 1 ? '' : 's'})` : '';
+    return `[${resourceLabel}] ${errors.length} validation errors (${keysPreview}${extraKeys}): ${detailsPreview}${moreDetails}${suffix}`;
 }
 
 /**
@@ -64,32 +341,62 @@ interface ConfigError {
  * Respects precedence when baseConfig is provided (Project > Workspace > User > Default).
  * Extracted to allow CLI/testing usage without depending on VS Code API.
  */
-export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration): { errors: ConfigError[], config: Configuration } {
+export function validateAndMergeConfig(
+    parsed: any,
+    baseConfig?: Configuration,
+    options?: { resource?: string }
+): { errors: ConfigError[], config: Configuration } {
     const errors: ConfigError[] = [];
     const config: Configuration = JSON.parse(JSON.stringify(baseConfig || DEFAULT_CONFIG));
+    const resource = options?.resource;
 
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        errors.push({ key: 'root', message: 'Configuration must be a JSON object.' });
+        errors.push(buildConfigError({
+            key: 'root',
+            path: 'root',
+            expected: 'a JSON object',
+            receivedType: describeConfigValueType(parsed),
+            resource
+        }));
         return { errors, config };
     }
 
-    const validSections = ['profile', 'indentation', 'tables', 'docStrings', 'tags', 'emptyLines', 'formatter', 'linter', 'rules', 'behave'];
+    const validSections: readonly string[] = VALID_ROOT_SECTIONS;
 
     for (const key of Object.keys(parsed)) {
         if (!validSections.includes(key)) {
-            errors.push({ key, message: `Unknown configuration section: "${key}".` });
+            const expected = `one of: ${validSections.join(', ')}`;
+            errors.push(buildConfigError({
+                key,
+                path: key,
+                expected,
+                resource,
+                customMessage: `Unknown configuration section "${key}": expected ${expected}.`
+            }));
             continue;
         }
 
         if (key === 'profile') {
             if (typeof parsed[key] !== 'string' || !PROFILES[parsed[key]]) {
-                errors.push({ key, message: `"profile" must be one of: custom, strict, team, minimal, legacy.` });
+                errors.push(buildConfigError({
+                    key,
+                    path: 'profile',
+                    expected: `one of: ${VALID_PROFILE_NAMES.join(', ')}`,
+                    receivedType: describeConfigValueType(parsed[key]),
+                    resource
+                }));
             }
             continue; // Applied before validation
         }
 
         if (typeof parsed[key] !== 'object' || parsed[key] === null || Array.isArray(parsed[key])) {
-            errors.push({ key, message: `Section "${key}" must be an object.` });
+            errors.push(buildConfigError({
+                key,
+                path: key,
+                expected: 'a JSON object',
+                receivedType: describeConfigValueType(parsed[key]),
+                resource
+            }));
             continue;
         }
 
@@ -97,128 +404,265 @@ export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration):
 
         if (key === 'indentation') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `indentation.${subKey}`;
                 if (subKey === 'steps') {
-                    if (typeof section[subKey] !== 'number') {
-                        errors.push({ key: subKey, message: `"indentation.steps" must be a number.` });
+                    const val = section[subKey];
+                    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 8) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'an integer between 0 and 8',
+                            receivedType: describeConfigValueType(val),
+                            resource
+                        }));
                     } else {
-                        config.indentation.steps = section[subKey];
+                        config.indentation.steps = val;
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in indentation: "${subKey}".` });
+                    const expected = 'steps';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'tables') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `tables.${subKey}`;
                 if (subKey === 'alignToKeyword') {
                     if (typeof section[subKey] !== 'boolean') {
-                        errors.push({ key: subKey, message: `"tables.alignToKeyword" must be a boolean.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a boolean (true or false)',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.tables.alignToKeyword = section[subKey];
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in tables: "${subKey}".` });
+                    const expected = 'alignToKeyword';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'docStrings') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `docStrings.${subKey}`;
                 if (subKey === 'alignToKeyword') {
                     if (typeof section[subKey] !== 'boolean') {
-                        errors.push({ key: subKey, message: `"docStrings.alignToKeyword" must be a boolean.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a boolean (true or false)',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.docStrings.alignToKeyword = section[subKey];
                     }
                 } else if (subKey === 'formatJson') {
                     if (section[subKey] !== 'tagged' && section[subKey] !== 'auto' && section[subKey] !== 'off') {
-                        errors.push({ key: subKey, message: `"docStrings.formatJson" must be 'tagged', 'auto', or 'off'.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: "one of: 'tagged', 'auto', 'off'",
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.docStrings.formatJson = section[subKey];
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in docStrings: "${subKey}".` });
+                    const expected = 'one of: alignToKeyword, formatJson';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'tags') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `tags.${subKey}`;
                 if (subKey === 'format') {
                     if (section[subKey] !== 'wrap' && section[subKey] !== 'singleLine') {
-                        errors.push({ key: subKey, message: `"tags.format" must be 'wrap' or 'singleLine'.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: "one of: 'wrap', 'singleLine'",
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.tags.format = section[subKey];
                     }
                 } else if (subKey === 'sort') {
                     if (section[subKey] !== 'preserve' && section[subKey] !== 'alphabetical') {
-                        errors.push({ key: subKey, message: `"tags.sort" must be 'preserve' or 'alphabetical'.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: "one of: 'preserve', 'alphabetical'",
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.tags.sort = section[subKey];
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in tags: "${subKey}".` });
+                    const expected = 'one of: format, sort';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'emptyLines') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `emptyLines.${subKey}`;
                 if (subKey === 'betweenScenarios') {
-                    if (typeof section[subKey] !== 'number') {
-                        errors.push({ key: subKey, message: `"emptyLines.betweenScenarios" must be a number.` });
+                    const val = section[subKey];
+                    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 3) {
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'an integer between 0 and 3',
+                            receivedType: describeConfigValueType(val),
+                            resource
+                        }));
                     } else {
-                        config.emptyLines.betweenScenarios = section[subKey];
+                        config.emptyLines.betweenScenarios = val;
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in emptyLines: "${subKey}".` });
+                    const expected = 'betweenScenarios';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'formatter') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `formatter.${subKey}`;
                 if (subKey === 'enabled') {
                     if (typeof section[subKey] !== 'boolean') {
-                        errors.push({ key: subKey, message: `"formatter.enabled" must be a boolean.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a boolean (true or false)',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.formatter.enabled = section[subKey];
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in formatter: "${subKey}".` });
+                    const expected = 'enabled';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'linter') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `linter.${subKey}`;
                 if (subKey === 'enabled') {
                     if (typeof section[subKey] !== 'boolean') {
-                        errors.push({ key: subKey, message: `"linter.enabled" must be a boolean.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a boolean (true or false)',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.linter.enabled = section[subKey];
                     }
                 } else if (subKey === 'enabledRules') {
-                    const validRules = ['MISSING_COLON', 'INVALID_KEYWORD', 'SEMANTIC_ERROR', 'TABLE_INCONSISTENCY', 'UNDEFINED_STEP', 'AMBIGUOUS_STEP'];
+                    const validRules: readonly string[] = VALID_LINTER_ENABLED_RULES;
                     if (!Array.isArray(section[subKey]) || !section[subKey].every((r: any) => typeof r === 'string' && validRules.includes(r))) {
-                        errors.push({ key: subKey, message: `"linter.enabledRules" must be an array of valid rule IDs: ${validRules.join(', ')}.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: `an array of rule IDs (${validRules.join(', ')})`,
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         config.linter.enabledRules = section[subKey];
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in linter: "${subKey}".` });
+                    const expected = 'one of: enabled, enabledRules';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         } else if (key === 'rules') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `rules.${subKey}`;
                 if (RULES_REGISTRY[subKey]) {
                     const validation = validateRuleConfigValue(subKey, section[subKey]);
                     if (validation.valid && validation.normalized !== undefined) {
                         config.rules[subKey] = validation.normalized;
                     } else {
-                        errors.push({
+                        errors.push(buildConfigError({
                             key: subKey,
-                            message: validation.error || `"rules.${subKey}" must be a valid severity string or rule configuration object.`
-                        });
+                            path: fullPath,
+                            expected: 'a severity string (error, warning, info, hint, off) or rule configuration object',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource,
+                            customMessage: validation.error || `Invalid "${fullPath}": expected a valid severity string or rule configuration object.`
+                        }));
                     }
                 } else {
-                    errors.push({ key: subKey, message: `Unknown rule ID in rules: "${subKey}".` });
+                    const sampleRules = Object.keys(RULES_REGISTRY).slice(0, 5).join(', ');
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected: `a registered rule ID (e.g., ${sampleRules})`,
+                        resource,
+                        customMessage: `Unknown rule "${fullPath}": expected a registered rule ID (e.g., ${sampleRules}).`
+                    }));
                 }
             }
         } else if (key === 'behave') {
             for (const subKey of Object.keys(section)) {
+                const fullPath = `behave.${subKey}`;
                 if (subKey === 'stepGlobs' || subKey === 'ignoreGlobs' || subKey === 'additionalArguments') {
                     if (!Array.isArray(section[subKey]) || !section[subKey].every((i: any) => typeof i === 'string')) {
-                        errors.push({ key: subKey, message: `"behave.${subKey}" must be an array of strings.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'an array of strings',
+                            receivedType: describeConfigValueType(section[subKey]),
+                            resource
+                        }));
                     } else {
                         if (subKey === 'stepGlobs') { config.behave.stepGlobs = section[subKey]; }
                         if (subKey === 'ignoreGlobs') { config.behave.ignoreGlobs = section[subKey]; }
@@ -227,24 +671,69 @@ export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration):
                 } else if (subKey === 'execution') {
                     const execObj = section[subKey];
                     if (typeof execObj !== 'object' || execObj === null || Array.isArray(execObj)) {
-                        errors.push({ key: subKey, message: `"behave.execution" must be an object.` });
+                        errors.push(buildConfigError({
+                            key: subKey,
+                            path: fullPath,
+                            expected: 'a JSON object with "executable" and/or "arguments"',
+                            receivedType: describeConfigValueType(execObj),
+                            resource
+                        }));
                     } else {
-                        if (typeof execObj.executable === 'string') {
-                            config.behave.execution.executable = execObj.executable;
-                        } else if (execObj.executable !== undefined) {
-                            errors.push({ key: 'execution.executable', message: `"behave.execution.executable" must be a string.` });
-                        }
-
-                        if (Array.isArray(execObj.arguments) && execObj.arguments.every((i: any) => typeof i === 'string')) {
-                            config.behave.execution.arguments = execObj.arguments;
-                        } else if (execObj.arguments !== undefined) {
-                            errors.push({ key: 'execution.arguments', message: `"behave.execution.arguments" must be an array of strings.` });
+                        for (const execKey of Object.keys(execObj)) {
+                            const execPath = `behave.execution.${execKey}`;
+                            if (execKey === 'executable') {
+                                if (typeof execObj.executable === 'string') {
+                                    config.behave.execution.executable = execObj.executable;
+                                } else {
+                                    errors.push(buildConfigError({
+                                        key: 'execution.executable',
+                                        path: execPath,
+                                        expected: 'a string',
+                                        receivedType: describeConfigValueType(execObj.executable),
+                                        resource
+                                    }));
+                                }
+                            } else if (execKey === 'arguments') {
+                                if (Array.isArray(execObj.arguments) && execObj.arguments.every((i: any) => typeof i === 'string')) {
+                                    config.behave.execution.arguments = execObj.arguments;
+                                } else {
+                                    errors.push(buildConfigError({
+                                        key: 'execution.arguments',
+                                        path: execPath,
+                                        expected: 'an array of strings',
+                                        receivedType: describeConfigValueType(execObj.arguments),
+                                        resource
+                                    }));
+                                }
+                            } else {
+                                const expected = 'one of: executable, arguments';
+                                errors.push(buildConfigError({
+                                    key: `execution.${execKey}`,
+                                    path: execPath,
+                                    expected,
+                                    resource,
+                                    customMessage: `Unknown key "${execPath}": expected ${expected}.`
+                                }));
+                            }
                         }
                     }
                 } else if (subKey === 'localExecutable') {
-                    errors.push({ key: subKey, message: `"behave.localExecutable" is a machine-specific override and cannot be defined in the portable project configuration.` });
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected: 'configured only in VS Code User Settings ("gherkinPowerTools.behave.localExecutable")',
+                        resource,
+                        customMessage: `"behave.localExecutable" is a machine-specific override and cannot be defined in the portable project configuration; set "gherkinPowerTools.behave.localExecutable" in VS Code User Settings instead.`
+                    }));
                 } else {
-                    errors.push({ key: subKey, message: `Unknown property in behave: "${subKey}".` });
+                    const expected = 'one of: stepGlobs, ignoreGlobs, additionalArguments, execution';
+                    errors.push(buildConfigError({
+                        key: subKey,
+                        path: fullPath,
+                        expected,
+                        resource,
+                        customMessage: `Unknown key "${fullPath}": expected ${expected}.`
+                    }));
                 }
             }
         }
@@ -307,18 +796,57 @@ export class ConfigurationService {
         }
         this.lastNotifiedAccessError.set(folderKey, signature);
 
-        const message = status.message || 'Unable to load project configuration file.';
+        const message = redactConfigErrorText(status.message || 'Unable to load project configuration file.');
         logger.warn(`ConfigurationService: ${message}`);
         try {
             const showWarn = vscode.window?.showWarningMessage;
             if (typeof showWarn === 'function') {
-                void Promise.resolve(showWarn(message)).catch(() => {
-                    // Ignore UI notification failures in headless/test hosts
-                });
+                const canOpen = Boolean(status.uri && isAllowedOpenFileUri(status.uri.toString()));
+                const prompt = canOpen
+                    ? showWarn(message, 'Open Config')
+                    : showWarn(message);
+                void Promise.resolve(prompt)
+                    .then(selection => {
+                        if (selection === 'Open Config' && status.uri) {
+                            return openConfigurationSafely(status.uri);
+                        }
+                        return undefined;
+                    })
+                    .catch(() => {
+                        // Ignore UI notification failures in headless/test hosts
+                    });
             }
         } catch {
             // Ignore UI notification failures in headless/CLI hosts
         }
+    }
+
+    /**
+     * Safely opens the active project configuration file for `uri`, optionally
+     * jumping directly to the specified dotted `keyPath` (or the first reported
+     * schema validation error if `keyPath` is omitted).
+     */
+    public async openProjectConfig(uri?: vscode.Uri, keyPath?: string): Promise<boolean> {
+        const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        const folderKey = this.getFolderKey(workspaceFolder);
+        const projectConfig = this.projectConfigs.get(folderKey);
+        const status = this.loadStatuses.get(folderKey);
+        const targetUri = projectConfig?.uri ?? status?.uri;
+        if (!targetUri) {
+            return false;
+        }
+        let range: vscode.Range | undefined;
+        const content = projectConfig?.content;
+        if (content) {
+            const targetKey = keyPath ?? status?.validationErrors?.[0]?.path;
+            if (targetKey) {
+                range = findConfigKeyRange(content, targetKey, status?.validationErrors?.[0]?.key);
+            } else if (status?.category === 'invalid_json' && projectConfig?.parseError) {
+                const loc = extractJsonParseLocation(content, projectConfig.parseError);
+                range = new vscode.Range(loc.line, loc.col, loc.line, loc.col);
+            }
+        }
+        return openConfigurationSafely(targetUri, range);
     }
 
     public setEventBus(eventBus: WorkspaceEventBus) {
@@ -529,6 +1057,7 @@ export class ConfigurationService {
         const vsCodeConfig = this.getVsCodeSettings(uri, projectProfile);
         const nextTrackedUris: vscode.Uri[] = [];
         const activeLabel = projectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
+        const resourceLabel = formatConfigResourceLabel(workspaceFolder, activeLabel);
 
         if (projectConfig?.shadowedUris && projectConfig.shadowedUris.length > 0) {
             for (const shadowedUri of projectConfig.shadowedUris) {
@@ -559,15 +1088,15 @@ export class ConfigurationService {
                 ? 'permission'
                 : 'io_error';
             const code = projectConfig.readErrorCode || (category === 'permission' ? 'EACCES' : 'EIO');
-            const detail = projectConfig.readError || code;
+            const detail = redactConfigErrorText(projectConfig.readError || code);
             const isRemote = Boolean(projectConfig.isRemoteError || (projectConfig.uri && projectConfig.uri.scheme !== 'file'));
             const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
             const fallbackSuffix = resolved.usingLastValidSnapshot
                 ? 'keeping the last valid project configuration active.'
                 : 'falling back to VS Code settings and defaults.';
             const diagMessage = category === 'permission'
-                ? `Unable to read project configuration "${activeLabel}" (${code}): ${detail}. Check file permissions; ${fallbackSuffix}`
-                : `Unable to read ${isRemote ? 'remote ' : ''}project configuration "${activeLabel}" (${code}): ${detail}. Verify ${isRemote ? 'remote workspace connection' : 'filesystem availability'}; ${fallbackSuffix}`;
+                ? `[${resourceLabel}] Unable to read project configuration (${code}): ${detail}. Check file permissions; ${fallbackSuffix}`
+                : `[${resourceLabel}] Unable to read ${isRemote ? 'remote ' : ''}project configuration (${code}): ${detail}. Verify ${isRemote ? 'remote workspace connection' : 'filesystem availability'}; ${fallbackSuffix}`;
 
             if (projectConfig.uri) {
                 const range = new vscode.Range(0, 0, 0, 100);
@@ -584,6 +1113,7 @@ export class ConfigurationService {
                 category,
                 uri: projectConfig.uri,
                 fileName: activeLabel,
+                resource: resourceLabel,
                 code,
                 message: diagMessage,
                 isRemote,
@@ -604,9 +1134,10 @@ export class ConfigurationService {
         if (isInvalidJson) {
             this.lastNotifiedAccessError.delete(folderKey);
             const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
-            const baseDetail = projectConfig.parseError
-                ? `Invalid JSON in ${activeLabel}: ${projectConfig.parseError}`
-                : `Invalid JSON in ${activeLabel}. Fix JSON syntax to enable team configuration overrides.`;
+            const safeParseError = projectConfig.parseError ? redactConfigErrorText(projectConfig.parseError) : undefined;
+            const baseDetail = safeParseError
+                ? `[${resourceLabel}] Invalid JSON syntax: ${safeParseError}`
+                : `[${resourceLabel}] Invalid JSON syntax. Fix JSON syntax to enable team configuration overrides.`;
             const detail = resolved.usingLastValidSnapshot
                 ? `${baseDetail} Keeping last valid project configuration active until fixed.`
                 : baseDetail;
@@ -629,6 +1160,7 @@ export class ConfigurationService {
                 category: 'invalid_json',
                 uri: projectConfig.uri,
                 fileName: activeLabel,
+                resource: resourceLabel,
                 message: detail,
                 usingLastValidSnapshot: resolved.usingLastValidSnapshot,
                 ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
@@ -684,18 +1216,14 @@ export class ConfigurationService {
             return vsCodeConfig;
         }
 
-        const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig);
+        const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig, { resource: resourceLabel });
         this.lastNotifiedAccessError.delete(folderKey);
 
         if (errors.length > 0) {
             const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config);
             if (projectConfig.uri) {
                 const diagnostics = errors.map(err => {
-                    let line = 0;
-                    const lines = fileContent.split('\n');
-                    const idx = lines.findIndex(l => l.includes(`"${err.key}"`));
-                    if (idx >= 0) { line = idx; }
-                    const range = new vscode.Range(line, 0, line, 100);
+                    const range = findConfigKeyRange(fileContent, err.path, err.key);
                     const diag = new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
                     diag.source = 'Gherkin PowerTools';
                     diag.code = 'config-schema-error';
@@ -711,10 +1239,10 @@ export class ConfigurationService {
                 category: 'schema_error',
                 uri: projectConfig.uri,
                 fileName: activeLabel,
+                resource: resourceLabel,
                 schemaErrorCount: errors.length,
-                message: resolved.usingLastValidSnapshot
-                    ? `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'} (${errors[0].message}); keeping last valid project configuration active.`
-                    : `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'}: ${errors[0].message}`,
+                validationErrors: errors,
+                message: formatMultiValidationSummary(resourceLabel, errors, resolved.usingLastValidSnapshot),
                 usingLastValidSnapshot: resolved.usingLastValidSnapshot,
                 ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
                 shadowedUris: projectConfig.shadowedUris
