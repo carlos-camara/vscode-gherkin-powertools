@@ -279,13 +279,27 @@ export class EnvironmentIndexService implements vscode.Disposable {
         this.cache.delete(key);
     }
 
-    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
-        for (const key of Array.from(this.cache.keys())) {
-            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+    public removeUnderRoot(rootUri: vscode.Uri): boolean {
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+        let removedAny = false;
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
                 this.bumpFileGeneration(key);
-                this.cache.delete(key);
             }
         }
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.cache.delete(key);
+                removedAny = true;
+            }
+        }
+        return removedAny;
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        this.removeUnderRoot(folderUri);
     }
 
     public async ensureInitialized(): Promise<void> {

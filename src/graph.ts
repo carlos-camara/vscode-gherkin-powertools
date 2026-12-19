@@ -473,12 +473,251 @@ export class WorkspaceGraph {
         await previousMutex;
 
         try {
-            if (this.updateRequests.get(uriStr) !== reqId) {
-                return; // Obsolete request
+            if (this.disposed || this.updateRequests.get(uriStr) !== reqId) {
+                return; // Obsolete request or disposed
             }
             const tx = new GraphTransaction(this.currentGeneration);
             await buildFn(tx);
-            this.currentGeneration = tx.commit();
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
+        } finally {
+            resolveMutex!();
+        }
+    }
+
+    private removeSubtreeNodesTx(tx: GraphTransaction, rootUri: vscode.Uri | string): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        const matchingUris = new Set<string>();
+        for (const uriStr of tx.uriToNodes.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                matchingUris.add(uriStr);
+            }
+        }
+        for (const uriStr of tx.parseErrors.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                matchingUris.add(uriStr);
+            }
+        }
+
+        let removedPython = false;
+        for (const uriStr of matchingUris) {
+            const nodeIds = tx.uriToNodes.get(uriStr);
+            if (nodeIds) {
+                for (const id of nodeIds) {
+                    const node = tx.nodes.get(id);
+                    if (node && (node.type === 'PythonFile' || node.type === 'StepDefinition')) {
+                        removedPython = true;
+                        break;
+                    }
+                }
+            }
+            if (!removedPython && uriStr.toLowerCase().endsWith('.py')) {
+                removedPython = true;
+            }
+            this.removeNodesByUriTx(tx, uriStr);
+            tx.parseErrors.delete(uriStr);
+        }
+        return removedPython;
+    }
+
+    private bumpSubtreeRequests(rootUri: vscode.Uri | string): void {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.updateRequests.set(canonicalRoot, (this.updateRequests.get(canonicalRoot) || 0) + 1);
+        for (const uriStr of this.currentGeneration.uriToNodes.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                this.updateRequests.set(uriStr, (this.updateRequests.get(uriStr) || 0) + 1);
+            }
+        }
+        for (const uriStr of this.updateRequests.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                this.updateRequests.set(uriStr, (this.updateRequests.get(uriStr) || 0) + 1);
+            }
+        }
+    }
+
+    /**
+     * Atomically removes all nodes and parse errors under one or more file/directory roots
+     * and re-resolves dependent feature steps if any step definitions were removed.
+     */
+    public async removeSubtrees(
+        rootUris: ReadonlyArray<vscode.Uri>,
+        options?: { stepDefinitionsChanged?: boolean }
+    ): Promise<void> {
+        if (this.disposed || rootUris.length === 0) {
+            return;
+        }
+        for (const rootUri of rootUris) {
+            this.bumpSubtreeRequests(rootUri);
+        }
+
+        const previousMutex = this.commitMutex;
+        let resolveMutex: () => void;
+        this.commitMutex = new Promise(r => resolveMutex = r);
+        await previousMutex;
+
+        try {
+            if (this.disposed) {
+                return;
+            }
+            const tx = new GraphTransaction(this.currentGeneration);
+            let removedPython = Boolean(options?.stepDefinitionsChanged);
+            for (const rootUri of rootUris) {
+                if (this.removeSubtreeNodesTx(tx, rootUri) || rootUri.path.toLowerCase().endsWith('.py')) {
+                    removedPython = true;
+                }
+            }
+            if (removedPython) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
+        } finally {
+            resolveMutex!();
+        }
+    }
+
+    public async removeWorkspaceFolder(folderUri: vscode.Uri): Promise<void> {
+        await this.removeSubtrees([folderUri]);
+    }
+
+    /**
+     * Atomically updates the graph for file/directory renames (or batch creations) inside a
+     * single GraphTransaction: removes all stale nodes under `oldRoots`, indexes newly
+     * eligible step and feature files, and re-resolves impacted steps without exposing an
+     * intermediate ghost or duplicate-definition generation.
+     */
+    public async applyFileRenames(params: {
+        oldRoots: ReadonlyArray<vscode.Uri>;
+        newFeatureUris: ReadonlyArray<vscode.Uri>;
+        newStepUris: ReadonlyArray<vscode.Uri>;
+        stepDefinitionsChanged?: boolean;
+    }): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        if (params.oldRoots.length === 0 && params.newFeatureUris.length === 0 && params.newStepUris.length === 0) {
+            return;
+        }
+
+        for (const oldRoot of params.oldRoots) {
+            this.bumpSubtreeRequests(oldRoot);
+        }
+        const expectedStepReqs = new Map<string, number>();
+        for (const uri of params.newStepUris) {
+            const key = this.getCanonicalUri(uri);
+            const next = (this.updateRequests.get(key) || 0) + 1;
+            this.updateRequests.set(key, next);
+            expectedStepReqs.set(key, next);
+        }
+        const expectedFeatureReqs = new Map<string, number>();
+        for (const uri of params.newFeatureUris) {
+            const key = this.getCanonicalUri(uri);
+            const next = (this.updateRequests.get(key) || 0) + 1;
+            this.updateRequests.set(key, next);
+            expectedFeatureReqs.set(key, next);
+        }
+
+        const previousMutex = this.commitMutex;
+        let resolveMutex: () => void;
+        this.commitMutex = new Promise(r => resolveMutex = r);
+        await previousMutex;
+
+        try {
+            if (this.disposed) {
+                return;
+            }
+            const tx = new GraphTransaction(this.currentGeneration);
+            let stepDefinitionsTouched = Boolean(params.stepDefinitionsChanged);
+
+            for (const oldRoot of params.oldRoots) {
+                if (this.removeSubtreeNodesTx(tx, oldRoot) || oldRoot.path.toLowerCase().endsWith('.py')) {
+                    stepDefinitionsTouched = true;
+                }
+            }
+
+            if (params.newStepUris.length > 0) {
+                const allDefs = await this.symbolCache.getAllStepDefinitions();
+                if (this.disposed) {
+                    return;
+                }
+                const defsByUri = new Map<string, typeof allDefs>();
+                for (const def of allDefs) {
+                    const key = this.getCanonicalUri(def.uri);
+                    let list = defsByUri.get(key);
+                    if (!list) {
+                        list = [];
+                        defsByUri.set(key, list);
+                    }
+                    list.push(def);
+                }
+
+                for (const uri of params.newStepUris) {
+                    const uriStr = this.getCanonicalUri(uri);
+                    if (this.updateRequests.get(uriStr) !== expectedStepReqs.get(uriStr)) {
+                        continue;
+                    }
+                    const fileDefs = defsByUri.get(uriStr) || [];
+                    if (fileDefs.length === 0) {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                        stepDefinitionsTouched = true;
+                        continue;
+                    }
+                    try {
+                        const content = await this.readTextFile(uri, uriStr);
+                        if (this.disposed || this.updateRequests.get(uriStr) !== expectedStepReqs.get(uriStr)) {
+                            continue;
+                        }
+                        this.applyPythonFileToTx(tx, uriStr, fileDefs, content);
+                        stepDefinitionsTouched = true;
+                    } catch (err) {
+                        logger.error(`WorkspaceGraph: Error indexing renamed step file ${uriStr}`, err);
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                        stepDefinitionsTouched = true;
+                    }
+                }
+            }
+
+            if (params.newFeatureUris.length > 0) {
+                await this.symbolCache.ensureInitialized();
+                for (const uri of params.newFeatureUris) {
+                    if (this.disposed) {
+                        return;
+                    }
+                    const uriStr = this.getCanonicalUri(uri);
+                    if (this.updateRequests.get(uriStr) !== expectedFeatureReqs.get(uriStr)) {
+                        continue;
+                    }
+                    try {
+                        const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+                        const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
+                        const parseResult = await astRepository.getAST({
+                            uri,
+                            version: openDoc ? openDoc.version : 0,
+                            getText: () => content
+                        });
+                        if (this.disposed || this.updateRequests.get(uriStr) !== expectedFeatureReqs.get(uriStr)) {
+                            continue;
+                        }
+                        await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
+                    } catch (err) {
+                        logger.error(`WorkspaceGraph: Error indexing renamed feature file ${uriStr}`, err);
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                    }
+                }
+            }
+
+            if (stepDefinitionsTouched) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
+
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
         } finally {
             resolveMutex!();
         }
@@ -792,10 +1031,17 @@ export class WorkspaceGraph {
         this.updateRequests.set(uriStr, reqId);
 
         const allDefs = await this.symbolCache.getAllStepDefinitions();
+        if (this.updateRequests.get(uriStr) !== reqId) {
+            return;
+        }
         const fileDefs = allDefs.filter(d => this.getCanonicalUri(d.uri) === uriStr);
 
         if (fileDefs.length === 0) {
-            await this.removeFileAsync(uriStr);
+            await this.executeTransaction(reqId, uriStr, async (tx) => {
+                this.removeNodesByUriTx(tx, uriStr);
+                tx.parseErrors.delete(uriStr);
+                await this.resolveImpactedStepsTx(tx, true);
+            });
             return;
         }
 
@@ -822,6 +1068,7 @@ export class WorkspaceGraph {
                     await this.executeTransaction(reqId, uriStr, async (tx) => {
                         this.removeNodesByUriTx(tx, uriStr);
                         tx.parseErrors.delete(uriStr);
+                        await this.resolveImpactedStepsTx(tx, true);
                     });
                     return;
                 }
@@ -913,7 +1160,11 @@ export class WorkspaceGraph {
                         const tagNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
                         if (tagNode && tagNode.targets.includes(id)) {
                             tagNode.targets = tagNode.targets.filter(tId => tId !== id);
-                            tx.setNode(tagNode);
+                            if (tagNode.targets.length === 0) {
+                                tx.deleteNode(tagNode.id);
+                            } else {
+                                tx.setNode(tagNode);
+                            }
                         }
                     });
                 }

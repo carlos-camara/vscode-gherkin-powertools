@@ -52,6 +52,15 @@ class AstRepository {
         this.eventBusDisposable = eventBus.onEvent(e => {
             if (e.type === 'featureFileCreated' || e.type === 'featureFileChanged' || e.type === 'featureFileDeleted') {
                 this.invalidate(e.uri);
+            } else if (e.type === 'filesDeleted') {
+                for (const uri of e.files) {
+                    this.invalidateUnderRoot(uri);
+                }
+            } else if (e.type === 'filesRenamed') {
+                for (const { oldUri, newUri } of e.files) {
+                    this.invalidateUnderRoot(oldUri);
+                    this.invalidateUnderRoot(newUri);
+                }
             } else if (e.type === 'textDocumentClosed') {
                 // Clear the cache to prevent memory leaks for closed documents
                 this.invalidate(e.document.uri);
@@ -149,6 +158,44 @@ class AstRepository {
                 keysToDelete.add(k);
             }
             this.canonicalToKeys.delete(canonicalKey);
+        }
+
+        let removedAny = false;
+        for (const key of keysToDelete) {
+            const cached = this.cache.get(key);
+            if (cached) {
+                this.currentCacheBytes = Math.max(0, this.currentCacheBytes - (cached.sizeBytes || 0));
+                this.cache.delete(key);
+                removedAny = true;
+            }
+        }
+        if (removedAny) {
+            metricsLogger.updateCacheMemory(this.currentCacheBytes);
+        }
+    }
+
+    /**
+     * Invalidates all cached AST entries whose canonical URI matches or lies under `rootUri`
+     * (used for directory renames/deletes and workspace folder removal).
+     */
+    public invalidateUnderRoot(rootUri: vscode.Uri): void {
+        const canonicalRoot = this.getCanonicalKey(rootUri);
+        this.bumpGeneration(canonicalRoot);
+
+        const keysToDelete = new Set<string>();
+        for (const [canonicalKey, mappedKeys] of Array.from(this.canonicalToKeys.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(canonicalKey, canonicalRoot)) {
+                this.bumpGeneration(canonicalKey);
+                for (const k of mappedKeys) {
+                    keysToDelete.add(k);
+                }
+                this.canonicalToKeys.delete(canonicalKey);
+            }
+        }
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                keysToDelete.add(key);
+            }
         }
 
         let removedAny = false;
