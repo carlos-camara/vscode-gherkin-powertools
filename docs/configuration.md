@@ -294,6 +294,15 @@ When resolving a workspace folder root, the extension and CLI check these canoni
 
 Only files located directly at the workspace folder root are loaded (and directories matching a config name such as `.gherkin/` are ignored). If multiple aliases exist in the same root, the highest-precedence file wins (even if it contains invalid JSON or cannot be read, preventing silent fallthrough) and lower-precedence aliases receive a warning diagnostic.
 
+### Error Handling & Safe Fallback
+Project configuration load outcomes are explicitly classified so access failures never look like a missing file:
+- **Not Found (`not_found`):** Normal state when no project config file exists; VS Code settings and defaults apply silently.
+- **Permission Denied (`permission`) / I/O or Remote Error (`io_error`):** Emits an actionable error diagnostic (`config-permission-error` / `config-io-error`), logs a warning, surfaces a deduplicated warning notification (or `stderr` warning in the CLI), and safely falls back to VS Code settings and defaults without falling through to shadowed aliases.
+- **Invalid JSON (`invalid_json`):** Emits an inline error diagnostic (`config-invalid-json`) with parser details and approximate line/column location, safely falling back to VS Code settings and defaults.
+- **Schema Validation Error (`schema_error`):** Emits per-property error diagnostics (`config-schema-error`); valid properties still apply while invalid fields fall back safely to VS Code settings and defaults.
+
+Deleting or fixing a failing file immediately clears stale diagnostics and restores normal resolution.
+
 ### Precedence Hierarchy
 Configuration settings are resolved in the following order of precedence (highest to lowest):
 1. **Machine-Specific Overrides**: User Settings (`behave.localExecutable`).
