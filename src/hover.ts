@@ -83,7 +83,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
 
             if (this.environmentIndex) {
-                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName);
+                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
                 if (envSymbols.length > 0) {
                     hoverContent.supportThemeIcons = true;
                     hoverContent.appendMarkdown(`\n\n---\n\n**Behave Hooks & Fixtures (\`environment.py\`)**\n\n`);
@@ -141,7 +141,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         const resolution = await resolveOutlineStepWithMatcher(
             stepText,
             semanticType,
-            (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+            (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
             scenario
         );
         const stepDefs: StepDefinition[] = [...resolution.uniqueDefinitions];

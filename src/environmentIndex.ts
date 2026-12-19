@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { discoveryService } from './discovery';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { logger } from './logger';
 
 export type EnvironmentSymbolKind = 'hook' | 'fixture';
@@ -368,17 +369,22 @@ export class EnvironmentIndexService implements vscode.Disposable {
         }
     }
 
-    public async getAllSymbols(): Promise<EnvironmentSymbol[]> {
+    public async getAllSymbols(scopeUri?: vscode.Uri): Promise<EnvironmentSymbol[]> {
         await this.ensureInitialized();
         const all: EnvironmentSymbol[] = [];
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const list of this.cache.values()) {
-            all.push(...list);
+            for (const sym of list) {
+                if (!isAllowed || isAllowed(sym.uri)) {
+                    all.push(sym);
+                }
+            }
         }
         return all;
     }
 
-    public async getSymbolsForTag(tagName: string): Promise<EnvironmentSymbol[]> {
-        const all = await this.getAllSymbols();
+    public async getSymbolsForTag(tagName: string, scopeUri?: vscode.Uri): Promise<EnvironmentSymbol[]> {
+        const all = await this.getAllSymbols(scopeUri);
         return matchEnvironmentSymbolsForTag(all, tagName);
     }
 

@@ -291,7 +291,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         // Determine semantic type of the current step
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
 
-        const definitions = await this.symbolCache.getAllStepDefinitions(semanticType);
+        const definitions = await this.symbolCache.getAllStepDefinitions(semanticType, document.uri);
         const completionItems: vscode.CompletionItem[] = [];
         const seenPatterns = new Set<string>();
 

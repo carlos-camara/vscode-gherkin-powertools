@@ -310,6 +310,13 @@ Once a workspace folder has loaded a valid project configuration, `Configuration
 - **First Load Invalid:** If the very first load for a workspace folder is invalid (no prior valid snapshot exists), the extension safely falls back to VS Code settings and defaults.
 - **Explicit Deletion & Automatic Recovery:** Deleting the project configuration file (`not_found`) or removing the workspace folder clears the retained snapshot and reverts cleanly to VS Code settings and defaults. Saving valid JSON again automatically replaces the snapshot and clears all error diagnostics.
 
+### Multi-Root Workspace Isolation & Cross-Root Navigation Policy
+In multi-root workspaces (including nested workspace roots), every subsystem scopes state to the deepest owning workspace folder:
+- **Configuration, Execution & Arguments:** Each workspace folder resolves its own project configuration file, Python interpreter, native Behave config, and volatile session execution arguments independently.
+- **Index, Language Providers & Cross-Root Navigation:** Step matching, `environment.py` hooks/fixtures, tag blast radius, `WorkspaceGraph` links, Go to Definition, Find All References, Hover, Completion, Inlay Hints, and Step Rename stay strictly within the active file's owning workspace root.
+  Projects with identical filenames or step patterns never produce cross-root ambiguity or jump across roots, while standalone files outside any open workspace folder remain unscoped.
+- **History & Root Removal Cleanup:** Historical health trends (`MetricsHistory`) and execution results are isolated per workspace root. Removing a workspace folder cancels any in-flight test executions owned by that root and purges its caches, diagnostics, TestItems, arguments, and history without affecting remaining roots.
+
 ### Precedence Hierarchy
 Configuration settings are resolved in the following order of precedence (highest to lowest):
 1. **Machine-Specific Overrides**: User Settings (`behave.localExecutable`).

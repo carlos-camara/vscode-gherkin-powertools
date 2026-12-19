@@ -4,6 +4,7 @@ import { SymbolCache, StepDefinition, findScenarioForLine, resolveOutlineStepWit
 import { dialectService } from './dialect';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { toZeroBasedUsageLine } from './utils/sourceNavigation';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 
 export class GherkinReferenceProvider implements vscode.ReferenceProvider {
     private workspaceGraph: WorkspaceGraph;
@@ -62,7 +63,7 @@ export class GherkinReferenceProvider implements vscode.ReferenceProvider {
             const resolution = await resolveOutlineStepWithMatcher(
                 stepText,
                 semanticType,
-                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
                 scenario
             );
             const defs = [...resolution.uniqueDefinitions];
@@ -97,15 +98,20 @@ export class GherkinReferenceProvider implements vscode.ReferenceProvider {
             }
         }
 
-        // Add all usages of the matched definitions with exact UTF-16 step ranges
+        // Add all same-workspace usages of the matched definitions with exact UTF-16 step ranges
+        const isAllowed = createWorkspaceScopePredicate(document.uri);
         for (const defId of matchingDefIds) {
             const usages = this.workspaceGraph.currentGeneration.getUsages(defId);
             for (const usage of usages) {
+                const usageUri = vscode.Uri.parse(usage.uri);
+                if (isAllowed && !isAllowed(usageUri)) {
+                    continue;
+                }
                 const lineIndex = toZeroBasedUsageLine(usage);
                 const startCol = typeof usage.column === 'number' && usage.column >= 0 ? usage.column : 0;
                 const endCol = typeof usage.endColumn === 'number' && usage.endColumn >= startCol ? usage.endColumn : startCol;
                 addLocation(
-                    vscode.Uri.parse(usage.uri),
+                    usageUri,
                     new vscode.Range(lineIndex, startCol, lineIndex, endCol)
                 );
             }

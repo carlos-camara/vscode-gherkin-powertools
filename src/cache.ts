@@ -8,6 +8,7 @@ import { parsePythonDecorators } from './tokenizer';
 import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { generateStepDefId } from './utils/stepIdentity';
 import {
     compileSafeRegex,
@@ -795,7 +796,11 @@ export class SymbolCache {
         }
     }
 
-    public async getStepDefinitions(stepText: string, semanticType?: 'given' | 'when' | 'then' | 'step'): Promise<StepDefinition[]> {
+    public async getStepDefinitions(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
         const matches: StepDefinition[] = [];
 
@@ -812,7 +817,11 @@ export class SymbolCache {
         }
         candidates = candidates.concat(this.wildcardBucket);
 
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const def of candidates) {
+            if (isAllowed && !isAllowed(def.uri)) {
+                continue;
+            }
             if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
                 continue;
             }
@@ -850,10 +859,11 @@ export class SymbolCache {
      */
     public async resolveStep(
         stepText: string,
-        semanticType?: 'given' | 'when' | 'then' | 'step'
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
     ): Promise<StepResolutionResult> {
-        const matches = await this.getStepDefinitions(stepText, semanticType);
-        const unsupportedDefinitions = await this.getUnsupportedStepDefinitions(semanticType);
+        const matches = await this.getStepDefinitions(stepText, semanticType, scopeUri);
+        const unsupportedDefinitions = await this.getUnsupportedStepDefinitions(semanticType, scopeUri);
 
         if (matches.length > 1) {
             const uncertainCustomTypes = Array.from(
@@ -901,41 +911,50 @@ export class SymbolCache {
         stepText: string,
         semanticType?: 'given' | 'when' | 'then' | 'step',
         scenario?: OutlineScenarioLike,
-        options?: OutlineExpansionOptions
+        options?: OutlineExpansionOptions,
+        scopeUri?: vscode.Uri
     ): Promise<OutlineStepResolution<StepDefinition>> {
         await this.ensureInitialized();
         return resolveOutlineStepWithMatcher(
             stepText,
             semanticType,
-            (rendered, sem) => this.getStepDefinitions(rendered, sem),
+            (rendered, sem) => this.getStepDefinitions(rendered, sem, scopeUri),
             scenario,
             options
         );
     }
 
-    public async getAllStepDefinitions(semanticType?: 'given' | 'when' | 'then' | 'step'): Promise<StepDefinition[]> {
+    public async getAllStepDefinitions(
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
-        if (semanticType && semanticType !== 'step') {
-            return [...this.semanticBuckets[semanticType], ...this.semanticBuckets.step];
+        const all = semanticType && semanticType !== 'step'
+            ? [...this.semanticBuckets[semanticType], ...this.semanticBuckets.step]
+            : [
+                ...this.semanticBuckets.given,
+                ...this.semanticBuckets.when,
+                ...this.semanticBuckets.then,
+                ...this.semanticBuckets.step
+            ];
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            return all;
         }
-
-        return [
-            ...this.semanticBuckets.given,
-            ...this.semanticBuckets.when,
-            ...this.semanticBuckets.then,
-            ...this.semanticBuckets.step
-        ];
+        return all.filter(def => isAllowed(def.uri));
     }
 
     /**
      * Returns all indexed step definitions that could not be safely compiled or evaluated
      * (unsupported custom matchers, dynamic expressions, syntax errors, or ReDoS-rejected / timed-out patterns),
-     * optionally scoped to a semantic keyword (`given` | `when` | `then` | `step`, always including `@step`).
+     * optionally scoped to a semantic keyword (`given` | `when` | `then` | `step`, always including `@step`)
+     * and owning workspace folder (`scopeUri`).
      */
     public async getUnsupportedStepDefinitions(
-        semanticType?: 'given' | 'when' | 'then' | 'step'
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
-        const all = await this.getAllStepDefinitions(semanticType);
+        const all = await this.getAllStepDefinitions(semanticType, scopeUri);
         return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
     }
 }
@@ -1450,20 +1469,55 @@ export class FeatureCache {
         }
     }
 
-    public async getTagBlastRadius(tag: string): Promise<number> {
+    public async getTagBlastRadius(tag: string, scopeUri?: vscode.Uri): Promise<number> {
         await this.ensureInitialized();
-        return this.globalTagCount.get(tag) || 0;
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            return this.globalTagCount.get(tag) || 0;
+        }
+        let total = 0;
+        for (const [fileKey, state] of this.fileTagCounts.entries()) {
+            const count = state.counts.get(tag);
+            if (!count) { continue; }
+            try {
+                if (isAllowed(vscode.Uri.parse(fileKey))) {
+                    total += count;
+                }
+            } catch {
+                // Ignore malformed key
+            }
+        }
+        return total;
     }
 
     /**
-     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count).
+     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count),
+     * optionally scoped to the owning workspace folder of `scopeUri`.
      */
-    public async getAllTagCounts(): Promise<Map<string, number>> {
+    public async getAllTagCounts(scopeUri?: vscode.Uri): Promise<Map<string, number>> {
         await this.ensureInitialized();
         const result = new Map<string, number>();
-        for (const [tag, count] of this.globalTagCount.entries()) {
-            if (count > 0) {
-                result.set(tag, count);
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            for (const [tag, count] of this.globalTagCount.entries()) {
+                if (count > 0) {
+                    result.set(tag, count);
+                }
+            }
+            return result;
+        }
+        for (const [fileKey, state] of this.fileTagCounts.entries()) {
+            try {
+                if (!isAllowed(vscode.Uri.parse(fileKey))) {
+                    continue;
+                }
+            } catch {
+                continue;
+            }
+            for (const [tag, count] of state.counts.entries()) {
+                if (count > 0) {
+                    result.set(tag, (result.get(tag) || 0) + count);
+                }
             }
         }
         return result;
