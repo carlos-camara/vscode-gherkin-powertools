@@ -37,6 +37,7 @@ export interface StepOutlineCombinationSummary {
     readonly renderedText: string;
     readonly missingPlaceholders: readonly string[];
     readonly rowCount: number;
+    readonly rowLines?: readonly number[];
 }
 
 export interface StepOutlineExpansionSummary {
@@ -58,6 +59,7 @@ export interface StepNode extends GraphNode {
     readonly outlineExpansion?: StepOutlineExpansionSummary;
     readonly definitionId?: string;
     readonly definitionIds?: readonly string[];
+    readonly outlineRowLinesByDef?: Readonly<Record<string, readonly number[]>>;
     readonly ambiguousCandidates?: string[];
     readonly unsupportedCandidates?: string[];
     readonly resolutionStatus?: 'resolved' | 'ambiguous' | 'undefined' | 'unsupported';
@@ -65,7 +67,14 @@ export interface StepNode extends GraphNode {
     readonly keyword: string;
     readonly semanticType?: 'given' | 'when' | 'then' | 'step';
 }
-interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
+export interface ExampleNode extends GraphNode {
+    readonly type: 'Example';
+    tags: string[];
+    readonly parent: string;
+    readonly name: string;
+    readonly rowLines?: readonly number[];
+    readonly rowCount?: number;
+}
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
 export interface StepDefNode extends GraphNode {
     readonly type: 'StepDefinition';
@@ -901,7 +910,8 @@ export class WorkspaceGraph {
                         ? expansion.uniqueCombinations.map(c => ({
                               renderedText: c.renderedText,
                               missingPlaceholders: c.missingPlaceholders,
-                              rowCount: c.rows.length
+                              rowCount: c.rows.length,
+                              rowLines: c.rows.map(r => r.line).filter((l): l is number => typeof l === 'number')
                           }))
                         : undefined;
                 const firstCompleteCombo = expansion.uniqueCombinations.find(c => c.missingPlaceholders.length === 0)
@@ -963,9 +973,13 @@ export class WorkspaceGraph {
                         for (const ex of sc.examples) {
                             const exId = `${uriStr}:${ex.location.line}`;
                             const exTags = processTags(ex.tags);
+                            const rowLines = (ex.tableBody || [])
+                                .map((row: any) => row?.location?.line)
+                                .filter((l: unknown): l is number => typeof l === 'number');
                             const exNode: ExampleNode = {
                                 id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                tags: exTags, parent: scId, name: ex.name
+                                tags: exTags, parent: scId, name: ex.name,
+                                rowLines, rowCount: rowLines.length
                             };
                             tx.setNode(exNode);
                             scNode.examples.push(exId);
@@ -1011,9 +1025,13 @@ export class WorkspaceGraph {
                                     for (const ex of sc.examples) {
                                         const exId = `${uriStr}:${ex.location.line}`;
                                         const exTags = processTags(ex.tags);
+                                        const rowLines = (ex.tableBody || [])
+                                            .map((row: any) => row?.location?.line)
+                                            .filter((l: unknown): l is number => typeof l === 'number');
                                         const exNode: ExampleNode = {
                                             id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                            tags: exTags, parent: scId, name: ex.name
+                                            tags: exTags, parent: scId, name: ex.name,
+                                            rowLines, rowCount: rowLines.length
                                         };
                                         tx.setNode(exNode);
                                         scNode.examples.push(exId);
@@ -1121,6 +1139,53 @@ export class WorkspaceGraph {
         const executeSteps = parseExecuteSteps(content);
         if (executeSteps.length > 0) {
             const dialect = this.dialectService.detectDialect(content);
+            const contentLines = content.split(/\r?\n/);
+
+            const findEnclosingStepDefId = (zeroBasedStepLine: number): string => {
+                // First locate the `execute_steps(` call line at or above `zeroBasedStepLine`
+                let callLine = Math.min(Math.max(0, zeroBasedStepLine), contentLines.length - 1);
+                for (let l = callLine; l >= Math.max(0, callLine - 60); l--) {
+                    if (contentLines[l].includes('execute_steps')) {
+                        callLine = l;
+                        break;
+                    }
+                }
+                const callIndentMatch = contentLines[callLine]?.match(/^(\s*)/);
+                const callIndent = callIndentMatch ? callIndentMatch[1].length : 0;
+
+                // Walk upwards across nested control blocks (if/for/with/try) to find the enclosing Python `def`
+                let enclosingDefLine: number | undefined;
+                let minIndent = callIndent;
+                for (let l = callLine - 1; l >= 0; l--) {
+                    const lineText = contentLines[l];
+                    const trimmed = lineText.trim();
+                    if (!trimmed || trimmed.startsWith('#')) {
+                        continue;
+                    }
+                    const indentMatch = lineText.match(/^(\s*)/);
+                    const indent = indentMatch ? indentMatch[1].length : 0;
+                    if (indent < minIndent) {
+                        minIndent = indent;
+                        if (/^(?:async\s+)?def\s+[a-zA-Z0-9_]+\s*\(/.test(trimmed)) {
+                            enclosingDefLine = l;
+                            break;
+                        }
+                        if (indent === 0) {
+                            break;
+                        }
+                    }
+                }
+
+                if (enclosingDefLine !== undefined) {
+                    const matchedDef = fileDefs.find(
+                        d => d.functionRange && d.functionRange.start.line === enclosingDefLine
+                    );
+                    if (matchedDef) {
+                        return `${uriStr}:${matchedDef.decoratorRange.start.line}`;
+                    }
+                }
+                return uriStr;
+            };
 
             for (const exStepBlock of executeSteps) {
                 let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
@@ -1129,13 +1194,7 @@ export class WorkspaceGraph {
                     const kw = exStep.keyword;
                     currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
 
-                    let parentDefId = uriStr;
-                    for (const def of fileDefs) {
-                        if (def.functionRange && exStep.line >= def.functionRange.start.line && exStep.line <= def.functionRange.end.line) {
-                            parentDefId = `${uriStr}:${def.decoratorRange.start.line}`;
-                            break;
-                        }
-                    }
+                    const parentDefId = findEnclosingStepDefId(exStep.line);
 
                     const stepNode: StepNode = {
                         id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
@@ -1206,6 +1265,7 @@ export class WorkspaceGraph {
                         if (stepMut) {
                             (stepMut as any).definitionId = undefined;
                             (stepMut as any).definitionIds = undefined;
+                            (stepMut as any).outlineRowLinesByDef = undefined;
                             (stepMut as any).ambiguousCandidates = undefined;
                             tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepId)
                         }
@@ -1248,6 +1308,18 @@ export class WorkspaceGraph {
             const ambiguousDefIds: string[] = [];
             const seenAmbiguousIds = new Set<string>();
             const allLinkedDefIds = new Set<string>();
+            const rowLinesByDef = new Map<string, Set<number>>();
+            const recordDefRows = (defId: string, rowLines?: readonly number[]) => {
+                if (!rowLines || rowLines.length === 0) return;
+                let set = rowLinesByDef.get(defId);
+                if (!set) {
+                    set = new Set<number>();
+                    rowLinesByDef.set(defId, set);
+                }
+                for (const l of rowLines) {
+                    set.add(l);
+                }
+            };
             let unresolvedRowCount = 0;
             let ambiguousRowCount = 0;
             let missingPlaceholderRowCount = 0;
@@ -1262,6 +1334,7 @@ export class WorkspaceGraph {
                     const def = defs[0];
                     const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
                     allLinkedDefIds.add(defId);
+                    recordDefRows(defId, combo.rowLines);
                     if (!seenResolvedIds.has(defId)) {
                         seenResolvedIds.add(defId);
                         resolvedDefIds.push(defId);
@@ -1271,6 +1344,7 @@ export class WorkspaceGraph {
                     for (const def of defs) {
                         const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
                         allLinkedDefIds.add(defId);
+                        recordDefRows(defId, combo.rowLines);
                         if (!seenAmbiguousIds.has(defId)) {
                             seenAmbiguousIds.add(defId);
                             ambiguousDefIds.push(defId);
@@ -1280,6 +1354,16 @@ export class WorkspaceGraph {
                     unresolvedRowCount += combo.rowCount;
                 }
             }
+
+            const outlineRowLinesByDef: Record<string, readonly number[]> | undefined =
+                rowLinesByDef.size > 0
+                    ? Object.fromEntries(
+                          Array.from(rowLinesByDef.entries()).map(([k, set]) => [
+                              k,
+                              Array.from(set).sort((a, b) => a - b)
+                          ])
+                      )
+                    : undefined;
 
             const allRowsUnambiguouslyResolved =
                 unresolvedRowCount === 0 &&
@@ -1299,6 +1383,7 @@ export class WorkspaceGraph {
             if (stepMut) {
                 (stepMut as any).definitionId = allRowsUnambiguouslyResolved ? resolvedDefIds[0] : undefined;
                 (stepMut as any).definitionIds = resolvedDefIds.length > 0 ? resolvedDefIds : undefined;
+                (stepMut as any).outlineRowLinesByDef = outlineRowLinesByDef;
                 (stepMut as any).ambiguousCandidates = ambiguousDefIds.length > 0 ? ambiguousDefIds : undefined;
                 (stepMut as any).unsupportedCandidates =
                     resolutionStatus === 'unsupported' ? unsupportedIds : undefined;
