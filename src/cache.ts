@@ -644,6 +644,126 @@ export class SymbolCache {
         }
     }
 
+    /**
+     * Removes all cached step definitions, custom types, and pending debounced updates
+     * whose canonical URI matches or lies under `rootUri`.
+     */
+    public removeUnderRoot(rootUri: vscode.Uri, options?: { silent?: boolean }): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+
+        for (const [key, pending] of Array.from(this.updateDebounce.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                clearTimeout(pending.timeout);
+                pending.resolves.forEach(r => r());
+                this.updateDebounce.delete(key);
+                this.bumpFileGeneration(key);
+            }
+        }
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+            }
+        }
+
+        let removedAny = false;
+        let hadCustomTypes = false;
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.cache.delete(key);
+                removedAny = true;
+            }
+        }
+        for (const key of Array.from(this.customTypesByFile.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.customTypesByFile.delete(key);
+                hadCustomTypes = true;
+            }
+        }
+
+        if (removedAny || hadCustomTypes) {
+            if (hadCustomTypes && this.rebuildCustomTypes()) {
+                this.recompileCustomTypedDefinitions();
+            }
+            this.rebuildIndexes();
+            this.generation++;
+            if (!options?.silent && !this.disposed) {
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: rootUri });
+            }
+        }
+        return removedAny || hadCustomTypes;
+    }
+
+    /**
+     * Atomically replaces old step file/directory subtrees with newly renamed/moved step URIs,
+     * rebuilding custom types and global lookup indexes once so consumers never observe a
+     * transient duplicate-ambiguous or missing-definition state.
+     */
+    public async applyFileRenames(
+        oldRoots: ReadonlyArray<vscode.Uri>,
+        newStepUris: ReadonlyArray<vscode.Uri>,
+        options?: { silent?: boolean; token?: vscode.CancellationToken }
+    ): Promise<boolean> {
+        if (this.disposed || options?.token?.isCancellationRequested) {
+            return false;
+        }
+
+        let mutated = false;
+        for (const oldRoot of oldRoots) {
+            if (this.removeUnderRoot(oldRoot, { silent: true })) {
+                mutated = true;
+            }
+        }
+
+        for (const newUri of newStepUris) {
+            if (this.disposed || options?.token?.isCancellationRequested) {
+                break;
+            }
+            const uriString = this.getCanonicalUri(newUri);
+            const existing = this.updateDebounce.get(uriString);
+            if (existing) {
+                clearTimeout(existing.timeout);
+                existing.resolves.forEach(r => r());
+                this.updateDebounce.delete(uriString);
+            }
+            await this.indexFileImmediate(newUri, options?.token, true);
+            mutated = true;
+        }
+
+        if (mutated && !this.disposed) {
+            const customTypesChanged = this.rebuildCustomTypes();
+            if (customTypesChanged || this.customTypes.size > 0) {
+                this.recompileCustomTypedDefinitions();
+            }
+            this.rebuildIndexes();
+            this.generation++;
+            if (!options?.silent) {
+                const emitUri = newStepUris[0] ?? oldRoots[0] ?? vscode.Uri.parse('file:///symbolCache/rename');
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: emitUri });
+            }
+        }
+        return mutated;
+    }
+
+    /**
+     * Immediately indexes a step file (canceling any older pending debounced update).
+     */
+    public async indexFileImmediately(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const existing = this.updateDebounce.get(uriString);
+        if (existing) {
+            clearTimeout(existing.timeout);
+            existing.resolves.forEach(r => r());
+            this.updateDebounce.delete(uriString);
+        }
+        await this.indexFileImmediate(uri, token, false);
+    }
+
     private rebuildIndexes(): void {
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
@@ -1242,6 +1362,87 @@ export class FeatureCache {
             }
             this.fileTagCounts.delete(uriString);
             this.generation++;
+        }
+    }
+
+    /**
+     * Removes all cached feature tag counts and pending debounced updates whose canonical URI
+     * matches or lies under `rootUri`.
+     */
+    public removeUnderRoot(rootUri: vscode.Uri): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+
+        for (const [key, pending] of Array.from(this.updateDebounce.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                clearTimeout(pending.timeout);
+                pending.resolves.forEach(r => r());
+                this.updateDebounce.delete(key);
+                this.bumpFileGeneration(key);
+            }
+        }
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+            }
+        }
+
+        let removedAny = false;
+        for (const key of Array.from(this.fileTagCounts.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                const oldState = this.fileTagCounts.get(key);
+                if (oldState) {
+                    for (const [tag, count] of oldState.counts) {
+                        const currentGlobal = this.globalTagCount.get(tag) || 0;
+                        this.globalTagCount.set(tag, Math.max(0, currentGlobal - count));
+                    }
+                }
+                this.fileTagCounts.delete(key);
+                removedAny = true;
+            }
+        }
+        if (removedAny) {
+            this.generation++;
+        }
+        return removedAny;
+    }
+
+    /**
+     * Immediately indexes a feature file (canceling any older pending debounced update).
+     */
+    public async indexFileImmediately(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const existing = this.updateDebounce.get(uriString);
+        if (existing) {
+            clearTimeout(existing.timeout);
+            existing.resolves.forEach(r => r());
+            this.updateDebounce.delete(uriString);
+        }
+        await this.indexFileImmediate(uri, token);
+    }
+
+    /**
+     * Removes tag counts under `oldRoots` and indexes all newly renamed/moved feature URIs.
+     */
+    public async applyFileRenames(
+        oldRoots: ReadonlyArray<vscode.Uri>,
+        newFeatureUris: ReadonlyArray<vscode.Uri>,
+        token?: vscode.CancellationToken
+    ): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        for (const oldRoot of oldRoots) {
+            this.removeUnderRoot(oldRoot);
+        }
+        for (const newUri of newFeatureUris) {
+            if (this.disposed || token?.isCancellationRequested) {
+                break;
+            }
+            await this.indexFileImmediately(newUri, token);
         }
     }
 

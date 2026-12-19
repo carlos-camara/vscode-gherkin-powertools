@@ -8,7 +8,10 @@ const IMPACT_REFRESH_EVENT_TYPES: ReadonlySet<WorkspaceEventType> = new Set([
     'featureFileDeleted',
     'stepFileCreated',
     'stepDefinitionsUpdated',
-    'stepFileDeleted'
+    'stepFileDeleted',
+    'filesCreated',
+    'filesRenamed',
+    'filesDeleted'
 ]);
 
 type CapabilityState = 'pending' | 'running' | 'ready' | 'failed' | 'cancelled';

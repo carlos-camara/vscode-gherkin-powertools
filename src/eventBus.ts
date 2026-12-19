@@ -12,6 +12,9 @@ export interface WorkspaceEventMap {
     stepFileCreated: { uri: vscode.Uri };
     stepFileChanged: { uri: vscode.Uri };
     stepFileDeleted: { uri: vscode.Uri };
+    filesCreated: { files: ReadonlyArray<vscode.Uri>; hasStepFiles: boolean };
+    filesRenamed: { files: ReadonlyArray<{ readonly oldUri: vscode.Uri; readonly newUri: vscode.Uri }> };
+    filesDeleted: { files: ReadonlyArray<vscode.Uri> };
     stepDefinitionsUpdated: { uri: vscode.Uri };
     stepDiscoveryConfigChanged: { folder?: vscode.WorkspaceFolder };
     featureDiscoveryConfigChanged: { folder?: vscode.WorkspaceFolder };
