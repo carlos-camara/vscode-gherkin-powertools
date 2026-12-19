@@ -610,7 +610,7 @@ export class GherkinLinter {
                 if (currentScenarioLine !== -1) {
                     const matchKeyword = scenarioKeywords.find((k: string) => document.lineAt(currentScenarioLine).text.trim().startsWith(k + ':')) || scenarioKeywords[0] || 'Scenario';
                     const examplesKeyword = examplesKeywords.find((k: string) => trimmed.startsWith(k + ':')) || examplesKeywords[0] || 'Examples';
-                    const outlineKeyword = scenarioOutlineKeywords[0] || 'Scenario Outline';
+                    const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
                     const range = new vscode.Range(
                         currentScenarioLine,
@@ -623,7 +623,8 @@ export class GherkinLinter {
                         `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                         vscode.DiagnosticSeverity.Error,
                         'scenario-with-examples',
-                        document.version
+                        document.version,
+                        { replacementText: outlineKeyword }
                     );
                     diagnostic.source = 'Gherkin Semantic';
                     diagnostics.push(diagnostic);
@@ -635,6 +636,7 @@ export class GherkinLinter {
     }
 
     private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
+        const rawStepKeywords = dialectService.getStepKeywords(dialect);
         const expectedKeywords = [...dialect.given, ...dialect.when, ...dialect.then, ...dialect.and, ...dialect.but, ...dialect.examples, ...dialect.scenario, ...dialect.scenarioOutline, ...dialect.background, ...dialect.feature, ...dialect.rule].map((k: string) => k.trim());
         const blockKeywords = dialectService.getBlockKeywords(dialect);
 
@@ -648,8 +650,18 @@ export class GherkinLinter {
 
             const firstWord = trimmed.split(/\s+/)[0];
 
+            // Match single-word, multi-word (e.g. "Dado que ", "Gegeben sei ", "Esquema del escenario:"),
+            // and elided/apostrophe keywords (e.g. French "Lorsqu'", "Et qu'") from the active dialect.
+            const matchesBlockKeyword = blockKeywords.some(k => trimmed.startsWith(k + ':'));
+            const matchesStepKeyword = rawStepKeywords.some(k => {
+                if (k.endsWith("'") || k.endsWith(' ')) {
+                    return trimmed.startsWith(k);
+                }
+                return trimmed === k || trimmed.startsWith(k + ' ');
+            });
+
             // If it already exactly matches a valid keyword (with or without colon for blocks), it's either correct or will be flagged by syntax parser.
-            if (expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
+            if (matchesBlockKeyword || matchesStepKeyword || expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
                 continue;
             }
 
@@ -937,7 +949,7 @@ export class GherkinLinter {
 
             const matchKeyword = scenario.keyword.trim();
             const examplesKeyword = examplesKeywords[0] || 'Examples';
-            const outlineKeyword = dialect.scenarioOutline[0]?.trim() || 'Scenario Outline';
+            const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
             const range = new vscode.Range(lineIndex, startChar, lineIndex, endChar);
             const diagnostic = new RuleDiagnostic(
@@ -945,7 +957,8 @@ export class GherkinLinter {
                 `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                 vscode.DiagnosticSeverity.Error,
                 'scenario-with-examples',
-                document.version
+                document.version,
+                { replacementText: outlineKeyword }
             );
             diagnostic.source = 'Gherkin Semantic';
             diagnostics.push(diagnostic);

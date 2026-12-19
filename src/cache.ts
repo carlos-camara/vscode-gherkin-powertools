@@ -3,6 +3,7 @@ import { logger } from './logger';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { astRepository } from './ast';
+import { dialectService } from './dialect';
 import { parsePythonDecorators } from './tokenizer';
 import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
@@ -1018,6 +1019,25 @@ export class FeatureCache {
     private fallbackParseTags(content: string): Map<string, number> {
         const tagCounts = new Map<string, number>();
         const lines = content.split(/\r?\n/);
+        const dialect = dialectService.detectDialect(content);
+
+        const buildColonPrefixMatcher = (keywords: readonly string[]): ((trimmedLine: string) => boolean) => {
+            const normalized = keywords
+                .map(k => k.trim().toLowerCase())
+                .filter(k => k.length > 0);
+            return (trimmedLine: string) => {
+                const lower = trimmedLine.toLowerCase();
+                return normalized.some(k => lower.startsWith(`${k}:`));
+            };
+        };
+
+        const isFeatureLine = buildColonPrefixMatcher(dialect.feature || ['Feature']);
+        const isRuleLine = buildColonPrefixMatcher(dialect.rule || ['Rule']);
+        const isScenarioLine = buildColonPrefixMatcher([
+            ...(dialect.scenario || ['Scenario']),
+            ...(dialect.scenarioOutline || ['Scenario Outline'])
+        ]);
+        const isExamplesLine = buildColonPrefixMatcher(dialect.examples || ['Examples']);
 
         let featureTags: string[] = [];
         let ruleTags: string[] = [];
@@ -1041,23 +1061,23 @@ export class FeatureCache {
             if (trimmed.startsWith('@')) {
                 const tagsOnLine = trimmed.split(/\s+/).filter(t => t.startsWith('@'));
                 currentTags.push(...tagsOnLine);
-            } else if (/^Feature:/i.test(trimmed)) {
+            } else if (isFeatureLine(trimmed)) {
                 featureTags = [...currentTags];
                 currentTags = [];
                 ruleTags = [];
                 isInsideExamples = false;
-            } else if (/^Rule:/i.test(trimmed)) {
+            } else if (isRuleLine(trimmed)) {
                 ruleTags = [...currentTags];
                 currentTags = [];
                 isInsideExamples = false;
-            } else if (/^(Scenario|Scenario Outline|Scenario Template|Example):/i.test(trimmed)) {
+            } else if (isScenarioLine(trimmed)) {
                 isInsideExamples = false;
                 isFirstExamplesBlock = true;
                 const allTags = [...new Set([...featureTags, ...ruleTags, ...currentTags])];
                 currentScenarioTags = allTags;
                 addTags(currentScenarioTags, 1);
                 currentTags = [];
-            } else if (/^(Examples|Scenarios):/i.test(trimmed)) {
+            } else if (isExamplesLine(trimmed)) {
                 isInsideExamples = true;
                 exampleHeaderSeen = false;
                 const examplesTags = [...new Set([...currentScenarioTags, ...currentTags])];

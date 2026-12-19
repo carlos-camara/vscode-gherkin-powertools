@@ -3,6 +3,7 @@ import { WorkspaceGraph, StepDefNode } from './graph';
 import { SymbolCache, compileBehavePatternToRegex, extractStepParameters } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
+import { dialectService } from './dialect';
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -260,25 +261,31 @@ export class StepRefactoringService {
         // 1. Get original text
         const originalText = document.getText(range);
         
-        // Infer keyword based on the steps being extracted
-        let keyword = 'step'; // fallback for python decorator
-        let featureKeyword = '*'; // fallback for feature file
+        // Infer semantic type and localized Gherkin keyword using the document's active dialect
+        const dialect = dialectService.getDialect(document);
+        const stepRegex = dialectService.getStepRegex(dialect);
+        let keyword: 'given' | 'when' | 'then' | 'step' = 'step';
+        let featureKeyword = '*';
 
-        if (/^\s*given\b/im.test(originalText)) {
-            keyword = 'given';
-            featureKeyword = 'Given';
-        } else if (/^\s*when\b/im.test(originalText)) {
-            keyword = 'when';
-            featureKeyword = 'When';
-        } else if (/^\s*then\b/im.test(originalText)) {
-            keyword = 'then';
-            featureKeyword = 'Then';
+        const firstLine = originalText.split(/\r?\n/).find(l => l.trim().length > 0) || '';
+        const stepMatch = firstLine.match(stepRegex);
+        if (stepMatch) {
+            const matchedKw = stepMatch[1];
+            const directType = dialectService.resolveKeywordSemanticType(matchedKw, dialect, 'step');
+            const resolvedType = directType !== 'step'
+                ? directType
+                : dialectService.resolveDocumentLineSemanticType(document, range.start.line);
+            if (resolvedType === 'given' || resolvedType === 'when' || resolvedType === 'then') {
+                keyword = resolvedType;
+                featureKeyword = dialectService.getPrimaryKeyword(dialect, resolvedType);
+            }
         }
-        
+
         // 2. Replace feature file lines with new step
         const leadingWhitespaceMatch = originalText.match(/^([ \t]*)/);
         const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
-        const newStepLine = `${leadingWhitespace}${featureKeyword} ${newName}`;
+        const separator = featureKeyword.endsWith("'") ? '' : ' ';
+        const newStepLine = `${leadingWhitespace}${featureKeyword}${separator}${newName}`;
         edit.replace(document.uri, range, newStepLine);
 
         // 3. Create Python stub

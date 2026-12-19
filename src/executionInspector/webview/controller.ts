@@ -1076,17 +1076,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
     }
 
     private inferSemanticType(keyword?: string): 'given' | 'when' | 'then' | 'step' | undefined {
-        const norm = (keyword || '').trim().toLowerCase();
-        if (norm === 'given' || norm === 'dado' || norm === 'soit' || norm === 'angenommen') {
-            return 'given';
-        }
-        if (norm === 'when' || norm === 'cuando' || norm === 'quand' || norm === 'wenn') {
-            return 'when';
-        }
-        if (norm === 'then' || norm === 'entonces' || norm === 'alors' || norm === 'dann') {
-            return 'then';
-        }
-        return undefined;
+        return dialectService.resolveAnyDialectKeywordSemanticType(keyword);
     }
 }
 

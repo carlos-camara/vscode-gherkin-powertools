@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import { astRepository } from './ast';
+import { dialectService } from './dialect';
 import { featureDiscoveryService } from './featureDiscovery';
 import { logger } from './logger';
 import { ConfigurationService } from './configuration';
@@ -673,9 +674,10 @@ export class GherkinTestController {
             featureItem.range = new vscode.Range(fLine, 0, fLine, 100);
             fileItem.children.add(featureItem);
 
+            const featureLanguage = typeof feature.language === 'string' ? feature.language : undefined;
             for (const child of feature.children) {
                 if (child.scenario) {
-                    this.addScenario(featureItem, child.scenario, fileItem.uri, featureTags);
+                    this.addScenario(featureItem, child.scenario, fileItem.uri, featureTags, featureLanguage);
                 } else if (child.rule) {
                     const ruleItem = this.controller.createTestItem(
                         `${fileItem.id}#rule:${child.rule.location.line}`,
@@ -696,7 +698,7 @@ export class GherkinTestController {
                     featureItem.children.add(ruleItem);
                     for (const ruleChild of child.rule.children) {
                         if (ruleChild.scenario) {
-                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri, ruleEffectiveTags);
+                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri, ruleEffectiveTags, featureLanguage);
                         }
                     }
                 }
@@ -706,9 +708,11 @@ export class GherkinTestController {
         }
     }
 
-    private addScenario(parentItem: vscode.TestItem, scenario: any, uri: vscode.Uri, inheritedTags: string[] = []) {
+    private addScenario(parentItem: vscode.TestItem, scenario: any, uri: vscode.Uri, inheritedTags: string[] = [], featureLanguage?: string) {
         const line = scenario.location.line;
-        const isOutline = scenario.keyword?.trim().toLowerCase().includes('outline');
+        const isOutline =
+            dialectService.isScenarioOutlineKeyword(scenario.keyword, featureLanguage) ||
+            (Array.isArray(scenario.examples) && scenario.examples.length > 0);
         
         const scenarioItem = this.controller.createTestItem(
             `${getCanonicalId(uri)}#scenario:${line}`,
