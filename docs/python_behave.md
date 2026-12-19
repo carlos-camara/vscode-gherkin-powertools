@@ -24,8 +24,10 @@ By default, the extension searches for Python steps in:
 Gherkin PowerTools automatically discovers native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, and `pyproject.toml` `[tool.behave]`). Any feature `paths` configured there automatically enrich step discovery (`<path>/steps/**/*.py`), giving projects with custom layouts zero-config support out of the box.
 
 ### Accurate Behave Matcher Precision
-The Python step parser tracks file-scoped `use_step_matcher("parse" | "cfparse" | "re")` directives in top-to-bottom source order, supports module-qualified decorators (`@behave.given(...)`), and safely ignores decorators appearing inside comments or string literals/docstrings.
-Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse` cardinality suffixes (`?`, `+`, `*`) are compiled into type-accurate regular expressions rather than greedy wildcards, drastically reducing false-positive **Ambiguous Step** diagnostics.
+The Python step parser tracks file-scoped `use_step_matcher(...)` directives in top-to-bottom source order (`"parse"`, `"cfparse"`, `"re"`, as well as unsupported custom or dynamic matchers), supports module-qualified decorators (`@behave.given(...)`) and `re.compile(..., flags)` / inline `(?i)` flags, and safely ignores decorators appearing inside comments or string literals/docstrings.
+Standard `parse` type specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`), escaped brace literals (`{{` / `}}`), `cfparse` cardinality suffixes (`?`, `+`, `*`), and workspace-registered `register_type(...)` custom types (`@parse.with_pattern`, `.pattern =`, `TypeBuilder.make_choice`) compile into type-accurate, ReDoS-checked regexes rather than greedy wildcards.
+This minimizes false-positive **Ambiguous Step** collisions across sibling definitions.
+When a file activates an unsupported custom matcher (such as `use_step_matcher("my_custom")`), uses a dynamic decorator expression, or registers an unsafe custom type, unmatched steps in scope are explicitly classified as **Unsupported Step Matcher** (`unsupported-step-matcher`) instead of being misreported as undefined.
 Inside `Scenario Outline` blocks, `<placeholder>` tokens are accepted statically and interpolated against `Examples:` rows during linting and graph analysis so typed steps resolve cleanly without false undefined or ambiguous warnings.
 
 ### Custom Step Paths

@@ -1,4 +1,4 @@
-import { WorkspaceGraph, ScenarioNode } from './graph';
+import { WorkspaceGraph, ScenarioNode, StepNode } from './graph';
 
 type ImpactSeverity = 'Low' | 'Medium' | 'High';
 
@@ -7,7 +7,7 @@ export interface ImpactReport {
     affectedScenarios: number;
     severity: ImpactSeverity;
     scenarios: ScenarioNode[];
-    usages: import('./graph').StepNode[];
+    usages: StepNode[];
     isAmbiguous: boolean;
 }
 

@@ -142,6 +142,7 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `unused-example-column` (warning)
   - `undefined-step` (error)
   - `ambiguous-step` (error)
+  - `unsupported-step-matcher` (info)
   - `ambiguous-step-definition` (error)
   - `oversized-scenario` (warning)
   - `oversized-feature` (info)
@@ -150,21 +151,26 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `excessive-tags` (info)
   - `inconsistent-formatting` (info)
 
-- **Example (VS Code settings with custom `params` thresholds; `.gherkin-powertoolsrc.json` uses severity strings):**
+- **Example (identical across VS Code settings, `.gherkin-powertoolsrc.json`, Editor, Health Dashboard, and CLI):**
   ```json
   {
       "syntax-error": "error",
       "ambiguous-step": "error",
       "oversized-scenario": {
           "severity": "warning",
-          "params": { "maxSteps": 20 }
+          "maxSteps": 20
       },
       "oversized-feature": {
           "severity": "info",
-          "params": { "maxSteps": 100 }
+          "maxSteps": 100
+      },
+      "excessive-tags": {
+          "severity": "info",
+          "maxTags": 8
       }
   }
   ```
+  *(Threshold parameters supported: `maxSteps` for `oversized-scenario` / `oversized-feature`, and `maxTags`, `maxFeatureTags`, `maxScenarioTags` for `excessive-tags`. Omitting `"severity"` preserves the rule's default severity. Legacy nested `"params": { ... }` objects remain supported for backwards compatibility.)*
 
 ---
 
@@ -200,21 +206,30 @@ Core syntax errors cannot be suppressed.
 - **Default:** `["**/steps/**/*.py", "**/features/steps/**/*.py"]`
 
 ### `gherkinPowerTools.behave.ignoreGlobs`
-- **Purpose:** Patterns excluded from step discovery. The extension implements **Zero-Config Virtual Environment Discovery**, which automatically excludes standard virtual environments. Use this setting to exclude additional custom directories to prevent false matches.
+- **Purpose:** Root-relative patterns excluded from both `.feature` and Python step discovery (initial scans, file watchers, and onboarding). Automatically excludes standard virtual environments and `.git`.
+- **Supported Glob Semantics:** Supports globstar (`**`), single-segment wildcards (`*`, `?`), brace expansion (`{a,b}`, nested `{a,{b,c}}`), character classes (`[0-9]`, `[!_]`), and backslash escapes (`\[`, `\]`).
+  Patterns are evaluated relative to each workspace folder root and respect filesystem/remote URI case sensitivity (`Linux`, case-sensitive macOS volumes, and `vscode-remote://` URIs are case-sensitive; local Windows paths are case-insensitive).
 - **Type:** `array` of strings
-- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]`
+- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]`
 
 ### `gherkinPowerTools.behave.execution`
-- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments.
+- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments (preserved separately without shell splitting).
 - **Type:** `object` (with `executable` string and `arguments` array)
 - **Default:** `{"executable": "behave", "arguments": []}`
 - **Example:** `{"executable": "poetry", "arguments": ["run", "behave"]}`
 
 ### `gherkinPowerTools.behave.localExecutable`
-- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution`. **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
+- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution` (automatically passing `-m behave` only for Python interpreters when no custom `behave.execution.arguments` are set). **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
 - **Type:** `string`
 - **Default:** *None*
 - **Example:** `"/home/user/.venv/bin/behave"`
+
+### Interpreter Resolution Precedence
+When launching Behave, the extension resolves the executable in strict order and reports an error if an explicit path is invalid instead of silently falling back:
+1. **Explicit extension setting:** `gherkinPowerTools.behave.localExecutable`, then explicit `gherkinPowerTools.behave.execution` (when customized).
+2. **Selected Python interpreter (`ms-python.python`):** Uses the active interpreter configured in VS Code for the target workspace folder (including external Conda, Poetry, or pyenv environments outside the workspace root).
+3. **Local virtual environment fallback:** Checks `.venv`, `venv`, and `env` inside the workspace root only when no explicit setting or selected Python interpreter is present.
+4. **`PATH` fallback:** Runs `behave` from the environment `PATH`.
 
 
 ### `gherkinPowerTools.behave.additionalArguments`
@@ -231,6 +246,11 @@ Core syntax errors cannot be suppressed.
 - **Purpose:** Threshold in milliseconds above which an inline step duration badge is highlighted as slow (`🐢`).
 - **Type:** `number` (50–60000)
 - **Default:** `1000`
+
+### `gherkinPowerTools.execution.autoOpenInspector`
+- **Purpose:** Automatically open the **Gherkin Execution Inspector** editor tab when a test run starts from the Test Explorer. Disabled by default so test runs remain non-intrusive unless opted in.
+- **Type:** `boolean`
+- **Default:** `false`
 
 ### `gherkinPowerTools.inlayHints.enabled`
 - **Purpose:** Show inline Python parameter name inlay hints next to matched step arguments in `.feature` files (automatically skips `<placeholder>` tokens in Scenario Outlines).

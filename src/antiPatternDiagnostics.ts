@@ -2,22 +2,28 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { SymbolCache } from './cache';
-import { calculateHealthMetrics } from './statistics';
+import { calculateHealthMetrics, resolveDashboardRules } from './statistics';
 import { AntiPatternEngine, AntiPattern } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
 import { SuppressionEngine } from './suppressions';
 import { RuleDiagnostic, RuleId, antiPatternRegistry } from './rules';
 import { logger } from './logger';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 export class AntiPatternDiagnosticsManager {
     private diagnosticCollection: vscode.DiagnosticCollection;
     private engine: AntiPatternEngine;
     private suppressionEngine: SuppressionEngine;
     private timeout: NodeJS.Timeout | undefined;
+    private eventBusDisposable: vscode.Disposable;
+    private disposed = false;
+    private analysisGeneration = 0;
 
     constructor(
         private graph: WorkspaceGraph,
         private symbolCache: SymbolCache,
-        private eventBus: WorkspaceEventBus
+        private eventBus: WorkspaceEventBus,
+        private configService?: ConfigurationService
     ) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin-antipatterns');
         this.engine = new AntiPatternEngine();
@@ -26,15 +32,25 @@ export class AntiPatternDiagnosticsManager {
         const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
         this.suppressionEngine = new SuppressionEngine(workspaceRoot);
 
-        this.eventBus.onEvent(event => {
+        this.eventBusDisposable = this.eventBus.onEvent(event => {
+            if (this.disposed) {
+                return;
+            }
             if (
+                event.type === 'featureFileCreated' ||
                 event.type === 'featureFileChanged' ||
+                event.type === 'featureFileDeleted' ||
+                event.type === 'stepFileCreated' ||
                 event.type === 'stepFileChanged' ||
+                event.type === 'stepFileDeleted' ||
                 event.type === 'stepDefinitionsUpdated' ||
                 event.type === 'diagnosticsConfigChanged' ||
                 event.type === 'suppressionsChanged' ||
                 event.type === 'textDocumentOpened' // To show diagnostics when opening a file
             ) {
+                if (event.type === 'featureFileDeleted' || event.type === 'stepFileDeleted') {
+                    this.diagnosticCollection.delete(event.uri);
+                }
                 const immediate = (event.type === 'textDocumentOpened' || event.type === 'diagnosticsConfigChanged' || event.type === 'suppressionsChanged');
                 this.triggerAnalysis(immediate);
             }
@@ -58,6 +74,10 @@ export class AntiPatternDiagnosticsManager {
     }
 
     private async runAnalysis() {
+        if (this.disposed) {
+            return;
+        }
+        const gen = ++this.analysisGeneration;
         try {
             const config = vscode.workspace.getConfiguration('gherkinPowerTools');
             const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
@@ -66,12 +86,12 @@ export class AntiPatternDiagnosticsManager {
                 return;
             }
 
-            let ruleConfig = config.get<Record<string, any>>('rules', {});
-            // Fallback for deprecated config
-            if (!ruleConfig || Object.keys(ruleConfig).length === 0) {
-                ruleConfig = antiPatternsConfig.get<Record<string, any>>('rules', {});
-            }
+            const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+            const ruleConfig = resolveDashboardRules(this.configService, workspaceUri);
             const metrics = await calculateHealthMetrics(this.graph, this.symbolCache);
+            if (this.disposed || gen !== this.analysisGeneration) {
+                return; // Reject stale analysis superseded by newer workspace edits/deletions
+            }
             const profile = config.get<string>('profile', 'default');
             let antiPatterns = this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig });
 
@@ -83,6 +103,9 @@ export class AntiPatternDiagnosticsManager {
                 ap.title !== 'Syntax Error'
             );
 
+            if (this.disposed || gen !== this.analysisGeneration) {
+                return;
+            }
             this.updateDiagnostics(antiPatterns);
         } catch (error) {
             logger.error(`Error running anti-pattern analysis: ${error}`);
@@ -196,27 +219,24 @@ export class AntiPatternDiagnosticsManager {
     private getEngineForUri(uriString: string, dynamicEngines: Map<string, SuppressionEngine>): SuppressionEngine {
         const parsedUri = vscode.Uri.parse(uriString);
         let workspaceFolder = vscode.workspace.getWorkspaceFolder(parsedUri);
-        
-        // Fallback for case-insensitive platforms if getWorkspaceFolder fails (due to case mismatch)
+
+        // Fallback via unified ResourceIdentity (respecting scheme, authority, segment boundaries, and volume case sensitivity)
         if (!workspaceFolder && vscode.workspace.workspaceFolders) {
-            const isCaseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
-            if (isCaseInsensitive) {
-                const lowerFsPath = parsedUri.fsPath.toLowerCase();
-                for (const folder of vscode.workspace.workspaceFolders) {
-                    if (lowerFsPath.startsWith(folder.uri.fsPath.toLowerCase())) {
-                        workspaceFolder = folder;
-                        break;
-                    }
+            for (const folder of vscode.workspace.workspaceFolders) {
+                if (ResourceIdentity.isUriUnderRoot(parsedUri, folder.uri)) {
+                    workspaceFolder = folder;
+                    break;
                 }
             }
         }
 
         const root = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-        if (!root) return this.suppressionEngine; // Fallback
-        if (!dynamicEngines.has(root)) {
-            dynamicEngines.set(root, new SuppressionEngine(root));
+        if (!root || !workspaceFolder) return this.suppressionEngine; // Fallback
+        const engineKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+        if (!dynamicEngines.has(engineKey)) {
+            dynamicEngines.set(engineKey, new SuppressionEngine(root));
         }
-        return dynamicEngines.get(root)!;
+        return dynamicEngines.get(engineKey)!;
     }
 
     private mapSeverity(severity: string): vscode.DiagnosticSeverity | undefined {
@@ -231,9 +251,17 @@ export class AntiPatternDiagnosticsManager {
     }
 
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.eventBusDisposable.dispose();
         if (this.timeout) {
             clearTimeout(this.timeout);
+            this.timeout = undefined;
         }
+        antiPatternRegistry.clear();
+        this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();
     }
 }

@@ -321,7 +321,7 @@ export class GherkinFormattingEditProvider
                 } else if (trimmed.startsWith('```')) {
                     openDelimiter = '```';
                 }
-            } else if (trimmed.startsWith(openDelimiter)) {
+            } else if (trimmed === openDelimiter) {
                 openDelimiter = null;
             }
         }
@@ -417,6 +417,10 @@ export class GherkinFormattingEditProvider
                 }
 
                 if (node.type === 'Comment') {
+                    if (/^#\s*language:/i.test(trimmedLine)) {
+                        out.push({ text: trimmedLine, originalLine: lineNum });
+                        continue;
+                    }
                     let contextIndent = 0;
                     for (let j = lineNum; j <= lines.length; j++) {
                         const nextNode = astMap.get(j);
@@ -433,6 +437,9 @@ export class GherkinFormattingEditProvider
                 let textToAppend = trimmedLine;
                 out.push({ text: ' '.repeat(node.indent) + textToAppend, originalLine: lineNum });
 
+            } else if (/^#\s*language:/i.test(trimmedLine)) {
+                // Keep Gherkin # language: directives at column 0 (lexer consumes them outside document.comments)
+                out.push({ text: trimmedLine, originalLine: lineNum });
             } else {
                 // 6. Handle unmapped lines (Descriptions)
                 let parentIndent = 0;

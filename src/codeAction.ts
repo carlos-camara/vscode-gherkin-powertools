@@ -64,9 +64,12 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     actions.push(action);
                 }
             } else if (diagnostic.ruleId === 'scenario-with-examples') {
-                const action = new vscode.CodeAction("Convert to 'Scenario Outline'", vscode.CodeActionKind.QuickFix);
+                const outlineKeyword =
+                    diagnostic.actionPayload?.replacementText ||
+                    dialectService.getPrimaryBlockKeyword(dialectService.getDialect(document), 'scenarioOutline');
+                const action = new vscode.CodeAction(`Convert to '${outlineKeyword}'`, vscode.CodeActionKind.QuickFix);
                 action.edit = new vscode.WorkspaceEdit();
-                action.edit.replace(document.uri, diagnostic.range, 'Scenario Outline');
+                action.edit.replace(document.uri, diagnostic.range, outlineKeyword);
                 action.diagnostics = [diagnostic];
                 action.isPreferred = true;
                 actions.push(action);
@@ -363,7 +366,10 @@ export function generateSafeFixAllEdit(document: vscode.TextDocument, diagnostic
                 applied = true;
             }
         } else if (diagnostic.ruleId === 'scenario-with-examples') {
-            edit.replace(document.uri, diagnostic.range, 'Scenario Outline');
+            const outlineKeyword =
+                diagnostic.actionPayload?.replacementText ||
+                dialectService.getPrimaryBlockKeyword(dialectService.getDialect(document), 'scenarioOutline');
+            edit.replace(document.uri, diagnostic.range, outlineKeyword);
             applied = true;
         }
         

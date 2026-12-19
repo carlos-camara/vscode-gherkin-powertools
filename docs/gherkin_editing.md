@@ -113,10 +113,22 @@ When using Python Behave, placing your cursor on a Gherkin step and pressing <kb
 When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) on any step that resolves to an indexed Python definition.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
 
-### AST-Based Parameter Completion
+### AST-Based Parameter Completion & Multi-Row Outline Resolution
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).
 This engine uses the core AST instead of basic regex, meaning it natively understands escaped pipes (`\|`), automatically merges multiple `Examples` tables in the same scenario, and prevents autocomplete suggestions from bleeding over into adjacent scenarios.
 During mid-flight typing where the syntax tree is temporarily broken, it uses an instantaneous, constrained regex fallback to guarantee fluid keystroke responses.
+
+Diagnostics, `WorkspaceGraph`, **Go to Definition**, **Hover**, and **Find All References** expand every `Examples:` block and row rather than generalizing only the first row:
+- **Row-Level Accuracy:** If row 1 matches a typed step definition (e.g., `{amount:d}`) but row 2 or a second `Examples:` block does not match (or matches ambiguously), the linter flags the exact failing rows and the workspace graph keeps the step unresolved while still linking all valid step definitions matched by other rows.
+- **Deduplication & Missing Placeholders:** Duplicate rendered step texts across rows are matched only once while preserving per-row line outcomes, and rows missing a `<placeholder>` column are explicitly marked `missing_placeholder` instead of falsely matching typed patterns.
+- **Bounded Large Tables:** Expansion is bounded (`500` rows / `100` unique rendered texts per step by default). When an outline exceeds these caps, analysis stops cleanly and reports an explicit informational diagnostic (`incomplete-outline-analysis`) and hover note showing how many rows were evaluated and skipped.
+
+### Background & Rule Inheritance
+Effective scenario expansion follows Gherkin and Behave scoping rules consistently across `WorkspaceGraph`, `ImpactAnalyzer`, Scenario Outline row hover previews, cursor-to-scenario commands, native Test Explorer, and Execution Inspector:
+- **Exact Scope & Order:** Top-level scenarios inherit `Feature` `Background` steps followed by their own authored steps. Scenarios and `Scenario Outline` blocks inside a `Rule` inherit `Feature` `Background` → enclosing `Rule` `Background` → authored steps, with strict isolation across sibling `Rule` blocks and clean handling of empty `Background` sections.
+- **Inherited vs Authored Steps:** Inherited `Background` steps are explicitly distinguished by origin (`feature_background`, `rule_background`) from authored `scenario` steps in `WorkspaceGraphGeneration.getEffectiveScenarioSteps()` and Execution Inspector Timeline badges (`Feature BG` / `Rule BG`).
+  In Scenario Outline row hover previews, inherited `Background` steps remain verbatim while only authored steps interpolate `<placeholders>`.
+- **Block Boundaries & Tag Inheritance:** Effective tags merge `Feature` → `Rule` → `Scenario` → `Examples` cleanly, and cursor-based scenario commands respect `Rule` and `Background` boundaries so placing the cursor inside a `Rule` header or `Background` never targets a scenario from a preceding `Rule`.
 
 ### Tag & `@fixture.*` Autocompletion (`@`)
 Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:
@@ -128,4 +140,7 @@ Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed 
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
 
 ### Dialect Support
-The extension supports 70+ Gherkin dialects (e.g., Spanish, French, German). Use the `# language: es` header at the top of your `.feature` file to enable localized linting and formatting.
+The extension supports all 70+ official Cucumber Gherkin dialects (including English, Spanish `# language: es`, German `# language: de`, and French `# language: fr`) using the parser's `@cucumber/gherkin` dialect registry consistently across matching, formatting, diagnostics, refactoring, navigation, and native Test Explorer discovery:
+- **Language Directives (`# language: <code>`):** Recognized in leading blank/comment lines (tolerating UTF-8 BOM), preserved at column 0 during formatting, ignored when placed after `Feature:` content per the Gherkin specification, and safely fallen back to English (`en`) when an unknown code is specified.
+- **Localized Semantics & Continuation Keywords:** Multi-word keywords (`Gegeben sei`, `Étant donné que`, `Esquema del escenario`), elided keywords (`Lorsqu'`, `Et qu'`), and `And`/`But`/`*` continuations (`Y`/`Pero`, `Und`/`Aber`, `Et`/`Mais`) resolve identically across matching, `GherkinLinter`, `WorkspaceGraph`, Go to Definition, and Hover.
+  **Rename Symbol** (`F2`), **Extract Step**, `scenario-with-examples` Quick Fixes, fallback tag parsing, and Test Explorer `Examples` row discovery all use the document's active dialect rather than English-only keywords.

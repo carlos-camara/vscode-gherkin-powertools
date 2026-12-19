@@ -197,4 +197,46 @@ suite('AntiPatternDiagnosticsManager Test Suite', function() {
         // There's no easy assert, but coverage will show lines 135-139 are hit
         assert.ok(true);
     });
+
+    test('Uses injected ConfigurationService rules including flat maxSteps thresholds', async () => {
+        const fakeConfigService = {
+            getConfiguration: () => ({
+                rules: {
+                    'oversized-scenario': { severity: 'error', maxSteps: 20 }
+                }
+            })
+        } as any;
+
+        const steps = Array.from({ length: 18 }, (_, i) => ({
+            id: `step-${i}`,
+            type: 'Step',
+            uri: 'file:///configured.feature',
+            line: i + 3,
+            keyword: 'Given',
+            text: `step ${i}`,
+            definitionId: 'def-1'
+        }));
+        const fakeGraph = {
+            currentGeneration: {
+                getAllNodes: () => [
+                    { id: 'f1', type: 'Feature', uri: 'file:///configured.feature', line: 1, name: 'F1', tags: [] },
+                    { id: 's1', type: 'Scenario', uri: 'file:///configured.feature', line: 2, name: 'Flow', tags: [], steps },
+                    ...steps
+                ],
+                getAllStepDefNodes: () => [],
+                getAllStepNodes: () => steps,
+                parseErrors: new Map()
+            }
+        } as unknown as WorkspaceGraph;
+
+        const configuredManager = new AntiPatternDiagnosticsManager(fakeGraph, symbolCache, eventBus, fakeConfigService);
+        try {
+            await (configuredManager as any).runAnalysis();
+            const diags = mockCollection.get(vscode.Uri.parse('file:///configured.feature')) || [];
+            const oversized = diags.filter(d => d.code === 'oversized-scenario');
+            assert.strictEqual(oversized.length, 0, '18-step scenario should respect maxSteps: 20 from ConfigurationService');
+        } finally {
+            configuredManager.dispose();
+        }
+    });
 });

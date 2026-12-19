@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
@@ -74,7 +76,7 @@ suite('CLI Parity & Conformance Test Suite', () => {
                 "excessive-tags": "info",
                 "inconsistent-formatting": "info"
             };
-            const antiPatterns = engine.generateAntiPatterns(graph, metrics, ruleConfig as any);
+            const antiPatterns = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig as any });
 
             return { metrics, antiPatterns };
         } finally {
@@ -144,6 +146,55 @@ suite('CLI Parity & Conformance Test Suite', () => {
         // const edits = formatter.provideDocumentFormattingEdits(doc, formattingOptions, new vscode.CancellationTokenSource().token);
 
         assert.ok(!cliCheckFailed, 'CLI formatter check failed, but file should be formatted');
+    });
+
+    test('CLI and Extension share identical flat maxSteps threshold behavior from .gherkin-powertoolsrc.json', () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-rules-parity-'));
+        try {
+            const featureLines = [
+                'Feature: Custom threshold parity',
+                '  Scenario: Eighteen step flow',
+                ...Array.from({ length: 18 }, (_, idx) => `    Given step number ${idx + 1}`)
+            ];
+            fs.writeFileSync(path.join(tempDir, 'parity.feature'), featureLines.join('\n') + '\n', 'utf8');
+
+            // 1. With maxSteps: 20, an 18-step scenario must NOT trigger oversized-scenario
+            fs.writeFileSync(
+                path.join(tempDir, '.gherkin-powertoolsrc.json'),
+                JSON.stringify({
+                    rules: {
+                        'undefined-step': 'off',
+                        'oversized-scenario': { severity: 'error', maxSteps: 20 }
+                    }
+                }, null, 2),
+                'utf8'
+            );
+            const relaxedOutput = JSON.parse(runCli('analyze --json --fail-on none', tempDir));
+            assert.strictEqual(
+                relaxedOutput.find((ap: any) => ap.id === 'oversized-scenario'),
+                undefined,
+                'CLI should suppress oversized-scenario when maxSteps is 20 and scenario has 18 steps'
+            );
+
+            // 2. With maxSteps: 10, the same 18-step scenario MUST trigger oversized-scenario with severity error
+            fs.writeFileSync(
+                path.join(tempDir, '.gherkin-powertoolsrc.json'),
+                JSON.stringify({
+                    rules: {
+                        'undefined-step': 'off',
+                        'oversized-scenario': { severity: 'error', maxSteps: 10 }
+                    }
+                }, null, 2),
+                'utf8'
+            );
+            const strictOutput = JSON.parse(runCli('analyze --json --fail-on none', tempDir));
+            const finding = strictOutput.find((ap: any) => ap.id === 'oversized-scenario');
+            assert.ok(finding, 'CLI should report oversized-scenario when maxSteps is 10');
+            assert.strictEqual(finding.severity, 'error');
+            assert.ok(finding.explanation.includes('more than 10 steps'));
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
     });
 
 });

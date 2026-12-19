@@ -1,6 +1,17 @@
 import * as vscode from 'vscode';
-import { SymbolCache, StepDefinition, extractStepParameters, compileBehavePatternToRegex } from './cache';
+import {
+    SymbolCache,
+    StepDefinition,
+    StepMatcherType,
+    CustomTypeDefinition,
+    extractStepParameters,
+    tokenizeParsePattern,
+    compileParsePlaceholderToken,
+    unescapePythonStringLiteral
+} from './cache';
+import { escapeRegexLiteral } from './stepMatcher';
 import { dialectService } from './dialect';
+import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 
 export interface ComputedInlayHint {
     line: number;
@@ -9,48 +20,83 @@ export interface ComputedInlayHint {
     tooltip: string;
 }
 
+interface CompiledCapturingRegex {
+    regex: RegExp;
+    unboundedWildcardCount: number;
+    requiredLiterals: string[];
+}
+
 /**
  * Compiles a Behave `parse`/`cfparse` pattern into a capturing RegExp with `d` (hasIndices)
- * or incremental segment matching so exact character offsets of each argument can be located.
+ * using safe static ReDoS validation so exact character offsets of each argument can be located
+ * without risking Extension Host stalls.
  */
-function buildCapturingRegexForParse(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): RegExp | null {
-    if (matcherType === 're') {
-        try {
-            // Convert Python named capture groups `(?P<name>...)` to JS named groups `(?<name>...)`
-            // so preceding unnamed capturing groups never shift parameter indices.
-            const source = rawPattern.replace(/\(\?P<([^>]+)>/g, '(?<$1>');
-            return new RegExp('^' + source + '$', 'id');
-        } catch {
-            return null;
-        }
+function buildCapturingRegexForParse(
+    rawPattern: string,
+    matcherType: StepMatcherType,
+    options?: {
+        regexFlags?: string;
+        customTypes?: ReadonlyMap<string, CustomTypeDefinition>;
     }
-
-    try {
-        // Wrap each placeholder's compiled atom in a capturing group
-        const parts: string[] = [];
-        const tokenRegex = /\{[^}]+\}/g;
-        let lastIdx = 0;
-        let match: RegExpExecArray | null;
-
-        while ((match = tokenRegex.exec(rawPattern)) !== null) {
-            const literal = rawPattern.slice(lastIdx, match.index);
-            if (literal) {
-                parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-            }
-            const compiledAtom = compileBehavePatternToRegex(match[0], matcherType);
-            parts.push(`(${compiledAtom})`);
-            lastIdx = match.index + match[0].length;
-        }
-
-        const tail = rawPattern.slice(lastIdx);
-        if (tail) {
-            parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-        }
-
-        return new RegExp('^' + parts.join('') + '$', 'id');
-    } catch {
+): CompiledCapturingRegex | null {
+    if (matcherType === 'custom') {
         return null;
     }
+
+    if (matcherType === 're') {
+        // Convert Python named capture groups `(?P<name>...)` to JS named groups `(?<name>...)`
+        // so preceding unnamed capturing groups never shift parameter indices.
+        const inlineNormalized = rawPattern.replace(/^\(\?[imsauL]+\)/, '');
+        const source = inlineNormalized.replace(/\(\?P<([^>]+)>/g, '(?<$1>');
+        const baseFlags = options?.regexFlags ?? '';
+        const flags = baseFlags.includes('d') ? baseFlags : `${baseFlags}d`;
+        const compiled = compileSafeRegex(source, {
+            flags,
+            anchorFullMatch: true,
+            strictWildcards: true
+        });
+        if (!compiled.ok || !compiled.regex) {
+            return null;
+        }
+        return {
+            regex: compiled.regex,
+            unboundedWildcardCount: compiled.unboundedWildcardCount,
+            requiredLiterals: compiled.requiredLiterals
+        };
+    }
+
+    const tokenized = tokenizeParsePattern(rawPattern, matcherType);
+    if (!tokenized.ok) {
+        return null;
+    }
+
+    // Wrap each named placeholder's compiled atom in a capturing group while preserving escaped `{{`/`}}` literals
+    const parts: string[] = [];
+    for (const token of tokenized.tokens) {
+        if (token.kind === 'literal') {
+            parts.push(escapeRegexLiteral(token.text));
+            continue;
+        }
+        const compiledAtom = compileParsePlaceholderToken(token, options?.customTypes);
+        if (!compiledAtom.ok || !compiledAtom.atom) {
+            return null;
+        }
+        parts.push(token.name ? `(${compiledAtom.atom})` : `(?:${compiledAtom.atom})`);
+    }
+
+    const compiled = compileSafeRegex(parts.join(''), {
+        flags: 'id',
+        anchorFullMatch: true,
+        strictWildcards: false
+    });
+    if (!compiled.ok || !compiled.regex) {
+        return null;
+    }
+    return {
+        regex: compiled.regex,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        requiredLiterals: compiled.requiredLiterals
+    };
 }
 
 /**
@@ -61,22 +107,36 @@ export function computeStepInlayHints(
     lineNumber: number,
     stepTextStartCol: number,
     stepText: string,
-    stepDef: StepDefinition
+    stepDef: StepDefinition,
+    customTypes?: ReadonlyMap<string, CustomTypeDefinition>
 ): ComputedInlayHint[] {
-    const params = extractStepParameters(stepDef.rawPattern, stepDef.matcherType);
+    if (stepDef.evaluable === false || stepDef.matcherType === 'custom') {
+        return [];
+    }
+
+    const effectivePattern = unescapePythonStringLiteral(stepDef.rawPattern, stepDef.isRawString ?? true);
+    const params = extractStepParameters(effectivePattern, stepDef.matcherType);
     if (params.length === 0) {
         return [];
     }
 
-    const capturingRegex = buildCapturingRegexForParse(stepDef.rawPattern, stepDef.matcherType);
-    if (!capturingRegex) {
+    const compiled = buildCapturingRegexForParse(effectivePattern, stepDef.matcherType, {
+        regexFlags: stepDef.regexFlags,
+        customTypes
+    });
+    if (!compiled) {
         return [];
     }
 
-    const match = capturingRegex.exec(stepText) as (RegExpExecArray & {
+    const execResult = safeRegexExec(compiled.regex, stepText, {
+        requiredLiterals: compiled.requiredLiterals,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        caseInsensitive: compiled.regex.ignoreCase
+    });
+    const match = execResult.value as (RegExpExecArray & {
         indices?: Array<[number, number] | undefined> & { groups?: Record<string, [number, number] | undefined> };
     }) | null;
-    if (!match || !match.indices) {
+    if (!execResult.matched || !match || !match.indices) {
         return [];
     }
 
@@ -164,7 +224,10 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
             const stepTextStartCol = lineText.indexOf(stepText);
             if (stepTextStartCol === -1) continue;
 
-            const computed = computeStepInlayHints(lineText, lineNum, stepTextStartCol, stepText, defs[0]);
+            const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
+                ? this.symbolCache.getCustomTypes()
+                : undefined;
+            const computed = computeStepInlayHints(lineText, lineNum, stepTextStartCol, stepText, defs[0], customTypes);
             for (const c of computed) {
                 const hint = new vscode.InlayHint(
                     new vscode.Position(c.line, c.character),

@@ -19,6 +19,10 @@ flowchart TD
     EnvIdx --> Providers
     Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
     AST --> TestCtrl["GherkinTestController (Run and Debug)"]
+    TestCtrl --> Adapter["BehaveEventNormalizer"]
+    Adapter --> ExecStore["ExecutionResultStore (Shared In-Memory State)"]
+    ExecStore --> ExecSidebar["Gherkin Execution Activity Bar Sidebar"]
+    ExecStore --> ExecInspector["Execution Inspector Webview (Overview, Timeline, Failures)"]
     AST --> CLI["Standalone CLI (@carlos-camara/gherkin-pt via vscode-mock)"]
     AntiPattern --> CLI
 ```
@@ -100,7 +104,17 @@ To provide intelligent Behave step autocomplete locally and deterministically, t
    regex if the AST is severely malformed.
 
 ### Lifecycle & Disposal
-Every service that calls `eventBus.onEvent()` tracks its subscription with an `eventBusDisposable`. When a service is disposed, it automatically unregisters itself from the Event Bus. When the extension deactivates, the Event Bus itself is disposed, severing all active subscriptions and preventing memory leaks.
+`WorkspaceEventBus` (`src/eventBus.ts`) derives the `WorkspaceEvent` union and `TypedWorkspaceEventBus` contract directly from `WorkspaceEventMap`, enforcing compile-time payload safety across publishers, subscribers (`onEvent` / `onEventType`), and `DeferredBootstrap` with zero `any` contracts.
+It prevents duplicate delivery when the same handler is registered more than once while keeping each returned `vscode.Disposable` independently idempotent, isolates throwing listeners, and rejects late publishes or subscriptions after disposal.
+
+Explicit resource ownership and idempotent teardown are enforced across every long-lived service:
+- **Tracked Watchers & Subscriptions:** `BehaveFileDiscoveryService` (`src/discovery.ts`), `FeatureDiscoveryService` (`src/featureDiscovery.ts`), and `EnvironmentIndexService` (`src/environmentIndex.ts`) store and dispose every `FileSystemWatcher` and every `onDidCreate`/`onDidChange`/`onDidDelete` listener subscription.
+  They clear Event Bus references on teardown and expose `getResourceCounts()` / `activeSubscriptionCount` for deterministic baseline verification.
+- **Timers, Registries & Bounded Caches:** `GherkinLinter` clears its `flushDebounceTimer` and `invalidationQueue` on idempotent `dispose()`, and `AntiPatternDiagnosticsManager` clears its `antiPatternRegistry` and `eventBusDisposable`.
+  `CompletionContextCache` (max `10` canonical-URI LRU entries, evicted on `onDidCloseTextDocument`) and `EnvironmentIndexService` (max `100` LRU entries) bound memory growth deterministically.
+- **Workspace Folder Removal:** `vscode.workspace.onDidChangeWorkspaceFolders` routes removed workspace roots to `discoveryService`, `featureDiscoveryService`, `environmentIndex`, `completionContextCache`, `testController`, and `execution` session arguments so removed roots release watchers, debounce timers, caches, and `TestItem`s without disrupting sibling roots.
+- **Module-Level Panels, Channels & Active Runs:** `ExtensionLifecycle` owns `registerExecutionListeners()` and `completionContextCache`.
+  `deactivate()` idempotently tears down the Project Health Dashboard panel (`disposeProjectHealthDashboard`), diagnostic output channels (`disposeDiagnosticsChannel`, `disposeCompletionDiagnosticsChannel`), `MetricsLogger`, `disposeAllActiveExecutions()`, and discovery services so resource counts return to baseline `0`.
 
 ## First-Run Onboarding Experience
 
@@ -154,6 +168,15 @@ To ensure long-term stability and prevent regressions in these core architectura
 - All file watchers and the Event Bus are correctly disposed during deactivation.
 - All core modules and services initialize successfully without exceptions during bootstrap.
 - No duplicate command registrations exist.
+- The production TypeScript module graph (`src/` excluding `src/test/`) remains a strict DAG with zero circular dependencies (`src/test/suite/moduleArchitectureAudit.test.ts`).
+
+### Module Dependency Graph & Shared Helpers
+- **Removed Cycles:** The previous 3-module cycle (`statistics.ts` ↔ `antiPatternEngine.ts` and `statistics.ts` ↔ `history.ts`) was removed by extracting `ProjectHealthMetrics` into `src/healthMetricsTypes.ts` (re-exported by `statistics.ts` for compatibility).
+  All remaining production modules form an acyclic graph (`0` strongly connected components).
+- **Decoupled Shared Helpers:** Webview security primitives (`escapeHtml`, `safeJsonForInlineScript`, `isAllowedOpenFileUri`) live in `src/webview/security.ts` (re-exported by `statistics.ts`), decoupling Execution Inspector webview modules from the Project Health Dashboard graph.
+  ANSI escape stripping in `src/execution.ts` reuses the canonical `stripAnsi` from `src/executionInspector/core.ts` instead of a local duplicate.
+- **Justified External Lazy Imports:** Only two intentional external `require()` sites remain: `src/parser.ts` (lazy `@cucumber/gherkin` / `@cucumber/messages` loader with `ERR_REQUIRE_ESM` dynamic `import()` fallback for CJS Mocha tests vs esbuild bundles) and `src/dialect.ts` (`@cucumber/gherkin/dist/gherkin-languages.json`).
+  Client-side `escapeHtml` in `src/executionInspector/webview/renderers/sharedHelpers.ts` is intentionally emitted into the isolated browser webview `<script>` runtime and cannot share Node imports.
 
 ## Deferred Activation Lifecycle
 
@@ -163,10 +186,11 @@ This process is strictly orchestrated by the `DeferredBootstrap` component, whic
 
 ### Activation Submodules
 The extension bootstrap is broken down into clean submodules under `src/activation/`:
-1. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
-2. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
-3. **`commands.ts`**: Registers all user-facing Command Palette commands.
-4. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
+1. **`lifecycle.ts`**: Coordinates each activation generation via `ExtensionLifecycle`—propagating a cooperative `CancellationToken`, preventing late registrations after disposal (`register()`), tracking `degraded` vs `failed` states, disposing partially initialized services in LIFO order, and safely superseding prior generations on repeated activation.
+2. **`migration.ts`**: Handles graceful upgrades of legacy settings (e.g. `behave.command`).
+3. **`contextService.ts`**: Configures internal VS Code "when" contexts for dynamic UI.
+4. **`commands.ts`**: Registers all user-facing Command Palette commands.
+5. **`walkthrough.ts`**: Registers interactive walkthrough and demo commands (`gherkinPowerTools.format`, `gherkinPowerTools.demoQuickFix`, `gherkinPowerTools.demoGoToDefinition`). *(First-run onboarding lives in `src/onboarding.ts`.)*
 
 ### Lifecycle Diagram
 
@@ -226,17 +250,21 @@ To ensure high availability of critical services (like file watchers), the initi
 - **Dependent Capabilities** (e.g., Workspace Graph): Only execute if their parent (Symbol Cache) initializes successfully.
 
 ### Safety & Idempotency
-- **Bounded Exponential Retries**: I/O-bound caches utilize a `runWithRetry` helper. They automatically recover from transient read errors (up to 3 attempts with exponential backoff) without causing retry storms.
-- **Cancellable Contexts**: The internal `CancellationToken` is checked at every step—before tasks start, during retries, and before chaining dependent tasks—preventing orphan subscriptions if VS Code deactivates early.
-- **Fail-Safe Cleanup**: The state machine tracks every capability (`pending`, `running`, `ready`, `failed`, `cancelled`). Single-capability failures isolate their state, keeping the overall extension responsive.
+- **Bounded Cancellable Retries**: I/O-bound caches utilize `runWithRetry` with a cancellable backoff timer (`cancellableDelay`), recovering from transient read errors (up to 3 attempts) while immediately clearing timer handles on deactivation.
+- **Cooperative Cancellation & No Late Registrations**: `ExtensionLifecycle` links its cooperative `CancellationToken` to `activate()`, `DeferredBootstrap`, `SymbolCache`, `FeatureCache`, `WorkspaceGraph`, and watcher callbacks.
+  Any disposable passed to `register()` after cancellation or disposal is immediately disposed instead of being pushed to `context.subscriptions`.
+- **Degraded Tracking & Visible Essential Failures**: `DeferredBootstrap.getHealthSummary()` and `ExtensionLifecycle.getSnapshot()` track `healthy`, `degraded`, `failed`, `cancelled`, and `disposed` phases.
+  Optional and dependent failures record degraded state without crashing core features, whereas essential failures surface a visible error notification and dispose partially initialized services in LIFO order.
 
 ## Workspace Relationship Graph
 
 To enable instantaneous, O(1) semantic queries across massive projects, the extension introduces the **Workspace Relationship Graph** (`WorkspaceGraph`).
 
 ### VFS URI Canonicalization (Cross-Platform Matcher)
-VS Code URIs (`document.uri.toString()`) inherently preserve the filesystem casing (e.g. `/Users/carlos/...` vs `/users/carlos/...`), which poses a massive risk for dictionary/map lookups during graph traversal on case-insensitive operating systems (macOS, Windows).
-The `WorkspaceGraph` completely mitigates this by abstracting all VFS interactions through a strict `ResourceIdentity.getCanonicalUriString()` resolver, ensuring that nodes are strictly mapped and queries are seamlessly resolved despite underlying platform case idiosyncrasies.
+All resource keys, `TestItem` IDs, execution scopes, suppression lookups, and Execution Inspector comparisons share a single pure URI canonicalizer (`src/utils/uriCanonicalizer.ts`) exposed through `ResourceIdentity` (`src/utils/resourceIdentity.ts`) and `normalizeCanonicalComparisonUri` (`src/executionInspector/core.ts`).
+Schemes are lowercased per RFC 3986, and remote or virtual authorities and paths (`vscode-remote://`, `vscode-vfs://`, `untitled:`) always preserve case and authority identity.
+Windows drives unify `C:\`, `file:///C:/`, and `%3A`/`%3a` into one canonical `%3A` form without cross-drive collisions, Linux paths stay strictly case-sensitive, and macOS probes actual volume case sensitivity (`probeFilesystemCaseSensitivity`) so APFS Case-Sensitive volumes never collide.
+Root containment and relative-path checks (`ResourceIdentity.isUriUnderRoot`, `ResourceIdentity.getRelativePath`) enforce matching scheme/authority and strict `/` segment boundaries without blanket `.toLowerCase()` or basename keys.
 
 ## Source Location Presentation (Multi-Root Clarity)
 
@@ -263,6 +291,14 @@ To prevent race conditions during heavy background indexing and ensure dependent
 2. **Atomic Writes (`executeTransaction`):** Any modification to the graph (adding files, updating step definitions) must happen inside an `executeTransaction` block. This block creates a mutable clone of the graph's internal state.
 3. **Concurrency Isolation:** The transaction mechanism uses a `commitMutex` to ensure writes are serialized. Crucially, if a newer file update supersedes a pending transaction (detected via `updateRequests`), the stale transaction is safely dropped, preventing out-of-order writes from corrupting the graph.
 4. **Failure Safety:** If an error occurs during parsing or inside a transaction block, the transaction is cleanly aborted, and the last known-good `currentGeneration` remains entirely unaffected.
+
+### Cache Invalidation & Asynchronous Index Consistency
+To prevent stale asynchronous reads, out-of-order delete/recreate events, or lingering diagnostics across rapid edits, renames, and canceled indexing:
+- **Per-URI Monotonic Generations (`SymbolCache`, `FeatureCache`, `AstRepository`, `EnvironmentIndexService`):** Every `updateFile`, `removeFile`, `clear`, and `invalidate` bumps a per-URI canonical generation counter. Async disk reads and parses re-check both file and global clear generations (plus `CancellationToken`) before committing so slower superseded writes are silently discarded.
+- **Disk Content Signatures in `AstRepository`:** Disk reads (`version <= 0`) include a fast SHA-1 content signature alongside `version`, ensuring re-parses when files change on disk without an open editor version bump, and canonical invalidation clears both raw and canonical URI keys across `featureFileCreated`, `featureFileChanged`, `featureFileDeleted`, and `textDocumentClosed`.
+- **Canonical Event Coalescing (`FeatureDiscoveryService`, `BehaveFileDiscoveryService`):** Both watchers coalesce rapid `create` / `change` / `delete` bursts per canonical URI and verify disk existence via `vscode.workspace.fs.stat` before emitting, preventing inverted `create`/`delete` ordering during atomic saves, delete/recreate cycles, and renames.
+- **Stale-Safe Linter Diagnostics (`GherkinLinter`):** Clears diagnostics on `featureFileDeleted`/`textDocumentClosed`, rejects superseded `requestId` passes, re-validates when `SymbolCache.getGeneration()` advances mid-lint, and drains invalidations queued while `flush()` is active.
+- **Stale-Safe Anti-Pattern Diagnostics (`AntiPatternDiagnosticsManager`):** Clears deleted URIs immediately and discards stale `runAnalysis()` passes using a monotonic `analysisGeneration`.
 
 ### How the Graph Works
 1. **Incremental, Event-Driven Construction:** Subscribes to the `WorkspaceEventBus`. When a Gherkin document or Python step file is changed, the graph updates only the affected nodes via `executeTransaction`.
@@ -392,3 +428,74 @@ To support seamless configuration across local VS Code, remote development envir
 2. **VS Code Environment:** When running inside VS Code (`src/extension.ts`), it is injected with `VsCodeConfigurationLoader`. This loader utilizes `vscode.workspace.fs.readFile`, guaranteeing that configurations can be read over the network in remote workspaces without throwing `ENOENT` errors on the extension host.
 3. **CLI Environment:** When running via the CLI (`src/cli/index.ts`), it is injected with `NodeConfigurationLoader`. This loader utilizes native `fs.promises` to read configuration files locally from disk.
 4. **Resiliency:** Both loaders safely catch missing files or syntax errors in `.gherkin-powertoolsrc.json` and return a fallback state. The service translates these fallback states into non-blocking diagnostics in the problems view instead of crashing the bootstrap sequence.
+
+## Gherkin Execution Inspector Architecture
+
+To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events through framework-independent `ExecutionAdapter` contracts resolved by `GherkinTestController`.
+
+```mermaid
+flowchart TD
+    TC["GherkinTestController\n(Single Native TestController)"] -->|"resolve(uri, root)"| REG["ExecutionAdapterRegistry\n(src/executionInspector/adapter.ts)"]
+    REG -->|"Default / Root Match"| BA["BehaveExecutionAdapter\n(src/executionInspector/behaveAdapter.ts)"]
+    REG -.->|"Mixed Root / Synthetic"| SA["Custom ExecutionAdapter\n(NormalizedExecutionEvent)"]
+    BA -->|"NormalizedExecutionEvent"| TC
+    SA -.->|"NormalizedExecutionEvent"| TC
+    TC -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
+    ES -->|"Throttled updates"| SB["GherkinExecutionSidebar\n(3 Native TreeDataProviders)"]
+    ES -->|"Throttled snapshot"| IP["ExecutionInspectorController\n(Shared WebviewPanel)"]
+    SC["SymbolCache"] -.->|"Fallback step lookup"| IP
+    IP -.->|"Validated messages\n(Rerun / Debug / Open Source)"| TC
+```
+
+### Core Design Principles
+1. **Framework-Independent Execution Contracts (`src/executionInspector/adapter.ts`, `defaultAdapters.ts`, `models.ts`):** `GherkinTestController` has zero direct Behave imports and resolves an `ExecutionAdapter` per workspace root via `ExecutionAdapterRegistry`.
+   `BehaveExecutionAdapter` (`behaveAdapter.ts`) wraps the existing `runBehaveForTestRun` process runner, `BehaveEventNormalizer`, and Behave debug commands without introducing a second execution engine.
+   Adapters emit `NormalizedExecutionEvent`s and declare `ExecutionCapabilities`, enabling capability-gated debugging/outline-row actions and mixed multi-root execution partitioning while keeping UI and analytics completely free of Behave-specific assumptions.
+2. **Deterministic Lifecycle & Idempotent Finalization (`models.ts`, `store.ts`, `testController.ts`):** Explicit legal transition tables (`LEGAL_RUN_TRANSITIONS`, `LEGAL_SCENARIO_TRANSITIONS`, `LEGAL_STEP_TRANSITIONS`) keep every terminal outcome immutable.
+   Late errors after cancellation or duplicate/out-of-order events never override the first authoritative status and are captured separately in bounded `lateDiagnostics`.
+   Centralized finalization (`finalizeRun`, `finalizeScenarioChildren`, and idempotent native `TestRun` finalization) guarantees zero active child scenarios or steps after any terminal run while distinguishing `skipped`, `not_executed`, and `unknown`.
+   Before any async interpreter lookup or spawn begins, `tryReserveExecution` (`src/execution.ts`) synchronously reserves a scoped `(workspaceRoot, canonicalUri, line)` slot and releases it in `finally` on every failure, cancellation, or completion—preventing duplicate runs while preserving multi-root concurrency.
+   Cancellation is idempotent across `runBehaveForTestRun`, `debugBehave`, and `GherkinTestController`: owned processes are terminated with platform-appropriate process-tree cleanup (`terminateOwnedProcessTree` via `taskkill /T /F` on Windows and detached process groups `-pid` on POSIX).
+   Stream/lifecycle listeners and safety timers are detached upon settlement, and extension teardown invokes `disposeAllActiveExecutions()` alongside `GherkinTestController.dispose()` cancellation so no orphan processes or active runs survive deactivation.
+   Startup errors (`ENOENT`, `EACCES`/`EPERM`), formatter import failures (`vscode_behave_formatter`), missing Behave installations, malformed/truncated JSON event frames, and unexpected exits are mapped via `classifySpawnError` and `classifyRunnerOutputFailure` into actionable diagnostics—preserving partial scenario results and never inferring `passed` from missing events.
+   Temporary session arguments (`setSessionExecutionArgs`) are isolated in memory by `(workspaceRoot, framework)`, snapshotted synchronously at launch (`snapshotExecutionAdditionalArgs`) so mid-run edits cannot mutate in-flight commands, evicted automatically on workspace folder removal or deactivation, and never persisted to Workspace Settings when secret-like tokens are detected.
+   All execution entry points (native Test Explorer, editor commands, and Execution Inspector reruns) share consistent target resolution: `request.exclude` decomposes containers strictly into non-excluded subtrees/leaves and `rerunRun` preserves original exclusions.
+   Deleted or edited source targets are re-validated before launch without silently broadening scope, and unsupported debug or outline-row reruns are explicitly gated.
+   Concurrent runs are isolated end-to-end by unique `runId`, canonical `workspaceId`, per-run active-step editor decoration ownership, and per-launch debug session correlation tokens (`__gherkinPowerToolsSessionId`).
+   Within the same workspace root, `tryReserveExecution` (`hasOverlappingExecution`) blocks exact duplicates and overlapping file-level (`#all`) vs scenario-level (`#line`) runs on the same `.feature` file while allowing disjoint files, disjoint scenario lines, and separate workspace roots (even with identical names) to run concurrently.
+   Cross-run scenario comparisons (`getScenarioComparisonKey` and `computeRunComparisonDelta` in `models.ts`) distinguish within-run `id` from structured `(project, framework, canonicalResource, ruleName, scenarioName, exampleGroup, exampleRowValues)` identity so same-named files, multiple `Examples` blocks, 3+ column rows, and line-shift edits never collide.
+   Duplicate rows or ambiguous scenario keys are never overwritten or guessed—they are surfaced explicitly via `ambiguousScenarioIds` / `ambiguousMatches` in the Inspector and Markdown summary, while renamed scenarios stay cleanly separated in `unmatchedScenarioIds` / `removedPreviousScenarioIds`.
+   Every comparison is classified as `full`, `partial`, or `non_comparable` using recorded run `selection` metadata (`kind`, safe `filterSummary`, `environmentId`), execution mode, and baseline coverage.
+   Pass-rate and accumulated-time deltas are computed strictly over unambiguously matched common cases with explicit denominators; `added`, `removed`, `notSelected`, and `unknown` counts are surfaced separately; and wall-clock deltas or misleading percentages are suppressed on partial, different-environment, or zero-baseline runs.
+   Scenario Outline results (`buildScenarioOutlineResults` and `buildAllScenarioOutlineResults` in `models.ts`) preserve ordered `Examples` blocks, original column headers, and unescaped cell values (including escaped pipes/backslashes and long values).
+   Duplicate rows stay distinct with per-row status, duration, exact row line navigation, and capability-gated row rerun/debug in the Inspector Timeline without introducing a second execution engine.
+   Historical runs retain immutable copies of source snapshots (`SourceFileSnapshot` SHA-256 content hashes captured at run start), row columns/values, and step locations (terminal runs reject retroactive `setStepImplementationLocation` mutations).
+   When rendering history, `buildInspectorSnapshot` probes live files read-only via `assessHistoricalSourceFreshness` to surface `modified` (stale navigation) or `deleted` (disabled navigation) banners without reconstructing old results from edited files, and labels any missing metadata explicitly as `Unknown`.
+   All execution timings carry explicit provenance (`framework`, `observed`, `estimated`, `mixed`, or `unavailable`) validated with `sanitizeDurationMs` and `computeObservedElapsedMs` so negative values, `NaN`, or backward clock skew (`endTime < startTime`) stay `undefined` instead of collapsing to `0ms`.
+   Parallel scenario overlap is detected via `hasParallelOverlap` so accumulated scenario durations are never summed as wall-clock time, and every Inspector chart and Markdown summary labels its timing provenance explicitly.
+   Execution counters and statistics share a single executable leaf denominator (`getExecutableLeafScenarios`) and canonical status taxonomy (`classifyExecutionStatus`, `computePassRatePercent`, `computeExecutionCounts`).
+   Each `Scenario Outline` `Examples` row is counted once and `selected`, `discovered`, and `executed` agree identically across store, sidebar, Overview, Timeline, Failures, breakdowns, and Markdown exports.
+   `GherkinTestController` resolves Behave events strictly to executable leaf items without double-counting outline containers and never infers `passed` in native Testing for unrecognized or `unknown` statuses.
+   Failure grouping (`buildFailureSignature` and `computeFailureClusters` in `models.ts`) computes deterministic versioned fingerprints (`fp:v1:<hash>`) from reliable exception types, application source frames, and conservatively normalized headlines.
+   `normalizeVolatileFailureTokens` normalizes only known volatile tokens (UUIDs, ISO timestamps, hex addresses, and labeled/prefixed dynamic IDs) while preserving HTTP codes and assertion values.
+   Raw error records remain preserved locally in memory while secrets and home paths are redacted via `redactSensitiveFailureText` in fingerprints, signatures, and Markdown exports; ambiguous failures without reliable detail are isolated per scenario, and all UI/export labels present clusters explicitly as **similar failures** rather than proven root causes.
+   Step performance aggregation (`computeCumulativeStepCosts` and `resolveStepImplementationIdentity`) groups invocations by stable implementation identity (`impl:<canonicalUri>:<line>`, enriched with Behave's `impl_name` / `impl_pattern`) instead of rendered step text so parameterized calls roll up cleanly.
+   Each aggregate reports `callCount`, `measuredCount`, `missingDurationCount`, `totalDurationMs`, `averageDurationMs`, `medianDurationMs` (P50), `p95DurationMs`, `maxDurationMs`, `distinctVariantCount`, and `hasParallelOverlap`, while keeping `unresolved` and `ambiguous` steps strictly separated from resolved implementations.
+   Selection and navigation state (`ExecutionSelectionState` and `InspectorUiState` in `models.ts`, `store.ts`, and `inspectorPanel.ts`) tracks stable `runId`, `scenarioId`, `exampleId`, and `stepId` identifiers and remembers per-run selections across tab switches, run switches, and panel close/reopen.
+   Webview filters (`InspectorUiState`) persist in the panel controller across tab switches and reopen without silently overwriting a filtered-out `scenarioId`, evicted runs fall back gracefully to the latest retained run, and `openSourceUri` blocks deleted files, clamps out-of-range lines, and warns when historical files changed on disk.
+   Capability and metadata availability (`computeExecutionAvailability` and `sanitizeExecutionError` in `models.ts`) gates every Inspector view, sidebar item, host action, and Markdown export by declared `ExecutionCapabilities` and actual recorded data.
+   Views explicitly distinguish `unsupported`, `unknown`/`unavailable`, genuine `zero`, and `empty` states without fabricating hooks, timings, Timeline axes, Wall-Clock overhead, or expected/actual diffs.
+   Reproducibility metadata (`buildExecutionFingerprint` in `models.ts` and `captureExecutionFingerprint` in `fingerprint.ts`) attaches an immutable, strictly allowlisted execution fingerprint (`efp:v1:<16-hex>`) capturing framework/version, safe project name, safe profile ID, and allowlisted selection flags.
+   Raw environment variables, secrets, user paths, and arbitrary arguments are excluded unconditionally (`omittedUnsafeArgs`), and unknown fields remain explicitly labeled across Overview, sidebar, and Markdown exports.
+3. **Bounded In-Memory State & Global Execution Memory Budget (`src/executionInspector/store.ts`, `core.ts`):** Retains active runs and up to 5 completed runs per session under both per-buffer limits (`maxRunOutputChars` 512 KB, `maxScenarioOutputChars` 64 KB, `maxStepOutputChars` 16 KB, `maxErrorTextChars` 32 KB) and a global aggregate budget.
+   The global budget caps aggregate memory (`maxTotalRetainedBytes` 8 MB) and retained records (`maxTotalRetainedRecords` 20,000).
+   Under budget pressure, `enforceGlobalMemoryBudget` reclaims memory in deterministic priority order: oldest completed runs are evicted first (updating selection safely), followed by verbose passing logs before failing logs and active runs—never evicting active runs or losing active status/error accuracy.
+   Oversized messages and trimmed logs are visibly truncated (`outputTruncated`, `outputOmittedChars`, `error.truncated`), and `getMemoryBudgetSnapshot()` projects live budget/eviction telemetry into `InspectorSnapshot` without persisting logs to disk or transmitting data off-machine.
+4. **Modular Webview & Strict Security (`src/executionInspector/inspectorPanel.ts`, `src/executionInspector/webview/`, `src/webview/`):** `inspectorPanel.ts` acts as a thin backwards-compatible facade over dedicated modules (`types.ts`, `messageValidation.ts`, `viewModels.ts`, `styles.ts`, `htmlTemplate.ts`, `controller.ts`, `renderers/*`) with zero external UI frameworks.
+   Renderer scripts are split by concern (`sharedHelpers.ts`, `overviewView.ts`, `timelineView.ts`, `failuresView.ts`, `outputAndEvents.ts`).
+   Enforces a nonce-locked `script-src` CSP (`buildInspectorCsp`), zero inline event handlers (`data-action` delegation checked by `scripts/lint-ts.js` across `src/executionInspector/webview/`), HTML escaping for untrusted output, allowlisted URI schemes (`isAllowedOpenFileUri`), Workspace Trust checks, and versioned typed messaging contracts (`WEBVIEW_PROTOCOL_VERSION = 1`).
+   Shared runtime validation primitives (`src/webview/messagingPrimitives.ts`) and discriminated-union validators (`validateInspectorMessage`, `validateInspectorHostMessage`, `validateHealthDashboardMessage` in `src/webview/healthDashboardMessaging.ts`) guard every webview boundary.
+   Both the Execution Inspector and Project Health Dashboard enforce command/type allowlists, exact allowed keys, payload byte caps, control-char-free bounded IDs, and disposed-panel guards.
+5. **Pure Execution Analytics Services (`src/executionInspector/core.ts`, `src/executionInspector/analytics/`):** Domain primitives (`core.ts`) and deterministic analytics services (`analytics/{statistics,grouping,comparison,index}.ts`) have zero VS Code dependencies and run directly in pure Node (`npm run test:analytics`).
+   `models.ts` acts as a thin backwards-compatible barrel re-exporting `./core` and `./analytics` with one canonical implementation (`computeRunAnalytics`, `computeRunDurationMs`, `resolveBaselineRun`, `getComparableRuns`, `findPreviousCompletedRun`, `formatExecutionSummaryMarkdown`).
+   `ExecutionResultStore`, `GherkinExecutionSidebar`, `buildInspectorSnapshot`, and `exportMarkdown` all share the exact same baseline resolution and pure calculations without mutating inputs.

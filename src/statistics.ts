@@ -3,84 +3,237 @@ import * as crypto from 'crypto';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
-import { StepAnalyzer, StepAnalysisResult } from './stepAnalyzer';
+import { StepAnalyzer } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
+import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
+import { ProjectHealthMetrics } from './healthMetricsTypes';
+import {
+    escapeHtml,
+    isAllowedOpenFileUri,
+    safeJsonForInlineScript
+} from './webview/security';
+import {
+    HEALTH_DASHBOARD_PROTOCOL_VERSION,
+    validateHealthDashboardMessage
+} from './webview/healthDashboardMessaging';
 
-export function escapeHtml(unsafe: string) {
-    return unsafe
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
+export { ProjectHealthMetrics } from './healthMetricsTypes';
+export { escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript } from './webview/security';
+
+let currentPanel: vscode.WebviewPanel | undefined;
+let currentPanelMessageDisposable: vscode.Disposable | undefined;
+let currentPanelDisposed = true;
+
+/**
+ * Returns whether the Project Health Dashboard panel is currently open and active.
+ */
+export function isProjectHealthDashboardOpen(): boolean {
+    return Boolean(currentPanel && !currentPanelDisposed);
 }
 
 /**
- * Safely serializes arbitrary JSON for embedding inside an inline `<script>` block,
- * preventing `</script>` breakout and HTML entity / line-separator injection.
+ * Idempotently disposes the Project Health Dashboard panel and its message listener
+ * during extension deactivation so no panel or closure is retained.
  */
-export function safeJsonForInlineScript(value: unknown): string {
-    return JSON.stringify(value)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
+export function disposeProjectHealthDashboard(): void {
+    const panel = currentPanel;
+    currentPanelDisposed = true;
+    currentPanel = undefined;
+    currentPanelMessageDisposable?.dispose();
+    currentPanelMessageDisposable = undefined;
+    try {
+        panel?.dispose();
+    } catch {
+        // Ignore already-disposed panel errors
+    }
 }
 
-export interface ProjectHealthMetrics {
-    totalFiles: number;
-    totalFeatures: number;
-    totalScenarios: number;
-    totalBackgrounds: number;
-    totalSteps: number;
-    totalTags: number;
+export interface HealthDashboardMessageHostDeps {
+    metrics: ProjectHealthMetrics;
+    symbolCache: SymbolCache;
+    isPanelActive: () => boolean;
+    openFile?: (uri: vscode.Uri, line?: number) => Promise<void>;
+    batchCreateSteps?: (steps: StepNode[]) => Promise<vscode.Uri | undefined>;
+    executeCommand?: (command: string) => Thenable<unknown>;
+    isWorkspaceTrusted?: () => boolean;
+}
 
-    averageScenarioLength: number;
-    averageBackgroundLength: number;
+/**
+ * Strictly validates and dispatches messages from the Project Health Dashboard
+ * webview. Rejects malformed payloads, unknown commands/rules, invalid URI schemes,
+ * and late messages targeting a disposed panel without side effects.
+ */
+export async function handleHealthDashboardMessage(
+    raw: unknown,
+    deps: HealthDashboardMessageHostDeps
+): Promise<boolean> {
+    if (!deps.isPanelActive()) {
+        return false;
+    }
+    const msg = validateHealthDashboardMessage(raw, {
+        validateUri: (rawUri) => isAllowedOpenFileUri(rawUri)?.toString()
+    });
+    if (!msg) {
+        return false;
+    }
 
-    largestFeatures: { uri: string; name: string; size: number }[];
-    largestScenarios: { uri: string; line: number; name: string; size: number }[];
+    switch (msg.command) {
+        case 'openFile': {
+            try {
+                const uri = isAllowedOpenFileUri(msg.uri);
+                if (!uri || !deps.isPanelActive()) {
+                    return false;
+                }
+                if (deps.openFile) {
+                    await deps.openFile(uri, msg.line);
+                    return true;
+                }
+                const doc = await vscode.workspace.openTextDocument(uri);
+                if (!deps.isPanelActive()) {
+                    return false;
+                }
+                const editor = await vscode.window.showTextDocument(doc, { preview: false });
+                const maxLine = Math.max(0, doc.lineCount - 1);
+                const zeroBasedLine = typeof msg.line === 'number' && msg.line > 0
+                    ? Math.min(maxLine, msg.line - 1)
+                    : 0;
+                const range = new vscode.Range(zeroBasedLine, 0, zeroBasedLine, 0);
+                editor.selection = new vscode.Selection(range.start, range.end);
+                editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+                return true;
+            } catch (e) {
+                vscode.window.showErrorMessage(`Could not open file: ${e}`);
+                return false;
+            }
+        }
 
-    undefinedSteps: StepNode[];
-    tagFrequencies: { name: string; count: number; files: string[] }[];
+        case 'autoFix': {
+            const trusted = deps.isWorkspaceTrusted ? deps.isWorkspaceTrusted() : vscode.workspace.isTrusted;
+            if (!trusted) {
+                vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
+                    if (res === "Manage Workspace Trust") {
+                        vscode.commands.executeCommand("workbench.trust.manage");
+                    }
+                });
+                return false;
+            }
+            if (msg.ruleId === 'undefined-steps') {
+                if (deps.metrics.undefinedSteps && deps.metrics.undefinedSteps.length > 0) {
+                    let stepsToFix = deps.metrics.undefinedSteps;
+                    if (msg.uri && typeof msg.line === 'number') {
+                        stepsToFix = deps.metrics.undefinedSteps.filter(s => s.uri.toString() === msg.uri && s.line === msg.line);
+                        if (stepsToFix.length === 0) {
+                            vscode.window.showErrorMessage(`Could not find step to fix at ${msg.uri}:${msg.line}`);
+                            return false;
+                        }
+                    }
+                    const createSteps = deps.batchCreateSteps ?? batchCreateStepDefinitions;
+                    const targetUri = await createSteps(stepsToFix);
+                    if (targetUri && deps.isPanelActive()) {
+                        await deps.symbolCache.updateFile(targetUri);
+                        const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+                        await exec('gherkinPowerTools.showGherkinHealth');
+                    }
+                    return true;
+                }
+                vscode.window.showInformationMessage('No undefined steps to fix.');
+                return false;
+            }
+            return false;
+        }
 
-    stepAnalysis: StepAnalysisResult;
-    parseErrors: { uri: string; errors: any[] }[];
+        case 'refresh': {
+            const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+            await exec('gherkinPowerTools.showGherkinHealth');
+            return true;
+        }
+    }
+}
 
-    scores: {
-        complexity: number;
-        maintainability: number;
-        health: number;
-        maintainabilityPenalties: { unused: number, duplicate: number, undefined: number };
-        complexityPenalties: { scenarioLength: number, largestScenario: number, backgroundLength: number, largestFeature: number };
+export function formatRelativeTime(dateStr: string, now: number = Date.now()): string {
+    const parsed = new Date(dateStr).getTime();
+    if (Number.isNaN(parsed)) {
+        return 'last analysis';
+    }
+    const diff = Math.max(0, now - parsed);
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+    if (days === 0) {
+        const hours = Math.floor(diff / (1000 * 60 * 60));
+        if (hours === 0) {
+            const mins = Math.floor(diff / (1000 * 60));
+            return mins <= 1 ? 'a moment ago' : `${mins} min ago`;
+        }
+        return `${hours}h ago`;
+    }
+    if (days === 1) return 'yesterday';
+    if (days < 7) return `${days} days ago`;
+    if (days < 14) return 'last week';
+    const weeks = Math.floor(days / 7);
+    if (weeks < 4) return `${weeks} weeks ago`;
+    const months = Math.floor(days / 30);
+    return months <= 1 ? 'last month' : `${months} months ago`;
+}
+
+export function resolveDashboardRules(
+    configService?: ConfigurationService,
+    uri?: vscode.Uri
+): Record<string, RuleConfigValue> {
+    if (configService) {
+        return configService.getConfiguration(uri).rules;
+    }
+
+    const merged: Record<string, RuleConfigValue> = {};
+    const applyRules = (raw: Record<string, unknown> | undefined) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return;
+        }
+        for (const [key, value] of Object.entries(raw)) {
+            if (RULES_REGISTRY[key]) {
+                const validation = validateRuleConfigValue(key, value);
+                if (validation.valid && validation.normalized !== undefined) {
+                    merged[key] = validation.normalized;
+                }
+            }
+        }
     };
+
+    const legacyConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', uri);
+    const legacyInspect = typeof legacyConfig.inspect === 'function'
+        ? legacyConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const legacyRaw = legacyInspect
+        ? (legacyInspect.workspaceFolderValue ?? legacyInspect.workspaceValue ?? legacyInspect.globalValue)
+        : legacyConfig.get<Record<string, unknown>>('rules');
+    applyRules(legacyRaw);
+
+    const unifiedConfig = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
+    const unifiedInspect = typeof unifiedConfig.inspect === 'function'
+        ? unifiedConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const unifiedRaw = unifiedInspect
+        ? (unifiedInspect.workspaceFolderValue ?? unifiedInspect.workspaceValue ?? unifiedInspect.globalValue)
+        : unifiedConfig.get<Record<string, unknown>>('rules');
+    applyRules(unifiedRaw);
+
+    return merged;
 }
 
-let currentPanel: vscode.WebviewPanel | undefined;
-
-const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
-
-export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
-    if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
-        return undefined;
-    }
-    const uri = vscode.Uri.parse(rawUri);
-    if (!ALLOWED_OPEN_FILE_SCHEMES.has(uri.scheme.toLowerCase())) {
-        return undefined;
-    }
-    return uri;
-}
-
-export async function showProjectHealthDashboard(context: vscode.ExtensionContext, graph: WorkspaceGraph, symbolCache: SymbolCache) {
+export async function showProjectHealthDashboard(
+    context: vscode.ExtensionContext,
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    configService?: ConfigurationService
+) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
-    if (currentPanel) {
+    if (currentPanel && !currentPanelDisposed) {
         currentPanel.reveal(vscode.ViewColumn.One);
     } else {
-        currentPanel = vscode.window.createWebviewPanel(
+        currentPanelDisposed = false;
+        const createdPanel = vscode.window.createWebviewPanel(
             'gherkinHealthDashboard',
             'Gherkin Health',
             vscode.ViewColumn.One,
@@ -90,12 +243,19 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
                 localResourceRoots: vendorDir ? [vendorDir] : []
             }
         );
-        currentPanel.onDidDispose(() => {
-            currentPanel = undefined;
+        currentPanel = createdPanel;
+        createdPanel.onDidDispose(() => {
+            if (currentPanel === createdPanel) {
+                currentPanelDisposed = true;
+                currentPanel = undefined;
+            }
+            currentPanelMessageDisposable?.dispose();
+            currentPanelMessageDisposable = undefined;
         });
     }
 
     const panel = currentPanel;
+    const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
 
     panel.webview.html = getLoadingHtml();
 
@@ -107,13 +267,14 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
         }, async () => {
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache);
-            const engine = new AntiPatternEngine();
-            const rawConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns').get('rules') || {};
-            const ruleConfig = rawConfig as Record<string, string>;
-            const recommendations = engine.generateAntiPatterns(graph, metrics, ruleConfig);
-
             const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
+            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
+            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
+
+            const engine = new AntiPatternEngine();
+            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
+            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+
             const suppressionEngine = new SuppressionEngine(workspaceRoot);
             const suppressedCount = suppressionEngine.getSuppressedCount();
 
@@ -139,6 +300,10 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
             return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount };
         });
 
+        if (!isPanelActive()) {
+            return;
+        }
+
         const version = context.extension.packageJSON?.version || '1.8.7';
         const chartJsSrc = vendorDir && typeof panel.webview.asWebviewUri === 'function'
             ? panel.webview.asWebviewUri(vscode.Uri.joinPath(vendorDir, 'chart.umd.min.js')).toString()
@@ -146,57 +311,18 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
         const cspSource = panel.webview.cspSource || '';
         panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource });
 
-        panel.webview.onDidReceiveMessage(async message => {
-            if (!message || typeof message !== 'object') {
-                return;
-            }
-            if (message.command === 'openFile') {
-                try {
-                    const uri = isAllowedOpenFileUri(message.uri);
-                    if (!uri) {
-                        return;
-                    }
-                    const doc = await vscode.workspace.openTextDocument(uri);
-                    const editor = await vscode.window.showTextDocument(doc, { preview: false });
-                    const line = typeof message.line === 'number' && message.line > 0 ? message.line - 1 : 0;
-                    const range = new vscode.Range(line, 0, line, 0);
-                    editor.selection = new vscode.Selection(range.start, range.end);
-                    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-                } catch (e) {
-                    vscode.window.showErrorMessage(`Could not open file: ${e}`);
-                }
-            } else if (message.command === 'autoFix') {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
-                        if (res === "Manage Workspace Trust") {
-                            vscode.commands.executeCommand("workbench.trust.manage");
-                        }
-                    });
-                    return;
-                }
-                if (message.ruleId === 'undefined-steps') {
-                    if (metrics.undefinedSteps && metrics.undefinedSteps.length > 0) {
-                        let stepsToFix = metrics.undefinedSteps;
-                        if (message.uri && typeof message.line === 'number') {
-                            stepsToFix = metrics.undefinedSteps.filter(s => s.uri.toString() === message.uri && s.line === message.line);
-                            if (stepsToFix.length === 0) {
-                                vscode.window.showErrorMessage(`Could not find step to fix at ${message.uri}:${message.line}`);
-                            }
-                        }
-                        const targetUri = await batchCreateStepDefinitions(stepsToFix);
-                        if (targetUri) {
-                            await symbolCache.updateFile(targetUri);
-                            vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-                        }
-                    } else {
-                        vscode.window.showInformationMessage('No undefined steps to fix.');
-                    }
-                }
-            } else if (message.command === 'refresh') {
-                vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-            }
+        currentPanelMessageDisposable?.dispose();
+        currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
+            await handleHealthDashboardMessage(message, {
+                metrics,
+                symbolCache,
+                isPanelActive
+            });
         });
     } catch (error) {
+        if (!isPanelActive()) {
+            return;
+        }
         const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
         panel.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
     }
@@ -230,7 +356,13 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     });
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
-    const undefinedSteps = steps.filter(s => !s.definitionId);
+    const undefinedSteps = steps.filter(
+        s =>
+            !s.definitionId &&
+            !(s.ambiguousCandidates && s.ambiguousCandidates.length > 1) &&
+            s.resolutionStatus !== 'ambiguous' &&
+            s.resolutionStatus !== 'unsupported'
+    );
 
     const tagFrequencies = tags.map(t => ({
         name: t.name,
@@ -330,38 +462,19 @@ export function getDashboardHtml(
 
     const prevSnapshot = snapshots.length > 1 ? snapshots[snapshots.length - 2] : undefined;
 
-    const timeAgo = (dateStr: string) => {
-        const diff = Date.now() - new Date(dateStr).getTime();
-        const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-        if (days === 0) {
-            const hours = Math.floor(diff / (1000 * 60 * 60));
-            if (hours === 0) {
-                const mins = Math.floor(diff / (1000 * 60));
-                return mins <= 1 ? 'hace un momento' : `hace ${mins} min`;
-            }
-            return `hace ${hours}h`;
-        }
-        if (days === 1) return 'ayer';
-        if (days < 7) return `hace ${days} días`;
-        if (days < 14) return 'la semana pasada';
-        const weeks = Math.floor(days / 7);
-        if (weeks < 4) return `hace ${weeks} semanas`;
-        return `el mes pasado`;
-    };
-
     const renderDelta = (current: number, previous: number | undefined, timestamp?: string, inverse = false) => {
         if (previous === undefined) return '';
         const diff = current - previous;
-        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= Sin cambios</div>';
+        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= No change</div>';
 
-        let isGood = inverse ? diff < 0 : diff > 0;
+        const isGood = inverse ? diff < 0 : diff > 0;
         const color = isGood ? '#10b981' : '#ef4444';
         const arrow = diff > 0 ? '↑' : '↓';
-        const agoText = timestamp ? timeAgo(timestamp) : 'el último análisis';
+        const agoText = timestamp ? formatRelativeTime(timestamp) : 'last analysis';
 
         return `<div style="font-size: 14px; margin-top: 4px; font-weight: 500; letter-spacing: normal; display: flex; align-items: center; justify-content: center; gap: 6px;">
             <span style="color: ${color}; background: ${color}15; padding: 2px 8px; border-radius: 12px; font-weight: 700; border: 1px solid ${color}30;">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
-            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">desde ${agoText}</span>
+            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">since ${agoText}</span>
         </div>`;
     };
 
@@ -823,9 +936,13 @@ export function getDashboardHtml(
             });
         });
 
-        function refreshDashboard() { vscode.postMessage({ command: 'refresh' }); }
-        function openFile(uri, line) { vscode.postMessage({ command: 'openFile', uri, line }); }
-        function autoFix(ruleId, uri, line) { vscode.postMessage({ command: 'autoFix', ruleId, uri, line }); }
+        const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        function postDashboardMessage(msg) {
+            vscode.postMessage(Object.assign({ protocolVersion: DASHBOARD_PROTOCOL_VERSION }, msg));
+        }
+        function refreshDashboard() { postDashboardMessage({ command: 'refresh' }); }
+        function openFile(uri, line) { postDashboardMessage({ command: 'openFile', uri, line }); }
+        function autoFix(ruleId, uri, line) { postDashboardMessage({ command: 'autoFix', ruleId, uri, line }); }
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';

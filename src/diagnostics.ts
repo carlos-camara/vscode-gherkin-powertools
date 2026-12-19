@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
-import * as fs from 'fs';
 import { SymbolCache, FeatureCache } from './cache';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { ConfigurationService } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
-import { loadBehaveProjectConfig } from './behaveConfig';
+import { loadBehaveProjectConfigAsync } from './behaveConfig';
+import { readTextFileAsync } from './utils/asyncFs';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
@@ -20,6 +20,8 @@ interface DiagnosticReport {
     featureFilesCount: number;
     stepFilesCount: number;
     indexedDefinitionsCount: number;
+    unsupportedDefinitionsCount: number;
+    unsafeRegexDefinitionsCount: number;
     pythonExtensionInstalled: boolean;
     pythonInterpreterPath?: string;
     behaveExecution: string;
@@ -76,7 +78,7 @@ export class DiagnosticEngine {
         const config = configService ? configService.getConfiguration(mainFolder) : {
             behave: {
                 stepGlobs: ['**/steps/**/*.py', '**/features/steps/**/*.py'],
-                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'],
+                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'],
                 execution: {
                     executable: 'behave',
                     arguments: []
@@ -106,12 +108,24 @@ export class DiagnosticEngine {
         }
 
         let indexedDefinitionsCount = 0;
+        let unsupportedDefinitionsCount = 0;
+        let unsafeRegexDefinitionsCount = 0;
         if (symbolCache) {
             try {
                 const allDefs = await symbolCache.getAllStepDefinitions();
                 indexedDefinitionsCount = allDefs.length;
+                for (const def of allDefs) {
+                    if (!def.evaluable) {
+                        unsupportedDefinitionsCount++;
+                        if (def.regexSafetyIssue && def.regexSafetyIssue.code !== 'syntax_error') {
+                            unsafeRegexDefinitionsCount++;
+                        }
+                    }
+                }
             } catch {
                 indexedDefinitionsCount = 0;
+                unsupportedDefinitionsCount = 0;
+                unsafeRegexDefinitionsCount = 0;
             }
         }
 
@@ -138,16 +152,18 @@ export class DiagnosticEngine {
 
         // Project config file status (.gherkin-powertoolsrc.json)
         let projectConfigStatus = 'Not present';
-        if (mainFolder) {
+        if (mainFolder && mainFolder.scheme === 'file') {
             const configFilePath = path.join(mainFolder.fsPath, '.gherkin-powertoolsrc.json');
-            if (fs.existsSync(configFilePath)) {
+            const cfgRead = await readTextFileAsync(configFilePath);
+            if (cfgRead.ok) {
                 try {
-                    const raw = fs.readFileSync(configFilePath, 'utf8');
-                    JSON.parse(raw);
+                    JSON.parse(cfgRead.value);
                     projectConfigStatus = 'Present & Valid JSON';
                 } catch {
                     projectConfigStatus = 'Present & Invalid JSON (Syntax Error)';
                 }
+            } else if (cfgRead.kind === 'permission_denied') {
+                projectConfigStatus = `Present & Unreadable (${cfgRead.code})`;
             }
         }
 
@@ -185,11 +201,19 @@ export class DiagnosticEngine {
             recommendations.push('Ensure your Python functions are decorated with @given, @when, @then, or @step decorators using string literals.');
         }
 
+        if (unsafeRegexDefinitionsCount > 0) {
+            warnings.push(`${unsafeRegexDefinitionsCount} step definition(s) were rejected by the ReDoS regex safety guard to protect Extension Host responsiveness.`);
+            recommendations.push('Simplify nested quantifiers, overlapping alternations inside repetitions, or excessive wildcards in your @given/@when/@then regex decorators.');
+        } else if (unsupportedDefinitionsCount > 0) {
+            warnings.push(`${unsupportedDefinitionsCount} step definition(s) use unsupported custom matchers, dynamic expressions, or invalid syntax and cannot be statically matched.`);
+            recommendations.push('Prefer literal parse, cfparse, or valid regular expression strings in Behave step decorators.');
+        }
+
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
         let nativeBehaveConfigStatus = 'None detected';
-        if (workspaceFolders.length > 0) {
-            const nativeCfg = loadBehaveProjectConfig(workspaceFolders[0].uri.fsPath);
+        if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
+            const nativeCfg = await loadBehaveProjectConfigAsync(workspaceFolders[0].uri.fsPath);
             if (nativeCfg) {
                 const baseName = path.basename(nativeCfg.sourceFile);
                 const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
@@ -207,6 +231,8 @@ export class DiagnosticEngine {
             featureFilesCount,
             stepFilesCount,
             indexedDefinitionsCount,
+            unsupportedDefinitionsCount,
+            unsafeRegexDefinitionsCount,
             pythonExtensionInstalled,
             pythonInterpreterPath: pythonInterpreterPath ? redactPath(pythonInterpreterPath) : undefined,
             behaveExecution,
@@ -236,6 +262,9 @@ export class DiagnosticEngine {
         lines.push(`Feature Files Found     : ${report.featureFilesCount}`);
         lines.push(`Step Files Discovered   : ${report.stepFilesCount}`);
         lines.push(`Indexed Definitions     : ${report.indexedDefinitionsCount}`);
+        if (report.unsupportedDefinitionsCount > 0) {
+            lines.push(`Unsupported Matchers    : ${report.unsupportedDefinitionsCount} (${report.unsafeRegexDefinitionsCount} rejected for regex safety)`);
+        }
         lines.push(`Configured stepGlobs    : ${JSON.stringify(report.stepGlobs)}`);
         lines.push(`Configured ignoreGlobs  : ${JSON.stringify(report.ignoreGlobs)}`);
         lines.push('');
@@ -280,6 +309,20 @@ export class DiagnosticEngine {
 }
 
 let diagnosticOutputChannel: vscode.OutputChannel | undefined;
+
+/**
+ * Idempotently disposes and clears the cached Diagnostics OutputChannel so
+ * deactivation never leaves a dangling channel reference across reactivations.
+ */
+export function disposeDiagnosticsChannel(): void {
+    const ch = diagnosticOutputChannel;
+    diagnosticOutputChannel = undefined;
+    try {
+        ch?.dispose();
+    } catch {
+        // Ignore
+    }
+}
 
 export async function showDiagnosticsReport(
     context: vscode.ExtensionContext,

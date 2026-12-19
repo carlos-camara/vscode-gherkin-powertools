@@ -91,6 +91,14 @@ const expectedSettings = [
     default: 1000
   },
   {
+    key: 'gherkinPowerTools.execution.autoOpenInspector',
+    section: 'execution',
+    prop: 'autoOpenInspector',
+    type: 'boolean',
+    schemaType: null,
+    default: false
+  },
+  {
     key: 'gherkinPowerTools.inlayHints.enabled',
     section: 'inlayHints',
     prop: 'enabled',
@@ -138,7 +146,7 @@ const expectedSettings = [
     prop: 'ignoreGlobs',
     type: 'array',
     schemaType: 'array',
-    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]
+    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]
   },
   {
     key: 'gherkinPowerTools.behave.additionalArguments',
@@ -208,6 +216,21 @@ const docsConfigContent = fs.readFileSync(docsConfigPath, 'utf8');
 for (const s of expectedSettings) {
   if (!docsConfigContent.includes(s.key)) {
     fail(`Setting "${s.key}" not documented in docs/configuration.md`);
+  }
+}
+
+// Check unified rules object threshold schema parity across package.json and JSON schema
+const pkgRulesObjSchema = pkgProps['gherkinPowerTools.rules']?.additionalProperties?.anyOf?.find(s => s.type === 'object');
+const jsonRulesObjSchema = jsonSchema.properties?.rules?.definitions?.ruleConfig?.anyOf?.find(s => s.type === 'object');
+if (!pkgRulesObjSchema || !jsonRulesObjSchema) {
+  fail('Unified object rule schema missing in package.json or gherkin-powertools.schema.json');
+}
+for (const thresholdKey of ['severity', 'maxSteps', 'maxTags', 'maxFeatureTags', 'maxScenarioTags', 'params']) {
+  if (!pkgRulesObjSchema.properties?.[thresholdKey]) {
+    fail(`Rule threshold property "${thresholdKey}" missing in package.json gherkinPowerTools.rules`);
+  }
+  if (!jsonRulesObjSchema.properties?.[thresholdKey]) {
+    fail(`Rule threshold property "${thresholdKey}" missing in gherkin-powertools.schema.json rules.definitions.ruleConfig`);
   }
 }
 

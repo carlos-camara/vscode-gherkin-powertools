@@ -1,7 +1,17 @@
 import * as vscode from 'vscode';
 import { WorkspaceGraph, StepDefNode } from './graph';
-import { SymbolCache, compileBehavePatternToRegex, extractStepParameters } from './cache';
+import {
+    SymbolCache,
+    StepMatcherType,
+    CustomTypeDefinition,
+    extractStepParameters,
+    tokenizeParsePattern,
+    compileParsePlaceholderToken
+} from './cache';
+import { escapeRegexLiteral } from './stepMatcher';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
+import { dialectService } from './dialect';
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -26,9 +36,14 @@ export function formatPythonStringLiteral(value: string, isRaw: boolean = false)
 export function rewriteStepUsageForRename(
     oldPattern: string,
     newPattern: string,
-    matcherType: 'parse' | 'cfparse' | 're',
-    oldStepText: string
+    matcherType: StepMatcherType,
+    oldStepText: string,
+    customTypes?: ReadonlyMap<string, CustomTypeDefinition>
 ): string | null {
+    if (matcherType === 'custom') {
+        return null;
+    }
+
     const oldParams = extractStepParameters(oldPattern, matcherType);
     const newParams = extractStepParameters(newPattern, matcherType);
 
@@ -36,6 +51,13 @@ export function rewriteStepUsageForRename(
     if (oldParams.length === 0 && newParams.length === 0) {
         if (matcherType === 're' && /[\\^$*+?.()|[\]{}]/.test(oldPattern)) {
             return null;
+        }
+        if (matcherType === 'parse' || matcherType === 'cfparse') {
+            const tokenizedNew = tokenizeParsePattern(newPattern, matcherType);
+            if (!tokenizedNew.ok) {
+                return null;
+            }
+            return tokenizedNew.tokens.map(t => (t.kind === 'literal' ? t.text : t.raw)).join('');
         }
         return newPattern;
     }
@@ -53,52 +75,65 @@ export function rewriteStepUsageForRename(
         }
     }
 
+    const tokenizedOld = tokenizeParsePattern(oldPattern, matcherType);
+    const tokenizedNew = tokenizeParsePattern(newPattern, matcherType);
+    if (!tokenizedOld.ok || !tokenizedNew.ok) {
+        return null;
+    }
+
     // Build capturing regex for oldPattern to extract concrete argument values
     const parts: string[] = [];
-    const tokenRegex = /\{[^}]+\}/g;
-    let lastIdx = 0;
-    let m: RegExpExecArray | null;
     const paramOrder: string[] = [];
 
-    while ((m = tokenRegex.exec(oldPattern)) !== null) {
-        const literal = oldPattern.slice(lastIdx, m.index);
-        if (literal) {
-            parts.push(literal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+    for (const token of tokenizedOld.tokens) {
+        if (token.kind === 'literal') {
+            parts.push(escapeRegexLiteral(token.text));
+            continue;
         }
-        const inside = m[0].slice(1, -1).trim();
-        const colonIdx = inside.indexOf(':');
-        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
-        paramOrder.push(paramName);
-        const atom = compileBehavePatternToRegex(m[0], matcherType);
-        parts.push(`(${atom})`);
-        lastIdx = m.index + m[0].length;
-    }
-    const tail = oldPattern.slice(lastIdx);
-    if (tail) {
-        parts.push(tail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
+        const compiledAtom = compileParsePlaceholderToken(token, customTypes);
+        if (!compiledAtom.ok || !compiledAtom.atom) {
+            return null;
+        }
+        if (token.name) {
+            paramOrder.push(token.name);
+            parts.push(`(${compiledAtom.atom})`);
+        } else {
+            parts.push(`(?:${compiledAtom.atom})`);
+        }
     }
 
-    let match: RegExpExecArray | null;
-    try {
-        match = new RegExp('^' + parts.join('') + '$', 'i').exec(oldStepText);
-    } catch {
+    const compiled = compileSafeRegex(parts.join(''), {
+        flags: 'i',
+        anchorFullMatch: true,
+        strictWildcards: false
+    });
+    if (!compiled.ok || !compiled.regex) {
         return null;
     }
-    if (!match) {
+
+    const execResult = safeRegexExec(compiled.regex, oldStepText, {
+        requiredLiterals: compiled.requiredLiterals,
+        unboundedWildcardCount: compiled.unboundedWildcardCount,
+        caseInsensitive: true
+    });
+    if (!execResult.matched || !execResult.value) {
         return null;
     }
+    const match = execResult.value;
 
     const capturedByName = new Map<string, string>();
     for (let idx = 0; idx < paramOrder.length; idx++) {
         capturedByName.set(paramOrder[idx], match[idx + 1] ?? '');
     }
 
-    return newPattern.replace(/\{([^}]+)\}/g, (full, rawInside: string) => {
-        const inside = rawInside.trim();
-        const colonIdx = inside.indexOf(':');
-        const paramName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim().replace(/[?*+]$/, '');
-        return capturedByName.has(paramName) ? capturedByName.get(paramName)! : full;
-    });
+    return tokenizedNew.tokens
+        .map(token => {
+            if (token.kind === 'literal') {
+                return token.text;
+            }
+            return capturedByName.has(token.name) ? capturedByName.get(token.name)! : token.raw;
+        })
+        .join('');
 }
 
 export class StepRefactoringService {
@@ -180,7 +215,10 @@ export class StepRefactoringService {
         const uniqueFeatures = new Set<string>();
 
         const oldPattern = defDetails?.rawPattern ?? targetDefNode.pattern;
-        const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as 'parse' | 'cfparse' | 're';
+        const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as StepMatcherType;
+        const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
+            ? this.symbolCache.getCustomTypes()
+            : undefined;
 
         for (const usage of usages) {
             uniqueFeatures.add(usage.uri);
@@ -198,7 +236,7 @@ export class StepRefactoringService {
 
             // Replace the text after the keyword, preserving concrete parameter values when parameterized
             const stepText = usage.text;
-            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText);
+            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText, customTypes);
             if (rewrittenStepText === null) {
                 vscode.window.showWarningMessage(
                     'Safe step rename aborted: parameterized or regex placeholders could not be preserved without overwriting concrete step arguments.'
@@ -250,25 +288,31 @@ export class StepRefactoringService {
         // 1. Get original text
         const originalText = document.getText(range);
         
-        // Infer keyword based on the steps being extracted
-        let keyword = 'step'; // fallback for python decorator
-        let featureKeyword = '*'; // fallback for feature file
+        // Infer semantic type and localized Gherkin keyword using the document's active dialect
+        const dialect = dialectService.getDialect(document);
+        const stepRegex = dialectService.getStepRegex(dialect);
+        let keyword: 'given' | 'when' | 'then' | 'step' = 'step';
+        let featureKeyword = '*';
 
-        if (/^\s*given\b/im.test(originalText)) {
-            keyword = 'given';
-            featureKeyword = 'Given';
-        } else if (/^\s*when\b/im.test(originalText)) {
-            keyword = 'when';
-            featureKeyword = 'When';
-        } else if (/^\s*then\b/im.test(originalText)) {
-            keyword = 'then';
-            featureKeyword = 'Then';
+        const firstLine = originalText.split(/\r?\n/).find(l => l.trim().length > 0) || '';
+        const stepMatch = firstLine.match(stepRegex);
+        if (stepMatch) {
+            const matchedKw = stepMatch[1];
+            const directType = dialectService.resolveKeywordSemanticType(matchedKw, dialect, 'step');
+            const resolvedType = directType !== 'step'
+                ? directType
+                : dialectService.resolveDocumentLineSemanticType(document, range.start.line);
+            if (resolvedType === 'given' || resolvedType === 'when' || resolvedType === 'then') {
+                keyword = resolvedType;
+                featureKeyword = dialectService.getPrimaryKeyword(dialect, resolvedType);
+            }
         }
-        
+
         // 2. Replace feature file lines with new step
         const leadingWhitespaceMatch = originalText.match(/^([ \t]*)/);
         const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
-        const newStepLine = `${leadingWhitespace}${featureKeyword} ${newName}`;
+        const separator = featureKeyword.endsWith("'") ? '' : ' ';
+        const newStepLine = `${leadingWhitespace}${featureKeyword}${separator}${newName}`;
         edit.replace(document.uri, range, newStepLine);
 
         // 3. Create Python stub

@@ -5,7 +5,7 @@ import { GherkinCodeActionProvider } from '../../codeAction';
 import { SymbolCache } from '../../cache';
 import { ConfigurationService } from '../../configuration';
 import { DEFAULT_CONFIG } from '../../defaults';
-import { diagnosticRegistry } from '../../rules';
+import { diagnosticRegistry, RuleConfigValue } from '../../rules';
 
 function createMockDocument(content: string, uriStr: string, version = 1): vscode.TextDocument {
     const lines = content.split(/\r?\n/);
@@ -59,7 +59,7 @@ function applyWorkspaceEditToText(content: string, uri: vscode.Uri, edit: vscode
 suite('Scenario Outline Examples Column Validation & Quick Fix Test Suite', () => {
     let linter: GherkinLinter;
     let codeActions: GherkinCodeActionProvider;
-    let rulesOverride: Record<string, string>;
+    let rulesOverride: Record<string, RuleConfigValue>;
 
     setup(() => {
         rulesOverride = { ...DEFAULT_CONFIG.rules };

@@ -1,12 +1,13 @@
 import * as vscode from 'vscode';
-import { SymbolCache, interpolateOutlineStepText } from './cache';
+import { SymbolCache, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { astRepository } from './ast';
 import type { Step } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
-import { RuleDiagnostic, diagnosticRegistry } from './rules';
+import { RuleDiagnostic, diagnosticRegistry, getRuleSeverity } from './rules';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -28,6 +29,7 @@ export class GherkinLinter {
     private diagnosticCollection: vscode.DiagnosticCollection;
     private symbolCache: SymbolCache;
     private pendingRequests: Map<string, { timer?: NodeJS.Timeout, requestId: number }> = new Map();
+    private latestRequestIdByUri: Map<string, number> = new Map();
     private nextRequestId: number = 0;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
@@ -54,6 +56,10 @@ export class GherkinLinter {
                 this.immediateInvalidation({ type: 'documentOpened', document: e.document });
             } else if (e.type === 'textDocumentChanged') {
                 this.queueInvalidation({ type: 'documentChanged', document: e.event.document });
+            } else if (e.type === 'featureFileDeleted') {
+                this.clearUri(e.uri);
+            } else if (e.type === 'textDocumentClosed') {
+                this.clearUri(e.document.uri);
             } else if (e.type === 'diagnosticsConfigChanged' || e.type === 'suppressionsChanged') {
                 this.queueInvalidation({ type: 'configurationChanged', affectsLinter: true });
             } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
@@ -70,8 +76,11 @@ export class GherkinLinter {
     }
 
     private queueInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-            this.invalidationQueue.set(reason.document.uri.toString(), reason);
+            this.invalidationQueue.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason);
         } else if (reason.type === 'configurationChanged') {
             this.invalidationQueue.set(`config:global`, reason);
         } else if (reason.type === 'stepDefinitionsUpdated') {
@@ -81,81 +90,100 @@ export class GherkinLinter {
         if (this.flushDebounceTimer) {
             clearTimeout(this.flushDebounceTimer);
         }
-        this.flushDebounceTimer = setTimeout(() => this.flush(), 250);
+        this.flushDebounceTimer = setTimeout(() => {
+            this.flushDebounceTimer = undefined;
+            void this.flush();
+        }, 250);
     }
 
     private immediateInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         this.queueInvalidation(reason);
-        if (this.flushDebounceTimer) clearTimeout(this.flushDebounceTimer);
-        this.flush();
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        void this.flush();
     }
 
     private async flush(): Promise<LinterMetrics | undefined> {
-        if (this.isFlushing || this.invalidationQueue.size === 0) return;
+        if (this.disposed || this.isFlushing || this.invalidationQueue.size === 0) return;
         this.isFlushing = true;
         const startTime = Date.now();
+        let metrics: LinterMetrics;
 
-        const reasons = Array.from(this.invalidationQueue.values());
-        this.invalidationQueue.clear();
+        try {
+            const reasons = Array.from(this.invalidationQueue.values());
+            this.invalidationQueue.clear();
 
-        let candidates = new Map<string, vscode.TextDocument>();
-        let globalConfigChanged = false;
-        let stepDefsChanged = false;
+            let candidates = new Map<string, vscode.TextDocument>();
+            let globalConfigChanged = false;
+            let stepDefsChanged = false;
 
-        for (const reason of reasons) {
-            if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-                candidates.set(reason.document.uri.toString(), reason.document);
-            } else if (reason.type === 'configurationChanged') {
-                globalConfigChanged = true;
-            } else if (reason.type === 'stepDefinitionsUpdated') {
-                stepDefsChanged = true;
-            }
-        }
-
-        if (globalConfigChanged || stepDefsChanged) {
-            // Add all open feature documents as candidates
-            vscode.workspace.textDocuments.forEach(doc => {
-                if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
-                    candidates.set(doc.uri.toString(), doc);
+            for (const reason of reasons) {
+                if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
+                    candidates.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason.document);
+                } else if (reason.type === 'configurationChanged') {
+                    globalConfigChanged = true;
+                } else if (reason.type === 'stepDefinitionsUpdated') {
+                    stepDefsChanged = true;
                 }
-            });
-        }
-
-        const metrics: LinterMetrics = {
-            candidateDocs: candidates.size,
-            lintedDocs: 0,
-            skippedDocs: 0,
-            elapsedTimeMs: 0
-        };
-
-        // Limit concurrency to 5
-        const limit = 5;
-        const activePromises = new Set<Promise<void>>();
-
-        for (const doc of candidates.values()) {
-            const config = this.configService.getConfiguration(doc.uri);
-            if (!config.linter.enabled) {
-                this.clear(doc);
-                metrics.skippedDocs++;
-                continue;
             }
 
-            const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
-                metrics.lintedDocs++;
-            }).finally(() => {
-                activePromises.delete(p);
-            });
-            activePromises.add(p);
+            if (globalConfigChanged || stepDefsChanged) {
+                // Add all open feature documents as candidates
+                vscode.workspace.textDocuments.forEach(doc => {
+                    if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
+                        candidates.set(ResourceIdentity.getCanonicalUriString(doc.uri), doc);
+                    }
+                });
+            }
 
-            if (activePromises.size >= limit) {
-                await Promise.race(activePromises);
+            metrics = {
+                candidateDocs: candidates.size,
+                lintedDocs: 0,
+                skippedDocs: 0,
+                elapsedTimeMs: 0
+            };
+
+            // Limit concurrency to 5
+            const limit = 5;
+            const activePromises = new Set<Promise<void>>();
+
+            for (const doc of candidates.values()) {
+                if (this.disposed) {
+                    break;
+                }
+                const config = this.configService.getConfiguration(doc.uri);
+                if (!config.linter.enabled) {
+                    this.clear(doc);
+                    metrics.skippedDocs++;
+                    continue;
+                }
+
+                const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
+                    metrics.lintedDocs++;
+                }).finally(() => {
+                    activePromises.delete(p);
+                });
+                activePromises.add(p);
+
+                if (activePromises.size >= limit) {
+                    await Promise.race(activePromises);
+                }
+            }
+
+            await Promise.all(activePromises);
+            metrics.elapsedTimeMs = Date.now() - startTime;
+        } finally {
+            this.isFlushing = false;
+            // Drain any invalidations that arrived while this flush was running so the final state is never lost
+            if (!this.disposed && this.invalidationQueue.size > 0 && !this.flushDebounceTimer) {
+                void this.flush();
             }
         }
-
-        await Promise.all(activePromises);
-
-        metrics.elapsedTimeMs = Date.now() - startTime;
-        this.isFlushing = false;
 
         // Output metrics for observability
         process.stdout.write(`\n--- LINTER FLUSH METRICS: candidates=${metrics.candidateDocs}, linted=${metrics.lintedDocs}, skipped=${metrics.skippedDocs}, time=${metrics.elapsedTimeMs}ms ---\n`);
@@ -177,9 +205,17 @@ export class GherkinLinter {
      * @param version The document version at the time of the request.
      */
     public async lint(document: vscode.TextDocument, requestId: number = ++this.nextRequestId, version: number = document.version, isExplicitCommand: boolean = false) {
-        if (document.languageId !== 'feature' && document.languageId !== 'gherkin') {
+        if (this.disposed || (document.languageId !== 'feature' && document.languageId !== 'gherkin')) {
             return;
         }
+
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        const prevLatest = this.latestRequestIdByUri.get(canonicalUri) ?? 0;
+        if (requestId < prevLatest) {
+            return;
+        }
+        this.latestRequestIdByUri.set(canonicalUri, requestId);
+        const startSymbolCacheGen = this.symbolCache.getGeneration();
 
         const config = this.configService.getConfiguration(document.uri);
         if (!config.linter.enabled) {
@@ -198,6 +234,7 @@ export class GherkinLinter {
         }
 
         const diagnostics: vscode.Diagnostic[] = [];
+        const { allLines: docStringLines, bodyLines: docStringBodyLines } = this.collectDocStringLines(document);
         let hasFatalSyntaxError = false;
 
         for (const error of errors) {
@@ -234,11 +271,18 @@ export class GherkinLinter {
                             isLocallyValid = true;
                         } else if (sKeywords.some(kw => gotText.startsWith(kw + ' ') || gotText === kw)) {
                             isLocallyValid = true;
-                        } else if (gotText.trim().startsWith('|') || gotText.trim().startsWith('"""') || gotText.trim().startsWith("'''") || gotText.trim().startsWith('@') || gotText.trim().startsWith('#')) {
+                        } else if (
+                            gotText.trim().startsWith('|') ||
+                            gotText.trim().startsWith('"""') ||
+                            gotText.trim().startsWith("'''") ||
+                            gotText.trim().startsWith('```') ||
+                            gotText.trim().startsWith('@') ||
+                            gotText.trim().startsWith('#')
+                        ) {
                             isLocallyValid = true;
                         }
 
-                        if (hasFatalSyntaxError && isLocallyValid) {
+                        if (hasFatalSyntaxError && (isLocallyValid || docStringBodyLines.has(lineIndex))) {
                             continue;
                         }
 
@@ -436,17 +480,22 @@ export class GherkinLinter {
             // If the document failed to parse (e.g. because of a syntax error like 'Whe'),
             // the AST is null and we can't detect scenario-with-examples via AST.
             // Let's do a fallback text scan just for this specific semantic error.
-            this.fallbackCheckScenarioExamples(document, diagnostics, dialect);
+            this.fallbackCheckScenarioExamples(document, diagnostics, dialect, docStringLines);
         }
 
         // Always run the fallback misspelled keyword check because Gherkin's forgiving parser
         // often swallows misspelled keywords (like 'Whn') into scenario descriptions without throwing a parse error.
-        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect);
+        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
 
         // Before publishing, verify we are still the most recent request for this document,
-        // and the document hasn't been modified or closed during our async parse.
-        if (document.isClosed || document.version !== version) {
+        // and the document hasn't been modified, closed, deleted, or superseded during our async parse.
+        if (this.disposed || document.isClosed || document.version !== version) {
             process.stdout.write(`\n--- LINTER ABORT: version mismatch or closed. doc=${document.uri.toString()} ---\n`);
+            return;
+        }
+
+        if (this.latestRequestIdByUri.get(canonicalUri) !== requestId) {
+            process.stdout.write(`\n--- LINTER ABORT: superseded request. doc=${document.uri.toString()} ---\n`);
             return;
         }
 
@@ -467,19 +516,22 @@ export class GherkinLinter {
                 continue;
             }
 
-            const severityStr = config.rules[ruleCode];
-            if (severityStr === 'off') {
-                continue;
-            }
+            const rawRuleConfig = config.rules[ruleCode];
+            if (rawRuleConfig !== undefined) {
+                const severityStr = getRuleSeverity(rawRuleConfig);
+                if (severityStr === 'off') {
+                    continue;
+                }
 
-            if (severityStr === 'warning') {
-                d.severity = vscode.DiagnosticSeverity.Warning;
-            } else if (severityStr === 'info') {
-                d.severity = vscode.DiagnosticSeverity.Information;
-            } else if (severityStr === 'hint') {
-                d.severity = vscode.DiagnosticSeverity.Hint;
-            } else {
-                d.severity = vscode.DiagnosticSeverity.Error;
+                if (severityStr === 'warning') {
+                    d.severity = vscode.DiagnosticSeverity.Warning;
+                } else if (severityStr === 'info') {
+                    d.severity = vscode.DiagnosticSeverity.Information;
+                } else if (severityStr === 'hint') {
+                    d.severity = vscode.DiagnosticSeverity.Hint;
+                } else {
+                    d.severity = vscode.DiagnosticSeverity.Error;
+                }
             }
 
             finalDiagnostics.push(d);
@@ -487,9 +539,44 @@ export class GherkinLinter {
 
         diagnosticRegistry.set(document.uri.toString(), finalDiagnostics as RuleDiagnostic[]);
         this.diagnosticCollection.set(document.uri, finalDiagnostics);
+
+        // If SymbolCache changed while this lint pass was in flight, schedule one converging re-check
+        if (!this.disposed && !document.isClosed && this.symbolCache.getGeneration() !== startSymbolCacheGen) {
+            this.queueInvalidation({ type: 'documentChanged', document });
+        }
     }
 
-    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private collectDocStringLines(document: vscode.TextDocument): { allLines: Set<number>; bodyLines: Set<number> } {
+        const allLines = new Set<number>();
+        const bodyLines = new Set<number>();
+        let openDelimiter: '"""' | "'''" | '```' | null = null;
+
+        for (let i = 0; i < document.lineCount; i++) {
+            const trimmed = document.lineAt(i).text.trim();
+            if (openDelimiter === null) {
+                if (trimmed.startsWith('"""')) {
+                    openDelimiter = '"""';
+                    allLines.add(i);
+                } else if (trimmed.startsWith('```')) {
+                    openDelimiter = '```';
+                    allLines.add(i);
+                } else if (trimmed.startsWith("'''")) {
+                    openDelimiter = "'''";
+                    allLines.add(i);
+                }
+            } else if (trimmed === openDelimiter) {
+                allLines.add(i);
+                openDelimiter = null;
+            } else {
+                allLines.add(i);
+                bodyLines.add(i);
+            }
+        }
+
+        return { allLines, bodyLines };
+    }
+
+    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
         let currentScenarioLine = -1;
         let currentScenarioStartChar = -1;
 
@@ -499,6 +586,7 @@ export class GherkinLinter {
         const otherBlockKeywords = [...dialect.feature, ...dialect.background, ...dialect.rule].map((k: string) => k.trim());
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
 
@@ -522,7 +610,7 @@ export class GherkinLinter {
                 if (currentScenarioLine !== -1) {
                     const matchKeyword = scenarioKeywords.find((k: string) => document.lineAt(currentScenarioLine).text.trim().startsWith(k + ':')) || scenarioKeywords[0] || 'Scenario';
                     const examplesKeyword = examplesKeywords.find((k: string) => trimmed.startsWith(k + ':')) || examplesKeywords[0] || 'Examples';
-                    const outlineKeyword = scenarioOutlineKeywords[0] || 'Scenario Outline';
+                    const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
                     const range = new vscode.Range(
                         currentScenarioLine,
@@ -535,7 +623,8 @@ export class GherkinLinter {
                         `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                         vscode.DiagnosticSeverity.Error,
                         'scenario-with-examples',
-                        document.version
+                        document.version,
+                        { replacementText: outlineKeyword }
                     );
                     diagnostic.source = 'Gherkin Semantic';
                     diagnostics.push(diagnostic);
@@ -546,36 +635,33 @@ export class GherkinLinter {
         }
     }
 
-    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
+        const rawStepKeywords = dialectService.getStepKeywords(dialect);
         const expectedKeywords = [...dialect.given, ...dialect.when, ...dialect.then, ...dialect.and, ...dialect.but, ...dialect.examples, ...dialect.scenario, ...dialect.scenarioOutline, ...dialect.background, ...dialect.feature, ...dialect.rule].map((k: string) => k.trim());
         const blockKeywords = dialectService.getBlockKeywords(dialect);
-        let insideDocString = false;
-        let docStringDelimiter = '';
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
             if (!trimmed || trimmed.startsWith('#')) continue;
-
-            if (trimmed.startsWith('"""') || trimmed.startsWith("'''")) {
-                const delimiter = trimmed.startsWith('"""') ? '"""' : "'''";
-                if (!insideDocString) {
-                    insideDocString = true;
-                    docStringDelimiter = delimiter;
-                } else if (trimmed.startsWith(docStringDelimiter)) {
-                    insideDocString = false;
-                }
-                continue;
-            }
-
-            if (insideDocString) continue;
 
             if (trimmed.startsWith('|') || trimmed.startsWith('@')) continue;
 
             const firstWord = trimmed.split(/\s+/)[0];
 
+            // Match single-word, multi-word (e.g. "Dado que ", "Gegeben sei ", "Esquema del escenario:"),
+            // and elided/apostrophe keywords (e.g. French "Lorsqu'", "Et qu'") from the active dialect.
+            const matchesBlockKeyword = blockKeywords.some(k => trimmed.startsWith(k + ':'));
+            const matchesStepKeyword = rawStepKeywords.some(k => {
+                if (k.endsWith("'") || k.endsWith(' ')) {
+                    return trimmed.startsWith(k);
+                }
+                return trimmed === k || trimmed.startsWith(k + ' ');
+            });
+
             // If it already exactly matches a valid keyword (with or without colon for blocks), it's either correct or will be flagged by syntax parser.
-            if (expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
+            if (matchesBlockKeyword || matchesStepKeyword || expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
                 continue;
             }
 
@@ -863,7 +949,7 @@ export class GherkinLinter {
 
             const matchKeyword = scenario.keyword.trim();
             const examplesKeyword = examplesKeywords[0] || 'Examples';
-            const outlineKeyword = dialect.scenarioOutline[0]?.trim() || 'Scenario Outline';
+            const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
             const range = new vscode.Range(lineIndex, startChar, lineIndex, endChar);
             const diagnostic = new RuleDiagnostic(
@@ -871,7 +957,8 @@ export class GherkinLinter {
                 `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                 vscode.DiagnosticSeverity.Error,
                 'scenario-with-examples',
-                document.version
+                document.version,
+                { replacementText: outlineKeyword }
             );
             diagnostic.source = 'Gherkin Semantic';
             diagnostics.push(diagnostic);
@@ -1095,33 +1182,40 @@ export class GherkinLinter {
 
         for (const step of steps) {
             const stepText = step.text.trim();
-            const matchText = interpolateOutlineStepText(stepText, scenario);
             const keyword = step.keyword ? step.keyword.trim() : '';
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
 
-            const defs = await this.symbolCache.getStepDefinitions(matchText, semanticType);
-            if (defs.length !== 1) {
-                const lineIndex = Math.max(0, step.location.line - 1);
-                const lineText = document.lineAt(lineIndex).text;
+            const resolution = await resolveOutlineStepWithMatcher(
+                stepText,
+                semanticType,
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem),
+                scenario
+            );
 
-                // Highlight just the step text (after the keyword)
-                let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+            const lineIndex = Math.max(0, step.location.line - 1);
+            const lineText = document.lineAt(lineIndex).text;
 
-                // Adjust start character to skip keyword and following space if possible
-                const textIndex = lineText.indexOf(stepText, startChar);
-                if (textIndex !== -1) {
-                    startChar = textIndex;
-                }
+            // Highlight just the step text (after the keyword)
+            let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+            const textIndex = lineText.indexOf(stepText, startChar);
+            if (textIndex !== -1) {
+                startChar = textIndex;
+            }
+            const endChar = startChar + stepText.length;
+            const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
 
-                const endChar = startChar + stepText.length;
-                const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
+            const unsupportedInScope = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
+                : [];
 
+            if (resolution.rowOutcomes.length === 0) {
+                const defs = resolution.uniqueDefinitions;
                 if (defs.length === 0) {
                     let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     if (semanticType !== 'step') {
-                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(matchText, 'step');
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step');
                         matchingOtherTypes = Array.from(
                             new Set(
                                 anyTypeDefs
@@ -1130,10 +1224,108 @@ export class GherkinLinter {
                             )
                         );
                     }
+                    if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
+                        const reasons = Array.from(
+                            new Set(
+                                unsupportedInScope.map(d =>
+                                    d.matcherType === 'custom'
+                                        ? `custom matcher '${d.customMatcherName || 'unknown'}'`
+                                        : (d.unsupportedReason || 'non-evaluable pattern')
+                                )
+                            )
+                        ).join(', ');
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            `ℹ️ Step match uncertain: no evaluable definition matched "${stepText}", and ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                            vscode.DiagnosticSeverity.Information,
+                            'unsupported-step-matcher',
+                            document.version
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        diagnostics.push(diagnostic);
+                    } else {
+                        const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                        const message = matchingOtherTypes.length > 0
+                            ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                            : `⚠️ Undefined step: "${stepText}"`;
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            message,
+                            vscode.DiagnosticSeverity.Warning,
+                            'undefined-step',
+                            document.version,
+                            {
+                                stepText,
+                                stepKeyword: keyword,
+                                ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                            }
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        diagnostics.push(diagnostic);
+                    }
+                } else if (defs.length > 1) {
+                    const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        `⚠️ Ambiguous step: matches multiple definitions (${patterns})`,
+                        vscode.DiagnosticSeverity.Warning,
+                        'ambiguous-step',
+                        document.version
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    diagnostics.push(diagnostic);
+                }
+                continue;
+            }
+
+            // Scenario Outline with expanded Examples rows: preserve row-level outcomes across all blocks
+            const evaluatedCount = resolution.expansion.evaluatedRowCount;
+            if (resolution.unresolvedRowCount > 0) {
+                const firstUnresolved = resolution.rowOutcomes.find(o => o.status === 'unresolved');
+                const sampleText = firstUnresolved?.renderedText ?? stepText;
+                const sampleLine = firstUnresolved?.row.line;
+                let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                if (semanticType !== 'step' && firstUnresolved) {
+                    const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step');
+                    matchingOtherTypes = Array.from(
+                        new Set(
+                            anyTypeDefs
+                                .map(d => d.type)
+                                .filter((t): t is 'given' | 'when' | 'then' => t !== 'step' && t !== semanticType)
+                        )
+                    );
+                }
+                const locationHint = sampleLine ? `line ${sampleLine}: ` : '';
+                if (unsupportedInScope.length > 0 && matchingOtherTypes.length === 0) {
+                    const reasons = Array.from(
+                        new Set(
+                            unsupportedInScope.map(d =>
+                                d.matcherType === 'custom'
+                                    ? `custom matcher '${d.customMatcherName || 'unknown'}'`
+                                    : (d.unsupportedReason || 'non-evaluable pattern')
+                            )
+                        )
+                    ).join(', ');
+                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} uncertain`
+                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows uncertain`;
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        `ℹ️ Step match uncertain — ${rowSummary} (e.g. ${locationHint}"${sampleText}"); ${unsupportedInScope.length} definition(s) in scope cannot be statically evaluated (${reasons}).`,
+                        vscode.DiagnosticSeverity.Information,
+                        'unsupported-step-matcher',
+                        document.version
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    diagnostics.push(diagnostic);
+                } else {
                     const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} unresolved`
+                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows unresolved`;
                     const message = matchingOtherTypes.length > 0
-                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
-                        : `⚠️ Undefined step: "${stepText}"`;
+                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}) — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`
+                        : `⚠️ Undefined step — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`;
                     const diagnostic = new RuleDiagnostic(
                         range,
                         message,
@@ -1147,20 +1339,36 @@ export class GherkinLinter {
                         }
                     );
                     diagnostic.source = 'Gherkin Definition';
-
-                    diagnostics.push(diagnostic);
-                } else if (defs.length > 1) {
-                    const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
-                    const diagnostic = new RuleDiagnostic(
-                        range,
-                        `⚠️ Ambiguous step: matches multiple definitions (${patterns})`,
-                        vscode.DiagnosticSeverity.Warning,
-                        'ambiguous-step',
-                        document.version
-                    );
-                    diagnostic.source = 'Gherkin Definition';
                     diagnostics.push(diagnostic);
                 }
+            }
+
+            if (resolution.ambiguousRowCount > 0) {
+                const firstAmbiguous = resolution.rowOutcomes.find(o => o.status === 'ambiguous');
+                const patterns = (firstAmbiguous?.definitions ?? []).map(d => `'${d.rawPattern}'`).join(', ');
+                const sampleLine = firstAmbiguous?.row.line;
+                const locationHint = sampleLine ? ` (e.g. line ${sampleLine}: "${firstAmbiguous?.renderedText}")` : '';
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `⚠️ Ambiguous step — ${resolution.ambiguousRowCount} of ${evaluatedCount} Examples rows match multiple definitions (${patterns})${locationHint}`,
+                    vscode.DiagnosticSeverity.Warning,
+                    'ambiguous-step',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+            }
+
+            if (resolution.expansion.isIncomplete) {
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `ℹ️ Outline step analysis bounded: evaluated ${resolution.expansion.evaluatedRowCount} of ${resolution.expansion.totalRowCount} Examples rows (${resolution.expansion.skippedRowCount} skipped).`,
+                    vscode.DiagnosticSeverity.Information,
+                    'incomplete-outline-analysis',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
             }
         }
     }
@@ -1176,21 +1384,55 @@ export class GherkinLinter {
             clearTimeout(pending.timer);
         }
         this.pendingRequests.delete(uriStr);
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.invalidationQueue.delete(canonicalUri);
         diagnosticRegistry.delete(document.uri.toString());
         this.diagnosticCollection.delete(document.uri);
     }
 
+    public clearUri(uri: vscode.Uri) {
+        if (this.disposed) {
+            return;
+        }
+        const uriStr = uri.toString();
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.invalidationQueue.delete(canonicalUri);
+        const pending = this.pendingRequests.get(uriStr);
+        if (pending?.timer) {
+            clearTimeout(pending.timer);
+        }
+        this.pendingRequests.delete(uriStr);
+        diagnosticRegistry.delete(uriStr);
+        this.diagnosticCollection.delete(uri);
+    }
+
+    private disposed = false;
+
     /**
-     * Disposes the diagnostic collection.
+     * Idempotently disposes timers, event subscriptions, diagnostic registry entries,
+     * and the VS Code DiagnosticCollection.
      */
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        this.invalidationQueue.clear();
         for (const [_, pending] of this.pendingRequests) {
             if (pending.timer) {
                 clearTimeout(pending.timer);
             }
         }
         this.pendingRequests.clear();
+        this.latestRequestIdByUri.clear();
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();
         this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();

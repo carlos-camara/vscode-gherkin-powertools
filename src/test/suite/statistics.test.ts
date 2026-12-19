@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, ProjectHealthMetrics } from '../../statistics';
+import { calculateHealthMetrics, getDashboardHtml, getLoadingHtml, escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript, showProjectHealthDashboard, resolveDashboardRules, formatRelativeTime, ProjectHealthMetrics } from '../../statistics';
 import { WorkspaceGraph } from '../../graph';
 import { SymbolCache } from '../../cache';
 import * as vscode from 'vscode';
@@ -101,6 +101,8 @@ suite('Project Health Dashboard Test Suite', () => {
         assert.ok(html.includes('Very long scenario with &lt;script&gt;'));
         assert.ok(html.includes('@smoke'));
         assert.ok(html.includes('88')); // health score
+        assert.ok(html.includes('since a moment ago'), 'Delta label should render in English');
+        assert.ok(!html.includes('Sin cambios') && !html.includes('desde hace'), 'Dashboard HTML must not contain residual Spanish strings');
         assert.ok(html.includes('Chart.defaults.color')); // verify script block was included
 
         // Strict CSP & Offline Chart.js guarantees
@@ -369,5 +371,150 @@ suite('Project Health Dashboard Test Suite', () => {
         } finally {
             require('../../stepAnalyzer').StepAnalyzer = originalAnalyzer;
         }
+    });
+
+    test('showProjectHealthDashboard: honors unified configService maxSteps thresholds', async () => {
+        let webviewHtml = '';
+        let onDisposeCb: (() => void) | undefined;
+
+        const store: Record<string, unknown> = {};
+        const mockContext = {
+            extension: { packageJSON: { version: '2.0.0' } },
+            workspaceState: {
+                get: (key: string, def: any) => store[key] !== undefined ? store[key] : def,
+                update: (key: string, val: any) => { store[key] = val; return Promise.resolve(); }
+            }
+        } as any;
+
+        const steps = Array.from({ length: 18 }, (_, i) => ({
+            id: `step-${i}`,
+            type: 'Step',
+            uri: 'file:///oversized.feature',
+            line: i + 3,
+            keyword: 'Given',
+            text: `step ${i}`,
+            definitionId: 'def-1'
+        }));
+        const fakeGraph = {
+            initialize: async () => {},
+            currentGeneration: {
+                getAllNodes: () => [
+                    { id: 'f1', type: 'Feature', uri: 'file:///oversized.feature', line: 1, name: 'F1', tags: [] },
+                    { id: 's1', type: 'Scenario', uri: 'file:///oversized.feature', line: 2, name: 'Long Flow', tags: [], steps },
+                    ...steps
+                ],
+                getAllStepDefNodes: () => [],
+                getAllStepNodes: () => steps,
+                parseErrors: new Map()
+            }
+        } as unknown as WorkspaceGraph;
+
+        const fakeConfigService = {
+            getConfiguration: () => ({
+                rules: {
+                    'oversized-scenario': { severity: 'warning', maxSteps: 20 },
+                    'oversized-feature': { severity: 'info', maxSteps: 50 }
+                }
+            })
+        } as any;
+
+        const originalCreateWebviewPanel = vscode.window.createWebviewPanel;
+        const originalWithProgress = vscode.window.withProgress;
+
+        vscode.window.createWebviewPanel = () => ({
+            webview: {
+                set html(value: string) { webviewHtml = value; },
+                onDidReceiveMessage: () => {}
+            },
+            onDidDispose: (cb: () => void) => { onDisposeCb = cb; },
+            dispose: () => { if (onDisposeCb) { onDisposeCb(); } }
+        } as any);
+
+        vscode.window.withProgress = async (_options: any, task: any) => task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+
+        try {
+            await showProjectHealthDashboard(mockContext, fakeGraph, symbolCache, fakeConfigService);
+            assert.ok(!webviewHtml.includes('Oversized Scenario'), '18-step scenario should not be flagged when maxSteps is 20');
+        } finally {
+            if (onDisposeCb) { onDisposeCb(); }
+            vscode.window.createWebviewPanel = originalCreateWebviewPanel;
+            vscode.window.withProgress = originalWithProgress;
+        }
+    });
+
+    test('resolveDashboardRules: prefers gherkinPowerTools.rules over legacy antiPatterns.rules', () => {
+        const originalGetConfig = vscode.workspace.getConfiguration;
+        vscode.workspace.getConfiguration = ((section?: string) => ({
+            inspect: (key: string) => {
+                if (section === 'gherkinPowerTools.antiPatterns' && key === 'rules') {
+                    return { workspaceValue: { 'oversized-scenario': 'off', 'unused-steps': 'warning' } };
+                }
+                if (section === 'gherkinPowerTools' && key === 'rules') {
+                    return { workspaceValue: { 'oversized-scenario': { severity: 'error', maxSteps: 20 } } };
+                }
+                return undefined;
+            },
+            get: () => undefined
+        })) as any;
+
+        try {
+            const rules = resolveDashboardRules(undefined, undefined);
+            assert.deepStrictEqual(rules['oversized-scenario'], { severity: 'error', maxSteps: 20 });
+            assert.strictEqual(rules['unused-steps'], 'warning');
+        } finally {
+            vscode.workspace.getConfiguration = originalGetConfig;
+        }
+    });
+
+    test('formatRelativeTime: formats all relative time intervals in English', () => {
+        const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+        const isoOffset = (ms: number) => new Date(now - ms).toISOString();
+        const MINUTE = 60 * 1000;
+        const HOUR = 60 * MINUTE;
+        const DAY = 24 * HOUR;
+
+        assert.strictEqual(formatRelativeTime(isoOffset(30 * 1000), now), 'a moment ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(5 * MINUTE), now), '5 min ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(3 * HOUR), now), '3h ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(1 * DAY), now), 'yesterday');
+        assert.strictEqual(formatRelativeTime(isoOffset(4 * DAY), now), '4 days ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(10 * DAY), now), 'last week');
+        assert.strictEqual(formatRelativeTime(isoOffset(18 * DAY), now), '2 weeks ago');
+        assert.strictEqual(formatRelativeTime(isoOffset(35 * DAY), now), 'last month');
+        assert.strictEqual(formatRelativeTime(isoOffset(90 * DAY), now), '3 months ago');
+        assert.strictEqual(formatRelativeTime('not-a-date', now), 'last analysis');
+    });
+
+    test('getDashboardHtml: renders English "= No change" when score deltas are zero', () => {
+        const unchangedMetrics: ProjectHealthMetrics = {
+            totalFiles: 1,
+            totalFeatures: 1,
+            totalScenarios: 1,
+            totalBackgrounds: 0,
+            totalSteps: 3,
+            totalTags: 0,
+            averageScenarioLength: 3,
+            averageBackgroundLength: 0,
+            largestFeatures: [],
+            largestScenarios: [],
+            undefinedSteps: [],
+            tagFrequencies: [],
+            stepAnalysis: { totalStepDefs: 1, unusedSteps: [], duplicatedSteps: [], ambiguousSteps: [] },
+            parseErrors: [],
+            scores: {
+                complexity: 10,
+                maintainability: 90,
+                health: 85,
+                maintainabilityPenalties: { unused: 0, duplicate: 0, undefined: 0 },
+                complexityPenalties: { scenarioLength: 0, largestScenario: 0, backgroundLength: 0, largestFeature: 0 }
+            }
+        };
+        const snapshots = [
+            { timestamp: new Date(Date.now() - 3600_000).toISOString(), health: 85, maintainability: 90, complexity: 10, techDebtTotal: 0, metricsAlgorithmVersion: '1.0.0' },
+            { timestamp: new Date().toISOString(), health: 85, maintainability: 90, complexity: 10, techDebtTotal: 0, metricsAlgorithmVersion: '1.0.0' }
+        ];
+        const html = getDashboardHtml(unchangedMetrics, [], '1.8.9', snapshots, 0);
+        assert.ok(html.includes('= No change'), 'Zero delta should render "= No change"');
+        assert.ok(!html.includes('Sin cambios'), 'Dashboard HTML must not render Spanish "Sin cambios"');
     });
 });

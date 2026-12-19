@@ -23,7 +23,8 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
 ### Instant Diagnostics
 - **Syntax Errors (`syntax-error`)**: The document contains invalid Gherkin syntax that prevents parsing.
 - **Undefined Steps (`undefined-step`)**: No matching Python step definition was found for the current step keyword. If the exact step exists under a different Behave decorator (for example, `@given` instead of `@then`), the diagnostic calls it out directly (`defined as @given`).
-- **Ambiguous Steps (`ambiguous-step`)**: Multiple Python step definitions match the step.
+- **Ambiguous Steps (`ambiguous-step`)**: Multiple Python step definitions match the step (deterministically ordered with no arbitrary winner).
+- **Unsupported Step Matcher (`unsupported-step-matcher`)**: No statically evaluable definition matched the step, and one or more definitions in scope use an unsupported custom `use_step_matcher(...)`, dynamic expression, or non-evaluable pattern, so static resolution is explicitly reported as uncertain instead of `undefined-step`.
 - **Missing Colon (`missing-colon`)**: A required trailing colon is missing after a keyword (e.g. Feature, Scenario).
 - **Invalid Keyword (`invalid-keyword`)**: The keyword used is not valid for the current Gherkin dialect (short words require an exact match to prevent false positives).
 - **Table Inconsistency (`table-inconsistency`)**: Rows in a Data Table or Examples block have an inconsistent number of cells.
@@ -68,27 +69,25 @@ These rules evaluate the design of your test suite. Their severity and threshold
 
 You can customize the severity of every rule (except `syntax-error`, which is always an error) across both the Linter and the Anti-Pattern Engine.
 
-Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings:
+Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings or threshold objects—both formats work identically across the Editor, Health Dashboard, and CLI:
 
 ```json
 "gherkinPowerTools.rules": {
     "undefined-step": "error",
     "ambiguous-step": "warning",
-    "oversized-scenario": "warning",
+    "oversized-scenario": {
+        "severity": "warning",
+        "maxSteps": 20
+    },
+    "excessive-tags": {
+        "severity": "info",
+        "maxTags": 8
+    },
     "unused-steps": "info"
 }
 ```
 
-For custom rule thresholds in VS Code settings (supported by `AntiPatternEngine`), pass a `params` object alongside `severity`:
-
-```json
-"gherkinPowerTools.rules": {
-    "oversized-scenario": {
-        "severity": "warning",
-        "params": { "maxSteps": 20 }
-    }
-}
-```
+*(Omitting `"severity"` in a rule object keeps the rule's default severity. Legacy nested `"params": { "maxSteps": 20 }` syntax also remains supported.)*
 
 **Allowed Severities:**
 - `"error"`: Red squiggle (fails CLI checks).

@@ -42,7 +42,7 @@ Note that Ambiguous Steps, Undefined Steps, and Syntax Errors are handled instan
 
 To prevent Quick Fixes from applying edits to stale code (e.g. if you continue typing before clicking the lightbulb), Gherkin PowerTools strictly guards its diagnostics using an internal `diagnosticRegistry` and document version validation. This isolates machine-readable diagnostic data from human-readable error messages.
 
-**Important:** This dashboard provides *static source analysis*. It does **not** provide runtime test execution results, code coverage, pass/fail rates, or act as an Allure replacement.
+**Important:** This dashboard provides *static source analysis* of your `.feature` and Python step files. For live runtime test execution results, pass rates, step timelines, and failure inspection, use the dedicated **Gherkin Execution Inspector** ([Run & Debug Guide](run_and_debug.md#gherkin-execution-inspector)).
 
 ---
 
@@ -52,18 +52,22 @@ The Anti-pattern Detection Engine's behavior can be customized in your workspace
 
 ### Rule Severity & Threshold Configuration
 
-You can configure rule severities in your VS Code settings or `.gherkin-powertoolsrc.json` using severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`), or pass custom thresholds via a `params` object in VS Code settings:
+You can configure rule severities and thresholds identically in your VS Code settings or `.gherkin-powertoolsrc.json` using either severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`) or threshold objects (`maxSteps`, `maxTags`, `maxFeatureTags`, `maxScenarioTags`). These rules apply uniformly across the Editor, Health Dashboard, and standalone CLI:
 
 ```json
 "gherkinPowerTools.antiPatterns.enabled": true,
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "params": { "maxSteps": 20 }
+        "maxSteps": 20
     },
     "oversized-feature": {
         "severity": "info",
-        "params": { "maxSteps": 100 }
+        "maxSteps": 100
+    },
+    "excessive-tags": {
+        "severity": "info",
+        "maxTags": 8
     },
     "duplicated-steps": "error",
     "ambiguous-step": "error"
