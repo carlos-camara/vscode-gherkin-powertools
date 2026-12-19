@@ -102,6 +102,20 @@ export function isPythonResourceUri(uriOrString: vscode.Uri | string): boolean {
 }
 
 /**
+ * Checks whether a URI or URI string refers to a Gherkin `.feature` file across both
+ * local (`file://`) and remote/virtual (`vscode-remote://`, `vscode-vfs://`) schemes.
+ */
+export function isFeatureResourceUri(uriOrString: vscode.Uri | string): boolean {
+    try {
+        const uri = typeof uriOrString === 'string' ? vscode.Uri.parse(uriOrString) : uriOrString;
+        const p = (uri.path || uri.fsPath || '').toLowerCase();
+        return p.endsWith('.feature');
+    } catch {
+        return String(uriOrString).toLowerCase().endsWith('.feature');
+    }
+}
+
+/**
  * Converts a WorkspaceGraph `StepNode` line into a clamped 0-based `vscode.Position` line:
  * Gherkin AST step lines are 1-based while Python `execute_steps` lines are 0-based.
  */

@@ -6,7 +6,8 @@ import { discoveryService } from './discovery';
 import { formatVsCodeGlobPattern, matchesAnyGlob } from './utils/globMatcher';
 import { featureDiscoveryService } from './featureDiscovery';
 import { probeFileStat, readTextFileAsync } from './utils/asyncFs';
-import { PRIMARY_PROJECT_CONFIG_FILENAME, resolveNodeProjectConfig } from './projectConfigResolution';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { PRIMARY_PROJECT_CONFIG_FILENAME, resolveNodeProjectConfig, resolveVsCodeProjectConfig } from './projectConfigResolution';
 
 export interface OnboardingAnalysis {
     isBehaveProject: boolean;
@@ -93,7 +94,7 @@ export class BehaveDetector {
                     '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
                     1
                 );
-                const filtered = envFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath));
+                const filtered = envFiles.filter(f => ResourceIdentity.isUriUnderRoot(f, folderUri));
                 if (filtered.length > 0) {
                     hasEnvironmentPy = true;
                     isBehaveProject = true;
@@ -112,7 +113,7 @@ export class BehaveDetector {
                     '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
                     200
                 );
-                pyFilePaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
+                pyFilePaths = pyFiles.filter(f => ResourceIdentity.isUriUnderRoot(f, folderUri)).map(f => f.fsPath);
             } catch {
                 pyFilePaths = [];
             }
@@ -161,7 +162,7 @@ export class BehaveDetector {
                     new vscode.RelativePattern(folderUri, '**/*.py'),
                     excludePattern
                 );
-                candidatePyPaths = pyFiles.filter(f => f.fsPath.startsWith(folderUri.fsPath)).map(f => f.fsPath);
+                candidatePyPaths = pyFiles.filter(f => ResourceIdentity.isUriUnderRoot(f, folderUri)).map(f => f.fsPath);
             } catch {
                 candidatePyPaths = [];
             }
@@ -252,9 +253,12 @@ export async function runDeferredOnboarding(
 
     const firstRunKey = 'gherkinPowerTools.hasRunOnboarding';
     const firstRunDone = context.globalState.get<boolean>(firstRunKey, false);
-    const foldersNeedingUncoveredCheck = workspaceFolders.filter(
-        f => !context.globalState.get<boolean>(`gherkinPowerTools.dismissOnboarding.${f.uri.fsPath}`, false)
-    );
+    const foldersNeedingUncoveredCheck = workspaceFolders.filter(f => {
+        const canonicalKey = `gherkinPowerTools.dismissOnboarding.${ResourceIdentity.getCanonicalUriString(f.uri)}`;
+        const legacyKey = `gherkinPowerTools.dismissOnboarding.${f.uri.fsPath}`;
+        return !context.globalState.get<boolean>(canonicalKey, false)
+            && !(f.uri.scheme === 'file' && context.globalState.get<boolean>(legacyKey, false));
+    });
 
     if (firstRunDone && foldersNeedingUncoveredCheck.length === 0) {
         return;
@@ -374,8 +378,12 @@ export async function showOnboardingNotificationIfNeeded(
     let notificationShown = false;
 
     for (const folder of workspaceFolders) {
-        const dismissalKey = `gherkinPowerTools.dismissOnboarding.${folder.uri.fsPath}`;
-        if (context.globalState.get<boolean>(dismissalKey, false)) {
+        const dismissalKey = `gherkinPowerTools.dismissOnboarding.${ResourceIdentity.getCanonicalUriString(folder.uri)}`;
+        const legacyDismissalKey = `gherkinPowerTools.dismissOnboarding.${folder.uri.fsPath}`;
+        if (
+            context.globalState.get<boolean>(dismissalKey, false) ||
+            (folder.uri.scheme === 'file' && context.globalState.get<boolean>(legacyDismissalKey, false))
+        ) {
             continue;
         }
 
@@ -401,25 +409,51 @@ export async function showOnboardingNotificationIfNeeded(
                 '🩺 Diagnostics'
             ).then(async selection => {
                 if (selection === '⚙️ Settings') {
-                    const vscodeDir = path.join(folder.uri.fsPath, '.vscode');
-                    const settingsPath = path.join(vscodeDir, 'settings.json');
-                    const existingRead = await readTextFileAsync(settingsPath);
-                    const existing = existingRead.ok ? existingRead.value : '';
-                    await fs.promises.mkdir(vscodeDir, { recursive: true });
-                    const merged = mergeSettingsJson(existing, analysis.suggestedStepGlobs);
-                    await fs.promises.writeFile(settingsPath, merged, 'utf8');
+                    if (folder.uri.scheme === 'file') {
+                        const vscodeDir = path.join(folder.uri.fsPath, '.vscode');
+                        const settingsPath = path.join(vscodeDir, 'settings.json');
+                        const existingRead = await readTextFileAsync(settingsPath);
+                        const existing = existingRead.ok ? existingRead.value : '';
+                        await fs.promises.mkdir(vscodeDir, { recursive: true });
+                        const merged = mergeSettingsJson(existing, analysis.suggestedStepGlobs);
+                        await fs.promises.writeFile(settingsPath, merged, 'utf8');
+                    } else {
+                        const vscodeDirUri = vscode.Uri.joinPath(folder.uri, '.vscode');
+                        const settingsUri = vscode.Uri.joinPath(vscodeDirUri, 'settings.json');
+                        let existing = '';
+                        try {
+                            existing = new TextDecoder('utf8').decode(await vscode.workspace.fs.readFile(settingsUri));
+                        } catch {
+                            existing = '';
+                        }
+                        await vscode.workspace.fs.createDirectory(vscodeDirUri);
+                        const merged = mergeSettingsJson(existing, analysis.suggestedStepGlobs);
+                        await vscode.workspace.fs.writeFile(settingsUri, Buffer.from(merged, 'utf8'));
+                    }
                     vscode.window.showInformationMessage('Workspace settings updated with suggested step definitions pattern.');
                 } else if (selection === '📄 Config') {
-                    const existingProjectConfig = await resolveNodeProjectConfig(folder.uri.fsPath);
-                    const targetFileName = existingProjectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
-                    const configPath = existingProjectConfig?.uri
-                        ? existingProjectConfig.uri.fsPath
-                        : path.join(folder.uri.fsPath, targetFileName);
-                    const existingRead = await readTextFileAsync(configPath);
-                    const existing = existingRead.ok ? existingRead.value : '';
-                    const merged = mergeProjectConfigFile(existing, analysis.suggestedStepGlobs);
-                    await fs.promises.writeFile(configPath, merged, 'utf8');
-                    vscode.window.showInformationMessage(`${targetFileName} updated with suggested step definitions pattern.`);
+                    if (folder.uri.scheme === 'file') {
+                        const existingProjectConfig = await resolveNodeProjectConfig(folder.uri.fsPath);
+                        const targetFileName = existingProjectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
+                        const configPath = existingProjectConfig?.uri
+                            ? existingProjectConfig.uri.fsPath
+                            : path.join(folder.uri.fsPath, targetFileName);
+                        const existingRead = await readTextFileAsync(configPath);
+                        const existing = existingRead.ok ? existingRead.value : '';
+                        const merged = mergeProjectConfigFile(existing, analysis.suggestedStepGlobs);
+                        await fs.promises.writeFile(configPath, merged, 'utf8');
+                        vscode.window.showInformationMessage(`${targetFileName} updated with suggested step definitions pattern.`);
+                    } else {
+                        const existingProjectConfig = await resolveVsCodeProjectConfig(folder.uri);
+                        const targetFileName = existingProjectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
+                        const configUri = existingProjectConfig?.uri
+                            ? existingProjectConfig.uri
+                            : vscode.Uri.joinPath(folder.uri, targetFileName);
+                        const existing = existingProjectConfig?.content || '';
+                        const merged = mergeProjectConfigFile(existing, analysis.suggestedStepGlobs);
+                        await vscode.workspace.fs.writeFile(configUri, Buffer.from(merged, 'utf8'));
+                        vscode.window.showInformationMessage(`${targetFileName} updated with suggested step definitions pattern.`);
+                    }
                 } else if (selection === '🩺 Diagnostics') {
                     vscode.commands.executeCommand('gherkinPowerTools.diagnoseWorkspace');
                 }
@@ -452,7 +486,7 @@ export class FirstRunExperience {
                 let featureCount = 0;
                 try {
                     const allFeatureFiles = await featureDiscoveryService.getFeatureFiles();
-                    const featureFiles = allFeatureFiles.filter(f => f.fsPath.startsWith(folder.uri.fsPath));
+                    const featureFiles = allFeatureFiles.filter(f => ResourceIdentity.isUriUnderRoot(f, folder.uri));
                     featureCount = featureFiles.length;
                 } catch {
                     featureCount = 0;

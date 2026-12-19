@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { discoveryService } from './discovery';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { getUriBaseName } from './utils/sourceNavigation';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { logger } from './logger';
 
@@ -247,7 +248,7 @@ export class EnvironmentIndexService implements vscode.Disposable {
             }
             if (e.type === 'textDocumentChanged' || e.type === 'textDocumentOpened') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
-                if (doc.uri.fsPath.endsWith('environment.py')) {
+                if (getUriBaseName(doc.uri) === 'environment.py') {
                     this.updateFromText(doc.uri, doc.getText());
                 }
             }

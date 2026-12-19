@@ -174,10 +174,21 @@ Arguments containing secret-like values (such as `api_key=...`, `token=...`, or 
 
 ---
 
-## Remote Workspaces (Dev Containers, WSL, SSH)
+## Remote & Virtual Workspaces (WSL, SSH, Dev Containers, Codespaces)
 
-Gherkin PowerTools fully supports remote development environments. Because the extension executes the configured command directly in the workspace, Behave tests will seamlessly run inside your Docker container, WSL instance, or remote SSH machine exactly as they do locally.
-No additional configuration is required, just ensure Behave is installed in the remote environment's Python path.
+Gherkin PowerTools declares `"extensionKind": ["workspace"]` so VS Code runs the extension inside your
+WSL distro, Remote-SSH server, Dev Container, or GitHub Codespace.
+Behave processes, Python interpreter lookup, and filesystem reads execute in the remote host context, and
+`vscode-remote://` URIs (including spaces and authority names) are preserved across execution events,
+stack-trace links, and Test Explorer navigation.
+
+- **Remote interpreter paths:** Always configure `gherkinPowerTools.behave.localExecutable` or
+  `python.defaultInterpreterPath` using paths valid inside the remote host (never a local Windows drive
+  path such as `C:\...` on a Linux remote host; the extension rejects cross-OS path mismatches with an
+  actionable error instead of silently falling back).
+- **Virtual workspaces (`vscode-vfs://`) & VS Code for the Web (`vscode.dev` / `github.dev`):**
+  Behave execution and debugging require a local or remote OS Extension Host and are blocked cleanly with
+  an explanatory message on virtual workspaces. See [Compatibility](compatibility.md) for the full matrix.
 
 ---
 

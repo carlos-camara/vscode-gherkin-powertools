@@ -12,7 +12,6 @@ import {
     snapshotExecutionAdditionalArgs,
     tryReserveExecution
 } from './execution';
-import * as path from 'path';
 import { WorkspaceEventBus } from './eventBus';
 import { ExecutionResultStore } from './executionInspector/store';
 import {
@@ -32,6 +31,7 @@ import {
 } from './executionInspector/models';
 import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
 import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
@@ -215,7 +215,7 @@ export class GherkinTestController {
                 void this.discoverAllFilesInWorkspace();
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
-                if (!doc.uri.fsPath.endsWith('.feature')) { return; }
+                if (!isFeatureResourceUri(doc.uri)) { return; }
 
                 if (e.type === 'textDocumentChanged') {
                     this.clearStepDurationDecorations(doc.uri);
@@ -239,7 +239,7 @@ export class GherkinTestController {
         });
 
         for (const document of vscode.workspace.textDocuments) {
-            if (document.uri.fsPath.endsWith('.feature')) {
+            if (isFeatureResourceUri(document.uri)) {
                 const fileItem = this.getOrCreateFile(document.uri);
                 this.parseTestsInDocumentContent(fileItem, document);
             }
@@ -654,7 +654,7 @@ export class GherkinTestController {
         const existing = this.controller.items.get(getCanonicalId(uri));
         if (existing) { return existing; }
         
-        const fileName = path.basename(uri.fsPath);
+        const fileName = getUriBaseName(uri);
         const niceName = fileName
             .replace(/\.feature$/i, '')
             .replace(/[-_]/g, ' ')
@@ -963,7 +963,7 @@ export class GherkinTestController {
             this.controller.items.delete(getCanonicalId(uri));
             return {
                 ok: false,
-                reason: `Source feature file no longer exists on disk (${path.basename(uri.fsPath)}).`
+                reason: `Source feature file no longer exists on disk (${getUriBaseName(uri)}).`
             };
         }
 
@@ -1266,7 +1266,7 @@ export class GherkinTestController {
         const line = extractLineFromId(item.id);
         const isOutlineExample = item.description === 'Example';
 
-        let featureName = item.uri ? path.basename(item.uri.fsPath) : 'Feature';
+        let featureName = item.uri ? getUriBaseName(item.uri) : 'Feature';
         let featureId = item.uri ? getCanonicalId(item.uri) : item.id;
         let ruleName: string | undefined;
         let scenarioName = item.label;
@@ -1470,7 +1470,7 @@ export class GherkinTestController {
         for (const item of executionItems) {
             if (item.uri && await isDeletedWorkspaceFeatureFile(item.uri)) {
                 this.controller.items.delete(getCanonicalId(item.uri));
-                const name = path.basename(item.uri.fsPath);
+                const name = getUriBaseName(item.uri);
                 if (!missingFiles.includes(name)) {
                     missingFiles.push(name);
                 }
