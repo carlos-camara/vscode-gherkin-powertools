@@ -43,18 +43,64 @@ export class AntiPatternDiagnosticsManager {
                 event.type === 'stepFileCreated' ||
                 event.type === 'stepFileChanged' ||
                 event.type === 'stepFileDeleted' ||
+                event.type === 'filesCreated' ||
+                event.type === 'filesRenamed' ||
+                event.type === 'filesDeleted' ||
                 event.type === 'stepDefinitionsUpdated' ||
                 event.type === 'diagnosticsConfigChanged' ||
                 event.type === 'suppressionsChanged' ||
                 event.type === 'textDocumentOpened' // To show diagnostics when opening a file
             ) {
                 if (event.type === 'featureFileDeleted' || event.type === 'stepFileDeleted') {
-                    this.diagnosticCollection.delete(event.uri);
+                    this.clearUri(event.uri);
+                } else if (event.type === 'filesDeleted') {
+                    for (const uri of event.files) {
+                        this.clearUnderRoot(uri);
+                    }
+                } else if (event.type === 'filesRenamed') {
+                    for (const { oldUri } of event.files) {
+                        this.clearUnderRoot(oldUri);
+                    }
                 }
                 const immediate = (event.type === 'textDocumentOpened' || event.type === 'diagnosticsConfigChanged' || event.type === 'suppressionsChanged');
                 this.triggerAnalysis(immediate);
             }
         });
+    }
+
+    public clearUri(uri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        const canonical = ResourceIdentity.getCanonicalUriString(uri);
+        this.diagnosticCollection.delete(uri);
+        for (const key of Array.from(antiPatternRegistry.keys())) {
+            if (ResourceIdentity.areEqual(key, canonical)) {
+                antiPatternRegistry.delete(key);
+            }
+        }
+    }
+
+    public clearUnderRoot(rootUri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        const urisToDelete: vscode.Uri[] = [];
+        this.diagnosticCollection.forEach(uri => {
+            if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
+                urisToDelete.push(uri);
+            }
+        });
+        for (const uri of urisToDelete) {
+            this.diagnosticCollection.delete(uri);
+        }
+        this.diagnosticCollection.delete(rootUri);
+        for (const key of Array.from(antiPatternRegistry.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                antiPatternRegistry.delete(key);
+            }
+        }
     }
 
     private triggerAnalysis(immediate: boolean = false) {

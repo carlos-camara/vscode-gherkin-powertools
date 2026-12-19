@@ -19,7 +19,8 @@ export class FeatureDiscoveryService {
     private featureWatchers: vscode.FileSystemWatcher[] = [];
     private watcherSubscriptions: vscode.Disposable[] = [];
     private debounceTimers: Map<string, NodeJS.Timeout> = new Map();
-    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete'; hadDelete: boolean; uri: vscode.Uri; timer: NodeJS.Timeout }>();
+    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete'; hadDelete: boolean; seq: number; uri: vscode.Uri; timer: NodeJS.Timeout }>();
+    private eventSeq = new Map<string, number>();
     public configService?: ConfigurationService;
     private _eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
@@ -188,6 +189,8 @@ export class FeatureDiscoveryService {
         }
         const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
         const existing = this.pendingEvents.get(canonicalKey);
+        const seq = (this.eventSeq.get(canonicalKey) ?? 0) + 1;
+        this.eventSeq.set(canonicalKey, seq);
 
         let nextType = type;
         let hadDelete = type === 'delete';
@@ -214,7 +217,7 @@ export class FeatureDiscoveryService {
             void this.flushEvent(canonicalKey);
         }, delayMs);
 
-        this.pendingEvents.set(canonicalKey, { type: nextType, hadDelete, uri, timer });
+        this.pendingEvents.set(canonicalKey, { type: nextType, hadDelete, seq, uri, timer });
     }
 
     public async flushEvent(canonicalKey: string): Promise<void> {
@@ -227,19 +230,57 @@ export class FeatureDiscoveryService {
         if (pending.type === 'delete' || pending.hadDelete) {
             try {
                 await vscode.workspace.fs.stat(pending.uri);
+                if (this.eventSeq.get(canonicalKey) !== pending.seq) {
+                    return;
+                }
                 // File still exists on disk (atomic save or delete+recreate) -> emit changed
                 this._eventBus?.publish({ type: 'featureFileChanged', uri: pending.uri });
             } catch {
+                if (this.eventSeq.get(canonicalKey) !== pending.seq) {
+                    return;
+                }
                 // File does not exist on disk -> emit deleted so caches/diagnostics never retain stale entries
                 this._eventBus?.publish({ type: 'featureFileDeleted', uri: pending.uri });
             }
             return;
         }
 
+        if (this.eventSeq.get(canonicalKey) !== pending.seq) {
+            return;
+        }
         if (pending.type === 'create') {
             this._eventBus?.publish({ type: 'featureFileCreated', uri: pending.uri });
         } else {
             this._eventBus?.publish({ type: 'featureFileChanged', uri: pending.uri });
+        }
+    }
+
+    /**
+     * Cancels queued watcher events and invalidates in-flight stat checks under `rootUri`
+     * (used when workspace rename/delete handlers settle resources atomically).
+     */
+    public cancelPendingUnderRoot(rootUri: vscode.Uri): void {
+        this.scanCache.clear();
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        this.eventSeq.set(canonicalRoot, (this.eventSeq.get(canonicalRoot) ?? 0) + 1);
+        for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
+            const uriPart = key.slice(key.indexOf(':') + 1);
+            if (ResourceIdentity.isUriUnderRoot(uriPart, canonicalRoot)) {
+                clearTimeout(timer);
+                this.debounceTimers.delete(key);
+            }
+        }
+        for (const [canonicalKey, pending] of Array.from(this.pendingEvents.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(canonicalKey, canonicalRoot)) {
+                clearTimeout(pending.timer);
+                this.pendingEvents.delete(canonicalKey);
+                this.eventSeq.set(canonicalKey, (this.eventSeq.get(canonicalKey) ?? 0) + 1);
+            }
+        }
+        for (const key of Array.from(this.eventSeq.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.eventSeq.set(key, (this.eventSeq.get(key) ?? 0) + 1);
+            }
         }
     }
 
@@ -338,6 +379,7 @@ export class FeatureDiscoveryService {
             clearTimeout(pending.timer);
         }
         this.pendingEvents.clear();
+        this.eventSeq.clear();
 
         while (this.watcherSubscriptions.length > 0) {
             this.watcherSubscriptions.pop()?.dispose();

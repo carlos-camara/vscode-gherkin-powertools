@@ -58,6 +58,23 @@ export class GherkinLinter {
                 this.queueInvalidation({ type: 'documentChanged', document: e.event.document });
             } else if (e.type === 'featureFileDeleted') {
                 this.clearUri(e.uri);
+            } else if (e.type === 'filesCreated') {
+                if (e.hasStepFiles) {
+                    const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                    this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+                }
+            } else if (e.type === 'filesDeleted') {
+                for (const uri of e.files) {
+                    this.clearUnderRoot(uri);
+                }
+                const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+            } else if (e.type === 'filesRenamed') {
+                for (const { oldUri } of e.files) {
+                    this.clearUnderRoot(oldUri);
+                }
+                const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
             } else if (e.type === 'textDocumentClosed') {
                 this.clearUri(e.document.uri);
             } else if (e.type === 'diagnosticsConfigChanged' || e.type === 'suppressionsChanged') {
@@ -1405,7 +1422,57 @@ export class GherkinLinter {
         }
         this.pendingRequests.delete(uriStr);
         diagnosticRegistry.delete(uriStr);
+        for (const key of Array.from(diagnosticRegistry.keys())) {
+            if (ResourceIdentity.areEqual(key, canonicalUri)) {
+                diagnosticRegistry.delete(key);
+            }
+        }
         this.diagnosticCollection.delete(uri);
+    }
+
+    /**
+     * Clears diagnostics, pending requests, and invalidation queue entries for all URIs
+     * matching or residing under `rootUri` (for directory renames/deletes and folder removal).
+     */
+    public clearUnderRoot(rootUri: vscode.Uri) {
+        if (this.disposed) {
+            return;
+        }
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        this.latestRequestIdByUri.set(canonicalRoot, ++this.nextRequestId);
+        for (const key of Array.from(this.latestRequestIdByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.latestRequestIdByUri.set(key, ++this.nextRequestId);
+            }
+        }
+        for (const key of Array.from(this.invalidationQueue.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.invalidationQueue.delete(key);
+            }
+        }
+        for (const [key, pending] of Array.from(this.pendingRequests.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                if (pending.timer) {
+                    clearTimeout(pending.timer);
+                }
+                this.pendingRequests.delete(key);
+            }
+        }
+        for (const key of Array.from(diagnosticRegistry.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                diagnosticRegistry.delete(key);
+            }
+        }
+        const urisToDelete: vscode.Uri[] = [];
+        this.diagnosticCollection.forEach(uri => {
+            if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
+                urisToDelete.push(uri);
+            }
+        });
+        for (const uri of urisToDelete) {
+            this.diagnosticCollection.delete(uri);
+        }
+        this.diagnosticCollection.delete(rootUri);
     }
 
     private disposed = false;

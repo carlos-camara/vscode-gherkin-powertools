@@ -11,7 +11,8 @@ import {
 import { BoundedAsyncProbeCache } from './utils/asyncFs';
 
 export class BehaveFileDiscoveryService {
-    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete', uri: vscode.Uri, timer: NodeJS.Timeout }>();
+    private pendingEvents = new Map<string, { type: 'create' | 'change' | 'delete'; hadDelete: boolean; seq: number; uri: vscode.Uri; timer: NodeJS.Timeout }>();
+    private eventSeq = new Map<string, number>();
     private activeGlobs = new Map<string, { stepGlobs: string[], ignoreGlobs: string[] }>();
     private isRebuildingWatchers = false;
     private fileSystemWatchers = new Map<string, vscode.FileSystemWatcher[]>();
@@ -202,21 +203,24 @@ export class BehaveFileDiscoveryService {
 
         try {
             await vscode.workspace.fs.stat(uri);
+            if (this.eventSeq.get(canonicalKey) !== pending.seq) {
+                return;
+            }
             // File exists
-            if (pending.type === 'create') {
+            if (pending.type === 'create' && !pending.hadDelete) {
                 this.metrics.totalEventsEmitted++;
                 this.eventBus?.publish({ type: 'stepFileCreated', uri });
-            } else if (pending.type === 'change') {
-                this.metrics.totalEventsEmitted++;
-                this.eventBus?.publish({ type: 'stepFileChanged', uri });
-            } else if (pending.type === 'delete') {
-                // Was deleted but exists? Likely an atomic save (change/delete/create). Convert to change.
+            } else {
+                // Change, atomic save, or delete+recreate burst -> emit change
                 this.metrics.totalEventsEmitted++;
                 this.eventBus?.publish({ type: 'stepFileChanged', uri });
             }
-        } catch (e) {
-            // File does not exist: emit delete for pending delete/change so caches never retain stale definitions
-            if (pending.type === 'delete' || pending.type === 'change') {
+        } catch {
+            if (this.eventSeq.get(canonicalKey) !== pending.seq) {
+                return;
+            }
+            // File does not exist: emit delete for pending delete/change/hadDelete so caches never retain stale definitions
+            if (pending.type === 'delete' || pending.type === 'change' || pending.hadDelete) {
                 this.metrics.totalEventsEmitted++;
                 this.eventBus?.publish({ type: 'stepFileDeleted', uri });
             }
@@ -231,16 +235,20 @@ export class BehaveFileDiscoveryService {
         this.metrics.totalEventsReceived++;
         const canonicalKey = ResourceIdentity.getCanonicalUriString(uri);
         const existing = this.pendingEvents.get(canonicalKey);
+        const seq = (this.eventSeq.get(canonicalKey) ?? 0) + 1;
+        this.eventSeq.set(canonicalKey, seq);
 
         let nextType = type;
+        let hadDelete = type === 'delete';
         if (existing) {
             clearTimeout(existing.timer);
+            hadDelete = existing.hadDelete || type === 'delete';
             // State machine reduction rules
             if (existing.type === 'create' && type === 'change') {
                 nextType = 'create';
             } else if (existing.type === 'create' && type === 'delete') {
-                this.pendingEvents.delete(canonicalKey);
-                return; // cancel transient create+delete
+                // Verify on flush via stat so previously indexed files are never left stale on create+delete bursts
+                nextType = 'delete';
             } else if (existing.type === 'change' && type === 'change') {
                 nextType = 'change';
             } else if (existing.type === 'change' && type === 'delete') {
@@ -256,7 +264,29 @@ export class BehaveFileDiscoveryService {
             void this.flushEvent(canonicalKey);
         }, delayMs);
 
-        this.pendingEvents.set(canonicalKey, { type: nextType, uri, timer });
+        this.pendingEvents.set(canonicalKey, { type: nextType, hadDelete, seq, uri, timer });
+    }
+
+    /**
+     * Cancels queued watcher events and invalidates in-flight stat checks under `rootUri`
+     * (used when workspace rename/delete handlers settle resources atomically).
+     */
+    public cancelPendingUnderRoot(rootUri: vscode.Uri): void {
+        this.scanCache.clear();
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        this.eventSeq.set(canonicalRoot, (this.eventSeq.get(canonicalRoot) ?? 0) + 1);
+        for (const [uriStr, pending] of Array.from(this.pendingEvents.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                clearTimeout(pending.timer);
+                this.pendingEvents.delete(uriStr);
+                this.eventSeq.set(uriStr, (this.eventSeq.get(uriStr) ?? 0) + 1);
+            }
+        }
+        for (const key of Array.from(this.eventSeq.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.eventSeq.set(key, (this.eventSeq.get(key) ?? 0) + 1);
+            }
+        }
     }
 
     public async rebuildWatchers(folder?: vscode.WorkspaceFolder) {
@@ -371,6 +401,7 @@ export class BehaveFileDiscoveryService {
             clearTimeout(pending.timer);
         }
         this.pendingEvents.clear();
+        this.eventSeq.clear();
 
         for (const subs of this.watcherSubscriptions.values()) {
             subs.forEach(s => s?.dispose());

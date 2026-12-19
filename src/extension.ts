@@ -49,6 +49,7 @@ import { GherkinContextService } from './activation/contextService';
 import { registerWalkthroughCommands } from './activation/walkthrough';
 import { registerProductionCommands } from './activation/commands';
 import { ExtensionLifecycle, LifecycleSnapshot } from './activation/lifecycle';
+import { FileLifecycleCoordinator } from './fileLifecycle';
 
 export interface ActivateOptions {
     /** Optional async hook executed before configuration initialization (used by lifecycle tests). */
@@ -459,6 +460,25 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
+        const fileLifecycle = new FileLifecycleCoordinator({
+            discoveryService,
+            featureDiscoveryService,
+            symbolCache,
+            featureCache,
+            workspaceGraph,
+            environmentIndex,
+            astRepository,
+            completionContextCache,
+            testController,
+            linter,
+            antiPatternDiagnostics,
+            executionStore,
+            eventBus
+        });
+        if (!lifecycle.register(fileLifecycle)) {
+            return;
+        }
+
         if (!lifecycle.register(
             vscode.commands.registerCommand('gherkinPowerTools.suppressFinding', async (ruleId: string, uriString: string, scopeType?: string, scopeValue?: string) => {
                 const uri = vscode.Uri.parse(uriString);
@@ -604,21 +624,48 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 if (!lifecycle.isCancelledOrDisposed) {
                     linter.clear(doc);
                     completionContextCache.invalidate(doc.uri);
+                    eventBus.publish({ type: 'textDocumentClosed', document: doc });
                 }
             }),
+            ...(typeof vscode.workspace.onDidRenameFiles === 'function'
+                ? [
+                    vscode.workspace.onDidRenameFiles(e => {
+                        if (!lifecycle.isCancelledOrDisposed) {
+                            void fileLifecycle.handleFilesRenamed(e.files);
+                        }
+                    })
+                ]
+                : []),
+            ...(typeof vscode.workspace.onDidDeleteFiles === 'function'
+                ? [
+                    vscode.workspace.onDidDeleteFiles(e => {
+                        if (!lifecycle.isCancelledOrDisposed) {
+                            void fileLifecycle.handleFilesDeleted(e.files);
+                        }
+                    })
+                ]
+                : []),
+            ...(typeof vscode.workspace.onDidCreateFiles === 'function'
+                ? [
+                    vscode.workspace.onDidCreateFiles(e => {
+                        if (!lifecycle.isCancelledOrDisposed) {
+                            void fileLifecycle.handleFilesCreated(e.files);
+                        }
+                    })
+                ]
+                : []),
             vscode.workspace.onDidChangeWorkspaceFolders(e => {
                 if (lifecycle.isCancelledOrDisposed) {
                     return;
                 }
                 discoveryService.invalidateScanCache();
                 featureDiscoveryService.invalidateScanCache();
-                for (const removed of e.removed) {
-                    discoveryService.removeWorkspaceFolder(removed.uri);
-                    featureDiscoveryService.removeWorkspaceFolder(removed.uri);
-                    environmentIndex.removeWorkspaceFolder(removed.uri);
-                    completionContextCache.removeWorkspaceFolder(removed.uri);
-                    testController.removeWorkspaceFolder(removed.uri);
-                    executionStore.removeWorkspaceFolder(removed.uri);
+                if (e.removed.length > 0) {
+                    void fileLifecycle.handleWorkspaceFoldersRemoved(e.removed.map(r => r.uri));
+                }
+                if (e.added.length > 0) {
+                    discoveryService.setupWatchers();
+                    featureDiscoveryService.setupWatchers();
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {

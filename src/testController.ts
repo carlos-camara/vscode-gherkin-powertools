@@ -80,6 +80,7 @@ export class GherkinTestController {
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private fileParseGeneration = new Map<string, number>();
     private activeStepDecoration: vscode.TextEditorDecorationType;
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
@@ -203,14 +204,15 @@ export class GherkinTestController {
         this.eventBus = eventBus;
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = this.eventBus.onEvent(e => {
-            if (e.type === 'featureFileCreated') {
-                this.getOrCreateFile(e.uri);
-            } else if (e.type === 'featureFileChanged') {
-                this.parseTestsInFileContents(this.getOrCreateFile(e.uri));
+            if (this.disposed) {
+                return;
+            }
+            if (e.type === 'featureFileCreated' || e.type === 'featureFileChanged') {
+                void this.parseTestsInFileContents(this.getOrCreateFile(e.uri));
             } else if (e.type === 'featureFileDeleted') {
-                const deletedId = getCanonicalId(e.uri);
-                this.controller.items.delete(deletedId);
-                this.clearExampleMetadataForFile(deletedId);
+                this.removeFile(e.uri);
+            } else if (e.type === 'featureDiscoveryConfigChanged') {
+                void this.discoverAllFilesInWorkspace();
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!doc.uri.fsPath.endsWith('.feature')) { return; }
@@ -225,11 +227,11 @@ export class GherkinTestController {
 
                 const timer = setTimeout(() => {
                     this.debounceTimers.delete(key);
-                    if (this.disposed) {
+                    if (this.disposed || doc.isClosed) {
                         return;
                     }
                     const fileItem = this.getOrCreateFile(doc.uri);
-                    this.parseTestsInDocumentContent(fileItem, doc);
+                    void this.parseTestsInDocumentContent(fileItem, doc);
                 }, 400);
 
                 this.debounceTimers.set(key, timer);
@@ -243,38 +245,77 @@ export class GherkinTestController {
             }
         }
     }
-    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+    private bumpFileParseGeneration(canonicalId: string): number {
+        const next = (this.fileParseGeneration.get(canonicalId) ?? 0) + 1;
+        this.fileParseGeneration.set(canonicalId, next);
+        return next;
+    }
+
+    /**
+     * Immediately removes a single feature file's TestItem, pending timers, example metadata,
+     * and editor decorations while invalidating any in-flight async parse for that URI.
+     */
+    public removeFile(uri: vscode.Uri): void {
         if (this.disposed) {
             return;
         }
+        const canonicalId = getCanonicalId(uri);
+        this.bumpFileParseGeneration(canonicalId);
+        const timer = this.debounceTimers.get(canonicalId);
+        if (timer) {
+            clearTimeout(timer);
+            this.debounceTimers.delete(canonicalId);
+        }
+        this.controller.items.delete(canonicalId);
+        this.clearExampleMetadataForFile(canonicalId);
+        this.clearStepDurationDecorations(uri);
+        this.clearActiveStepDecoration(uri);
+    }
+
+    /**
+     * Removes all TestItems, pending timers, metadata, and decorations matching or residing
+     * under `rootUri` (used for file/directory deletions, renames, and workspace folder removal).
+     */
+    public removeUnderRoot(rootUri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        const canonicalRoot = getCanonicalId(rootUri);
+        this.bumpFileParseGeneration(canonicalRoot);
+        for (const key of Array.from(this.fileParseGeneration.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileParseGeneration(key);
+            }
+        }
         const idsToDelete: string[] = [];
         this.controller.items.forEach(item => {
-            if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, folderUri)) {
+            if ((item.uri && ResourceIdentity.isUriUnderRoot(item.uri, canonicalRoot)) || ResourceIdentity.isUriUnderRoot(item.id, canonicalRoot)) {
                 idsToDelete.push(item.id);
             }
         });
         for (const id of idsToDelete) {
+            this.bumpFileParseGeneration(id);
             this.controller.items.delete(id);
             this.clearExampleMetadataForFile(id);
         }
         for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
-            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
                 clearTimeout(timer);
                 this.debounceTimers.delete(key);
             }
         }
         for (const key of Array.from(this.stepDurationsByUri.keys())) {
-            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
                 this.stepDurationsByUri.delete(key);
             }
         }
         for (const key of Array.from(this.activeStepByUri.keys())) {
-            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
                 this.activeStepByUri.delete(key);
             }
         }
         for (const [runId, origin] of Array.from(this.runOriginItems.entries())) {
-            const remainingTargets = origin.targets.filter(t => !ResourceIdentity.isUriUnderRoot(t.uri, folderUri));
+            const remainingTargets = origin.targets.filter(t => !ResourceIdentity.isUriUnderRoot(t.uri, canonicalRoot));
             if (remainingTargets.length === 0) {
                 this.runOriginItems.delete(runId);
             } else if (remainingTargets.length !== origin.targets.length) {
@@ -285,11 +326,43 @@ export class GherkinTestController {
             }
         }
         for (const editor of vscode.window.visibleTextEditors) {
-            if (ResourceIdentity.isUriUnderRoot(editor.document.uri, folderUri)) {
+            if (ResourceIdentity.isUriUnderRoot(editor.document.uri, canonicalRoot)) {
                 editor.setDecorations(this.activeStepDecoration, []);
                 editor.setDecorations(this.stepDurationDecoration, []);
             }
         }
+    }
+
+    /**
+     * Atomically clears stale TestItems under `oldRoots` and parses newly created/moved feature files.
+     */
+    public async applyFileRenames(
+        oldRoots: ReadonlyArray<vscode.Uri>,
+        newFeatureUris: ReadonlyArray<vscode.Uri>
+    ): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        for (const oldRoot of oldRoots) {
+            this.removeUnderRoot(oldRoot);
+        }
+        for (const uri of newFeatureUris) {
+            if (this.disposed) {
+                break;
+            }
+            await this.parseTestsInFileContents(this.getOrCreateFile(uri));
+        }
+    }
+
+    public async indexFeatureFile(uri: vscode.Uri): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        await this.parseTestsInFileContents(this.getOrCreateFile(uri));
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        this.removeUnderRoot(folderUri);
     }
 
     /**
@@ -342,6 +415,7 @@ export class GherkinTestController {
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
         this.debounceTimers.clear();
+        this.fileParseGeneration.clear();
         this.activeStepDecoration.dispose();
         this.focusDecoration.dispose();
         this.stepDurationDecoration.dispose();
@@ -535,8 +609,27 @@ export class GherkinTestController {
     }
 
     private async discoverAllFilesInWorkspace() {
+        if (this.disposed) {
+            return;
+        }
         const files = await featureDiscoveryService.getFeatureFiles();
+        if (this.disposed) {
+            return;
+        }
+        const discoveredIds = new Set(files.map(f => getCanonicalId(f)));
+        const staleUris: vscode.Uri[] = [];
+        this.controller.items.forEach(item => {
+            if (item.uri && item.uri.scheme !== 'untitled' && !discoveredIds.has(item.id)) {
+                staleUris.push(item.uri);
+            }
+        });
+        for (const staleUri of staleUris) {
+            this.removeFile(staleUri);
+        }
         for (const file of files) {
+            if (this.disposed) {
+                return;
+            }
             await this.parseTestsInFileContents(this.getOrCreateFile(file));
         }
     }
@@ -608,33 +701,56 @@ export class GherkinTestController {
     }
 
     private async parseTestsInFileContents(fileItem: vscode.TestItem) {
-        if (!fileItem.uri) { return; }
+        if (this.disposed || !fileItem.uri) { return; }
+        const targetKey = getCanonicalId(fileItem.uri);
+        const parseGen = this.bumpFileParseGeneration(targetKey);
+        const isStale = () =>
+            this.disposed ||
+            this.fileParseGeneration.get(targetKey) !== parseGen ||
+            this.controller.items.get(targetKey) !== fileItem;
         try {
-            const targetKey = getCanonicalId(fileItem.uri);
             const openDoc = vscode.workspace.textDocuments.find(d => getCanonicalId(d.uri) === targetKey);
             if (openDoc && openDoc.isDirty) {
-                await this.parseTestsInDocumentContent(fileItem, openDoc);
+                await this.parseTestsInDocumentContent(fileItem, openDoc, parseGen);
                 return;
             }
             if (fileItem.uri.scheme === 'file') {
                 const diskRead = await readTextFileAsync(fileItem.uri.fsPath);
+                if (isStale()) {
+                    return;
+                }
                 if (diskRead.ok) {
                     const diskText = diskRead.value;
                     if (openDoc && openDoc.getText() === diskText) {
-                        await this.parseTestsInDocumentContent(fileItem, openDoc);
+                        await this.parseTestsInDocumentContent(fileItem, openDoc, parseGen);
                         return;
                     }
                     await this.parseTestsInDocumentContent(fileItem, {
                         uri: fileItem.uri,
                         version: Date.now(),
                         getText: () => diskText
-                    } as unknown as vscode.TextDocument);
+                    } as unknown as vscode.TextDocument, parseGen);
+                    return;
+                }
+                if (diskRead.kind === 'missing') {
+                    this.removeFile(fileItem.uri);
                     return;
                 }
             }
             const doc = await vscode.workspace.openTextDocument(fileItem.uri);
-            await this.parseTestsInDocumentContent(fileItem, doc);
-        } catch (e) {
+            if (isStale()) {
+                return;
+            }
+            await this.parseTestsInDocumentContent(fileItem, doc, parseGen);
+        } catch (e: any) {
+            if (isStale()) {
+                return;
+            }
+            const msg = typeof e?.message === 'string' ? e.message : String(e ?? '');
+            if (e?.code === 'ENOENT' || e?.code === 'FileNotFound' || /ENOENT|FileNotFound|does not exist|cannot open/i.test(msg)) {
+                this.removeFile(fileItem.uri);
+                return;
+            }
             logger.error(`Error parsing file for Test Explorer: ${e}`);
         }
     }
@@ -648,10 +764,23 @@ export class GherkinTestController {
         }
     }
 
-    private async parseTestsInDocumentContent(fileItem: vscode.TestItem, document: vscode.TextDocument) {
-        if (!fileItem.uri) { return; }
+    private async parseTestsInDocumentContent(
+        fileItem: vscode.TestItem,
+        document: vscode.TextDocument,
+        expectedGen?: number
+    ) {
+        if (this.disposed || !fileItem.uri) { return; }
+        const targetKey = getCanonicalId(fileItem.uri);
+        const parseGen = expectedGen ?? this.bumpFileParseGeneration(targetKey);
         try {
             const { document: docAST } = await astRepository.getAST(document);
+            if (
+                this.disposed ||
+                this.fileParseGeneration.get(targetKey) !== parseGen ||
+                this.controller.items.get(targetKey) !== fileItem
+            ) {
+                return;
+            }
             this.clearExampleMetadataForFile(fileItem.id);
             fileItem.children.replace([]);
             if (!docAST?.feature) { return; }
