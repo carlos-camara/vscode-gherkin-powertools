@@ -1,6 +1,18 @@
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { logger } from './logger';
+import {
+    ConfigLoadErrorCategory,
+    ConfigLoadStatus,
+    PRIMARY_PROJECT_CONFIG_FILENAME,
+    ProjectConfiguration,
+    classifyConfigFsError,
+    extractJsonParseLocation,
+    joinConfigChildUri
+} from './projectConfigResolution';
+
+export type { ConfigLoadErrorCategory, ConfigLoadStatus, ProjectConfiguration };
 
 interface Configuration {
     indentation: { steps: number; };
@@ -241,16 +253,6 @@ export function validateAndMergeConfig(parsed: any, baseConfig?: Configuration):
     return { errors, config };
 }
 
-export interface ProjectConfiguration {
-    content: string;
-    parsed: any | null;
-    uri?: vscode.Uri;
-    fileName?: string;
-    readError?: string;
-    readErrorCode?: string;
-    shadowedUris?: readonly vscode.Uri[];
-}
-
 export interface ConfigurationLoader {
     load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null>;
 }
@@ -258,6 +260,8 @@ export interface ConfigurationLoader {
 export class ConfigurationService {
     private cache = new Map<string, Configuration>();
     private projectConfigs = new Map<string, ProjectConfiguration>();
+    private loadStatuses = new Map<string, ConfigLoadStatus>();
+    private lastNotifiedAccessError = new Map<string, string>();
     private trackedDiagnosticUris = new Map<string, vscode.Uri[]>();
     private loadGenerations = new Map<string, number>();
     private diagnosticCollection: vscode.DiagnosticCollection;
@@ -280,6 +284,31 @@ export class ConfigurationService {
                 this.diagnosticCollection.delete(uri);
             }
             this.trackedDiagnosticUris.delete(folderKey);
+        }
+    }
+
+    private notifyAccessFailureOnce(folderKey: string, status: ConfigLoadStatus): void {
+        if (status.category !== 'permission' && status.category !== 'io_error') {
+            return;
+        }
+        const uriKey = status.uri ? ResourceIdentity.getCanonicalUriString(status.uri) : folderKey;
+        const signature = `${status.category}:${status.code ?? 'UNKNOWN'}:${uriKey}`;
+        if (this.lastNotifiedAccessError.get(folderKey) === signature) {
+            return;
+        }
+        this.lastNotifiedAccessError.set(folderKey, signature);
+
+        const message = status.message || 'Unable to load project configuration file.';
+        logger.warn(`ConfigurationService: ${message}`);
+        try {
+            const showWarn = vscode.window?.showWarningMessage;
+            if (typeof showWarn === 'function') {
+                void Promise.resolve(showWarn(message)).catch(() => {
+                    // Ignore UI notification failures in headless/test hosts
+                });
+            }
+        } catch {
+            // Ignore UI notification failures in headless/CLI hosts
         }
     }
 
@@ -313,11 +342,34 @@ export class ConfigurationService {
             } else {
                 this.projectConfigs.delete(folderKey);
             }
-        } catch {
+        } catch (err: unknown) {
             if (this.loadGenerations.get(folderKey) !== gen) {
                 return;
             }
-            this.projectConfigs.delete(folderKey);
+            const isRemote = Boolean(
+                (workspaceFolder && workspaceFolder.uri.scheme !== 'file') ||
+                (uri && uri.scheme !== 'file')
+            );
+            const classified = classifyConfigFsError(err, isRemote);
+            if (classified.kind === 'missing' || classified.kind === 'directory') {
+                this.projectConfigs.delete(folderKey);
+            } else if (classified.kind === 'permission' || classified.kind === 'io_error') {
+                const targetUri = workspaceFolder
+                    ? joinConfigChildUri(workspaceFolder.uri, PRIMARY_PROJECT_CONFIG_FILENAME)
+                    : uri;
+                this.projectConfigs.set(folderKey, {
+                    content: '',
+                    parsed: null,
+                    uri: targetUri,
+                    fileName: PRIMARY_PROJECT_CONFIG_FILENAME,
+                    errorCategory: classified.kind,
+                    readError: classified.message,
+                    readErrorCode: classified.code,
+                    isRemoteError: classified.isRemote ?? isRemote
+                });
+            } else {
+                this.projectConfigs.delete(folderKey);
+            }
         }
 
         this.recalculateAndEmit(workspaceFolder, uri);
@@ -328,12 +380,20 @@ export class ConfigurationService {
         return this.projectConfigs.get(this.getFolderKey(workspaceFolder));
     }
 
+    public getLoadStatus(uri?: vscode.Uri): ConfigLoadStatus {
+        const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+        const folderKey = this.getFolderKey(workspaceFolder);
+        return this.loadStatuses.get(folderKey) ?? { category: 'not_found' };
+    }
+
     public removeWorkspaceFolder(folderUri: vscode.Uri): void {
         const folderKey = ResourceIdentity.getCanonicalUriString(folderUri);
         const gen = (this.loadGenerations.get(folderKey) ?? 0) + 1;
         this.loadGenerations.set(folderKey, gen);
         this.cache.delete(folderKey);
         this.projectConfigs.delete(folderKey);
+        this.loadStatuses.delete(folderKey);
+        this.lastNotifiedAccessError.delete(folderKey);
         this.clearFolderDiagnostics(folderKey);
     }
 
@@ -428,67 +488,156 @@ export class ConfigurationService {
 
         const vsCodeConfig = this.getVsCodeSettings(uri, projectProfile);
         const nextTrackedUris: vscode.Uri[] = [];
+        const activeLabel = projectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
 
         if (projectConfig?.shadowedUris && projectConfig.shadowedUris.length > 0) {
-            const activeLabel = projectConfig.fileName || '.gherkin-powertoolsrc.json';
             for (const shadowedUri of projectConfig.shadowedUris) {
                 const warnDiag = new vscode.Diagnostic(
                     new vscode.Range(0, 0, 0, 100),
                     `Ignored project configuration alias: "${activeLabel}" takes higher precedence in this workspace root.`,
                     vscode.DiagnosticSeverity.Warning
                 );
+                warnDiag.source = 'Gherkin PowerTools';
+                warnDiag.code = 'config-shadowed-alias';
                 this.diagnosticCollection.set(shadowedUri, [warnDiag]);
                 nextTrackedUris.push(shadowedUri);
             }
         }
 
-        if (projectConfig?.readError) {
+        if (!projectConfig) {
+            this.lastNotifiedAccessError.delete(folderKey);
+            this.loadStatuses.set(folderKey, { category: 'not_found' });
+            return vsCodeConfig;
+        }
+
+        if (projectConfig.readError || projectConfig.errorCategory === 'permission' || projectConfig.errorCategory === 'io_error') {
+            const category: 'permission' | 'io_error' = projectConfig.errorCategory === 'permission'
+                || (projectConfig.readErrorCode !== undefined && /EACCES|EPERM|NoPermissions/i.test(projectConfig.readErrorCode))
+                ? 'permission'
+                : 'io_error';
+            const code = projectConfig.readErrorCode || (category === 'permission' ? 'EACCES' : 'EIO');
+            const detail = projectConfig.readError || code;
+            const isRemote = Boolean(projectConfig.isRemoteError || (projectConfig.uri && projectConfig.uri.scheme !== 'file'));
+            const diagMessage = category === 'permission'
+                ? `Unable to read project configuration "${activeLabel}" (${code}): ${detail}. Check file permissions; falling back to VS Code settings and defaults.`
+                : `Unable to read ${isRemote ? 'remote ' : ''}project configuration "${activeLabel}" (${code}): ${detail}. Verify ${isRemote ? 'remote workspace connection' : 'filesystem availability'}; falling back to VS Code settings and defaults.`;
+
             if (projectConfig.uri) {
                 const range = new vscode.Range(0, 0, 0, 100);
-                const diag = new vscode.Diagnostic(
-                    range,
-                    `Unable to read project configuration: ${projectConfig.readError}`,
-                    vscode.DiagnosticSeverity.Error
-                );
+                const diag = new vscode.Diagnostic(range, diagMessage, vscode.DiagnosticSeverity.Error);
+                diag.source = 'Gherkin PowerTools';
+                diag.code = category === 'permission' ? 'config-permission-error' : 'config-io-error';
                 this.diagnosticCollection.set(projectConfig.uri, [diag]);
                 nextTrackedUris.push(projectConfig.uri);
             }
             if (nextTrackedUris.length > 0) {
                 this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
             }
+            const status: ConfigLoadStatus = {
+                category,
+                uri: projectConfig.uri,
+                fileName: activeLabel,
+                code,
+                message: diagMessage,
+                isRemote,
+                shadowedUris: projectConfig.shadowedUris
+            };
+            this.loadStatuses.set(folderKey, status);
+            this.notifyAccessFailureOnce(folderKey, status);
             return vsCodeConfig;
         }
 
-        if (!parsedProjectConfig) {
-            if (projectConfig && projectConfig.uri && fileContent.trim() !== '') {
-                const range = new vscode.Range(0, 0, 0, 100);
-                const diag = new vscode.Diagnostic(range, `Invalid JSON`, vscode.DiagnosticSeverity.Error);
+        const trimmedContent = fileContent.trim();
+        const isInvalidJson = projectConfig.errorCategory === 'invalid_json'
+            || projectConfig.parseError !== undefined
+            || (parsedProjectConfig === null && trimmedContent !== '' && trimmedContent !== 'null');
+
+        if (isInvalidJson) {
+            this.lastNotifiedAccessError.delete(folderKey);
+            const detail = projectConfig.parseError
+                ? `Invalid JSON in ${activeLabel}: ${projectConfig.parseError}`
+                : `Invalid JSON in ${activeLabel}. Fix JSON syntax to enable team configuration overrides.`;
+            if (projectConfig.uri) {
+                const loc = extractJsonParseLocation(fileContent, projectConfig.parseError);
+                const lineText = fileContent.split(/\r?\n/)[loc.line] ?? '';
+                const startCol = Math.min(loc.col, lineText.length);
+                const endCol = Math.max(startCol, Math.min(lineText.length, startCol + 100));
+                const range = new vscode.Range(loc.line, startCol, loc.line, endCol);
+                const diag = new vscode.Diagnostic(range, detail, vscode.DiagnosticSeverity.Error);
+                diag.source = 'Gherkin PowerTools';
+                diag.code = 'config-invalid-json';
                 this.diagnosticCollection.set(projectConfig.uri, [diag]);
                 nextTrackedUris.push(projectConfig.uri);
-            } else if (projectConfig && projectConfig.uri) {
+            }
+            if (nextTrackedUris.length > 0) {
+                this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
+            }
+            this.loadStatuses.set(folderKey, {
+                category: 'invalid_json',
+                uri: projectConfig.uri,
+                fileName: activeLabel,
+                message: detail,
+                shadowedUris: projectConfig.shadowedUris
+            });
+            return vsCodeConfig;
+        }
+
+        if (parsedProjectConfig === null && trimmedContent === '') {
+            this.lastNotifiedAccessError.delete(folderKey);
+            if (projectConfig.uri) {
                 this.diagnosticCollection.delete(projectConfig.uri);
             }
             if (nextTrackedUris.length > 0) {
                 this.trackedDiagnosticUris.set(folderKey, nextTrackedUris);
             }
+            this.loadStatuses.set(folderKey, {
+                category: 'ok',
+                uri: projectConfig.uri,
+                fileName: activeLabel,
+                shadowedUris: projectConfig.shadowedUris
+            });
             return vsCodeConfig;
         }
 
         const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig);
+        this.lastNotifiedAccessError.delete(folderKey);
 
-        if (errors.length > 0 && projectConfig && projectConfig.uri) {
+        if (errors.length > 0 && projectConfig.uri) {
             const diagnostics = errors.map(err => {
                 let line = 0;
                 const lines = fileContent.split('\n');
                 const idx = lines.findIndex(l => l.includes(`"${err.key}"`));
                 if (idx >= 0) { line = idx; }
                 const range = new vscode.Range(line, 0, line, 100);
-                return new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
+                const diag = new vscode.Diagnostic(range, err.message, vscode.DiagnosticSeverity.Error);
+                diag.source = 'Gherkin PowerTools';
+                diag.code = 'config-schema-error';
+                return diag;
             });
             this.diagnosticCollection.set(projectConfig.uri, diagnostics);
             nextTrackedUris.push(projectConfig.uri);
-        } else if (projectConfig && projectConfig.uri) {
+            this.loadStatuses.set(folderKey, {
+                category: 'schema_error',
+                uri: projectConfig.uri,
+                fileName: activeLabel,
+                schemaErrorCount: errors.length,
+                message: `${activeLabel} has ${errors.length} schema validation error${errors.length === 1 ? '' : 's'}: ${errors[0].message}`,
+                shadowedUris: projectConfig.shadowedUris
+            });
+        } else if (projectConfig.uri) {
             this.diagnosticCollection.delete(projectConfig.uri);
+            this.loadStatuses.set(folderKey, {
+                category: 'ok',
+                uri: projectConfig.uri,
+                fileName: activeLabel,
+                shadowedUris: projectConfig.shadowedUris
+            });
+        } else {
+            this.loadStatuses.set(folderKey, {
+                category: errors.length > 0 ? 'schema_error' : 'ok',
+                fileName: activeLabel,
+                ...(errors.length > 0 ? { schemaErrorCount: errors.length, message: errors[0].message } : {})
+            });
         }
 
         if (nextTrackedUris.length > 0) {

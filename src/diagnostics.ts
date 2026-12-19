@@ -4,9 +4,9 @@ import * as path from 'path';
 import { SymbolCache, FeatureCache } from './cache';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
-import { ConfigurationService } from './configuration';
+import { ConfigurationService, validateAndMergeConfig } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
-import { loadBehaveProjectConfigAsync } from './behaveConfig';
+import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
 import { resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
 import pkg from '../package.json';
@@ -154,12 +154,16 @@ export class DiagnosticEngine {
         // Project config file status (all canonical filenames across local & remote workspaces)
         let projectConfigStatus = 'Not present';
         let activeProjectConfigName = '.gherkin-powertoolsrc.json';
+        let projectConfigErrorCategory: 'ok' | 'not_found' | 'permission' | 'io_error' | 'invalid_json' | 'schema_error' = 'not_found';
+        let projectConfigSchemaErrors: string[] = [];
+        let projectConfigIsRemote = false;
         let shadowedConfigNames: string[] = [];
         if (mainFolder) {
             const resolvedProjectConfig = await resolveVsCodeProjectConfig(mainFolder);
             if (resolvedProjectConfig) {
                 activeProjectConfigName = resolvedProjectConfig.fileName
                     || (resolvedProjectConfig.uri ? getUriBaseName(resolvedProjectConfig.uri) : activeProjectConfigName);
+                projectConfigIsRemote = Boolean(resolvedProjectConfig.isRemoteError || mainFolder.scheme !== 'file');
                 if (resolvedProjectConfig.shadowedUris && resolvedProjectConfig.shadowedUris.length > 0) {
                     shadowedConfigNames = resolvedProjectConfig.shadowedUris.map(u => getUriBaseName(u));
                 }
@@ -169,13 +173,26 @@ export class DiagnosticEngine {
                 const shadowedSuffix = shadowedConfigNames.length > 0
                     ? ` (shadowed: ${shadowedConfigNames.join(', ')})`
                     : '';
-                if (resolvedProjectConfig.readError) {
+                if (resolvedProjectConfig.readError || resolvedProjectConfig.errorCategory === 'permission' || resolvedProjectConfig.errorCategory === 'io_error') {
+                    projectConfigErrorCategory = resolvedProjectConfig.errorCategory === 'permission' ? 'permission' : 'io_error';
                     const code = resolvedProjectConfig.readErrorCode || 'UNKNOWN';
                     projectConfigStatus = `Present & Unreadable (${code})${aliasSuffix}${shadowedSuffix}`;
-                } else if (resolvedProjectConfig.parsed !== null) {
-                    projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
-                } else {
+                } else if (resolvedProjectConfig.errorCategory === 'invalid_json' || resolvedProjectConfig.parseError !== undefined || (resolvedProjectConfig.parsed === null && resolvedProjectConfig.content.trim() !== '' && resolvedProjectConfig.content.trim() !== 'null')) {
+                    projectConfigErrorCategory = 'invalid_json';
                     projectConfigStatus = `Present & Invalid JSON (Syntax Error)${aliasSuffix}${shadowedSuffix}`;
+                } else if (resolvedProjectConfig.parsed !== null || resolvedProjectConfig.content.trim() === 'null') {
+                    const validation = validateAndMergeConfig(resolvedProjectConfig.parsed);
+                    if (validation.errors.length > 0) {
+                        projectConfigErrorCategory = 'schema_error';
+                        projectConfigSchemaErrors = validation.errors.map(e => e.message);
+                        projectConfigStatus = `Present & Schema Errors (${validation.errors.length} issue${validation.errors.length === 1 ? '' : 's'})${aliasSuffix}${shadowedSuffix}`;
+                    } else {
+                        projectConfigErrorCategory = 'ok';
+                        projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
+                    }
+                } else {
+                    projectConfigErrorCategory = 'ok';
+                    projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
                 }
             }
         }
@@ -204,12 +221,18 @@ export class DiagnosticEngine {
             recommendations.push('Install ms-python.python from VS Code Marketplace to enable interactive Python scenario debugging.');
         }
 
-        if (projectConfigStatus.includes('Invalid JSON')) {
+        if (projectConfigErrorCategory === 'invalid_json') {
             warnings.push(`Your project ${activeProjectConfigName} file contains syntax errors.`);
             recommendations.push(`Fix JSON syntax errors in ${activeProjectConfigName} to enable team configuration overrides.`);
-        } else if (projectConfigStatus.includes('Unreadable')) {
-            warnings.push(`Your project ${activeProjectConfigName} file could not be read.`);
+        } else if (projectConfigErrorCategory === 'schema_error') {
+            warnings.push(`Your project ${activeProjectConfigName} file has ${projectConfigSchemaErrors.length} schema validation error(s): ${projectConfigSchemaErrors[0]}`);
+            recommendations.push(`Fix invalid keys or value types in ${activeProjectConfigName} (check the Problems panel for details).`);
+        } else if (projectConfigErrorCategory === 'permission') {
+            warnings.push(`Permission denied reading project configuration ${activeProjectConfigName}.`);
             recommendations.push(`Verify file permissions for ${activeProjectConfigName} to enable team configuration overrides.`);
+        } else if (projectConfigErrorCategory === 'io_error') {
+            warnings.push(`Failed to read ${projectConfigIsRemote ? 'remote ' : ''}project configuration ${activeProjectConfigName}.`);
+            recommendations.push(`Verify ${projectConfigIsRemote ? 'remote workspace connectivity' : 'filesystem availability'} for ${activeProjectConfigName} to enable team configuration overrides.`);
         }
         if (shadowedConfigNames.length > 0) {
             warnings.push(`Multiple project configuration aliases detected in workspace root (${activeProjectConfigName} shadows ${shadowedConfigNames.join(', ')}).`);
@@ -233,11 +256,17 @@ export class DiagnosticEngine {
 
         let nativeBehaveConfigStatus = 'None detected';
         if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
-            const nativeCfg = await loadBehaveProjectConfigAsync(workspaceFolders[0].uri.fsPath);
-            if (nativeCfg) {
+            const nativeOutcome = await loadBehaveProjectConfigWithStatusAsync(workspaceFolders[0].uri.fsPath);
+            if (nativeOutcome.status === 'ok') {
+                const nativeCfg = nativeOutcome.config;
                 const baseName = path.basename(nativeCfg.sourceFile);
                 const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
                 nativeBehaveConfigStatus = `${baseName}${pathsSummary}`;
+            } else if (nativeOutcome.status === 'error') {
+                const baseName = path.basename(nativeOutcome.error.filePath);
+                nativeBehaveConfigStatus = `${baseName} (Unreadable: ${nativeOutcome.error.code})`;
+                warnings.push(`Native Behave config ${baseName} could not be read (${nativeOutcome.error.code}).`);
+                recommendations.push(`Check ${nativeOutcome.error.category === 'permission' ? 'file permissions' : 'filesystem availability'} for ${baseName}.`);
             }
         }
 

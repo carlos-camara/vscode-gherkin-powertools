@@ -39,6 +39,13 @@ program
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
     .version(CLI_VERSION);
 
+function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
+    const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
+    if (status.category !== 'ok' && status.category !== 'not_found') {
+        console.error(`[Warning] Project configuration (${status.category}): ${status.message || status.code || 'using defaults'}`);
+    }
+}
+
 async function initializeEngines(silent: boolean = false) {
     if (!silent) {
         console.error('[Info] Initializing Workspace Engine...');
@@ -47,6 +54,7 @@ async function initializeEngines(silent: boolean = false) {
     const configLoader = new NodeConfigurationLoader();
     const configService = new ConfigurationService(diagCollection, configLoader);
     await configService.initialize();
+    warnCliConfigStatus(configService, process.cwd());
 
     discoveryService.configService = configService;
     featureDiscoveryService.configService = configService;
@@ -176,6 +184,7 @@ program.command('format')
             const configLoader = new NodeConfigurationLoader();
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
+            warnCliConfigStatus(configService, process.cwd());
             const formatter = new GherkinFormattingEditProvider(configService);
 
             let targetFiles: vscode.Uri[] = [];

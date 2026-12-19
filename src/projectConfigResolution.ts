@@ -1,8 +1,49 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import type { ProjectConfiguration } from './configuration';
 import { readTextFileAsync } from './utils/asyncFs';
 import { ResourceIdentity } from './utils/resourceIdentity';
+
+/**
+ * Explicit outcome category for loading and validating a workspace's project configuration.
+ */
+export type ConfigLoadErrorCategory =
+    | 'ok'
+    | 'not_found'
+    | 'permission'
+    | 'io_error'
+    | 'invalid_json'
+    | 'schema_error';
+
+/**
+ * Structured per-workspace configuration loading status exposed for diagnostics,
+ * notifications, CLI warnings, and tests.
+ */
+export interface ConfigLoadStatus {
+    readonly category: ConfigLoadErrorCategory;
+    readonly uri?: vscode.Uri;
+    readonly fileName?: string;
+    readonly code?: string;
+    readonly message?: string;
+    readonly schemaErrorCount?: number;
+    readonly isRemote?: boolean;
+    readonly shadowedUris?: readonly vscode.Uri[];
+}
+
+/**
+ * Raw loaded project configuration file plus structured error and shadowing metadata.
+ */
+export interface ProjectConfiguration {
+    content: string;
+    parsed: any | null;
+    uri?: vscode.Uri;
+    fileName?: string;
+    errorCategory?: ConfigLoadErrorCategory;
+    readError?: string;
+    readErrorCode?: string;
+    parseError?: string;
+    isRemoteError?: boolean;
+    shadowedUris?: readonly vscode.Uri[];
+}
 
 /**
  * Canonical project configuration filenames in deterministic precedence order
@@ -73,9 +114,13 @@ export type CandidateProbeOutcome =
     | { readonly kind: 'ok'; readonly content: string }
     | { readonly kind: 'missing' }
     | { readonly kind: 'directory' }
-    | { readonly kind: 'unreadable'; readonly code: string; readonly message: string };
+    | { readonly kind: 'permission'; readonly code: string; readonly message: string; readonly isRemote?: boolean }
+    | { readonly kind: 'io_error'; readonly code: string; readonly message: string; readonly isRemote?: boolean };
 
-function joinChildUri(rootUri: vscode.Uri, fileName: string): vscode.Uri {
+/**
+ * Joins a child config filename to a workspace root URI safely across VS Code and the standalone CLI shim.
+ */
+export function joinConfigChildUri(rootUri: vscode.Uri, fileName: string): vscode.Uri {
     if (typeof vscode.Uri.joinPath === 'function') {
         return vscode.Uri.joinPath(rootUri, fileName);
     }
@@ -84,6 +129,63 @@ function joinChildUri(rootUri: vscode.Uri, fileName: string): vscode.Uri {
     }
     const basePath = (rootUri.path || '').replace(/\/+$/, '');
     return rootUri.with({ path: `${basePath}/${fileName}` });
+}
+
+/**
+ * Classifies a local or remote filesystem error into a strict probe outcome
+ * (`missing`, `directory`, `permission`, or `io_error`).
+ */
+export function classifyConfigFsError(err: unknown, isRemote: boolean = false): CandidateProbeOutcome {
+    const rawCode = (err as { code?: string; name?: string } | null)?.code
+        || (err as { name?: string } | null)?.name
+        || 'UNKNOWN';
+    const message = err instanceof Error ? err.message : String(err ?? rawCode);
+    const combined = `${rawCode} ${message}`;
+
+    if (/FileNotFound|ENOENT|ENOTDIR|EntryNotFound|not found|does not exist/i.test(combined)) {
+        return { kind: 'missing' };
+    }
+    if (/FileIsADirectory|EISDIR|is a directory/i.test(combined)) {
+        return { kind: 'directory' };
+    }
+    if (/NoPermissions|EACCES|EPERM|permission denied|access denied/i.test(combined)) {
+        const normalizedCode = /EACCES/i.test(combined)
+            ? 'EACCES'
+            : /EPERM/i.test(combined)
+                ? 'EPERM'
+                : /NoPermissions/i.test(combined)
+                    ? 'NoPermissions'
+                    : rawCode;
+        return { kind: 'permission', code: normalizedCode, message, isRemote };
+    }
+    return { kind: 'io_error', code: rawCode, message, isRemote };
+}
+
+/**
+ * Extracts an approximate 0-based line and column from a V8 `JSON.parse()` SyntaxError
+ * message when available (e.g. `at line 3 column 5` or `at position 42`).
+ */
+export function extractJsonParseLocation(content: string, parseError?: string): { line: number; col: number } {
+    if (!parseError) {
+        return { line: 0, col: 0 };
+    }
+    const lineColMatch = parseError.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+    if (lineColMatch) {
+        const line = Math.max(0, Number.parseInt(lineColMatch[1], 10) - 1);
+        const col = Math.max(0, Number.parseInt(lineColMatch[2], 10) - 1);
+        return { line, col };
+    }
+    const posMatch = parseError.match(/position\s+(\d+)/i);
+    if (posMatch) {
+        const offset = Math.min(content.length, Math.max(0, Number.parseInt(posMatch[1], 10)));
+        const before = content.slice(0, offset);
+        const lines = before.split('\n');
+        return {
+            line: Math.max(0, lines.length - 1),
+            col: Math.max(0, lines[lines.length - 1].length)
+        };
+    }
+    return { line: 0, col: 0 };
 }
 
 /**
@@ -103,9 +205,10 @@ export async function resolveProjectConfigInRoot(
 ): Promise<ProjectConfiguration | null> {
     let activeConfig: ProjectConfiguration | null = null;
     const shadowedUris: vscode.Uri[] = [];
+    const isRemoteRoot = rootUri.scheme !== 'file';
 
     for (const fileName of PROJECT_CONFIG_FILENAMES) {
-        const candidateUri = joinChildUri(rootUri, fileName);
+        const candidateUri = joinConfigChildUri(rootUri, fileName);
         const outcome = await probeCandidate(candidateUri, fileName);
 
         if (outcome.kind === 'missing' || outcome.kind === 'directory') {
@@ -113,27 +216,33 @@ export async function resolveProjectConfigInRoot(
         }
 
         if (!activeConfig) {
-            if (outcome.kind === 'unreadable') {
+            if (outcome.kind === 'permission' || outcome.kind === 'io_error') {
                 activeConfig = {
                     content: '',
                     parsed: null,
                     uri: candidateUri,
                     fileName,
+                    errorCategory: outcome.kind,
                     readError: outcome.message,
-                    readErrorCode: outcome.code
+                    readErrorCode: outcome.code,
+                    isRemoteError: outcome.isRemote ?? isRemoteRoot
                 };
             } else {
                 let parsed: unknown = null;
-                try {
-                    parsed = JSON.parse(outcome.content);
-                } catch {
-                    // Preserve raw content so ConfigurationService emits JSON syntax diagnostics
+                let parseError: string | undefined;
+                if (outcome.content.trim() !== '') {
+                    try {
+                        parsed = JSON.parse(outcome.content);
+                    } catch (err: unknown) {
+                        parseError = err instanceof Error ? err.message : String(err ?? 'Invalid JSON');
+                    }
                 }
                 activeConfig = {
                     content: outcome.content,
                     parsed,
                     uri: candidateUri,
-                    fileName
+                    fileName,
+                    ...(parseError ? { errorCategory: 'invalid_json' as const, parseError } : {})
                 };
             }
         } else {
@@ -167,27 +276,21 @@ export async function resolveNodeProjectConfig(rootDirPath: string): Promise<Pro
         if (readRes.code === 'EISDIR') {
             return { kind: 'directory' };
         }
+        if (readRes.kind === 'permission_denied') {
+            return {
+                kind: 'permission',
+                code: readRes.code,
+                message: readRes.message || readRes.code,
+                isRemote: false
+            };
+        }
         return {
-            kind: 'unreadable',
+            kind: 'io_error',
             code: readRes.code,
-            message: readRes.message || readRes.code
+            message: readRes.message || readRes.code,
+            isRemote: false
         };
     });
-}
-
-function classifyRemoteFsError(err: unknown): CandidateProbeOutcome {
-    const code = (err as { code?: string; name?: string } | null)?.code
-        || (err as { name?: string } | null)?.name
-        || 'UNKNOWN';
-    const message = err instanceof Error ? err.message : String(err ?? code);
-    const combined = `${code} ${message}`;
-    if (/FileNotFound|ENOENT|ENOTDIR|EntryNotFound|not found|does not exist/i.test(combined)) {
-        return { kind: 'missing' };
-    }
-    if (/FileIsADirectory|EISDIR|is a directory/i.test(combined)) {
-        return { kind: 'directory' };
-    }
-    return { kind: 'unreadable', code, message };
 }
 
 /**
@@ -208,7 +311,7 @@ export async function resolveVsCodeProjectConfig(rootUri: vscode.Uri): Promise<P
             const bytes = await vscode.workspace.fs.readFile(candidateUri);
             return { kind: 'ok', content: new TextDecoder('utf-8').decode(bytes) };
         } catch (err: unknown) {
-            return classifyRemoteFsError(err);
+            return classifyConfigFsError(err, true);
         }
     });
 }
