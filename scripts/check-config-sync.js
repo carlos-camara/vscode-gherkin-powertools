@@ -234,4 +234,25 @@ for (const thresholdKey of ['severity', 'maxSteps', 'maxTags', 'maxFeatureTags',
   }
 }
 
+// Check project configuration filename parity between package.json jsonValidation and src/projectConfigResolution.ts
+const resolutionSourcePath = path.join(rootDir, 'src', 'projectConfigResolution.ts');
+const resolutionSource = fs.readFileSync(resolutionSourcePath, 'utf8');
+const namesBlockMatch = resolutionSource.match(/export const PROJECT_CONFIG_FILENAMES\s*=\s*\[([\s\S]*?)\]\s*as const/);
+if (!namesBlockMatch) {
+  fail('Could not locate PROJECT_CONFIG_FILENAMES in src/projectConfigResolution.ts');
+}
+const canonicalConfigNames = Array.from(namesBlockMatch[1].matchAll(/['"]([^'"]+)['"]/g)).map(m => m[1]);
+const expectedFileMatch = canonicalConfigNames.map(name => `/${name}`);
+const projectSchemaValidation = (packageJson.contributes?.jsonValidation || []).find(
+  entry => entry && entry.url === './gherkin-powertools.schema.json'
+);
+if (!projectSchemaValidation || !Array.isArray(projectSchemaValidation.fileMatch)) {
+  fail('Missing contributes.jsonValidation entry for ./gherkin-powertools.schema.json in package.json');
+}
+if (JSON.stringify(projectSchemaValidation.fileMatch) !== JSON.stringify(expectedFileMatch)) {
+  fail(
+    `package.json jsonValidation fileMatch mismatch: expected ${JSON.stringify(expectedFileMatch)}, got ${JSON.stringify(projectSchemaValidation.fileMatch)}`
+  );
+}
+
 console.log('✅ Configuration synchronization check PASSED!');

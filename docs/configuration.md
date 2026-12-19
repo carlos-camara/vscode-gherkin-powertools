@@ -283,12 +283,21 @@ Gherkin PowerTools automatically reads native Behave configuration files (`behav
 
 ## Shared Team Configuration (`.gherkin-powertoolsrc.json`)
 
-You can optionally commit a `.gherkin-powertoolsrc.json` to your repository root to standardize formatting and discovery for the whole team, regardless of their individual VS Code settings. The Standalone CLI (`@carlos-camara/gherkin-pt`) also automatically detects and respects this file.
+You can optionally commit a project configuration file to your workspace folder root to standardize formatting and discovery for the whole team, regardless of individual VS Code settings. Both the VS Code extension (including local, multi-root, nested-root, and remote workspaces) and the Standalone CLI (`@carlos-camara/gherkin-pt`) resolve project configuration identically.
+
+### Supported Filenames & Precedence
+When resolving a workspace folder root, the extension and CLI check these canonical filenames in strict deterministic order (highest precedence first):
+1. `.gherkin-powertoolsrc.json` *(primary, recommended)*
+2. `.gherkin-powertoolsrc` *(legacy alias)*
+3. `.gherkin.json` *(alias)*
+4. `.gherkin` *(alias)*
+
+Only files located directly at the workspace folder root are loaded (and directories matching a config name such as `.gherkin/` are ignored). If multiple aliases exist in the same root, the highest-precedence file wins (even if it contains invalid JSON or cannot be read, preventing silent fallthrough) and lower-precedence aliases receive a warning diagnostic.
 
 ### Precedence Hierarchy
 Configuration settings are resolved in the following order of precedence (highest to lowest):
 1. **Machine-Specific Overrides**: User Settings (`behave.localExecutable`).
-2. **Project-level `.gherkin-powertoolsrc.json`**: Used to override settings for the entire team and CI/CD.
+2. **Project-level Configuration File**: First matching file in workspace root (`.gherkin-powertoolsrc.json` > `.gherkin-powertoolsrc` > `.gherkin.json` > `.gherkin`).
 3. **VS Code Workspace Settings**: Settings configured in `.vscode/settings.json`.
 4. **VS Code User Settings**: Global settings.
 5. **Profile Defaults**: The base profile specified (e.g. `team` or `strict`).

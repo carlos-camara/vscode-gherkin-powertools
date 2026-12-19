@@ -9,7 +9,14 @@ Gherkin PowerTools supports **Configuration Profiles** via the `.gherkin-powerto
 
 ## File Format and Storage Location
 
-Create a `.gherkin-powertoolsrc.json` file in the root of your workspace.
+Create a `.gherkin-powertoolsrc.json` file (recommended) in the root of your workspace folder. For backwards compatibility, the extension, JSON schema validation, watchers, diagnostics, and standalone CLI also recognize these root-level aliases in strict precedence order:
+
+1. `.gherkin-powertoolsrc.json` *(primary)*
+2. `.gherkin-powertoolsrc`
+3. `.gherkin.json`
+4. `.gherkin`
+
+In multi-root and nested-root workspaces, each workspace folder resolves its own root configuration independently; config files inside non-root subdirectories are ignored. If multiple aliases exist in the same root, the highest-precedence file takes effect and shadowed aliases receive a warning diagnostic.
 
 ```json
 {
@@ -41,11 +48,11 @@ You can specify a base `profile` to inherit a predefined set of formatting rules
 
 ## Validation and Schema
 
-Gherkin PowerTools automatically contributes a JSON schema for `.gherkin-powertoolsrc.json`. When editing this file in VS Code, you will receive autocomplete, hover descriptions, and validation for all supported settings.
+Gherkin PowerTools contributes a root-scoped JSON schema (`gherkin-powertools.schema.json`) for all four supported filenames (`/.gherkin-powertoolsrc.json`, `/.gherkin-powertoolsrc`, `/.gherkin.json`, and `/.gherkin`). When editing any of these files at a workspace root in VS Code, you receive autocomplete, hover descriptions, and validation for all supported settings.
 
 ## Refresh Behavior and Performance
 
-When you save changes to `.gherkin-powertoolsrc.json`, the extension automatically detects the changes and re-evaluates the active configuration.
+When you create, edit, or delete any supported project configuration file at a workspace folder root, the extension automatically detects the change, clears stale diagnostics from deleted or shadowed files, and re-evaluates only the affected workspace folder's configuration.
 
 To prevent expensive, full-workspace rebuilds when configuration changes, Gherkin PowerTools emits fine-grained invalidation events (`stepDiscoveryConfigChanged`, `featureDiscoveryConfigChanged`, `diagnosticsConfigChanged`, `formattingConfigChanged`, and `executionConfigChanged`).
 The caching layers intercept these events and selectively rebuild *only* the specific workspace folder's cache that was affected by the profile change.

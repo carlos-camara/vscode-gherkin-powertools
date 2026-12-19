@@ -6,6 +6,7 @@ import { discoveryService } from './discovery';
 import { formatVsCodeGlobPattern, matchesAnyGlob } from './utils/globMatcher';
 import { featureDiscoveryService } from './featureDiscovery';
 import { probeFileStat, readTextFileAsync } from './utils/asyncFs';
+import { PRIMARY_PROJECT_CONFIG_FILENAME, resolveNodeProjectConfig } from './projectConfigResolution';
 
 export interface OnboardingAnalysis {
     isBehaveProject: boolean;
@@ -409,12 +410,16 @@ export async function showOnboardingNotificationIfNeeded(
                     await fs.promises.writeFile(settingsPath, merged, 'utf8');
                     vscode.window.showInformationMessage('Workspace settings updated with suggested step definitions pattern.');
                 } else if (selection === '📄 Config') {
-                    const configPath = path.join(folder.uri.fsPath, '.gherkin-powertoolsrc.json');
+                    const existingProjectConfig = await resolveNodeProjectConfig(folder.uri.fsPath);
+                    const targetFileName = existingProjectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;
+                    const configPath = existingProjectConfig?.uri
+                        ? existingProjectConfig.uri.fsPath
+                        : path.join(folder.uri.fsPath, targetFileName);
                     const existingRead = await readTextFileAsync(configPath);
                     const existing = existingRead.ok ? existingRead.value : '';
                     const merged = mergeProjectConfigFile(existing, analysis.suggestedStepGlobs);
                     await fs.promises.writeFile(configPath, merged, 'utf8');
-                    vscode.window.showInformationMessage('.gherkin-powertoolsrc.json updated with suggested step definitions pattern.');
+                    vscode.window.showInformationMessage(`${targetFileName} updated with suggested step definitions pattern.`);
                 } else if (selection === '🩺 Diagnostics') {
                     vscode.commands.executeCommand('gherkinPowerTools.diagnoseWorkspace');
                 }
