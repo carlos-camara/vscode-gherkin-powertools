@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { discoveryService } from './discovery';
+import { formatVsCodeGlobPattern, matchesAnyGlob } from './utils/globMatcher';
 import { featureDiscoveryService } from './featureDiscovery';
 import { probeFileStat, readTextFileAsync } from './utils/asyncFs';
 
@@ -16,6 +17,7 @@ export interface OnboardingAnalysis {
 
 async function findPythonFilesAsync(dir: string, ignoreGlobs: string[], maxFiles: number = 200): Promise<string[]> {
     const results: string[] = [];
+    const rootUri = vscode.Uri.file(dir);
 
     async function traverse(currentDir: string): Promise<void> {
         if (results.length >= maxFiles) return;
@@ -30,7 +32,7 @@ async function findPythonFilesAsync(dir: string, ignoreGlobs: string[], maxFiles
             if (results.length >= maxFiles) return;
             const fullPath = path.join(currentDir, entry.name);
             const uri = vscode.Uri.file(fullPath);
-            if (discoveryService.isIgnored(uri, ignoreGlobs)) {
+            if (discoveryService.isIgnored(uri, ignoreGlobs, rootUri)) {
                 continue;
             }
 
@@ -153,9 +155,7 @@ export class BehaveDetector {
             candidatePyPaths = preScannedPyPaths;
         } else {
             try {
-                const excludePattern = discoveryService.normalizeGlobs(ignoreGlobs, []).length > 1
-                    ? `{${ignoreGlobs.join(',')}}`
-                    : (ignoreGlobs[0] || '');
+                const excludePattern = formatVsCodeGlobPattern(discoveryService.normalizeGlobs(ignoreGlobs, []));
                 const pyFiles = await vscode.workspace.findFiles(
                     new vscode.RelativePattern(folderUri, '**/*.py'),
                     excludePattern
@@ -184,12 +184,9 @@ export class BehaveDetector {
                 if (/@(?:given|when|then|step)\b/i.test(content) || path.basename(pyPath) === 'environment.py') {
                     const relativePath = path.relative(folderUri.fsPath, pyPath).replace(/\\/g, '/');
 
-                    if (!discoveryService.isIgnored(pyUri, ignoreGlobs)) {
-                        // Check if current stepGlobs match this file
-                        const matchesCurrentGlobs = currentStepGlobs.some(glob => {
-                            const reg = discoveryService.globToRegex(glob);
-                            return reg.test(relativePath);
-                        });
+                    if (!discoveryService.isIgnored(pyUri, ignoreGlobs, folderUri)) {
+                        // Check if current stepGlobs match this file using unified root-relative glob semantics
+                        const matchesCurrentGlobs = matchesAnyGlob(pyUri, currentStepGlobs, { rootUri: folderUri });
 
                         if (!matchesCurrentGlobs) {
                             uncoveredStepFiles.push(relativePath);

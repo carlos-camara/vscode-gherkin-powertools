@@ -206,7 +206,9 @@ Core syntax errors cannot be suppressed.
 - **Default:** `["**/steps/**/*.py", "**/features/steps/**/*.py"]`
 
 ### `gherkinPowerTools.behave.ignoreGlobs`
-- **Purpose:** Patterns excluded from step discovery. The extension implements **Zero-Config Virtual Environment Discovery**, which automatically excludes standard virtual environments. Use this setting to exclude additional custom directories to prevent false matches.
+- **Purpose:** Root-relative patterns excluded from both `.feature` and Python step discovery (initial scans, file watchers, and onboarding). Automatically excludes standard virtual environments and `.git`.
+- **Supported Glob Semantics:** Supports globstar (`**`), single-segment wildcards (`*`, `?`), brace expansion (`{a,b}`, nested `{a,{b,c}}`), character classes (`[0-9]`, `[!_]`), and backslash escapes (`\[`, `\]`).
+  Patterns are evaluated relative to each workspace folder root and respect filesystem/remote URI case sensitivity (`Linux`, case-sensitive macOS volumes, and `vscode-remote://` URIs are case-sensitive; local Windows paths are case-insensitive).
 - **Type:** `array` of strings
 - **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]`
 
