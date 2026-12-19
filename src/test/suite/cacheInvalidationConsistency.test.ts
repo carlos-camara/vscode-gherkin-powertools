@@ -28,6 +28,21 @@ function createTempWorkspaceDir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+async function waitUntil(
+    predicate: () => boolean | Promise<boolean>,
+    timeoutMs = 3000,
+    intervalMs = 15
+): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (await predicate()) {
+            return true;
+        }
+        await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+    return Boolean(await predicate());
+}
+
 function makeFakeFeatureDoc(uri: vscode.Uri, text: string, version: number, isClosed = false): vscode.TextDocument {
     const lines = text.split(/\r?\n/);
     return {
@@ -261,7 +276,11 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             stepDisc.queueEvent(stepsUri, 'delete', 20);
             stepDisc.queueEvent(stepsUri, 'create', 20);
 
-            await new Promise(r => setTimeout(r, 80));
+            await waitUntil(
+                () =>
+                    emitted.some(e => e.startsWith('featureFileChanged:')) &&
+                    emitted.some(e => e.startsWith('stepFileChanged:'))
+            );
 
             // Must coalesce to changed (never emit delete after create!)
             assert.ok(emitted.some(e => e.startsWith('featureFileChanged:')), 'delete+create on existing feature must coalesce to featureFileChanged');
@@ -270,7 +289,11 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             assert.ok(!emitted.some(e => e.startsWith('stepFileDeleted:')), 'delete+create on existing step file must not emit stepFileDeleted');
 
             // Wait for cache debounces to settle
-            await new Promise(r => setTimeout(r, 380));
+            await waitUntil(
+                async () =>
+                    (await featCache.getTagBlastRadius('@recreated')) === 1 &&
+                    (await symCache.getStepDefinitions('recreated step', 'given')).length === 1
+            );
             assert.strictEqual(await featCache.getTagBlastRadius('@recreated'), 1);
             assert.strictEqual((await symCache.getStepDefinitions('recreated step', 'given')).length, 1);
 
@@ -279,7 +302,11 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             fs.unlinkSync(stepsPath);
             featDisc.queueEvent(featureUri, 'delete', 20);
             stepDisc.queueEvent(stepsUri, 'delete', 20);
-            await new Promise(r => setTimeout(r, 80));
+            await waitUntil(
+                async () =>
+                    (await featCache.getTagBlastRadius('@recreated')) === 0 &&
+                    (await symCache.getStepDefinitions('recreated step', 'given')).length === 0
+            );
 
             assert.strictEqual(await featCache.getTagBlastRadius('@recreated'), 0, 'Deleted feature tags must be removed');
             assert.strictEqual((await symCache.getStepDefinitions('recreated step', 'given')).length, 0, 'Deleted step definitions must be removed');
@@ -353,7 +380,13 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             assert.strictEqual(linterDiags.has(oldFeatureUri), false, 'Renamed/deleted feature must have zero stale linter diagnostics');
             assert.strictEqual(apDiags.has(oldFeatureUri), false, 'Renamed/deleted feature must have zero stale anti-pattern diagnostics');
 
-            await new Promise(r => setTimeout(r, 380));
+            await waitUntil(
+                async () =>
+                    (await featCache.getTagBlastRadius('@renamed_tag')) === 1 &&
+                    featCache.getFileState(oldFeatureUri) === undefined &&
+                    Boolean(featCache.getFileState(newFeatureUri)) &&
+                    (await symCache.getStepDefinitions('renamed step', 'given')).length === 1
+            );
 
             // Tag blast radius must remain exact (1, not 2!) and step definition URI must point to new_steps.py
             assert.strictEqual(await featCache.getTagBlastRadius('@renamed_tag'), 1, 'Renamed feature must not double-count tags');
@@ -454,7 +487,7 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             };
             (linter as any).invalidationQueue.set('initial', { type: 'documentChanged', document: docV2 });
             await (linter as any).flush();
-            await new Promise(r => setTimeout(r, 50));
+            await waitUntil(() => lintCalls >= 2);
 
             assert.ok(lintCalls >= 2, `Expected mid-flush queued invalidation to drain automatically, got ${lintCalls} lint calls`);
         } finally {
