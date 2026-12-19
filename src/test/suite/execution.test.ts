@@ -2018,13 +2018,22 @@ suite('Execution Test Suite', () => {
                 return res;
             });
 
-            // Wait one tick for both startDebugging calls to register their correlated sessions
-            await new Promise(r => setTimeout(r, 25));
+            // Wait for both concurrent startDebugging calls to register their correlated sessions
+            const waitStart = Date.now();
+            while (startedSessions.length < 2 && Date.now() - waitStart < 1000) {
+                await new Promise(r => setTimeout(r, 10));
+            }
             assert.strictEqual(startedSessions.length, 2, 'Both roots should start independent debug sessions concurrently');
             assert.strictEqual(activeExecutions.size, 2);
+
+            // Async fs probes in concurrent debugBehave calls may finish in either order;
+            // resolve sessions by their workspaceFolder rather than arrival index.
+            const sessionA = startedSessions.find(s => s.workspaceFolder === folderA);
+            const sessionB = startedSessions.find(s => s.workspaceFolder === folderB);
+            assert.ok(sessionA && sessionB, 'Both roots must register their own debug session');
             assert.notStrictEqual(
-                startedSessions[0].configuration.__gherkinPowerToolsSessionId,
-                startedSessions[1].configuration.__gherkinPowerToolsSessionId,
+                sessionA!.configuration.__gherkinPowerToolsSessionId,
+                sessionB!.configuration.__gherkinPowerToolsSessionId,
                 'Each debug launch must receive a unique correlation token'
             );
 
@@ -2034,19 +2043,19 @@ suite('Execution Test Suite', () => {
             assert.strictEqual(outcomeA, true);
             assert.strictEqual(resolvedA, true);
             assert.strictEqual(resolvedB, false, 'Cancelling Debug A must NOT resolve or stop Debug B');
-            assert.deepStrictEqual(stoppedSessionIds, [startedSessions[0].id], 'Only Debug A session should be stopped');
+            assert.deepStrictEqual(stoppedSessionIds, [sessionA!.id], 'Only Debug A session should be stopped');
             assert.strictEqual(activeExecutions.size, 1, 'Debug B reservation must remain intact');
 
             // Terminating session A (late event) must still leave session B untouched
             for (const cb of Array.from(terminateListeners)) {
-                cb(startedSessions[0]);
+                cb(sessionA!);
             }
             await new Promise(r => setTimeout(r, 20));
             assert.strictEqual(resolvedB, false, 'Late termination of Debug A must not affect Debug B');
 
             // Now terminate Debug B normally
             for (const cb of Array.from(terminateListeners)) {
-                cb(startedSessions[1]);
+                cb(sessionB!);
             }
             const outcomeB = await promiseB;
             assert.strictEqual(outcomeB, true);
