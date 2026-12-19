@@ -383,9 +383,11 @@ To guarantee data integrity during code generation (such as extracting steps or 
 Leveraging the `WorkspaceGraph`, the extension provides a real-time Impact Analysis engine (`ImpactAnalyzer`).
 
 ### How Impact Analysis Works
-1. **Graph Traversal**: The `ImpactAnalyzer` queries the `WorkspaceGraph` for usages of a given step definition ID (`getUsages()`).
-2. **Impact Calculation**: It traverses the relationships upwards to find the affected parent `Scenario` and `Feature` nodes. By evaluating the cardinality of affected scenarios, it calculates the severity (e.g., High, Medium, Low, Unused).
-3. **Presentation**: The analysis results are exposed via the `ImpactCodeLensProvider`, which places interactive CodeLenses directly above Python decorators. Clicking the lens displays a quick pick menu of affected scenarios, enabling targeted testing and confident refactoring.
+1. **Complete Graph Traversal (`calculateImpact` & `calculateFileImpact`)**: `ImpactAnalyzer` runs a cycle-safe BFS over direct usages and transitive shared steps (`context.execute_steps(...)`), propagates Feature and Rule `Background` steps strictly within their enclosing `Feature`/`Rule` scopes,
+   resolves exact matching `Scenario Outline` rows (`ExampleNode.rowLines` and `StepNode.outlineRowLinesByDef`), and deduplicates all affected features, scenarios, outline rows, and executable cases (`affectedCases`) across single definitions or multi-file change sets.
+2. **Explicit Unsupported Dependencies**: Non-evaluable step definitions (dynamic/malformed/ReDoS/custom matchers), opaque custom types, bounded outline expansions, top-level Python `execute_steps` outside decorators, `environment.py` hooks, parse errors, ambiguous matches,
+   and deleted/unindexed files are recorded in `unsupportedDependencies` (`isIncomplete`) instead of being hidden or mislabeled as `Unused`.
+3. **Presentation**: `ImpactCodeLensProvider` places interactive CodeLenses directly above Python decorators showing severity, scenario/outline-row counts, ambiguity, or `Impact: Uncertain (Unsupported Matcher)` when static impact is incomplete. Clicking the lens displays affected usages or the explicit incompleteness reason.
 
 ## Contextual Feature Discovery
 

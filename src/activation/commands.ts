@@ -128,8 +128,14 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
     return [
         // Register Impact Analysis details command
         vscode.commands.registerCommand(GherkinPowerToolsCommands.showImpactDetails.id, async (report: ImpactReport) => {
-            if (!report || report.affectedScenarios === 0) {
+            if (!report || (report.affectedScenarios === 0 && !report.isIncomplete)) {
                 vscode.window.showInformationMessage("This step definition is not used in any scenario.");
+                return;
+            }
+            if (report.affectedScenarios === 0 && report.isIncomplete) {
+                const reason = report.unsupportedDependencies?.[0]?.message
+                    || 'Impact cannot be statically determined because this step definition uses an unsupported or dynamic matcher.';
+                vscode.window.showInformationMessage(`Impact analysis incomplete: ${reason}`);
                 return;
             }
             const items = report.usages.map(usage => {
@@ -145,8 +151,19 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                     node: usage
                 };
             });
+            const caveats: string[] = [];
+            if (report.affectedOutlineRows > 0) {
+                caveats.push(`${report.affectedOutlineRows} outline row${report.affectedOutlineRows === 1 ? '' : 's'}`);
+            }
+            if (report.sharedStepDefs && report.sharedStepDefs.length > 0) {
+                caveats.push(`via ${report.sharedStepDefs.length} shared step${report.sharedStepDefs.length === 1 ? '' : 's'}`);
+            }
+            if (report.isIncomplete) {
+                caveats.push('incomplete — unsupported dependencies present');
+            }
+            const suffix = caveats.length > 0 ? ` · ${caveats.join(', ')}` : '';
             const selection = await vscode.window.showQuickPick(items, {
-                placeHolder: `Select a step to navigate to (Impact: ${report.severity})`
+                placeHolder: `Select a step to navigate to (Impact: ${report.severity}${suffix})`
             });
             if (selection) {
                 const uri = vscode.Uri.parse(selection.node.uri);

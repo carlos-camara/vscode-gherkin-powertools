@@ -53,7 +53,9 @@ export class ImpactCodeLensProvider implements vscode.CodeLensProvider {
                 return lenses;
             }
 
-            const def = allDefs.find(d => d.pattern === dec.argumentText && !matchedDefs.has(d.id));
+            const def =
+                allDefs.find(d => d.line === dec.startLine && !matchedDefs.has(d.id)) ??
+                allDefs.find(d => d.pattern === dec.argumentText && !matchedDefs.has(d.id));
             if (!def) continue;
 
             matchedDefs.add(def.id);
@@ -72,12 +74,20 @@ export class ImpactCodeLensProvider implements vscode.CodeLensProvider {
         if (!(lens instanceof ImpactCodeLens)) return lens;
 
         const report = this.analyzer.calculateImpact(lens.defId);
-        
+        const scenarioLabel = `${report.affectedScenarios} Scenario${report.affectedScenarios === 1 ? '' : 's'}`;
+        const outlineSuffix =
+            report.affectedOutlineRows > 0
+                ? `, ${report.affectedOutlineRows} Outline Row${report.affectedOutlineRows === 1 ? '' : 's'}`
+                : '';
+        const incompleteSuffix = report.isIncomplete ? ' · incomplete' : '';
+
         let title = '';
         if (report.isAmbiguous) {
-            title = `Impact: Ambiguous (${report.affectedScenarios} Scenario${report.affectedScenarios > 1 ? 's' : ''})`;
+            title = `Impact: Ambiguous (${scenarioLabel}${outlineSuffix}${incompleteSuffix})`;
         } else if (report.affectedScenarios > 0) {
-            title = `Impact: ${report.severity} (${report.affectedScenarios} Scenario${report.affectedScenarios > 1 ? 's' : ''})`;
+            title = `Impact: ${report.severity} (${scenarioLabel}${outlineSuffix}${incompleteSuffix})`;
+        } else if (report.isIncomplete) {
+            title = `Impact: Uncertain (Unsupported Matcher)`;
         } else {
             title = `Impact: Unused`;
         }
