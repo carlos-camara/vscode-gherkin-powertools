@@ -26,6 +26,8 @@ export interface ConfigLoadStatus {
     readonly message?: string;
     readonly schemaErrorCount?: number;
     readonly isRemote?: boolean;
+    readonly usingLastValidSnapshot?: boolean;
+    readonly lastValidUri?: vscode.Uri;
     readonly shadowedUris?: readonly vscode.Uri[];
 }
 

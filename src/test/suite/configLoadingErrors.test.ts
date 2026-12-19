@@ -132,13 +132,14 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
             assert.strictEqual(entries.size, 0);
             assert.strictEqual(warns.length, 0);
 
-            // 3. Malformed JSON -> invalid_json, actionable diagnostic with code, safe fallback to workspace settings
+            // 3. Malformed JSON after valid load -> invalid_json, actionable diagnostic, retains last valid snapshot (CFG-003)
             fs.writeFileSync(configPath, '{\n  "indentation": {\n    "steps": }\n}', 'utf8');
             await configService.loadConfiguration(rootUri);
             const jsonStatus = configService.getLoadStatus(rootUri);
             assert.strictEqual(jsonStatus.category, 'invalid_json');
+            assert.strictEqual(jsonStatus.usingLastValidSnapshot, true);
             assert.ok(jsonStatus.message?.includes('Invalid JSON'));
-            assert.strictEqual(configService.getConfiguration(rootUri).indentation.steps, DEFAULT_CONFIG.indentation.steps);
+            assert.strictEqual(configService.getConfiguration(rootUri).indentation.steps, 6);
             assert.strictEqual(configService.getConfiguration(rootUri).tags.format, 'singleLine');
             const jsonDiags = entries.get(canonicalConfigKey) ?? [];
             assert.strictEqual(jsonDiags.length, 1);
@@ -150,11 +151,12 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
             fs.writeFileSync(configPath, '[]', 'utf8');
             await configService.loadConfiguration(rootUri);
             assert.strictEqual(configService.getLoadStatus(rootUri).category, 'schema_error');
+            assert.strictEqual(configService.getLoadStatus(rootUri).usingLastValidSnapshot, true);
             const arrDiags = entries.get(canonicalConfigKey) ?? [];
             assert.strictEqual(arrDiags.length, 1);
             assert.strictEqual(arrDiags[0].code, 'config-schema-error');
 
-            // 5. Schema validation error with partial valid keys -> schema_error, valid keys preserved, invalid keys fall back
+            // 5. Schema validation error after valid load -> schema_error, retains last valid snapshot atomically
             fs.writeFileSync(
                 configPath,
                 JSON.stringify({ indentation: { steps: 'bad' }, tables: { alignToKeyword: false } }, null, 2),
@@ -164,8 +166,9 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
             const schemaStatus = configService.getLoadStatus(rootUri);
             assert.strictEqual(schemaStatus.category, 'schema_error');
             assert.strictEqual(schemaStatus.schemaErrorCount, 1);
-            assert.strictEqual(configService.getConfiguration(rootUri).indentation.steps, DEFAULT_CONFIG.indentation.steps);
-            assert.strictEqual(configService.getConfiguration(rootUri).tables.alignToKeyword, false);
+            assert.strictEqual(schemaStatus.usingLastValidSnapshot, true);
+            assert.strictEqual(configService.getConfiguration(rootUri).indentation.steps, 6);
+            assert.strictEqual(configService.getConfiguration(rootUri).tables.alignToKeyword, DEFAULT_CONFIG.tables.alignToKeyword);
 
             // DiagnosticEngine surfaces schema errors cleanly
             const origFolders = vscode.workspace.workspaceFolders;
