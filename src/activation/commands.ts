@@ -31,6 +31,7 @@ export async function resolveEditorScenarioLine(documentText: string, zeroBasedL
     }
 
     interface ScenarioSpan {
+        kind: 'scenario' | 'boundary';
         startLine: number;
         exampleRowLines: number[];
     }
@@ -52,15 +53,25 @@ export async function resolveEditorScenarioLine(documentText: string, zeroBasedL
                 }
             }
         }
-        spans.push({ startLine: sc.location.line, exampleRowLines: rowLines });
+        spans.push({ kind: 'scenario', startLine: sc.location.line, exampleRowLines: rowLines });
+    };
+    const collectBoundary = (block: any) => {
+        if (typeof block?.location?.line === 'number') {
+            spans.push({ kind: 'boundary', startLine: block.location.line, exampleRowLines: [] });
+        }
     };
 
     for (const child of feature.children) {
-        if (child.scenario) {
+        if (child.background) {
+            collectBoundary(child.background);
+        } else if (child.scenario) {
             collectScenario(child.scenario);
         } else if (child.rule && Array.isArray(child.rule.children)) {
+            collectBoundary(child.rule);
             for (const rc of child.rule.children) {
-                if (rc.scenario) {
+                if (rc.background) {
+                    collectBoundary(rc.background);
+                } else if (rc.scenario) {
                     collectScenario(rc.scenario);
                 }
             }
@@ -73,6 +84,9 @@ export async function resolveEditorScenarioLine(documentText: string, zeroBasedL
         const span = spans[i];
         const nextStart = i + 1 < spans.length ? spans[i + 1].startLine : Number.MAX_SAFE_INTEGER;
         if (cursorOneBased >= span.startLine && cursorOneBased < nextStart) {
+            if (span.kind !== 'scenario') {
+                return undefined;
+            }
             if (span.exampleRowLines.includes(cursorOneBased)) {
                 return cursorOneBased;
             }

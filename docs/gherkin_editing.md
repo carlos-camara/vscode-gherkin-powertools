@@ -123,6 +123,13 @@ Diagnostics, `WorkspaceGraph`, **Go to Definition**, **Hover**, and **Find All R
 - **Deduplication & Missing Placeholders:** Duplicate rendered step texts across rows are matched only once while preserving per-row line outcomes, and rows missing a `<placeholder>` column are explicitly marked `missing_placeholder` instead of falsely matching typed patterns.
 - **Bounded Large Tables:** Expansion is bounded (`500` rows / `100` unique rendered texts per step by default). When an outline exceeds these caps, analysis stops cleanly and reports an explicit informational diagnostic (`incomplete-outline-analysis`) and hover note showing how many rows were evaluated and skipped.
 
+### Background & Rule Inheritance
+Effective scenario expansion follows Gherkin and Behave scoping rules consistently across `WorkspaceGraph`, `ImpactAnalyzer`, Scenario Outline row hover previews, cursor-to-scenario commands, native Test Explorer, and Execution Inspector:
+- **Exact Scope & Order:** Top-level scenarios inherit `Feature` `Background` steps followed by their own authored steps. Scenarios and `Scenario Outline` blocks inside a `Rule` inherit `Feature` `Background` → enclosing `Rule` `Background` → authored steps, with strict isolation across sibling `Rule` blocks and clean handling of empty `Background` sections.
+- **Inherited vs Authored Steps:** Inherited `Background` steps are explicitly distinguished by origin (`feature_background`, `rule_background`) from authored `scenario` steps in `WorkspaceGraphGeneration.getEffectiveScenarioSteps()` and Execution Inspector Timeline badges (`Feature BG` / `Rule BG`).
+  In Scenario Outline row hover previews, inherited `Background` steps remain verbatim while only authored steps interpolate `<placeholders>`.
+- **Block Boundaries & Tag Inheritance:** Effective tags merge `Feature` → `Rule` → `Scenario` → `Examples` cleanly, and cursor-based scenario commands respect `Rule` and `Background` boundaries so placing the cursor inside a `Rule` header or `Background` never targets a scenario from a preceding `Rule`.
+
 ### Tag & `@fixture.*` Autocompletion (`@`)
 Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:
 - **Behave `@fixture.*` & Hooks (`environment.py`):** Surfaces `@fixture.<name>` definitions and tags handled by `before_tag`/`after_tag` hooks right at the top with their Python docstrings and source file locations.

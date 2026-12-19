@@ -10,62 +10,45 @@ import { dialectService } from './dialect';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService } from './environmentIndex';
 import { astRepository } from './ast';
+import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
- * `Examples` data row, returns a rendered Gherkin preview with `<placeholder>` values interpolated.
+ * `Examples` data row, returns a rendered Gherkin preview with inherited Feature/Rule
+ * `Background` steps in exact execution order followed by interpolated Scenario steps.
  */
 export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: number): { title: string; rendered: string } | null {
-    if (!docAST?.feature?.children) return null;
-    const targetOneBasedLine = zeroBasedLine + 1;
-
-    const scenarios: any[] = [];
-    for (const child of docAST.feature.children) {
-        if (child.scenario) scenarios.push(child.scenario);
-        if (child.rule?.children) {
-            for (const rc of child.rule.children) {
-                if (rc.scenario) scenarios.push(rc.scenario);
-            }
-        }
+    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine);
+    if (!expanded) {
+        return null;
     }
 
-    for (const scenario of scenarios) {
-        if (!scenario.examples || scenario.examples.length === 0) continue;
-        for (const ex of scenario.examples) {
-            const headers: string[] = (ex.tableHeader?.cells || []).map((c: any) => c.value);
-            const rows: any[] = ex.tableBody || [];
-            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-                const row = rows[rIdx];
-                if (row.location?.line === targetOneBasedLine) {
-                    const values: string[] = (row.cells || []).map((c: any) => c.value);
-                    const substitutions = new Map<string, string>();
-                    for (let c = 0; c < headers.length; c++) {
-                        substitutions.set(headers[c], values[c] ?? '');
-                    }
+    const lines: string[] = [];
+    if (expanded.ruleName) {
+        lines.push(`# Rule: ${expanded.ruleName}`);
+    }
+    lines.push(`Scenario: ${expanded.renderedScenarioName}`);
 
-                    const replacePlaceholders = (text: string): string => {
-                        return text.replace(/<([^<>]+)>/g, (full, key: string) =>
-                            substitutions.has(key) ? substitutions.get(key)! : full
-                        );
-                    };
-
-                    const renderedName = replacePlaceholders(scenario.name || 'Unnamed Scenario');
-                    const lines: string[] = [`Scenario: ${renderedName}`];
-                    for (const step of scenario.steps || []) {
-                        const kw = step.keyword || '';
-                        const txt = replacePlaceholders(step.text || '');
-                        lines.push(`    ${kw}${txt}`);
-                    }
-                    return {
-                        title: `Scenario Outline Preview — Row ${rIdx + 1}`,
-                        rendered: lines.join('\n')
-                    };
-                }
-            }
+    if (expanded.featureBackgroundSteps.length > 0) {
+        lines.push('    # Inherited from Feature Background');
+        for (const step of expanded.featureBackgroundSteps) {
+            lines.push(`    ${step.keyword}${step.text}`);
         }
     }
+    if (expanded.ruleBackgroundSteps.length > 0) {
+        lines.push(`    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}`);
+        for (const step of expanded.ruleBackgroundSteps) {
+            lines.push(`    ${step.keyword}${step.text}`);
+        }
+    }
+    for (const step of expanded.authoredSteps) {
+        lines.push(`    ${step.keyword}${step.text}`);
+    }
 
-    return null;
+    return {
+        title: `Scenario Outline Preview — Row ${expanded.rowIndex + 1}`,
+        rendered: lines.join('\n')
+    };
 }
 
 export class GherkinHoverProvider implements vscode.HoverProvider {

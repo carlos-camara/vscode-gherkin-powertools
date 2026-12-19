@@ -127,7 +127,7 @@ export function getTimelineViewScript(): string {
             '<div class="section-header" style="margin-bottom:6px;">' +
                 '<div>' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;">' + statusSymbol(selected.status) + ' ' + esc(formatScenarioTitle(selected)) + '</div>' +
-                    '<div style="font-size:12px;color:var(--ei-muted);margin-top:2px;">' + esc(selected.featureName) + (selected.exampleLabel ? ' · Example: ' + esc(selected.exampleLabel) : '') + ' · ' + esc(stepCountSummary) + '</div>' +
+                    '<div style="font-size:12px;color:var(--ei-muted);margin-top:2px;">' + esc(selected.featureName) + (selected.ruleName ? ' · Rule: ' + esc(selected.ruleName) : '') + (selected.exampleLabel ? ' · Example: ' + esc(selected.exampleLabel) : '') + ' · ' + esc(stepCountSummary) + '</div>' +
                     (selected.tags && selected.tags.length > 0
                         ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
                         : '') +
@@ -293,8 +293,11 @@ export function getTimelineViewScript(): string {
                   const durText = st.status === 'running' && typeof st.startTime === 'number'
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
                       : (st.status === 'skipped' ? 'skipped' : (st.status === 'not_executed' ? 'not executed' : (st.status === 'unknown' ? 'unknown' : fmtPerfMs(st.durationMs))));
+                  const bgBadge = st.isBackground
+                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;margin-left:6px;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
+                      : '';
                   return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + esc(st.id) + '">' +
-                      '<div class="waterfall-step-label" title="' + esc(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
+                      '<div class="waterfall-step-label" title="' + esc(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
                           (typeof st.durationMs === 'number'
                               ? '<div class="waterfall-bar ' + esc(st.status) + (isInstant ? ' is-instant' : '') + '" style="' + barStyle + '"></div>'

@@ -210,6 +210,14 @@ export class BehaveEventNormalizer {
             this.activeStepKeyword = keyword;
             this.activeStepLine = stepLine;
 
+            const rawOrigin = data.origin;
+            const origin = rawOrigin === 'feature_background' || rawOrigin === 'rule_background' || rawOrigin === 'scenario'
+                ? rawOrigin
+                : undefined;
+            const isBackground = typeof data.is_background === 'boolean'
+                ? data.is_background
+                : (origin !== undefined ? origin !== 'scenario' : undefined);
+
             events.push({
                 type: 'step_started',
                 runId: this.runId,
@@ -219,7 +227,9 @@ export class BehaveEventNormalizer {
                 keyword,
                 text: stepText,
                 location: this.buildStepLocation(this.currentFeatureUri, stepLine),
-                timestamp: now
+                timestamp: now,
+                origin,
+                isBackground
             });
             return events;
         }
@@ -296,6 +306,14 @@ export class BehaveEventNormalizer {
                 ? data.impl_pattern.trim()
                 : undefined;
 
+            const rawOrigin = data.origin;
+            const origin = rawOrigin === 'feature_background' || rawOrigin === 'rule_background' || rawOrigin === 'scenario'
+                ? rawOrigin
+                : undefined;
+            const isBackground = typeof data.is_background === 'boolean'
+                ? data.is_background
+                : (origin !== undefined ? origin !== 'scenario' : undefined);
+
             events.push({
                 type: 'step_finished',
                 runId: this.runId,
@@ -313,7 +331,9 @@ export class BehaveEventNormalizer {
                 implementationLocation,
                 implementationName,
                 implementationPattern,
-                error
+                error,
+                origin,
+                isBackground
             });
 
             if (!isDuplicateOfLastStep) {

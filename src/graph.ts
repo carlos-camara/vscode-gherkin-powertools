@@ -12,6 +12,8 @@ import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
 import { parseExecuteSteps } from './tokenizer';
 
+import type { EffectiveStepOrigin } from './scenarioExpansion';
+
 type NodeType = 'Feature' | 'Rule' | 'Background' | 'Scenario' | 'Step' | 'Example' | 'Tag' | 'StepDefinition' | 'PythonFile';
 
 interface GraphNode {
@@ -21,10 +23,16 @@ interface GraphNode {
     readonly line: number;
 }
 
-export interface FeatureNode extends GraphNode { readonly type: 'Feature'; children: string[]; tags: string[]; readonly name: string; }
-interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; }
+export interface FeatureNode extends GraphNode { readonly type: 'Feature'; children: string[]; tags: string[]; readonly name: string; backgroundId?: string; }
+export interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; backgroundId?: string; }
 export interface ScenarioNode extends GraphNode { readonly type: 'Scenario'; steps: string[]; examples: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface BackgroundNode extends GraphNode { readonly type: 'Background'; steps: string[]; readonly parent: string; }
+
+export interface EffectiveGraphStep {
+    readonly step: StepNode;
+    readonly origin: EffectiveStepOrigin;
+    readonly inherited: boolean;
+}
 export interface StepOutlineCombinationSummary {
     readonly renderedText: string;
     readonly missingPlaceholders: readonly string[];
@@ -112,6 +120,61 @@ export class WorkspaceGraphGeneration {
         const tagNode = this.nodes.get(tagId.startsWith('Tag:') ? tagId : `Tag:${tagId}`) as TagNode | undefined;
         if (!tagNode) return [];
         return tagNode.targets.map(id => this.nodes.get(id) as ScenarioNode).filter(n => !!n);
+    }
+
+    /**
+     * Returns the effective execution step sequence for a Scenario in Gherkin/Behave order:
+     * Feature Background (if any) -> enclosing Rule Background (if any) -> authored Scenario steps.
+     * Distinguishes inherited Background steps from authored Scenario steps via `origin` and `inherited`.
+     */
+    public getEffectiveScenarioSteps(scenarioId: string): EffectiveGraphStep[] {
+        const scNode = this.nodes.get(scenarioId);
+        if (!scNode || scNode.type !== 'Scenario') {
+            return [];
+        }
+        const scenario = scNode as ScenarioNode;
+        const parentNode = this.nodes.get(scenario.parent);
+
+        let featureNode: FeatureNode | undefined;
+        let ruleNode: RuleNode | undefined;
+
+        if (parentNode?.type === 'Rule') {
+            ruleNode = parentNode as RuleNode;
+            const grandParent = this.nodes.get(ruleNode.parent);
+            if (grandParent?.type === 'Feature') {
+                featureNode = grandParent as FeatureNode;
+            }
+        } else if (parentNode?.type === 'Feature') {
+            featureNode = parentNode as FeatureNode;
+        }
+
+        const effective: EffectiveGraphStep[] = [];
+        const appendBackgroundSteps = (container: FeatureNode | RuleNode | undefined, origin: 'feature_background' | 'rule_background') => {
+            if (!container) return;
+            const bgId = container.backgroundId
+                ?? container.children.find(childId => this.nodes.get(childId)?.type === 'Background');
+            if (!bgId) return;
+            const bgNode = this.nodes.get(bgId);
+            if (!bgNode || bgNode.type !== 'Background') return;
+            for (const stepId of (bgNode as BackgroundNode).steps) {
+                const st = this.nodes.get(stepId);
+                if (st && st.type === 'Step') {
+                    effective.push({ step: st as StepNode, origin, inherited: true });
+                }
+            }
+        };
+
+        appendBackgroundSteps(featureNode, 'feature_background');
+        appendBackgroundSteps(ruleNode, 'rule_background');
+
+        for (const stepId of scenario.steps) {
+            const st = this.nodes.get(stepId);
+            if (st && st.type === 'Step') {
+                effective.push({ step: st as StepNode, origin: 'scenario', inherited: false });
+            }
+        }
+
+        return effective;
     }
 
     public getDuplicateImplementations(): StepDefNode[][] {
@@ -633,6 +696,7 @@ export class WorkspaceGraph {
                         steps: await traverseSteps(child.background.steps, bgId), parent: featureId
                     };
                     tx.setNode(bgNode);
+                    featureNode.backgroundId = bgId;
                     featureNode.children.push(bgId);
                 } else if (child.scenario) {
                     const sc = child.scenario;
@@ -681,6 +745,7 @@ export class WorkspaceGraph {
                                     steps: await traverseSteps(rChild.background.steps, bgId), parent: rId
                                 };
                                 tx.setNode(bgNode);
+                                rNode.backgroundId = bgId;
                                 rNode.children.push(bgId);
                             } else if (rChild.scenario) {
                                 const sc = rChild.scenario;
@@ -833,9 +898,20 @@ export class WorkspaceGraph {
             if (node) {
                 if (node.type === 'Scenario') {
                     const scNode = node as ScenarioNode;
-                    scNode.tags.forEach(t => {
+                    const tagsToClean = new Set<string>(Array.isArray(scNode.tags) ? scNode.tags : []);
+                    const parentNode = tx.nodes.get(scNode.parent);
+                    if (parentNode?.type === 'Rule') {
+                        ((parentNode as RuleNode).tags || []).forEach(t => tagsToClean.add(t));
+                        const grandParent = tx.nodes.get((parentNode as RuleNode).parent);
+                        if (grandParent?.type === 'Feature') {
+                            ((grandParent as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
+                        }
+                    } else if (parentNode?.type === 'Feature') {
+                        ((parentNode as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
+                    }
+                    tagsToClean.forEach(t => {
                         const tagNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                        if (tagNode) {
+                        if (tagNode && tagNode.targets.includes(id)) {
                             tagNode.targets = tagNode.targets.filter(tId => tId !== id);
                             tx.setNode(tagNode);
                         }

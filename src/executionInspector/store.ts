@@ -470,7 +470,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                         startTime: event.timestamp,
                         location: event.location,
                         isHook: event.isHook,
-                        hookKind: event.hookKind
+                        hookKind: event.hookKind,
+                        origin: event.origin,
+                        isBackground: event.isBackground
                     };
                     scenario.steps.push(step);
                     this.approxRetainedBytes += 128;
@@ -598,6 +600,12 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.implementationPattern) {
                         existing.implementationPattern = event.implementationPattern;
                     }
+                    if (event.origin && !existing.origin) {
+                        existing.origin = event.origin;
+                    }
+                    if (event.isBackground !== undefined && existing.isBackground === undefined) {
+                        existing.isBackground = event.isBackground;
+                    }
                     const sanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));
                     if (sanitizedError) {
                         existing.error = sanitizedError;
@@ -659,7 +667,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                         outputTruncated: boundedStepOut?.truncated || undefined,
                         outputOmittedChars: boundedStepOut?.truncated ? boundedStepOut.omittedChars : undefined,
                         isHook: event.isHook,
-                        hookKind: event.hookKind
+                        hookKind: event.hookKind,
+                        origin: event.origin,
+                        isBackground: event.isBackground
                     };
                     scenario.steps.push(step);
                     this.approxRetainedRecords += 1;
