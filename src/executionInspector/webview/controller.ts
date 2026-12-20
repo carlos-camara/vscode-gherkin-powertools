@@ -769,10 +769,19 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'openTestingView':
             case 'openExecutionSidebar':
             case 'openNativeOutput':
+            case 'openManageTrust':
+            case 'openDiagnostics':
                 if (!Object.prototype.hasOwnProperty.call(ALLOWED_INSPECTOR_HOST_COMMANDS, msg.type)) {
                     return;
                 }
                 await vscode.commands.executeCommand(ALLOWED_INSPECTOR_HOST_COMMANDS[msg.type]);
+                return;
+
+            case 'openExecutionSettings':
+                await vscode.commands.executeCommand(
+                    ALLOWED_INSPECTOR_HOST_COMMANDS.openExecutionSettings,
+                    '@ext:carloscamara.vscode-gherkin-powertools behave.execution'
+                );
                 return;
 
             case 'copyText':

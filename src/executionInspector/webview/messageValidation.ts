@@ -38,7 +38,10 @@ export const ALLOWED_INSPECTOR_MESSAGE_TYPES: ReadonlySet<InspectorWebviewMessag
     'exportMarkdown',
     'openTestingView',
     'openExecutionSidebar',
-    'openNativeOutput'
+    'openNativeOutput',
+    'openManageTrust',
+    'openDiagnostics',
+    'openExecutionSettings'
 ]);
 
 /**
@@ -46,10 +49,16 @@ export const ALLOWED_INSPECTOR_MESSAGE_TYPES: ReadonlySet<InspectorWebviewMessag
  * VS Code command identifiers so untrusted webviews can never invoke arbitrary
  * workbench commands.
  */
-export const ALLOWED_INSPECTOR_HOST_COMMANDS: Readonly<Record<'openTestingView' | 'openExecutionSidebar' | 'openNativeOutput', string>> = Object.freeze({
+export const ALLOWED_INSPECTOR_HOST_COMMANDS: Readonly<Record<
+    'openTestingView' | 'openExecutionSidebar' | 'openNativeOutput' | 'openManageTrust' | 'openDiagnostics' | 'openExecutionSettings',
+    string
+>> = Object.freeze({
     openTestingView: 'workbench.view.testing.focus',
     openExecutionSidebar: 'workbench.view.extension.gherkinExecution',
-    openNativeOutput: 'testing.showMostRecentOutput'
+    openNativeOutput: 'testing.showMostRecentOutput',
+    openManageTrust: 'workbench.action.manageTrust',
+    openDiagnostics: 'gherkinPowerTools.diagnoseWorkspace',
+    openExecutionSettings: 'workbench.action.openSettings'
 });
 
 const VALID_TABS = new Set<InspectorTab>(['overview', 'timeline', 'failures']);
@@ -119,6 +128,9 @@ export function validateInspectorMessage(
         case 'openTestingView':
         case 'openExecutionSidebar':
         case 'openNativeOutput':
+        case 'openManageTrust':
+        case 'openDiagnostics':
+        case 'openExecutionSettings':
             if (!hasOnlyAllowedKeys(raw, NO_ARG_KEYS)) {
                 return undefined;
             }

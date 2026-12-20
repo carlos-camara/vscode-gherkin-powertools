@@ -906,15 +906,47 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     }
 
     function renderEmptyState() {
-        return '<div class="empty-state">' +
+        const runs = Array.isArray(snapshot && snapshot.runs) ? snapshot.runs : [];
+        let stateKind = 'no-run';
+        let heading = 'No Executions Recorded Yet';
+        let body = 'Launch any feature, scenario, or Scenario Outline example from the native VS Code Testing view to explore live pass rates, execution maps, step waterfalls, and clustered failures here.';
+        let actionsHtml =
+            '<button class="btn primary" type="button" data-action="open-testing-view">Open Native Testing View</button>' +
+            '<button class="btn" type="button" data-action="open-diagnostics">Diagnose Workspace</button>';
+
+        if (snapshot && snapshot.isWorkspaceTrusted === false && runs.length === 0) {
+            stateKind = 'unsupported';
+            heading = 'Test Execution Disabled in Restricted Mode';
+            body = 'This workspace is currently untrusted. Trust the workspace to run or debug Gherkin tests and inspect live execution results.';
+            actionsHtml =
+                '<button class="btn primary" type="button" data-action="open-manage-trust">Manage Workspace Trust</button>' +
+                '<button class="btn" type="button" data-action="open-testing-view">Open Native Testing View</button>';
+        } else if (snapshot && snapshot.hasWorkspaceFolders === false && runs.length === 0) {
+            stateKind = 'unsupported';
+            heading = 'No Workspace Folder Open';
+            body = 'Open a folder containing Gherkin .feature files to discover and run tests in the Execution Inspector.';
+            actionsHtml =
+                '<button class="btn primary" type="button" data-action="open-testing-view">Open Native Testing View</button>' +
+                '<button class="btn" type="button" data-action="open-diagnostics">Diagnose Workspace</button>';
+        } else if (runs.length > 0) {
+            stateKind = 'no-selection';
+            const latest = runs[0];
+            heading = 'No Execution Selected';
+            body = runs.length + ' recent execution' + (runs.length === 1 ? ' is' : 's are') + ' available in this session. Select a run to inspect its summary, timeline, and failures.';
+            actionsHtml =
+                '<button class="btn primary" type="button" data-action="select-run-button" data-run-id="' + esc(latest.id) + '">Inspect Run #' + safeNum(latest.sequenceNumber, 1) + '</button>' +
+                '<button class="btn" type="button" data-action="open-testing-view">Open Native Testing View</button>';
+        }
+
+        return '<div class="empty-state" data-state-kind="' + stateKind + '">' +
             '<span class="brand-mark" style="width:42px;height:42px;border-radius:12px;margin:0 auto;" aria-hidden="true">' +
                 '<svg width="22" height="22" viewBox="0 0 24 24" fill="none">' +
                     '<path d="M3 13H7.5L10 6.5L13.5 17.5L16 11L18 13H21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
                 '</svg>' +
             '</span>' +
-            '<h2>Don’t Just Run Your Tests. Understand Them.</h2>' +
-            '<p>Launch any feature, scenario, or Scenario Outline example from the native VS Code Testing view to explore live pass rates, execution maps, step waterfalls, and clustered failures here.</p>' +
-            '<button class="btn primary" type="button" data-action="open-testing-view">Open Native Testing View</button>' +
+            '<h2>' + esc(heading) + '</h2>' +
+            '<p>' + esc(body) + '</p>' +
+            '<div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">' + actionsHtml + '</div>' +
         '</div>';
     }`;
 }
