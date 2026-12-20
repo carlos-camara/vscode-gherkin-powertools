@@ -26,7 +26,7 @@ suite('BehaveFileDiscoveryService Test Suite', () => {
         assert.deepStrictEqual(service.normalizeGlobs([], defaults), defaults);
         assert.deepStrictEqual(service.normalizeGlobs(['   '], defaults), defaults);
 
-        const ignoreDefaults = ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'];
+        const ignoreDefaults = ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'];
         assert.deepStrictEqual(service.normalizeGlobs(undefined, ignoreDefaults), ignoreDefaults);
         assert.deepStrictEqual(service.normalizeGlobs([], ignoreDefaults), ignoreDefaults);
     });

@@ -1,0 +1,839 @@
+/**
+ * Client-side bootstrap state, escaping, formatting, filtering, toolbar,
+ * empty-state, outline-table, and SVG icon helpers for the Execution Inspector webview.
+ */
+export function getSharedHelpersScript(serializedSnapshot: string): string {
+    return `(function () {
+    const vscode = acquireVsCodeApi();
+    const PROTOCOL_VERSION = 1;
+    function postToHost(msg) {
+        if (!msg || typeof msg !== 'object') { return; }
+        vscode.postMessage(Object.assign({ protocolVersion: PROTOCOL_VERSION }, msg));
+    }
+    let snapshot = ${serializedSnapshot};
+
+    const initialUi = (snapshot && snapshot.uiState) || {};
+    const ui = {
+        mapFilter: initialUi.mapFilter || 'all',
+        mapSearch: initialUi.mapSearch || '',
+        mapTagFilter: initialUi.mapTagFilter || '',
+        mapViewMode: initialUi.mapViewMode || 'auto',
+        mapSort: initialUi.mapSort || 'default',
+        featureSort: initialUi.featureSort || 'default',
+        collapsedSections: { map: false, failed: false, features: false, perf: false },
+        tagsExpanded: false,
+        siblingsExpanded: false,
+        mapPage: 1,
+        mapPageSize: { list: 20, grid: 200, features: 5 },
+        featurePage: 1,
+        failedSummaryPage: 1,
+        failedSummaryView: initialUi.failedSummaryView || 'auto',
+        perfView: initialUi.perfView || 'cumulative',
+        timelineSearch: initialUi.timelineSearch || '',
+        timelineStatusFilter: initialUi.timelineStatusFilter || 'all',
+        timelineSort: initialUi.timelineSort || 'order',
+        outlineSearch: initialUi.outlineSearch || '',
+        outlineStatusFilter: initialUi.outlineStatusFilter || 'all',
+        outlinePage: 1,
+        outlinePageSize: 50,
+        outlineLastKey: null,
+        outlineLastAutoSelectionId: null,
+        selectedStepId: initialUi.selectedStepId || (snapshot && snapshot.selection && snapshot.selection.stepId) || null,
+        failureSearch: initialUi.failureSearch || '',
+        failureClusterId: initialUi.failureClusterId || 'all',
+        failurePage: 1,
+        failurePageSize: 50,
+        failureLastAutoSelectionId: null,
+        clustersExpanded: false,
+        regressionsOnly: Boolean(initialUi.regressionsOnly),
+        outputScope: initialUi.outputScope || 'run',
+        outputSearch: initialUi.outputSearch || '',
+        runPickerOpen: false,
+        viewportTier: (typeof window !== 'undefined' && typeof window.innerWidth === 'number')
+            ? (window.innerWidth < 640 ? 'compact' : (window.innerWidth < 960 ? 'medium' : 'wide'))
+            : 'wide'
+    };
+    let lastSyncedUiJson = '';
+    function persistUiState() {
+        const payload = {
+            mapFilter: ui.mapFilter,
+            mapSearch: ui.mapSearch,
+            mapTagFilter: ui.mapTagFilter,
+            mapViewMode: ui.mapViewMode,
+            mapSort: ui.mapSort,
+            featureSort: ui.featureSort,
+            failedSummaryView: ui.failedSummaryView,
+            perfView: ui.perfView,
+            timelineSearch: ui.timelineSearch,
+            timelineStatusFilter: ui.timelineStatusFilter,
+            timelineSort: ui.timelineSort,
+            outlineSearch: ui.outlineSearch,
+            outlineStatusFilter: ui.outlineStatusFilter,
+            selectedStepId: ui.selectedStepId,
+            failureSearch: ui.failureSearch,
+            failureClusterId: ui.failureClusterId,
+            regressionsOnly: ui.regressionsOnly,
+            outputScope: ui.outputScope,
+            outputSearch: ui.outputSearch
+        };
+        const serialized = JSON.stringify(payload);
+        if (serialized !== lastSyncedUiJson) {
+            lastSyncedUiJson = serialized;
+            postToHost({ type: 'syncUiState', uiState: payload });
+        }
+    }
+    const requestedStepImpls = new Set();
+    let liveClockInterval = null;
+    let resizeDebounceTimer = null;
+    let lastRenderedTab = null;
+    let lastRenderedRunId = null;
+    let lastAppliedVersion = 0;
+    let lastToolbarHtml = null;
+    let lastMainHtml = null;
+    let lastOutputHtml = null;
+
+    function computeViewportTier() {
+        const w = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 1200;
+        if (w < 640) { return 'compact'; }
+        if (w < 960) { return 'medium'; }
+        return 'wide';
+    }
+
+    function getOutlineCellMaxChars() {
+        if (ui.viewportTier === 'compact') { return 56; }
+        if (ui.viewportTier === 'medium') { return 96; }
+        return 160;
+    }
+
+    function formatBoundedCellText(val, maxChars) {
+        const s = val === null || val === undefined ? '' : String(val);
+        if (s.length <= maxChars) { return s; }
+        return s.slice(0, Math.max(1, maxChars - 1)) + '…';
+    }
+
+    function formatBoundedTooltip(val) {
+        const s = val === null || val === undefined ? '' : String(val);
+        if (s.length <= 400) { return s; }
+        return s.slice(0, 397) + '… (' + s.length + ' chars)';
+    }
+
+    function esc(str) {
+        if (str === null || str === undefined) { return ''; }
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    function fmtMs(ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) { return '—'; }
+        if (ms < 1000) { return Math.round(ms) + 'ms'; }
+        const s = ms / 1000;
+        if (s < 60) { return s.toFixed(2) + 's'; }
+        const m = Math.floor(s / 60);
+        const rem = Math.round(s % 60);
+        return m + 'm ' + rem + 's';
+    }
+
+    function statusSymbol(status) {
+        switch (status) {
+            case 'passed': return '✓';
+            case 'failed': return '✗';
+            case 'errored': return '!';
+            case 'running':
+            case 'starting': return '●';
+            case 'skipped': return '–';
+            case 'not_executed': return '◦';
+            case 'unknown': return '◌';
+            case 'cancelled': return '⊘';
+            case 'undefined': return '?';
+            case 'ambiguous': return '≈';
+            default: return '○';
+        }
+    }
+
+    function statusLabel(status) {
+        if (!status) { return 'Unknown'; }
+        if (status === 'errored') { return 'Error'; }
+        if (status === 'not_executed') { return 'Not Executed'; }
+        return status.charAt(0).toUpperCase() + status.slice(1);
+    }
+
+    function runStatusLabel(status) {
+        if (status === 'errored') { return 'Process Error'; }
+        return statusLabel(status);
+    }
+
+    function isFail(status) {
+        return status === 'failed' || status === 'errored' || status === 'undefined' || status === 'ambiguous';
+    }
+
+    function formatScenarioTitle(sc) {
+        return sc.exampleLabel ? (sc.scenarioName + ' [' + sc.exampleLabel + ']') : sc.scenarioName;
+    }
+
+    function shortenErrPaths(line) {
+        return String(line || '')
+            .replace(/"(?:[A-Za-z]:[\\\\/]|\\/)[^"\\r\\n]*?[\\\\/]([^\\\\/"\\r\\n]+)"/g, '"$1"')
+            .replace(/\\b(?:[A-Za-z]:[\\\\/]|\\/)[^\\s:"'\\r\\n]*?[\\\\/]([^\\\\/:\\s"'\\r\\n]+\\.(?:feature|py|ts|js|java|cs))/gi, '$1');
+    }
+
+    function cleanErrorText(text) {
+        const str = String(text || '').trim();
+        if (!str) { return ''; }
+        const filtered = str.split(/\\r?\\n/).filter(l => !/^\\s*USING RUNNER:\\s*/i.test(l));
+        return filtered.join('\\n').trim() || str;
+    }
+
+    function extractErrorHeadline(sc) {
+        const failedStep = sc.steps ? sc.steps.find(st => isFail(st.status)) : null;
+        const err = (failedStep && failedStep.error) || sc.error;
+        if (!err) { return 'Execution failed'; }
+        const pickFromText = (text) => {
+            if (!text) { return null; }
+            const lines = String(text)
+                .split(/\\r?\\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .filter(l => !/^Step:\\s*/i.test(l) && !/^USING RUNNER:\\s*/i.test(l));
+            if (!lines.length) { return null; }
+            const parseIdx = lines.findIndex(l => /^ParserError:\\s*Failed to parse\\s+"([^"]+)"/i.test(l));
+            if (parseIdx !== -1) {
+                const fileMatch = lines[parseIdx].match(/Failed to parse\\s+"([^"]+)"/i);
+                const rawFile = fileMatch ? fileMatch[1] : '';
+                const baseFile = rawFile.split(/[\\\\/]/).pop() || rawFile;
+                const detailLine = lines.slice(parseIdx + 1).find(l => !/^File\\s+"/.test(l) && !/^Traceback\\b/i.test(l));
+                if (detailLine) {
+                    const lineMatch = detailLine.match(/\\bat\\s+line\\s+(\\d+)\\b/i);
+                    const locTag = baseFile ? (lineMatch ? (baseFile + ':' + lineMatch[1]) : baseFile) : '';
+                    const compactDetail = detailLine.replace(/^Parser failure\\s+in\\s+\\S+\\s+at\\s+line\\s+\\d+:\\s*/i, 'syntax error near ');
+                    return locTag ? ('ParserError: ' + locTag + ' — ' + compactDetail) : ('ParserError: ' + detailLine);
+                }
+                return baseFile ? ('ParserError: Failed to parse ' + baseFile) : shortenErrPaths(lines[parseIdx]);
+            }
+            if (lines.some(l => /^Traceback \\(most recent call last\\):/i.test(l))) {
+                let lastFrameIdx = -1;
+                for (let i = 0; i < lines.length; i++) {
+                    if (/^File\\s+"/.test(lines[i]) || /^at\\s+/.test(lines[i])) {
+                        lastFrameIdx = i;
+                    }
+                }
+                const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
+                for (let i = tailStart; i < lines.length; i++) {
+                    const line = lines[i];
+                    if (/^Traceback \\(most recent call last\\):/i.test(line) || /^File\\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                        continue;
+                    }
+                    if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\b\\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
+                        const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\\s*:\\s*$/i.test(line);
+                        if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                            return shortenErrPaths(line + ' ' + lines[i + 1]);
+                        }
+                        return shortenErrPaths(line);
+                    }
+                }
+                for (let i = lines.length - 1; i >= 0; i--) {
+                    const line = lines[i];
+                    if (!/^Traceback \\(most recent call last\\):/i.test(line) && !/^File\\s+"/.test(line) && !/^[~^]+$/.test(line)) {
+                        return shortenErrPaths(line);
+                    }
+                }
+            }
+            const nonFrame = lines.find(l => !/^File\\s+"/.test(l) && !/^at\\s+/.test(l) && !/^Traceback\\b/i.test(l));
+            return shortenErrPaths(nonFrame || lines[0]);
+        };
+        const headline = pickFromText(err.message) || pickFromText(err.stackTrace);
+        if (!headline) { return err.exceptionType || 'Execution failed'; }
+        if (err.exceptionType && !headline.startsWith(err.exceptionType) && !/^ASSERT FAILED:/i.test(headline)) {
+            return err.exceptionType + ': ' + headline;
+        }
+        return headline;
+    }
+
+    function formatErrorSnippetHtml(errText, isInfraError) {
+        const str = String(errText || '');
+        const m = str.match(/^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure)|ASSERT FAILED)\\s*:\\s*(.*)$/);
+        if (m) {
+            const cls = isInfraError ? 'err-prefix-error' : 'err-prefix-fail';
+            return '<span class="' + cls + '">' + esc(m[1]) + ':</span> ' + esc(m[2]);
+        }
+        return esc(str);
+    }
+
+    function getFilteredTimelineScenarios(run) {
+        if (!run) { return []; }
+        const q = ui.timelineSearch.trim().toLowerCase();
+        const filtered = run.scenarios.filter(sc => {
+            if (ui.timelineStatusFilter !== 'all') {
+                if (ui.timelineStatusFilter === 'failed') {
+                    if (!isFail(sc.status)) { return false; }
+                } else if (sc.status !== ui.timelineStatusFilter) {
+                    return false;
+                }
+            }
+            if (q) {
+                const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
+                const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
+                if (!hay.includes(q)) { return false; }
+            }
+            return true;
+        });
+        if (ui.timelineSort === 'order') {
+            return filtered;
+        }
+        return filtered.slice().sort((a, b) => {
+            if (ui.timelineSort === 'slowest') {
+                return (b.durationMs !== undefined ? b.durationMs : -1) - (a.durationMs !== undefined ? a.durationMs : -1);
+            }
+            if (ui.timelineSort === 'failures') {
+                const fDiff = (isFail(a.status) ? 0 : 1) - (isFail(b.status) ? 0 : 1);
+                return fDiff !== 0 ? fDiff : ((b.durationMs || -1) - (a.durationMs || -1));
+            }
+            if (ui.timelineSort === 'name') {
+                return formatScenarioTitle(a).localeCompare(formatScenarioTitle(b));
+            }
+            return 0;
+        });
+    }
+
+    function pickBestDefaultTimelineScenario(list) {
+        if (!list || !list.length) { return null; }
+        let best = null;
+        let bestDur = -1;
+        for (const sc of list) {
+            if (sc.steps && sc.steps.length > 0) {
+                const dur = typeof sc.durationMs === 'number' ? sc.durationMs : -1;
+                if (!best || dur > bestDur) {
+                    best = sc;
+                    bestDur = dur;
+                }
+            }
+        }
+        return best || list[0];
+    }
+
+    function getFilteredFailures(run) {
+        if (!run) { return []; }
+        const allFailed = run.scenarios.filter(s => isFail(s.status));
+        const clusters = run.failureClusters || [];
+        const regressionIds = new Set((run.comparisonDelta && run.comparisonDelta.regressionScenarioIds) || []);
+        const activeCluster = clusters.find(cl => cl.id === ui.failureClusterId);
+        const clusterScIds = activeCluster ? new Set(activeCluster.scenarioIds) : null;
+        const q = ui.failureSearch.trim().toLowerCase();
+        return allFailed.filter(sc => {
+            if (ui.regressionsOnly && !regressionIds.has(sc.id)) { return false; }
+            if (clusterScIds && !clusterScIds.has(sc.id)) { return false; }
+            if (!q) { return true; }
+            const failedSt = (sc.steps || []).find(st => isFail(st.status));
+            const errText = ((failedSt && failedSt.error && failedSt.error.message) || (sc.error && sc.error.message) || '');
+            const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + ' ' + errText).toLowerCase();
+            return hay.includes(q);
+        });
+    }
+
+    function renderStepMarkup(st) {
+        const hookLabel = st.hookKind ? ('Hook: ' + st.hookKind) : 'Hook';
+        const hook = st.isHook ? '<span class="meta-pill" style="margin-right:5px;padding:0 6px;font-size:10px;">' + esc(hookLabel) + '</span>' : '';
+        const kw = st.keyword ? '<span class="kw">' + esc(st.keyword) + '</span>' : '';
+        return hook + kw + esc(st.text);
+    }
+
+    function renderStepTextWithKw(stepText) {
+        const str = String(stepText || '');
+        const m = str.match(/^(Given|When|Then|And|But|Dado|Dada|Dados|Dadas|Cuando|Entonces|Y|E|Pero|Soit|Quand|Alors|Et|Mais|Angenommen|Wenn|Dann|Und|Aber|\\*)\\s+(.*)$/i);
+        if (m) {
+            return '<span class="kw">' + esc(m[1]) + '</span>' + esc(m[2]);
+        }
+        return esc(str);
+    }
+
+    function fmtPerfMs(ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) { return '—'; }
+        if (ms === 0) { return '<1ms'; }
+        return fmtMs(ms);
+    }
+
+    function renderPaginationBar(cfg) {
+        const minSize = cfg.sizeOptions && cfg.sizeOptions.length ? cfg.sizeOptions[0] : cfg.pageSize;
+        if (cfg.totalPages <= 1 && cfg.totalItems <= minSize) {
+            return '';
+        }
+        const pages = [];
+        const tp = cfg.totalPages;
+        const cp = cfg.page;
+        if (tp <= 7) {
+            for (let i = 1; i <= tp; i++) { pages.push(i); }
+        } else {
+            pages.push(1);
+            if (cp > 3) { pages.push('...'); }
+            const start = Math.max(2, cp - 1);
+            const end = Math.min(tp - 1, cp + 1);
+            for (let i = start; i <= end; i++) { pages.push(i); }
+            if (cp < tp - 2) { pages.push('...'); }
+            pages.push(tp);
+        }
+
+        const navHtml = tp > 1
+            ? '<div class="pagination-nav" role="navigation" aria-label="Pagination">' +
+                '<button type="button" class="page-btn" data-action="' + esc(cfg.pageAction) + '" data-page="' + (cp - 1) + '"' + (cp <= 1 ? ' disabled' : '') + ' aria-label="Previous page">' + svgIcon('chevronLeft', 12) + '</button>' +
+                pages.map(p => p === '...'
+                    ? '<span class="page-ellipsis">…</span>'
+                    : '<button type="button" class="page-btn' + (p === cp ? ' active' : '') + '" data-action="' + esc(cfg.pageAction) + '" data-page="' + p + '" aria-current="' + (p === cp ? 'page' : 'false') + '">' + p + '</button>'
+                ).join('') +
+                '<button type="button" class="page-btn" data-action="' + esc(cfg.pageAction) + '" data-page="' + (cp + 1) + '"' + (cp >= tp ? ' disabled' : '') + ' aria-label="Next page">' + svgIcon('chevronRight', 12) + '</button>' +
+              '</div>'
+            : '';
+
+        const sizeHtml = cfg.sizeOptions && cfg.sizeAction
+            ? '<select class="page-size-select" data-action="' + esc(cfg.sizeAction) + '" data-view="' + esc(cfg.viewKey || '') + '" aria-label="Items per page">' +
+                cfg.sizeOptions.map(sz =>
+                    '<option value="' + sz + '"' + (cfg.pageSize === sz ? ' selected' : '') + '>' + sz + ' / page</option>'
+                ).join('') +
+              '</select>'
+            : '';
+
+        const rangeLabel = cfg.totalItems > 0
+            ? 'Showing ' + (cfg.startIdx + 1) + '–' + cfg.endIdx + ' of ' + cfg.totalItems + (cfg.unitLabel ? ' ' + cfg.unitLabel : '')
+            : '';
+
+        return '<div class="pagination-bar">' +
+            '<span>' + esc(rangeLabel) + '</span>' +
+            navHtml +
+            sizeHtml +
+        '</div>';
+    }
+
+    function getSelectedScenario(run, preferredFailureOnly) {
+        if (!run || !run.scenarios.length) { return null; }
+        const pool = preferredFailureOnly ? run.scenarios.filter(s => isFail(s.status)) : run.scenarios;
+        if (!pool.length) { return null; }
+        if (snapshot.selection.scenarioId) {
+            const found = pool.find(s => s.id === snapshot.selection.scenarioId);
+            if (found) { return found; }
+        }
+        return pool[0];
+    }
+
+    function getOutlineSiblings(run, sc) {
+        if (!run || !sc || !sc.isOutlineExample) { return []; }
+        return run.scenarios.filter(other =>
+            other.isOutlineExample &&
+            other.featureId === sc.featureId &&
+            other.scenarioName === sc.scenarioName
+        );
+    }
+
+    function timingProvenanceLabel(src) {
+        if (src === 'framework') { return 'Framework-measured'; }
+        if (src === 'observed') { return 'Observed'; }
+        if (src === 'estimated') { return 'Estimated'; }
+        if (src === 'mixed') { return 'Mixed timing'; }
+        return 'Timing unavailable';
+    }
+
+    function getActiveOutlineView(run, selected) {
+        if (!run || !selected || !selected.isOutlineExample) { return null; }
+        const outlineKey = run.outlineKeyByScenarioId && run.outlineKeyByScenarioId[selected.id];
+        const view = (outlineKey && run.outlineResultsByKey && run.outlineResultsByKey[outlineKey])
+            || (run.outlineResultsByScenarioId && run.outlineResultsByScenarioId[selected.id]);
+        if (!view || !view.blocks || view.blocks.length === 0) { return null; }
+        return { key: outlineKey || (view.featureId + '::' + view.scenarioName), view };
+    }
+
+    function getFilteredOutlineEntries(view, outlineKey) {
+        const q = (ui.outlineSearch || '').trim().toLowerCase();
+        const stFilter = ui.outlineStatusFilter || 'all';
+        const entries = [];
+        let globalIdx = 0;
+        for (let bIdx = 0; bIdx < view.blocks.length; bIdx++) {
+            const block = view.blocks[bIdx];
+            const rows = block.rows || [];
+            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+                const row = rows[rIdx];
+                globalIdx++;
+                if (stFilter !== 'all') {
+                    if (stFilter === 'failed') {
+                        if (!isFail(row.status)) { continue; }
+                    } else if (row.status !== stFilter) {
+                        continue;
+                    }
+                }
+                if (q) {
+                    const rowVals = Array.isArray(row.values) ? row.values.join(' ') : '';
+                    const hay = (block.groupName + ' ' + row.status + ' ' + (row.line ? 'L' + row.line : '') + ' ' + rowVals).toLowerCase();
+                    if (!hay.includes(q)) { continue; }
+                }
+                entries.push({
+                    block,
+                    blockIdx: bIdx,
+                    row,
+                    rowIdx: rIdx,
+                    globalRowNumber: globalIdx,
+                    rowKey: outlineKey + '::b' + bIdx + '::r' + rIdx + '::' + row.scenarioId
+                });
+            }
+        }
+        return entries;
+    }
+
+    function renderOutlineResultsCard(run, selected) {
+        const activeOutline = getActiveOutlineView(run, selected);
+        if (!activeOutline) { return ''; }
+        const outlineKey = activeOutline.key;
+        const view = activeOutline.view;
+
+        if (ui.outlineLastKey !== outlineKey) {
+            ui.outlineLastKey = outlineKey;
+            ui.outlinePage = 1;
+            ui.outlineLastAutoSelectionId = null;
+        }
+
+        const filteredEntries = getFilteredOutlineEntries(view, outlineKey);
+        const hasOutlineFilter = Boolean((ui.outlineSearch && ui.outlineSearch.trim()) || (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all'));
+        const pageSize = Math.max(10, Math.min(200, ui.outlinePageSize || 50));
+        const totalFiltered = filteredEntries.length;
+        const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+
+        const selectedFilteredIdx = filteredEntries.findIndex(e => e.row.scenarioId === selected.id);
+        const selectedPage = selectedFilteredIdx >= 0 ? (Math.floor(selectedFilteredIdx / pageSize) + 1) : -1;
+        if (selectedPage > 0 && ui.outlineLastAutoSelectionId !== selected.id) {
+            ui.outlinePage = selectedPage;
+            ui.outlineLastAutoSelectionId = selected.id;
+        }
+
+        const curPage = Math.max(1, Math.min(totalPages, ui.outlinePage || 1));
+        ui.outlinePage = curPage;
+        const startIdx = (curPage - 1) * pageSize;
+        const pageEntries = filteredEntries.slice(startIdx, startIdx + pageSize);
+
+        const selectedHiddenByOutlineFilter = Boolean(hasOutlineFilter && selectedFilteredIdx === -1);
+        const selectedOnOtherPage = Boolean(selectedPage > 0 && selectedPage !== curPage);
+        const maxCellChars = getOutlineCellMaxChars();
+
+        const controlsHtml = (view.totalRows > 10 || hasOutlineFilter)
+            ? '<div class="outline-toolbar">' +
+                '<div class="outline-toolbar-left">' +
+                    '<span class="search-wrap" style="min-width:170px;max-width:280px;">' +
+                        '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
+                        '<input class="search-input" type="search" placeholder="Filter Examples rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
+                        (ui.outlineSearch
+                            ? '<button type="button" class="search-clear-btn" data-action="clear-outline-search" aria-label="Clear table search" title="Clear search">×</button>'
+                            : '') +
+                    '</span>' +
+                    '<select class="run-select" style="min-width:96px;max-width:130px;" data-action="outline-status-filter" aria-label="Filter Examples row status">' +
+                        ['all', 'passed', 'failed', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].map(st =>
+                            '<option value="' + st + '"' + (ui.outlineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
+                        ).join('') +
+                    '</select>' +
+                    (hasOutlineFilter ? '<button type="button" class="btn compact" data-action="reset-outline-filters">Clear Filter</button>' : '') +
+                '</div>' +
+                '<div class="outline-toolbar-right">' +
+                    (selectedOnOtherPage
+                        ? '<button type="button" class="btn compact" data-action="outline-jump-selected" data-page="' + selectedPage + '" title="Jump to the page containing the selected Examples row">Go to Selected (p. ' + selectedPage + ')</button>'
+                        : '') +
+                    '<span class="map-count-pill">' + esc(hasOutlineFilter ? (totalFiltered + ' of ' + view.totalRows + ' rows') : (view.totalRows + ' rows')) + '</span>' +
+                '</div>' +
+              '</div>'
+            : '';
+
+        const hiddenSelectionBanner = selectedHiddenByOutlineFilter
+            ? '<div class="banner warning" role="status" style="margin-bottom:8px;"><div>Selected row <strong>' + esc(formatScenarioTitle(selected)) + '</strong> is hidden by the table filter. Selection and step timeline remain preserved.</div><button type="button" class="btn compact" data-action="reset-outline-filters">Clear Table Filter</button></div>'
+            : '';
+
+        // Group only the current page's bounded rows by Examples block so DOM size stays O(pageSize)
+        const groupedPageBlocks = [];
+        const groupedByIdx = new Map();
+        for (let i = 0; i < pageEntries.length; i++) {
+            const entry = pageEntries[i];
+            let bucket = groupedByIdx.get(entry.blockIdx);
+            if (!bucket) {
+                bucket = { block: entry.block, blockIdx: entry.blockIdx, entries: [] };
+                groupedByIdx.set(entry.blockIdx, bucket);
+                groupedPageBlocks.push(bucket);
+            }
+            bucket.entries.push({ entry, filteredIndex: startIdx + i });
+        }
+
+        const hasSelectedInPage = pageEntries.some(e => e.row.scenarioId === selected.id);
+        let rovingAssigned = false;
+
+        const blocksHtml = groupedPageBlocks.length === 0
+            ? '<div style="color:var(--ei-muted);font-size:12px;padding:10px 2px;">No Examples rows match the current table filter.</div>'
+            : groupedPageBlocks.map(bucket => {
+                const block = bucket.block;
+                const countsBits = [];
+                if (block.passedCount > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + block.passedCount + ' passed</span>'); }
+                if (block.failedCount > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + block.failedCount + ' failed</span>'); }
+                if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
+                if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
+
+                const blockLineBtn = (view.featureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number')
+                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri) + '" data-line="' + esc(block.groupLine) + '" title="Open Examples block in feature file">L' + esc(block.groupLine) + '</button>'
+                    : '';
+
+                const headerColsHtml = block.columns.map(col => '<th scope="col">' + esc(col) + '</th>').join('');
+                const colCount = block.columns.length + 4;
+                const rowsHtml = bucket.entries.map(({ entry, filteredIndex }) => {
+                    const row = entry.row;
+                    const isSel = row.scenarioId === selected.id;
+                    let isTabStop = false;
+                    if (isSel) {
+                        isTabStop = true;
+                        rovingAssigned = true;
+                    } else if (!hasSelectedInPage && !rovingAssigned) {
+                        isTabStop = true;
+                        rovingAssigned = true;
+                    }
+                    const cellsHtml = block.columns.map((_, colIdx) => {
+                        const rawVal = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
+                        const displayVal = formatBoundedCellText(rawVal, maxCellChars);
+                        const titleVal = formatBoundedTooltip(rawVal);
+                        return '<td><span class="outline-cell-val" title="' + esc(titleVal) + '">' + esc(displayVal) + '</span></td>';
+                    }).join('');
+                    const navTitle = row.sourceFreshness && row.sourceFreshness.state === 'deleted'
+                        ? 'Source file was deleted after this execution'
+                        : (row.sourceFreshness && row.sourceFreshness.state === 'modified'
+                            ? ('Source file edited since this run — recorded line ' + row.line + ' may be stale')
+                            : (row.canNavigate
+                                ? ('Open exact Examples row (line ' + row.line + ')')
+                                : 'Source navigation unavailable for this row'));
+                    const rerunTitle = row.canRerun
+                        ? 'Rerun this Examples row via TestController'
+                        : (!snapshot.isWorkspaceTrusted
+                            ? 'Disabled in untrusted workspace'
+                            : (run.isActive
+                                ? 'Unavailable while run is active'
+                                : (!run.capabilities.outlineExampleGranularity
+                                    ? 'Row-level rerun unsupported by framework'
+                                    : 'Source file unavailable')));
+                    const debugTitle = row.canDebug
+                        ? 'Debug this Examples row'
+                        : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
+                    return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
+                        'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + esc(entry.rowKey) + '" ' +
+                        'data-scenario-id="' + esc(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
+                        'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
+                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (row.line ? ' · L' + row.line : '') + '</button></td>' +
+                        '<td><span class="meta-pill status-' + esc(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                        cellsHtml +
+                        '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
+                        '<td><div class="outline-row-actions">' +
+                            '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri || '') + '" data-line="' + esc(row.line || 1) + '"' + (row.canNavigate ? '' : ' disabled') + ' title="' + esc(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + esc(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + esc(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
+                        '</div></td>' +
+                    '</tr>';
+                }).join('');
+
+                return '<div class="outline-block" data-block-index="' + bucket.blockIdx + '" aria-label="' + esc(block.groupName) + '">' +
+                    '<div class="outline-block-header">' +
+                        '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
+                        '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
+                    '</div>' +
+                    '<div class="outline-table-wrap">' +
+                        '<table class="outline-table" role="grid" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
+                            '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col">Duration</th><th scope="col">Actions</th></tr></thead>' +
+                            '<tbody>' + rowsHtml + '</tbody>' +
+                        '</table>' +
+                    '</div>' +
+                '</div>';
+            }).join('');
+
+        const outlinePaginationHtml = renderPaginationBar({
+            page: curPage,
+            totalPages,
+            startIdx,
+            endIdx: startIdx + pageEntries.length,
+            totalItems: totalFiltered,
+            unitLabel: 'rows',
+            pageAction: 'outline-page',
+            sizeAction: 'outline-page-size',
+            viewKey: 'outline',
+            pageSize,
+            sizeOptions: [25, 50, 100, 200]
+        });
+
+        return '<section class="section-card outline-results-card" aria-label="Scenario Outline Results">' +
+            '<div class="section-header" style="margin-bottom:8px;">' +
+                '<h3 class="section-title">Scenario Outline Results <span style="font-weight:400;color:var(--ei-muted);">(' + view.totalRows + ' row' + (view.totalRows === 1 ? '' : 's') + ' · ' + view.blocks.length + ' Examples block' + (view.blocks.length === 1 ? '' : 's') + ')</span></h3>' +
+                (view.isPartialSelection
+                    ? '<span class="meta-pill delta-warn" title="Only a subset of rows was selected for this run">Partial selection</span>'
+                    : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row (or use ↑/↓/PageUp/PageDown/Home/End)</span>') +
+            '</div>' +
+            controlsHtml +
+            hiddenSelectionBanner +
+            blocksHtml +
+            outlinePaginationHtml +
+        '</section>';
+    }
+
+    function renderSiblingStrip(run, sc, targetTab) {
+        const siblings = getOutlineSiblings(run, sc);
+        if (siblings.length <= 1) { return ''; }
+        const maxInline = ui.siblingsExpanded ? Math.min(siblings.length, 100) : 10;
+        let visible = siblings.slice(0, maxInline);
+        if (!visible.some(s => s.id === sc.id)) {
+            visible = visible.slice(0, maxInline - 1).concat([sc]);
+        }
+        const hiddenCount = Math.max(0, siblings.length - visible.length);
+        return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
+            '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">Outline Examples (' + siblings.length + '):</span>' +
+            visible.map(sib =>
+                '<button type="button" class="sibling-pill ' + esc(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
+                    'data-action="' + (targetTab === 'failures' && isFail(sib.status) ? 'open-failure-scenario' : 'open-timeline-scenario') + '" ' +
+                    'data-scenario-id="' + esc(sib.id) + '" title="' + esc(formatScenarioTitle(sib) + ' · ' + statusLabel(sib.status)) + '">' +
+                    statusSymbol(sib.status) + ' ' + esc(formatBoundedCellText(sib.exampleLabel || 'Row', 48)) +
+                '</button>'
+            ).join('') +
+            (hiddenCount > 0 && !ui.siblingsExpanded
+                ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">+' + hiddenCount + ' more</button>'
+                : (ui.siblingsExpanded && hiddenCount > 0
+                    ? '<span style="font-size:11px;color:var(--ei-muted);margin-left:4px;">+' + hiddenCount + ' more in Scenario Outline Results table</span><button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>'
+                    : (siblings.length > 10 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : ''))) +
+        '</div>';
+    }
+
+    function svgIcon(name, size) {
+        const s = size || 13;
+        const paths = {
+            pulse: '<path d="M3 13H7.5L10 6.5L13.5 17.5L16 11L18 13H21"/>',
+            refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+            copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+            check: '<polyline points="20 6 9 17 4 12"/>',
+            terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+            beaker: '<path d="M9 3h6M10 3v5.5L5.2 17.8A2 2 0 0 0 7 20.5h10a2 2 0 0 0 1.8-2.7L14 8.5V3"/>',
+            search: '<circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/>',
+            play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+            bug: '<rect x="7" y="8" width="10" height="11" rx="5"/><path d="M9 8V6a3 3 0 0 1 6 0v2M4 13h3M17 13h3M5 9l2.5 1.5M19 9l-2.5 1.5M5 18l2.5-1.5M19 18l-2.5-1.5"/>',
+            file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+            code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+            alert: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
+            chevronLeft: '<polyline points="15 18 9 12 15 6"/>',
+            chevronRight: '<polyline points="9 18 15 12 9 6"/>',
+            chevronDown: '<polyline points="6 9 12 15 18 9"/>',
+            clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+            zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+            activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+            info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>'
+        };
+        const body = paths[name] || '';
+        return '<span class="ico" aria-hidden="true"><svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg></span>';
+    }
+
+    function flashCopiedButton(btn) {
+        if (!btn) { return; }
+        const origHtml = btn.getAttribute('data-orig-html') || btn.innerHTML;
+        btn.setAttribute('data-orig-html', origHtml);
+        btn.classList.add('copied');
+        btn.innerHTML = svgIcon('check', 12) + '<span>Copied</span>';
+        setTimeout(() => {
+            btn.classList.remove('copied');
+            btn.innerHTML = origHtml;
+        }, 1500);
+    }
+
+    function renderUnifiedToolbar(run) {
+        const runs = snapshot.runs || [];
+        const activeTab = snapshot.selection.tab || 'overview';
+        const failCount = run ? run.counts.failedTotal : 0;
+
+        const tabDef = [
+            { id: 'overview', label: 'Overview', badge: run ? String(run.counts.total) : '', title: run ? (run.counts.discovered !== run.counts.selected ? ('Overview: ' + run.counts.discovered + ' discovered / ' + run.counts.selected + ' selected') : ('Overview: ' + run.counts.total + ' executable cases')) : '' },
+            { id: 'timeline', label: 'Timeline', badge: run ? String(run.counts.discovered) : '', title: run ? ('Timeline: ' + run.counts.discovered + ' recorded scenario' + (run.counts.discovered === 1 ? '' : 's')) : '' },
+            { id: 'failures', label: 'Failures', badge: String(failCount), isFail: failCount > 0, title: 'Failures: ' + failCount + ' failed or errored' }
+        ];
+
+        const statusPill = run
+            ? '<span class="meta-pill status-' + esc(run.status) + '" title="' + esc(run.status === 'errored' ? 'Test runner process exited with an error before completing scenarios' : ('Execution status: ' + runStatusLabel(run.status))) + '" aria-label="Execution status: ' + esc(runStatusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(runStatusLabel(run.status)) + '</span>'
+            : '';
+
+        const outPressed = snapshot.selection.showOutput ? 'true' : 'false';
+
+        let pickerHtml = '<span style="font-weight:600;font-size:13px;letter-spacing:-0.01em;">Execution Inspector</span>';
+        if (runs.length > 0 && run) {
+            const triggerTitle = 'Run #' + run.sequenceNumber + ' · ' + run.name + ' (' + runStatusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')';
+            const menuItemsHtml = ui.runPickerOpen
+                ? '<div class="run-picker-menu" role="listbox" aria-label="Execution history">' +
+                    runs.map((r, idx) => {
+                        const isSel = r.id === run.id;
+                        const rFail = r.counts.failedTotal;
+                        const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
+                        const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
+                        return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + esc(r.id) + '">' +
+                            '<span class="run-dot ' + esc(r.status) + '" style="margin-top:5px;"></span>' +
+                            '<span class="run-picker-item-body">' +
+                                '<span class="run-picker-item-top">' +
+                                    '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
+                                    '<span class="run-picker-item-title">' + esc(r.name) + '</span>' +
+                                    '<span class="meta-pill ' + badgeCls + '" style="padding:0 6px;font-size:10px;margin-left:auto;">' + badgeText + '</span>' +
+                                '</span>' +
+                                '<div class="run-picker-item-sub">' +
+                                    r.counts.passed + ' passed' +
+                                    (rFail > 0 ? ' · <span style="color:var(--ei-failed);font-weight:600;">' + rFail + ' failed</span>' : '') +
+                                    (r.counts.skipped > 0 ? ' · ' + r.counts.skipped + ' skipped' : '') +
+                                    (r.counts.notExecuted > 0 ? ' · ' + r.counts.notExecuted + ' not executed' : '') +
+                                    (r.counts.unknown > 0 ? ' · ' + r.counts.unknown + ' unknown' : '') +
+                                    (r.counts.cancelled > 0 ? ' · ' + r.counts.cancelled + ' cancelled' : '') +
+                                    ' · ' + esc(fmtMs(r.durationMs)) +
+                                    ' · ' + esc(new Date(r.startTime).toLocaleTimeString()) +
+                                '</div>' +
+                            '</span>' +
+                            (isSel ? '<span style="color:var(--ei-focus);margin-top:3px;">' + svgIcon('check', 13) + '</span>' : '') +
+                        '</button>';
+                    }).join('') +
+                  '</div>'
+                : '';
+
+            pickerHtml = '<div class="run-picker-wrap">' +
+                '<button type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" title="' + esc(triggerTitle) + '">' +
+                    '<span class="run-dot ' + esc(run.status) + '"></span>' +
+                    '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
+                    '<span class="run-picker-name">' + esc(run.name) + '</span>' +
+                    '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +
+                '</button>' +
+                menuItemsHtml +
+            '</div>';
+        }
+
+        return '<header class="unified-bar">' +
+            '<div class="bar-left">' +
+                '<span class="brand-mark" title="Gherkin Execution Inspector">' + svgIcon('pulse', 14) + '</span>' +
+                pickerHtml +
+                statusPill +
+                (run && run.isHistorical ? '<span class="meta-pill historical" title="Viewing a retained in-memory historical run">History</span>' : '') +
+            '</div>' +
+            '<nav class="bar-center" aria-label="Inspector sections">' +
+                '<div class="segmented-control" role="tablist">' +
+                    tabDef.map(t =>
+                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
+                            '<span>' + esc(t.label) + '</span>' +
+                            (t.badge ? '<span class="seg-badge' + (t.isFail ? ' has-failures' : '') + '">' + esc(t.badge) + '</span>' : '') +
+                        '</button>'
+                    ).join('') +
+                '</div>' +
+            '</nav>' +
+            '<div class="bar-right">' +
+                (run ? '<button class="btn icon-pill" type="button" data-action="export-markdown" data-run-id="' + esc(run.id) + '" title="Copy Markdown summary for PRs or chat" aria-label="Copy Markdown summary">' + svgIcon('copy', 13) + '<span class="btn-label">Summary</span></button>' : '') +
+                '<button class="btn icon-pill" type="button" data-action="toggle-output" aria-pressed="' + outPressed + '" title="' + esc(run && run.availability && run.availability.executionLogs === 'unsupported' && !(run.lateDiagnostics && run.lateDiagnostics.length > 0) ? 'Execution logs are not supported by this framework' : 'Toggle execution output drawer') + '" aria-label="Toggle execution output">' + svgIcon('terminal', 13) + '<span class="btn-label">Output</span></button>' +
+                (snapshot.isExecutionSidebarVisible === false
+                    ? '<button class="btn icon-pill" type="button" data-action="open-execution-sidebar" title="Return to Gherkin Execution analysis sidebar" aria-label="Return to Gherkin Execution sidebar">' + svgIcon('pulse', 13) + '<span class="btn-label">Execution</span></button>'
+                    : '<button class="btn icon-pill" type="button" data-action="open-testing-view" title="Switch sidebar to native VS Code Testing view" aria-label="Open Testing view">' + svgIcon('beaker', 13) + '<span class="btn-label">Testing</span></button>') +
+            '</div>' +
+        '</header>';
+    }
+
+    function renderEmptyState() {
+        return '<div class="empty-state">' +
+            '<span class="brand-mark" style="width:42px;height:42px;border-radius:12px;margin:0 auto;" aria-hidden="true">' +
+                '<svg width="22" height="22" viewBox="0 0 24 24" fill="none">' +
+                    '<path d="M3 13H7.5L10 6.5L13.5 17.5L16 11L18 13H21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+                '</svg>' +
+            '</span>' +
+            '<h2>Don’t Just Run Your Tests. Understand Them.</h2>' +
+            '<p>Launch any feature, scenario, or Scenario Outline example from the native VS Code Testing view to explore live pass rates, execution maps, step waterfalls, and clustered failures here.</p>' +
+            '<button class="btn primary" type="button" data-action="open-testing-view">Open Native Testing View</button>' +
+        '</div>';
+    }`;
+}

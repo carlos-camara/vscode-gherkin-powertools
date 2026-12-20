@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { discoveryService } from './discovery';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { getUriBaseName } from './utils/sourceNavigation';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { logger } from './logger';
 
 export type EnvironmentSymbolKind = 'hook' | 'fixture';
@@ -209,18 +211,44 @@ export function matchEnvironmentSymbolsForTag(
  * Indexes Behave `environment.py` files across the workspace for Tag Hover & Go-to-Definition.
  */
 export class EnvironmentIndexService implements vscode.Disposable {
+    private static readonly MAX_CACHE_ENTRIES = 100;
     private cache = new Map<string, EnvironmentSymbol[]>();
+    private fileGenerations = new Map<string, number>();
+    private clearGeneration = 0;
     private initialized = false;
     private initPromise: Promise<void> | null = null;
     private watcher?: vscode.FileSystemWatcher;
+    private watcherDisposables: vscode.Disposable[] = [];
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
+
+    private bumpFileGeneration(key: string): number {
+        const next = (this.fileGenerations.get(key) ?? 0) + 1;
+        this.fileGenerations.set(key, next);
+        return next;
+    }
+
+    public get cacheSize(): number {
+        return this.cache.size;
+    }
+
+    public get activeSubscriptionCount(): number {
+        return (this.watcher ? 1 : 0) + this.watcherDisposables.length + (this.eventBusDisposable ? 1 : 0);
+    }
 
     public setEventBus(eventBus: WorkspaceEventBus): void {
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        if (this.disposed) {
+            return;
+        }
         this.eventBusDisposable = eventBus.onEvent(e => {
+            if (this.disposed) {
+                return;
+            }
             if (e.type === 'textDocumentChanged' || e.type === 'textDocumentOpened') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
-                if (doc.uri.fsPath.endsWith('environment.py')) {
+                if (getUriBaseName(doc.uri) === 'environment.py') {
                     this.updateFromText(doc.uri, doc.getText());
                 }
             }
@@ -228,13 +256,52 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public startWatcher(): void {
-        if (this.watcher) return;
-        this.watcher = vscode.workspace.createFileSystemWatcher('**/environment.py');
-        this.watcher.onDidCreate(uri => { void this.updateFile(uri); });
-        this.watcher.onDidChange(uri => { void this.updateFile(uri); });
-        this.watcher.onDidDelete(uri => {
-            this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
-        });
+        if (this.disposed || this.watcher) return;
+        const watcher = vscode.workspace.createFileSystemWatcher('**/environment.py');
+        this.watcher = watcher;
+        const candidates: Array<vscode.Disposable | undefined> = [
+            watcher.onDidCreate(uri => { if (!this.disposed) { void this.updateFile(uri); } }),
+            watcher.onDidChange(uri => { if (!this.disposed) { void this.updateFile(uri); } }),
+            watcher.onDidDelete(uri => {
+                if (!this.disposed) {
+                    this.removeFile(uri);
+                }
+            })
+        ];
+        for (const sub of candidates) {
+            if (sub && typeof sub.dispose === 'function') {
+                this.watcherDisposables.push(sub);
+            }
+        }
+    }
+
+    public removeFile(uri: vscode.Uri): void {
+        const key = ResourceIdentity.getCanonicalUriString(uri);
+        this.bumpFileGeneration(key);
+        this.cache.delete(key);
+    }
+
+    public removeUnderRoot(rootUri: vscode.Uri): boolean {
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+        let removedAny = false;
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+            }
+        }
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.cache.delete(key);
+                removedAny = true;
+            }
+        }
+        return removedAny;
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        this.removeUnderRoot(folderUri);
     }
 
     public async ensureInitialized(): Promise<void> {
@@ -257,40 +324,85 @@ export class EnvironmentIndexService implements vscode.Disposable {
     }
 
     public async updateFile(uri: vscode.Uri): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        const key = ResourceIdentity.getCanonicalUriString(uri);
+        const expectedGen = this.bumpFileGeneration(key);
+        const expectedClear = this.clearGeneration;
         try {
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(
+                d => ResourceIdentity.getCanonicalUriString(d.uri) === key
+            );
             const text = openDoc
                 ? openDoc.getText()
                 : new TextDecoder('utf8').decode(await vscode.workspace.fs.readFile(uri));
-            this.updateFromText(uri, text);
+            if (this.disposed || this.clearGeneration !== expectedClear || this.fileGenerations.get(key) !== expectedGen) {
+                return;
+            }
+            this.applyParsedText(key, uri, text);
         } catch {
-            this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+            if (this.disposed || this.clearGeneration !== expectedClear || this.fileGenerations.get(key) !== expectedGen) {
+                return;
+            }
+            this.cache.delete(key);
         }
     }
 
     public updateFromText(uri: vscode.Uri, text: string): void {
+        if (this.disposed) {
+            return;
+        }
         const key = ResourceIdentity.getCanonicalUriString(uri);
-        const symbols = parseEnvironmentFile(text, uri);
-        this.cache.set(key, symbols);
+        this.bumpFileGeneration(key);
+        this.applyParsedText(key, uri, text);
     }
 
-    public async getAllSymbols(): Promise<EnvironmentSymbol[]> {
+    private applyParsedText(key: string, uri: vscode.Uri, text: string): void {
+        const symbols = parseEnvironmentFile(text, uri);
+        this.cache.delete(key);
+        this.cache.set(key, symbols);
+        if (this.cache.size > EnvironmentIndexService.MAX_CACHE_ENTRIES) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest) {
+                this.cache.delete(oldest);
+            }
+        }
+    }
+
+    public async getAllSymbols(scopeUri?: vscode.Uri): Promise<EnvironmentSymbol[]> {
         await this.ensureInitialized();
         const all: EnvironmentSymbol[] = [];
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const list of this.cache.values()) {
-            all.push(...list);
+            for (const sym of list) {
+                if (!isAllowed || isAllowed(sym.uri)) {
+                    all.push(sym);
+                }
+            }
         }
         return all;
     }
 
-    public async getSymbolsForTag(tagName: string): Promise<EnvironmentSymbol[]> {
-        const all = await this.getAllSymbols();
+    public async getSymbolsForTag(tagName: string, scopeUri?: vscode.Uri): Promise<EnvironmentSymbol[]> {
+        const all = await this.getAllSymbols(scopeUri);
         return matchEnvironmentSymbolsForTag(all, tagName);
     }
 
     public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        while (this.watcherDisposables.length > 0) {
+            this.watcherDisposables.pop()?.dispose();
+        }
         this.watcher?.dispose();
+        this.watcher = undefined;
+        this.clearGeneration++;
+        this.fileGenerations.clear();
         this.cache.clear();
         this.initialized = false;
         this.initPromise = null;

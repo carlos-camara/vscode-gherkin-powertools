@@ -2,7 +2,6 @@
 import { Command } from 'commander';
 import * as vscode from 'vscode';
 import * as path from 'path';
-import * as fs from 'fs';
 
 // Core engines shared with the VS Code extension
 import { SymbolCache, FeatureCache } from '../cache';
@@ -13,6 +12,7 @@ import { AntiPatternEngine } from '../antiPatternEngine';
 import { calculateHealthMetrics } from '../statistics';
 import { GherkinFormattingEditProvider } from '../formatter';
 import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from '../configuration';
+import { resolveNodeProjectConfig } from '../projectConfigResolution';
 import { SuppressionEngine } from '../suppressions';
 import {
     applySuppressionsToAntiPatterns,
@@ -26,29 +26,7 @@ import pkg from '../../package.json';
 class NodeConfigurationLoader implements ConfigurationLoader {
     async load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null> {
         if (!workspaceFolder) return null;
-
-        try {
-            const configPath = path.join(workspaceFolder.uri.fsPath, '.gherkin-powertoolsrc.json');
-            if (!fs.existsSync(configPath)) {
-                return null;
-            }
-
-            const content = await fs.promises.readFile(configPath, 'utf8');
-            let parsed = null;
-            try {
-                parsed = JSON.parse(content);
-            } catch {
-                // Return content anyway for diagnostics
-            }
-
-            return {
-                content,
-                parsed,
-                uri: vscode.Uri.file(configPath)
-            };
-        } catch {
-            return null;
-        }
+        return resolveNodeProjectConfig(workspaceFolder.uri.fsPath);
     }
 }
 
@@ -61,6 +39,13 @@ program
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
     .version(CLI_VERSION);
 
+function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
+    const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
+    if (status.category !== 'ok' && status.category !== 'not_found') {
+        console.error(`[Warning] Project configuration (${status.category}): ${status.message || status.code || 'using defaults'}`);
+    }
+}
+
 async function initializeEngines(silent: boolean = false) {
     if (!silent) {
         console.error('[Info] Initializing Workspace Engine...');
@@ -69,6 +54,7 @@ async function initializeEngines(silent: boolean = false) {
     const configLoader = new NodeConfigurationLoader();
     const configService = new ConfigurationService(diagCollection, configLoader);
     await configService.initialize();
+    warnCliConfigStatus(configService, process.cwd());
 
     discoveryService.configService = configService;
     featureDiscoveryService.configService = configService;
@@ -198,6 +184,7 @@ program.command('format')
             const configLoader = new NodeConfigurationLoader();
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
+            warnCliConfigStatus(configService, process.cwd());
             const formatter = new GherkinFormattingEditProvider(configService);
 
             let targetFiles: vscode.Uri[] = [];

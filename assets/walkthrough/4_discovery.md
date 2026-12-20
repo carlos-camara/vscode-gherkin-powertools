@@ -41,7 +41,8 @@ Exclude noise (e.g. virtual environments) to keep the cache fast:
     "**/node_modules/**",
     "**/.venv/**",
     "**/venv/**",
-    "**/env/**"
+    "**/env/**",
+    "**/.git/**"
 ]
 ```
 

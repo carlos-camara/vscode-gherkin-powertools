@@ -1,65 +1,55 @@
 import * as vscode from 'vscode';
-import { SymbolCache, FeatureCache, StepDefinition } from './cache';
+import {
+    SymbolCache,
+    FeatureCache,
+    StepDefinition,
+    findScenarioForLine,
+    resolveOutlineStepWithMatcher
+} from './cache';
 import { dialectService } from './dialect';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService } from './environmentIndex';
 import { astRepository } from './ast';
+import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
+import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
- * `Examples` data row, returns a rendered Gherkin preview with `<placeholder>` values interpolated.
+ * `Examples` data row, returns a rendered Gherkin preview with inherited Feature/Rule
+ * `Background` steps in exact execution order followed by interpolated Scenario steps.
  */
 export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: number): { title: string; rendered: string } | null {
-    if (!docAST?.feature?.children) return null;
-    const targetOneBasedLine = zeroBasedLine + 1;
-
-    const scenarios: any[] = [];
-    for (const child of docAST.feature.children) {
-        if (child.scenario) scenarios.push(child.scenario);
-        if (child.rule?.children) {
-            for (const rc of child.rule.children) {
-                if (rc.scenario) scenarios.push(rc.scenario);
-            }
-        }
+    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine);
+    if (!expanded) {
+        return null;
     }
 
-    for (const scenario of scenarios) {
-        if (!scenario.examples || scenario.examples.length === 0) continue;
-        for (const ex of scenario.examples) {
-            const headers: string[] = (ex.tableHeader?.cells || []).map((c: any) => c.value);
-            const rows: any[] = ex.tableBody || [];
-            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-                const row = rows[rIdx];
-                if (row.location?.line === targetOneBasedLine) {
-                    const values: string[] = (row.cells || []).map((c: any) => c.value);
-                    const substitutions = new Map<string, string>();
-                    for (let c = 0; c < headers.length; c++) {
-                        substitutions.set(headers[c], values[c] ?? '');
-                    }
+    const lines: string[] = [];
+    if (expanded.ruleName) {
+        lines.push(`# Rule: ${expanded.ruleName}`);
+    }
+    lines.push(`Scenario: ${expanded.renderedScenarioName}`);
 
-                    const replacePlaceholders = (text: string): string => {
-                        return text.replace(/<([^<>]+)>/g, (full, key: string) =>
-                            substitutions.has(key) ? substitutions.get(key)! : full
-                        );
-                    };
-
-                    const renderedName = replacePlaceholders(scenario.name || 'Unnamed Scenario');
-                    const lines: string[] = [`Scenario: ${renderedName}`];
-                    for (const step of scenario.steps || []) {
-                        const kw = step.keyword || '';
-                        const txt = replacePlaceholders(step.text || '');
-                        lines.push(`    ${kw}${txt}`);
-                    }
-                    return {
-                        title: `Scenario Outline Preview — Row ${rIdx + 1}`,
-                        rendered: lines.join('\n')
-                    };
-                }
-            }
+    if (expanded.featureBackgroundSteps.length > 0) {
+        lines.push('    # Inherited from Feature Background');
+        for (const step of expanded.featureBackgroundSteps) {
+            lines.push(`    ${step.keyword}${step.text}`);
         }
     }
+    if (expanded.ruleBackgroundSteps.length > 0) {
+        lines.push(`    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}`);
+        for (const step of expanded.ruleBackgroundSteps) {
+            lines.push(`    ${step.keyword}${step.text}`);
+        }
+    }
+    for (const step of expanded.authoredSteps) {
+        lines.push(`    ${step.keyword}${step.text}`);
+    }
 
-    return null;
+    return {
+        title: `Scenario Outline Preview — Row ${expanded.rowIndex + 1}`,
+        rendered: lines.join('\n')
+    };
 }
 
 export class GherkinHoverProvider implements vscode.HoverProvider {
@@ -93,7 +83,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
 
             if (this.environmentIndex) {
-                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName);
+                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
                 if (envSymbols.length > 0) {
                     hoverContent.supportThemeIcons = true;
                     hoverContent.appendMarkdown(`\n\n---\n\n**Behave Hooks & Fixtures (\`environment.py\`)**\n\n`);
@@ -143,16 +133,89 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
 
         const stepText = match[2].trim();
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+        const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
+        if (_token.isCancellationRequested) {
+            return undefined;
+        }
 
-        const stepDefs: StepDefinition[] = await this.symbolCache.getStepDefinitions(stepText, semanticType);
+        const resolution = await resolveOutlineStepWithMatcher(
+            stepText,
+            semanticType,
+            (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
+            scenario
+        );
+        const stepDefs: StepDefinition[] = [...resolution.uniqueDefinitions];
 
-        if (_token.isCancellationRequested || stepDefs.length === 0) {
+        const hasOutlineSummary =
+            resolution.rowOutcomes.length > 0 &&
+            (resolution.unresolvedRowCount > 0 ||
+                resolution.ambiguousRowCount > 0 ||
+                resolution.missingPlaceholderRowCount > 0 ||
+                resolution.expansion.isIncomplete ||
+                stepDefs.length > 1);
+
+        const unsupportedInScope =
+            stepDefs.length === 0 && typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
+                : [];
+
+        if (_token.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length === 0)) {
             return undefined; // No underlying implementation found
         }
 
         // Construct Hover Markdown
         const hoverContent = new vscode.MarkdownString();
         hoverContent.supportThemeIcons = true;
+
+        if (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length > 0) {
+            hoverContent.appendMarkdown(
+                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched \`${stepText}\`, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
+            );
+            for (const uDef of unsupportedInScope.slice(0, 5)) {
+                const uLine = uDef.decoratorRange ? uDef.decoratorRange.start.line + 1 : 1;
+                const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
+                const diagnosis = describeUnsupportedMatcher(uDef);
+                hoverContent.appendMarkdown(
+                    `- \`@${uDef.type}\` (**${diagnosis.shortLabel}**) — ${uLink}: ${diagnosis.explanation}\n`
+                );
+            }
+            if (unsupportedInScope.length > 5) {
+                hoverContent.appendMarkdown(`- _...and ${unsupportedInScope.length - 5} more_\n`);
+            }
+            return new vscode.Hover(hoverContent);
+        }
+
+        if (hasOutlineSummary) {
+            const evaluated = resolution.expansion.evaluatedRowCount;
+            const summaryParts: string[] = [];
+            if (resolution.resolvedRowCount > 0) {
+                summaryParts.push(`${resolution.resolvedRowCount}/${evaluated} rows resolved`);
+            }
+            if (resolution.unresolvedRowCount > 0) {
+                const sample = resolution.rowOutcomes.find(o => o.status === 'unresolved');
+                const sampleHint = sample ? ` (e.g. "${sample.renderedText}")` : '';
+                summaryParts.push(`⚠️ ${resolution.unresolvedRowCount} unresolved${sampleHint}`);
+            }
+            if (resolution.ambiguousRowCount > 0) {
+                summaryParts.push(`⚠️ ${resolution.ambiguousRowCount} ambiguous`);
+            }
+            if (resolution.missingPlaceholderRowCount > 0) {
+                summaryParts.push(`⚠️ ${resolution.missingPlaceholderRowCount} missing placeholder`);
+            }
+            if (resolution.expansion.isIncomplete) {
+                summaryParts.push(
+                    `ℹ️ analysis bounded (${evaluated}/${resolution.expansion.totalRowCount} rows evaluated)`
+                );
+            }
+            hoverContent.appendMarkdown(`**Scenario Outline Resolution:** ${summaryParts.join(' · ')}\n\n`);
+            if (stepDefs.length > 0) {
+                hoverContent.appendMarkdown(`---\n\n`);
+            }
+        } else if (stepDefs.length > 1) {
+            hoverContent.appendMarkdown(
+                `> ⚠️ **Ambiguous Step:** Matches **${stepDefs.length}** overlapping definitions (no single deterministic winner).\n\n`
+            );
+        }
         
 
         for (let i = 0; i < stepDefs.length; i++) {
@@ -174,6 +237,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             
             if (!stepDef.evaluable) {
                 hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${stepDef.compilationError || 'Dynamic expression is not supported'}\n\n`);
+            } else if (stepDef.opaqueCustomTypes && stepDef.opaqueCustomTypes.length > 0) {
+                const typeNames = stepDef.opaqueCustomTypes.map(t => `\`${t}\``).join(', ');
+                hoverContent.appendMarkdown(`> ℹ️ **Unverified Custom Type(s):** ${typeNames} has no static regex pattern and was matched permissively.\n\n`);
             }
             
             if (stepDef.rawPattern) {

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { astRepository } from './ast';
 import type { Scenario, Background } from '@cucumber/messages';
 import { dialectService } from './dialect';
+import { codePointColumnToUtf16 } from './utils/sourceNavigation';
 
 /**
  * Provides a Document Symbol tree (Outline) for Gherkin feature files.
@@ -104,20 +105,15 @@ export class GherkinDocumentSymbolProvider implements vscode.DocumentSymbolProvi
     }
 
     private getRange(location: { line: number; column?: number }, document: vscode.TextDocument, _text: string, isSelection: boolean = false): vscode.Range {
-        const line = Math.max(0, location.line - 1);
-        const col = location.column ? Math.max(0, location.column - 1) : 0;
-        
-        // For simplicity, selection range is just the keyword/start.
-        // Full range could span to the next element, but for Outline, a single line is often fine 
-        // unless we want folding to work perfectly. VS Code has a default indentation-based folder anyway.
-        const lineLength = document.lineAt(line).text.length;
-        
+        const maxLine = Math.max(0, document.lineCount - 1);
+        const line = Math.min(Math.max(0, location.line - 1), maxLine);
+        const lineText = document.lineCount > 0 ? document.lineAt(line).text : '';
+        const lineLength = lineText.length;
+        const col = location.column ? codePointColumnToUtf16(lineText, location.column) : 0;
+
         if (isSelection) {
             return new vscode.Range(line, col, line, lineLength);
-        } else {
-            // To make ranges wrap their children, we could calculate the end of the node by looking at the next node, 
-            // but for Document Symbols, just using the single line often suffices to jump to it.
-            return new vscode.Range(line, 0, line, lineLength);
         }
+        return new vscode.Range(line, 0, line, lineLength);
     }
 }

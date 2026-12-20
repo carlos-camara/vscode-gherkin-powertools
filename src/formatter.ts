@@ -1,7 +1,14 @@
 import * as vscode from 'vscode';
 import { astRepository } from './ast';
+import { parseGherkin } from './parser';
+import { logger } from './logger';
 import type { GherkinDocument, Scenario, Background, TableCell, Tag } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
+import {
+    SemanticComparisonResult,
+    compareSemanticGherkinAst,
+    isLosslessJsonForFormatting
+} from './utils/gherkinSemanticEquivalence';
 
 export interface FormatterOptions {
     stepIndentation: number;
@@ -63,17 +70,31 @@ export class GherkinFormattingEditProvider
         }
         const options = this.getOptions(document.uri);
         const text = document.getText();
+        const hasBom = text.startsWith('\uFEFF');
         const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
         const hasFinalNewline = text.endsWith('\n');
 
-        const formattedLines = await this.formatGherkin(document, options, token);
-        if (formattedLines === null || token.isCancellationRequested) return [];
+        const internalResult = await this.formatGherkinInternal(document, options, token);
+        if (internalResult === null || token.isCancellationRequested) return [];
 
-        const formattedText = formattedLines.map(l => l.text).join(eol);
-        const finalText = hasFinalNewline && !formattedText.endsWith(eol) ? formattedText + eol : formattedText;
+        const formattedText = internalResult.lines.map(l => l.text).join(eol);
+        const withFinalNewline = hasFinalNewline && !formattedText.endsWith(eol) ? formattedText + eol : formattedText;
+        const finalText = hasBom && !withFinalNewline.startsWith('\uFEFF') ? '\uFEFF' + withFinalNewline : withFinalNewline;
 
         if (finalText === text) {
             return []; // Idempotent check
+        }
+
+        // Semantic safety guard: verify formatted output parses cleanly and preserves
+        // exact Gherkin AST semantics before returning any document edit.
+        const semanticCheck = await this.verifyFormattedDocumentSemantics(
+            internalResult.document,
+            finalText,
+            options
+        );
+        if (!semanticCheck.equivalent) {
+            logger.warn(`Formatter aborted non-destructively to preserve Gherkin semantics: ${semanticCheck.reason}`);
+            return [];
         }
 
         const lastLine = document.lineAt(document.lineCount - 1);
@@ -82,6 +103,30 @@ export class GherkinFormattingEditProvider
         const range = new vscode.Range(start, end);
 
         return [vscode.TextEdit.replace(range, finalText)];
+    }
+
+    /**
+     * Verifies that formatted text parses with zero syntax errors and remains
+     * semantically equivalent to `originalDocument` under `options`.
+     */
+    public async verifyFormattedDocumentSemantics(
+        originalDocument: GherkinDocument,
+        formattedText: string,
+        options: FormatterOptions
+    ): Promise<SemanticComparisonResult> {
+        const reparsed = await parseGherkin(formattedText);
+        if (!reparsed.document || reparsed.errors.length > 0) {
+            return {
+                equivalent: false,
+                reason: reparsed.errors.length > 0
+                    ? `Formatted output introduced syntax errors: ${reparsed.errors[0].message}`
+                    : 'Formatted output failed to produce a valid Gherkin AST.'
+            };
+        }
+        return compareSemanticGherkinAst(originalDocument, reparsed.document, {
+            tagsSort: options.tagsSort,
+            formatJson: options.docStrings?.formatJson ?? 'auto'
+        });
     }
 
     public async provideDocumentRangeFormattingEdits(
@@ -105,24 +150,24 @@ export class GherkinFormattingEditProvider
         let startLineOriginal = range.start.line + 1; // 1-indexed
         let endLineOriginal = range.end.line + 1; // 1-indexed
 
-        // Expand Start if inside a multi-line safe unit
+        // Expand Start if inside a multi-line safe unit (including tables/tags with intervening comments)
         const startNode = astMap.get(startLineOriginal);
         if (startNode && startNode.groupId) {
-            let i = startLineOriginal;
-            while (i > 1 && astMap.get(i - 1)?.groupId === startNode.groupId) {
-                i--;
+            for (const [ln, info] of astMap.entries()) {
+                if (info.groupId === startNode.groupId && ln < startLineOriginal) {
+                    startLineOriginal = ln;
+                }
             }
-            startLineOriginal = i;
         }
 
-        // Expand End if inside a multi-line safe unit
+        // Expand End if inside a multi-line safe unit (including tables/tags with intervening comments)
         const endNode = astMap.get(endLineOriginal);
         if (endNode && endNode.groupId) {
-            let i = endLineOriginal;
-            while (i < document.lineCount && astMap.get(i + 1)?.groupId === endNode.groupId) {
-                i++;
+            for (const [ln, info] of astMap.entries()) {
+                if (info.groupId === endNode.groupId && ln > endLineOriginal) {
+                    endLineOriginal = ln;
+                }
             }
-            endLineOriginal = i;
         }
 
         const filteredLines = formattedLines.filter(l => l.originalLine >= startLineOriginal && l.originalLine <= endLineOriginal);
@@ -130,7 +175,11 @@ export class GherkinFormattingEditProvider
             return [];
         }
 
-        const replacementText = filteredLines.map(l => l.text).join(eol);
+        const rawReplacementText = filteredLines.map(l => l.text).join(eol);
+        const replacementText =
+            startLineOriginal === 1 && document.getText().startsWith('\uFEFF') && !rawReplacementText.startsWith('\uFEFF')
+                ? '\uFEFF' + rawReplacementText
+                : rawReplacementText;
 
         // Construct the full-line exact replacement range
         const replacementRange = new vscode.Range(
@@ -140,6 +189,24 @@ export class GherkinFormattingEditProvider
 
         const originalTextRange = document.getText(replacementRange);
         if (originalTextRange === replacementText) {
+            return [];
+        }
+
+        // Verify that applying this range replacement preserves exact Gherkin AST semantics
+        const fullLines = document.getText().split(/\r?\n/);
+        const candidateLines = [
+            ...fullLines.slice(0, startLineOriginal - 1),
+            ...replacementText.split(/\r?\n/),
+            ...fullLines.slice(endLineOriginal)
+        ];
+        const candidateText = candidateLines.join(eol);
+        const semanticCheck = await this.verifyFormattedDocumentSemantics(
+            internalResult.document,
+            candidateText,
+            options
+        );
+        if (!semanticCheck.equivalent) {
+            logger.warn(`Range formatter aborted non-destructively to preserve Gherkin semantics: ${semanticCheck.reason}`);
             return [];
         }
 
@@ -321,7 +388,7 @@ export class GherkinFormattingEditProvider
                 } else if (trimmed.startsWith('```')) {
                     openDelimiter = '```';
                 }
-            } else if (trimmed.startsWith(openDelimiter)) {
+            } else if (trimmed === openDelimiter) {
                 openDelimiter = null;
             }
         }
@@ -333,7 +400,11 @@ export class GherkinFormattingEditProvider
         return result ? result.lines : null;
     }
 
-    private async formatGherkinInternal(document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string }, options: FormatterOptions, token: vscode.CancellationToken): Promise<{ lines: FormattedLine[], map: Map<number, NodeInfo> } | null> {
+    private async formatGherkinInternal(
+        document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string },
+        options: FormatterOptions,
+        token: vscode.CancellationToken
+    ): Promise<{ lines: FormattedLine[], map: Map<number, NodeInfo>, document: GherkinDocument } | null> {
         const text = document.getText();
         const { document: gherkinDocument, errors } = await astRepository.getAST(document);
 
@@ -341,12 +412,15 @@ export class GherkinFormattingEditProvider
             return null;
         }
 
-        const astMap = new Map<number, NodeInfo>();
-        this.buildASTMap(gherkinDocument, options, astMap);
-
         const lines = text.split(/\r?\n/);
+        const astMap = new Map<number, NodeInfo>();
+        this.buildASTMap(gherkinDocument, options, astMap, lines);
+
+        // Precompute unified column widths per table group so comments between rows
+        // never split a DataTable or Examples table into misaligned fragments.
+        const tableColWidthsByGroup = this.computeTableColumnWidths(astMap);
+
         const out: FormattedLine[] = [];
-        let tableRows: { cells: readonly TableCell[], indent: number, originalLine: number }[] = [];
 
         for (let i = 0; i < lines.length; i++) {
             if (token.isCancellationRequested) return null;
@@ -384,15 +458,12 @@ export class GherkinFormattingEditProvider
                 continue;
             }
 
-            // 4. Handle Tables
+            // 4. Handle Tables (using precomputed per-group column widths and preserving trailing inline comments)
             if (node && node.type === 'TableRow' && node.cells) {
-                tableRows.push({ cells: node.cells, indent: node.indent, originalLine: lineNum });
-                const nextNode = astMap.get(lineNum + 1);
-                if (!nextNode || nextNode.type !== 'TableRow') {
-                    const aligned = this.alignTable(tableRows);
-                    aligned.forEach((text, idx) => out.push({ text, originalLine: tableRows[idx].originalLine }));
-                    tableRows.length = 0;
-                }
+                const colWidths = node.groupId ? tableColWidthsByGroup.get(node.groupId) : undefined;
+                const trailingComment = this.extractTrailingTableComment(rawLine);
+                const formattedRow = this.formatTableRow(node.cells, node.indent, colWidths, trailingComment);
+                out.push({ text: formattedRow, originalLine: lineNum });
                 continue;
             }
 
@@ -408,7 +479,8 @@ export class GherkinFormattingEditProvider
                     const mediaType = node.mediaType ? node.mediaType : '';
                     out.push({ text: ' '.repeat(node.indent) + node.keyword + mediaType, originalLine: lineNum });
                     node.lines.forEach((cl, idx) => {
-                        out.push({ text: cl === '' ? '' : ' '.repeat(node.indent) + cl, originalLine: lineNum + 1 + idx });
+                        const escaped = this.escapeDocStringLine(cl, node.keyword!);
+                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: lineNum + 1 + idx });
                     });
 
                     const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
@@ -417,6 +489,10 @@ export class GherkinFormattingEditProvider
                 }
 
                 if (node.type === 'Comment') {
+                    if (/^#\s*language:/i.test(trimmedLine)) {
+                        out.push({ text: trimmedLine, originalLine: lineNum });
+                        continue;
+                    }
                     let contextIndent = 0;
                     for (let j = lineNum; j <= lines.length; j++) {
                         const nextNode = astMap.get(j);
@@ -433,6 +509,9 @@ export class GherkinFormattingEditProvider
                 let textToAppend = trimmedLine;
                 out.push({ text: ' '.repeat(node.indent) + textToAppend, originalLine: lineNum });
 
+            } else if (/^#\s*language:/i.test(trimmedLine)) {
+                // Keep Gherkin # language: directives at column 0 (lexer consumes them outside document.comments)
+                out.push({ text: trimmedLine, originalLine: lineNum });
             } else {
                 // 6. Handle unmapped lines (Descriptions)
                 let parentIndent = 0;
@@ -452,48 +531,62 @@ export class GherkinFormattingEditProvider
             out.pop();
         }
 
-        return { lines: out, map: astMap };
+        return { lines: out, map: astMap, document: gherkinDocument };
     }
 
 
 
-    private buildASTMap(document: GherkinDocument, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private buildASTMap(
+        document: GherkinDocument,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[]
+    ) {
+        // Always map standalone comments first so comment-only files (no Feature keyword yet)
+        // stay at column 0 instead of being misclassified as indented descriptions.
+        document.comments?.forEach(c => {
+            map.set(c.location.line, { type: 'Comment', indent: -1 });
+        });
+
         if (!document.feature) return;
 
-        this.processTags(document.feature.tags, 0, options, map);
+        this.processTags(document.feature.tags, 0, options, map, sourceLines);
         this.markEmptyLinesBefore(document.feature.tags, document.feature.location.line, 0, map);
 
         map.set(document.feature.location.line, { type: 'Feature', indent: 0, keyword: document.feature.keyword, emptyLinesBefore: map.get(document.feature.location.line)?.emptyLinesBefore });
 
         document.feature.children?.forEach(child => {
             if (child.rule) {
-                this.processTags(child.rule.tags, 2, options, map);
+                this.processTags(child.rule.tags, 2, options, map, sourceLines);
                 this.markEmptyLinesBefore(child.rule.tags, child.rule.location.line, options.emptyLinesBetweenScenarios, map);
                 map.set(child.rule.location.line, { type: 'Rule', indent: 2, keyword: child.rule.keyword, emptyLinesBefore: map.get(child.rule.location.line)?.emptyLinesBefore });
 
                 child.rule.children?.forEach(rc => {
-                    this.mapScenario(rc.background || rc.scenario, 4, options, map);
+                    this.mapScenario(rc.background || rc.scenario, 4, options, map, sourceLines, Boolean(rc.background));
                 });
             } else {
-                this.mapScenario(child.background || child.scenario, 2, options, map);
+                this.mapScenario(child.background || child.scenario, 2, options, map, sourceLines, Boolean(child.background));
             }
-        });
-
-        document.comments?.forEach(c => {
-            map.set(c.location.line, { type: 'Comment', indent: -1 });
         });
     }
 
-    private mapScenario(scenario: Scenario | Background | undefined, indent: number, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private mapScenario(
+        scenario: Scenario | Background | undefined,
+        indent: number,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[],
+        isBackground: boolean
+    ) {
         if (!scenario) return;
 
         const tags = 'tags' in scenario ? scenario.tags : undefined;
 
-        this.processTags(tags, indent, options, map);
+        this.processTags(tags, indent, options, map, sourceLines);
         this.markEmptyLinesBefore(tags, scenario.location.line, options.emptyLinesBetweenScenarios, map);
 
         map.set(scenario.location.line, {
-            type: 'Background' in scenario ? 'Background' : 'Scenario',
+            type: isBackground ? 'Background' : 'Scenario',
             indent,
             keyword: scenario.keyword,
             emptyLinesBefore: map.get(scenario.location.line)?.emptyLinesBefore
@@ -510,12 +603,31 @@ export class GherkinFormattingEditProvider
             }
             if (step.docString) {
                 const startLine = step.docString.location.line;
+                const delimiter = step.docString.delimiter;
 
-                let contentLines = step.docString.content.split(/\r?\n/);
-                if (options.docStrings?.formatJson !== 'off') {
+                // Locate the actual closing delimiter line in the source text so empty DocStrings
+                // ("""\n""") never overshoot originalEndLine and swallow the line after them.
+                let originalEndLine: number | undefined;
+                for (let j = startLine + 1; j <= sourceLines.length; j++) {
+                    if (sourceLines[j - 1].trim() === delimiter) {
+                        originalEndLine = j;
+                        break;
+                    }
+                }
+                if (originalEndLine === undefined) {
+                    const fallbackLineCount = step.docString.content === '' ? 0 : step.docString.content.split(/\r?\n/).length;
+                    originalEndLine = startLine + fallbackLineCount + 1;
+                }
+
+                const isTrulyEmpty = step.docString.content === '' && originalEndLine === startLine + 1;
+                let contentLines = isTrulyEmpty ? [] : step.docString.content.split(/\r?\n/);
+                if (!isTrulyEmpty && options.docStrings?.formatJson !== 'off') {
                     const isTagged = step.docString.mediaType?.trim().toLowerCase() === 'json';
                     const isAuto = options.docStrings?.formatJson === 'auto';
-                    if (isTagged || (isAuto && !step.docString.mediaType && (step.docString.content.trim().startsWith('{') || step.docString.content.trim().startsWith('[')))) {
+                    if (
+                        (isTagged || (isAuto && !step.docString.mediaType && (step.docString.content.trim().startsWith('{') || step.docString.content.trim().startsWith('[')))) &&
+                        isLosslessJsonForFormatting(step.docString.content)
+                    ) {
                         try {
                             const parsed = JSON.parse(step.docString.content);
                             contentLines = JSON.stringify(parsed, null, 2).split(/\r?\n/);
@@ -525,15 +637,12 @@ export class GherkinFormattingEditProvider
                     }
                 }
 
-                // Keep the original endLine to properly skip original lines in the document map
-                const originalEndLine = startLine + step.docString.content.split(/\r?\n/).length + 1;
-
                 const docStringIndent = options.docStrings?.alignToKeyword ? stepIndent + (step.keyword?.length || 6) : stepIndent + 2;
                 const groupId = `docstring-${startLine}`;
                 map.set(startLine, {
                     type: 'DocString',
                     indent: docStringIndent,
-                    keyword: step.docString.delimiter,
+                    keyword: delimiter,
                     mediaType: step.docString.mediaType,
                     lines: contentLines,
                     originalEndLine: originalEndLine,
@@ -549,7 +658,7 @@ export class GherkinFormattingEditProvider
         if ('examples' in scenario && scenario.examples) {
             scenario.examples.forEach(ex => {
                 const examplesIndent = indent + options.stepIndentation;
-                this.processTags(ex.tags, examplesIndent, options, map);
+                this.processTags(ex.tags, examplesIndent, options, map, sourceLines);
                 this.markEmptyLinesBefore(ex.tags, ex.location.line, options.emptyLinesBetweenScenarios, map);
 
                 map.set(ex.location.line, { type: 'Examples', indent: examplesIndent, keyword: ex.keyword, emptyLinesBefore: map.get(ex.location.line)?.emptyLinesBefore });
@@ -564,7 +673,13 @@ export class GherkinFormattingEditProvider
         }
     }
 
-    private processTags(tags: readonly Tag[] | undefined, indent: number, options: FormatterOptions, map: Map<number, NodeInfo>) {
+    private processTags(
+        tags: readonly Tag[] | undefined,
+        indent: number,
+        options: FormatterOptions,
+        map: Map<number, NodeInfo>,
+        sourceLines: readonly string[]
+    ) {
         if (!tags || tags.length === 0) return;
 
         const tagLines = Array.from(new Set(tags.map(t => t.location.line))).sort((a,b) => a - b);
@@ -594,14 +709,52 @@ export class GherkinFormattingEditProvider
         }
 
         const groupId = `tags-${tagLines[0]}`;
+        // Preserve trailing inline comments on tag lines (e.g. `@smoke # ticket 123`)
+        // which @cucumber/gherkin strips during tokenization.
+        const inlineTagComments: string[] = [];
+        for (const line of tagLines) {
+            const rawTagLine = sourceLines[line - 1] ?? '';
+            const trailing = this.extractTrailingTagComment(rawTagLine);
+            if (trailing) {
+                inlineTagComments.push(trailing);
+            }
+        }
+        const finalTagLines = [...formattedTagLines];
+        if (inlineTagComments.length > 0 && finalTagLines.length > 0) {
+            const combinedInlineComment = inlineTagComments.join(' ');
+            const lastIdx = finalTagLines.length - 1;
+            finalTagLines[lastIdx] = `${finalTagLines[lastIdx]} ${combinedInlineComment}`;
+        }
+
         for (let i = 0; i < tagLines.length; i++) {
             const line = tagLines[i];
             if (i === 0) {
-                map.set(line, { type: 'FormattedTags', indent, lines: formattedTagLines, groupId });
+                map.set(line, { type: 'FormattedTags', indent, lines: finalTagLines, groupId });
             } else {
                 map.set(line, { type: 'Skip', indent: 0, groupId });
             }
         }
+        // Collapse blank lines strictly between multi-line tag blocks so merged tags
+        // never leave an unintended gap before the tagged Scenario, Rule, or Feature.
+        if (tagLines.length > 1) {
+            const firstTagLine = tagLines[0];
+            const lastTagLine = tagLines[tagLines.length - 1];
+            for (let line = firstTagLine + 1; line < lastTagLine; line++) {
+                if (!map.has(line) && (sourceLines[line - 1] ?? '').trim() === '') {
+                    map.set(line, { type: 'Skip', indent: 0, groupId });
+                }
+            }
+        }
+    }
+
+    private escapeDocStringLine(line: string, delimiter: string): string {
+        if (delimiter === '"""') {
+            return line.replace(/"""/g, '\\"\\"\\"');
+        }
+        if (delimiter === '```') {
+            return line.replace(/```/g, '\\`\\`\\`');
+        }
+        return line;
     }
 
     private markEmptyLinesBefore(tags: readonly Tag[] | undefined, keywordLine: number, lines: number, map: Map<number, NodeInfo>) {
@@ -611,26 +764,57 @@ export class GherkinFormattingEditProvider
         map.set(firstLine, existing);
     }
 
-    private alignTable(tableRows: { cells: readonly TableCell[], indent: number }[]): string[] {
-        const colWidths: number[] = [];
-        const escapedRows = tableRows.map(r => {
-            return r.cells.map(c => {
-                return c.value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, '\\n');
-            });
-        });
+    private escapeTableCell(value: string): string {
+        return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\n/g, '\\n');
+    }
 
-        escapedRows.forEach(row => {
-            row.forEach((cellStr, idx) => {
-                if (!colWidths[idx] || cellStr.length > colWidths[idx]) {
-                    colWidths[idx] = cellStr.length;
+    private computeTableColumnWidths(astMap: Map<number, NodeInfo>): Map<string, number[]> {
+        const widthsByGroup = new Map<string, number[]>();
+        for (const node of astMap.values()) {
+            if (node.type !== 'TableRow' || !node.cells || !node.groupId) {
+                continue;
+            }
+            let colWidths = widthsByGroup.get(node.groupId);
+            if (!colWidths) {
+                colWidths = [];
+                widthsByGroup.set(node.groupId, colWidths);
+            }
+            node.cells.forEach((cell, idx) => {
+                const escapedLen = this.escapeTableCell(cell.value).length;
+                if (!colWidths![idx] || escapedLen > colWidths![idx]) {
+                    colWidths![idx] = escapedLen;
                 }
             });
-        });
+        }
+        return widthsByGroup;
+    }
 
-        return escapedRows.map((row, rowIdx) => {
-            const indentStr = ' '.repeat(tableRows[rowIdx].indent);
-            const paddedCells = row.map((cellStr, idx) => cellStr.padEnd(colWidths[idx], ' '));
-            return indentStr + '| ' + paddedCells.join(' | ') + ' |';
+    private extractTrailingTableComment(rawLine: string): string | undefined {
+        const pipes = this.findUnescapedPipes(rawLine);
+        if (pipes.length < 2) {
+            return undefined;
+        }
+        const trailing = rawLine.slice(pipes[pipes.length - 1] + 1).trim();
+        return trailing.startsWith('#') ? trailing : undefined;
+    }
+
+    private extractTrailingTagComment(rawLine: string): string | undefined {
+        const match = /(?:^|\s)(#.*)$/.exec(rawLine);
+        return match ? match[1].trim() : undefined;
+    }
+
+    private formatTableRow(
+        cells: readonly TableCell[],
+        indent: number,
+        colWidths?: readonly number[],
+        trailingComment?: string
+    ): string {
+        const indentStr = ' '.repeat(indent);
+        const paddedCells = cells.map((cell, idx) => {
+            const escaped = this.escapeTableCell(cell.value);
+            return escaped.padEnd(colWidths?.[idx] ?? escaped.length, ' ');
         });
+        const base = indentStr + '| ' + paddedCells.join(' | ') + ' |';
+        return trailingComment ? `${base} ${trailingComment}` : base;
     }
 }

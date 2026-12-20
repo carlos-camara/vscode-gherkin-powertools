@@ -2,22 +2,28 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
 import { SymbolCache } from './cache';
-import { calculateHealthMetrics } from './statistics';
+import { calculateHealthMetrics, resolveDashboardRules } from './statistics';
 import { AntiPatternEngine, AntiPattern } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
 import { SuppressionEngine } from './suppressions';
 import { RuleDiagnostic, RuleId, antiPatternRegistry } from './rules';
 import { logger } from './logger';
+import { ResourceIdentity } from './utils/resourceIdentity';
 
 export class AntiPatternDiagnosticsManager {
     private diagnosticCollection: vscode.DiagnosticCollection;
     private engine: AntiPatternEngine;
     private suppressionEngine: SuppressionEngine;
     private timeout: NodeJS.Timeout | undefined;
+    private eventBusDisposable: vscode.Disposable;
+    private disposed = false;
+    private analysisGeneration = 0;
 
     constructor(
         private graph: WorkspaceGraph,
         private symbolCache: SymbolCache,
-        private eventBus: WorkspaceEventBus
+        private eventBus: WorkspaceEventBus,
+        private configService?: ConfigurationService
     ) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin-antipatterns');
         this.engine = new AntiPatternEngine();
@@ -26,52 +32,159 @@ export class AntiPatternDiagnosticsManager {
         const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
         this.suppressionEngine = new SuppressionEngine(workspaceRoot);
 
-        this.eventBus.onEvent(event => {
+        this.eventBusDisposable = this.eventBus.onEvent(event => {
+            if (this.disposed) {
+                return;
+            }
             if (
+                event.type === 'featureFileCreated' ||
                 event.type === 'featureFileChanged' ||
+                event.type === 'featureFileDeleted' ||
+                event.type === 'stepFileCreated' ||
                 event.type === 'stepFileChanged' ||
+                event.type === 'stepFileDeleted' ||
+                event.type === 'filesCreated' ||
+                event.type === 'filesRenamed' ||
+                event.type === 'filesDeleted' ||
                 event.type === 'stepDefinitionsUpdated' ||
                 event.type === 'diagnosticsConfigChanged' ||
                 event.type === 'suppressionsChanged' ||
                 event.type === 'textDocumentOpened' // To show diagnostics when opening a file
             ) {
+                if (event.type === 'featureFileDeleted' || event.type === 'stepFileDeleted') {
+                    this.clearUri(event.uri);
+                } else if (event.type === 'filesDeleted') {
+                    for (const uri of event.files) {
+                        this.clearUnderRoot(uri);
+                    }
+                } else if (event.type === 'filesRenamed') {
+                    for (const { oldUri, newUri } of event.files) {
+                        this.clearUnderRoot(oldUri);
+                        this.clearUnderRoot(newUri);
+                    }
+                }
                 const immediate = (event.type === 'textDocumentOpened' || event.type === 'diagnosticsConfigChanged' || event.type === 'suppressionsChanged');
                 this.triggerAnalysis(immediate);
             }
         });
     }
 
+    public clearUri(uri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        // Invalidate any slower in-flight analysis so it cannot resurrect cleared diagnostics
+        this.analysisGeneration++;
+        const canonical = ResourceIdentity.getCanonicalUriString(uri);
+        const urisToDelete: vscode.Uri[] = [];
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(existingUri => {
+                    if (ResourceIdentity.areEqual(existingUri, canonical)) {
+                        urisToDelete.push(existingUri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
+            }
+        }
+        for (const existingUri of urisToDelete) {
+            this.diagnosticCollection.delete(existingUri);
+        }
+        this.diagnosticCollection.delete(uri);
+        for (const key of Array.from(antiPatternRegistry.keys())) {
+            if (ResourceIdentity.areEqual(key, canonical)) {
+                antiPatternRegistry.delete(key);
+            }
+        }
+    }
+
+    public clearUnderRoot(rootUri: vscode.Uri): void {
+        if (this.disposed) {
+            return;
+        }
+        // Invalidate any slower in-flight analysis so it cannot resurrect cleared diagnostics
+        this.analysisGeneration++;
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        const urisToDelete: vscode.Uri[] = [];
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(uri => {
+                    if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
+                        urisToDelete.push(uri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
+            }
+        }
+        for (const uri of urisToDelete) {
+            this.diagnosticCollection.delete(uri);
+        }
+        this.diagnosticCollection.delete(rootUri);
+        for (const key of Array.from(antiPatternRegistry.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                antiPatternRegistry.delete(key);
+            }
+        }
+    }
+
     private triggerAnalysis(immediate: boolean = false) {
+        if (this.disposed) {
+            return;
+        }
+        // Supersede any in-flight analysis immediately instead of waiting for the debounce timer
+        this.analysisGeneration++;
         if (this.timeout) {
             clearTimeout(this.timeout);
+            this.timeout = undefined;
         }
 
         if (immediate) {
             this.suppressionEngine.reload();
-            this.runAnalysis();
+            void this.runAnalysis();
         } else {
             // Debounce the analysis by 500ms to avoid locking up on every keystroke/save
             this.timeout = setTimeout(() => {
-                this.runAnalysis();
+                this.timeout = undefined;
+                void this.runAnalysis();
             }, 500);
         }
     }
 
-    private async runAnalysis() {
+    private async runAnalysis(cancellationToken?: vscode.CancellationToken) {
+        if (this.disposed || cancellationToken?.isCancellationRequested) {
+            return;
+        }
+        const gen = ++this.analysisGeneration;
+        const startSymbolGen = typeof this.symbolCache?.getGeneration === 'function'
+            ? this.symbolCache.getGeneration()
+            : undefined;
+        const startGraphGen = (this.graph as { currentGeneration?: unknown })?.currentGeneration;
         try {
             const config = vscode.workspace.getConfiguration('gherkinPowerTools');
             const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
             if (!antiPatternsConfig.get<boolean>('enabled', true)) {
                 this.diagnosticCollection.clear();
+                antiPatternRegistry.clear();
                 return;
             }
 
-            let ruleConfig = config.get<Record<string, any>>('rules', {});
-            // Fallback for deprecated config
-            if (!ruleConfig || Object.keys(ruleConfig).length === 0) {
-                ruleConfig = antiPatternsConfig.get<Record<string, any>>('rules', {});
-            }
+            const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+            const ruleConfig = resolveDashboardRules(this.configService, workspaceUri);
             const metrics = await calculateHealthMetrics(this.graph, this.symbolCache);
+            if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
+                return; // Reject stale analysis superseded by newer workspace edits/deletions
+            }
+            const currentSymbolGen = typeof this.symbolCache?.getGeneration === 'function'
+                ? this.symbolCache.getGeneration()
+                : undefined;
+            const currentGraphGen = (this.graph as { currentGeneration?: unknown })?.currentGeneration;
+            if (currentSymbolGen !== startSymbolGen || currentGraphGen !== startGraphGen) {
+                // Underlying index/graph changed mid-analysis; discard stale snapshot and converge
+                this.triggerAnalysis(false);
+                return;
+            }
             const profile = config.get<string>('profile', 'default');
             let antiPatterns = this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig });
 
@@ -83,9 +196,14 @@ export class AntiPatternDiagnosticsManager {
                 ap.title !== 'Syntax Error'
             );
 
+            if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
+                return;
+            }
             this.updateDiagnostics(antiPatterns);
         } catch (error) {
-            logger.error(`Error running anti-pattern analysis: ${error}`);
+            if (!this.disposed && !cancellationToken?.isCancellationRequested && gen === this.analysisGeneration) {
+                logger.error(`Error running anti-pattern analysis: ${error}`);
+            }
         }
     }
 
@@ -196,27 +314,24 @@ export class AntiPatternDiagnosticsManager {
     private getEngineForUri(uriString: string, dynamicEngines: Map<string, SuppressionEngine>): SuppressionEngine {
         const parsedUri = vscode.Uri.parse(uriString);
         let workspaceFolder = vscode.workspace.getWorkspaceFolder(parsedUri);
-        
-        // Fallback for case-insensitive platforms if getWorkspaceFolder fails (due to case mismatch)
+
+        // Fallback via unified ResourceIdentity (respecting scheme, authority, segment boundaries, and volume case sensitivity)
         if (!workspaceFolder && vscode.workspace.workspaceFolders) {
-            const isCaseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
-            if (isCaseInsensitive) {
-                const lowerFsPath = parsedUri.fsPath.toLowerCase();
-                for (const folder of vscode.workspace.workspaceFolders) {
-                    if (lowerFsPath.startsWith(folder.uri.fsPath.toLowerCase())) {
-                        workspaceFolder = folder;
-                        break;
-                    }
+            for (const folder of vscode.workspace.workspaceFolders) {
+                if (ResourceIdentity.isUriUnderRoot(parsedUri, folder.uri)) {
+                    workspaceFolder = folder;
+                    break;
                 }
             }
         }
 
         const root = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-        if (!root) return this.suppressionEngine; // Fallback
-        if (!dynamicEngines.has(root)) {
-            dynamicEngines.set(root, new SuppressionEngine(root));
+        if (!root || !workspaceFolder) return this.suppressionEngine; // Fallback
+        const engineKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+        if (!dynamicEngines.has(engineKey)) {
+            dynamicEngines.set(engineKey, new SuppressionEngine(root));
         }
-        return dynamicEngines.get(root)!;
+        return dynamicEngines.get(engineKey)!;
     }
 
     private mapSeverity(severity: string): vscode.DiagnosticSeverity | undefined {
@@ -231,9 +346,18 @@ export class AntiPatternDiagnosticsManager {
     }
 
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.analysisGeneration++;
+        this.eventBusDisposable.dispose();
         if (this.timeout) {
             clearTimeout(this.timeout);
+            this.timeout = undefined;
         }
+        antiPatternRegistry.clear();
+        this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();
     }
 }
