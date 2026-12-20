@@ -64,7 +64,7 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: str
                 continue;
             }
             const uri = resolvePathUnderWorkspaceUri(loc.filePath, workspaceRoot);
-            if (!uri) {
+            if (!uri || !isAllowedOpenFileUri(uri)) {
                 continue;
             }
             const key = `${uri}:${loc.line}`;
@@ -82,7 +82,10 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: str
             // Skip invalid path references
         }
     }
-    const inferredLocation = err.location || (stackLinks.length > 0
+    const safeExplicitLocation = err.location && isAllowedOpenFileUri(err.location.uri)
+        ? err.location
+        : undefined;
+    const inferredLocation = safeExplicitLocation || (stackLinks.length > 0
         ? { uri: stackLinks[0].uri, line: stackLinks[0].line, displayPath: stackLinks[0].displayPath }
         : undefined);
     const inferredExceptionType = err.exceptionType || extractExceptionType(cleanMsg) || (cleanStack ? extractExceptionType(cleanStack) : undefined);

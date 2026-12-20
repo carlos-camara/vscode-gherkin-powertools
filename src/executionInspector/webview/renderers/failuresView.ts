@@ -234,8 +234,8 @@ export function getFailuresViewScript(): string {
                 '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
                     '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
                         (run.capabilities.sourceNavigation && activeError.stackLinks && activeError.stackLinks.length > 0
-                            ? activeError.stackLinks.slice(0, 6).map(l =>
-                                '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(l.uri) + '" data-line="' + esc(l.line) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + l.line) + '</span></button>'
+                            ? activeError.stackLinks.filter(l => l && isSafeSourceUri(l.uri)).slice(0, 6).map(l =>
+                                '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(l.uri) + '" data-line="' + safeLine(l.line, 1) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + safeLine(l.line, 1)) + '</span></button>'
                               ).join('')
                             : '') +
                     '</div>' +
@@ -273,7 +273,7 @@ export function getFailuresViewScript(): string {
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
                     const note = st.status === 'skipped' ? 'Skipped' : (st.status === 'not_executed' ? 'Not executed' : (st.status === 'unknown' ? 'Unknown' : fmtMs(st.durationMs)));
-                    return '<button type="button" class="step-seq-row ' + esc(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + esc(selected.id) + '" data-step-id="' + esc(st.id) + '">' +
+                    return '<button type="button" class="step-seq-row ' + safeCssToken(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(selected.id) + '" data-step-id="' + escAttr(st.id) + '">' +
                         '<span>' + renderStepMarkup(st) + '</span>' +
                         '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(note) + '</span>' +
                     '</button>';
@@ -285,8 +285,8 @@ export function getFailuresViewScript(): string {
                     '<div style="font-weight:600;font-size:12.5px;">' + esc(noStepsHeading) + '</div>' +
                     '<div style="font-size:11.5px;color:var(--ei-muted);margin-top:3px;line-height:1.48;">' + esc(noStepsBody) + '</div>' +
                     '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
-                        (errLoc && run.capabilities.sourceNavigation
-                            ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
+                        (errLoc && isSafeSourceUri(errLoc.uri) && run.capabilities.sourceNavigation
+                            ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + escAttr(errLoc.uri) + '" data-line="' + safeLine(errLoc.line, 1) + '">' + svgIcon('alert', 12) + '<span>Open ' + esc(errLocLabel) + '</span></button>'
                             : '') +
                         ((run.capabilities.executionLogs || (run.output && run.output.trim().length > 0))
                             ? '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Runner Output</span></button>'
@@ -299,7 +299,7 @@ export function getFailuresViewScript(): string {
             '<div class="failure-detail-header">' +
                 '<div style="min-width:0;flex:1 1 260px;">' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
-                        '<span class="meta-pill status-' + esc(selected.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span>' +
+                        '<span class="meta-pill status-' + safeCssToken(selected.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span>' +
                         '<span>' + esc(formatScenarioTitle(selected)) + '</span>' +
                         (regressionIds.has(selected.id) ? '<span class="meta-pill delta-bad">Regression</span>' : '') +
                     '</div>' +
@@ -315,14 +315,14 @@ export function getFailuresViewScript(): string {
                 '<div class="failure-detail-actions">' +
                     '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(rerunHint) + '"' + (canRerun ? '' : ' disabled') + '>' + svgIcon('play', 11) + '<span>Rerun</span></button>' +
                     '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(debugHint) + '"' + (canDebug ? '' : ' disabled') + '>' + svgIcon('bug', 12) + '<span>Debug</span></button>' +
-                    (selected.featureUri && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(gherkinLine) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                    (isSafeSourceUri(selected.featureUri) && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(gherkinLine, 1) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
                         : '') +
-                    (failedStep && failedStep.implementationLocation && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(failedStep.implementationLocation.uri) + '" data-line="' + esc(failedStep.implementationLocation.line) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
+                    (failedStep && failedStep.implementationLocation && isSafeSourceUri(failedStep.implementationLocation.uri) && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(failedStep.implementationLocation.uri) + '" data-line="' + safeLine(failedStep.implementationLocation.line, 1) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
                         : '') +
-                    (errLoc && !errLocDuplicatesGherkin && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(errLoc.uri) + '" data-line="' + esc(errLoc.line || 1) + '" title="Jump directly to ' + esc(errLocLabel) + '">' + svgIcon('alert', 12) + '<span>' + esc(errLocLabel) + '</span></button>'
+                    (errLoc && isSafeSourceUri(errLoc.uri) && !errLocDuplicatesGherkin && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(errLoc.uri) + '" data-line="' + safeLine(errLoc.line, 1) + '" title="Jump directly to ' + escAttr(errLocLabel) + '">' + svgIcon('alert', 12) + '<span>' + esc(errLocLabel) + '</span></button>'
                         : '') +
                 '</div>' +
             '</div>' +

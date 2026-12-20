@@ -21,7 +21,7 @@ export function getOverviewViewScript(): string {
         const runArc = (c.running / totalForRing) * circ;
 
         const totalForBar = Math.max(1, c.total);
-        const pct = (n) => ((n / totalForBar) * 100).toFixed(2) + '%';
+        const pct = (n) => safePct((safeNum(n, 0) / totalForBar) * 100, 0, 100).toFixed(2) + '%';
 
         let bannerHtml = '';
         if (run.processError) {
@@ -126,8 +126,8 @@ export function getOverviewViewScript(): string {
                     '<span class="hero-live-text"><strong>' + esc(formatScenarioTitle(runningSc)) + '</strong>' +
                         (liveStepLabel ? '<span class="hero-live-step">' + esc(liveStepLabel) + '</span>' : '') +
                     '</span>' +
-                    (liveStartTs !== null
-                        ? '<span class="hero-live-timer" data-live-step-start="' + liveStartTs + '">' + esc(fmtMs(Math.max(0, Date.now() - liveStartTs))) + '</span>'
+                    (liveStartTs !== null && Number.isFinite(liveStartTs)
+                        ? '<span class="hero-live-timer" data-live-step-start="' + Math.floor(liveStartTs) + '">' + esc(fmtMs(Math.max(0, Date.now() - liveStartTs))) + '</span>'
                         : '') +
                     '<span style="color:var(--ei-muted);display:inline-flex;">' + svgIcon('chevronRight', 12) + '</span>' +
                 '</button>';
@@ -147,7 +147,7 @@ export function getOverviewViewScript(): string {
                             : ''))));
 
         const heroBentoHtml = '<section class="hero-bento" aria-label="Run overview">' +
-            '<div class="hero-card tone-' + esc(run.status) + '">' +
+            '<div class="hero-card tone-' + safeCssToken(run.status) + '">' +
                 '<div class="ring-box" aria-label="Pass rate ' + (passRateNum !== null ? passRateNum + '%' : 'unavailable') + '">' +
                     '<svg class="ring-svg" width="96" height="96" viewBox="0 0 96 96">' +
                         '<circle class="ring-track" cx="48" cy="48" r="' + radius + '"/>' +
@@ -275,7 +275,7 @@ export function getOverviewViewScript(): string {
                     ? '<button type="button" class="insight-tile" data-hover-insight="bottleneck" data-action="open-timeline-scenario" data-scenario-id="' + esc(topCum.sampleScenarioId) + '" data-step-id="' + esc(topCum.sampleStepId) + '">' +
                         '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-amber);">' + svgIcon('zap', 12) + '</span><span>Top Bottleneck</span></span><span class="bottleneck-pill">' + topCum.sharePercent + '%' + svgIcon('chevronRight', 11) + '</span></div>' +
                         '<div class="kpi-value">' + esc(fmtMs(topCum.totalDurationMs)) + '</div>' +
-                        '<div class="micro-bar-track"><div class="micro-bar-fill" style="width:' + Math.max(5, Math.min(100, Math.round(topCum.sharePercent))) + '%;background:var(--ei-amber);"></div></div>' +
+                        '<div class="micro-bar-track"><div class="micro-bar-fill" style="width:' + safePct(Math.round(safeNum(topCum.sharePercent, 0)), 5, 100) + '%;background:var(--ei-amber);"></div></div>' +
                         '<div class="kpi-sub">' + topCum.measuredCount + '/' + topCum.callCount + ' measured · ' + esc(topCum.displayLabel || topCum.stepText) + '</div>' +
                       '</button>'
                     : (function () {
@@ -365,10 +365,10 @@ export function getOverviewViewScript(): string {
             const isSlowest = markSlowest && sc.id === slowestScId;
             const title = formatBoundedTooltip(sc.featureName + ' › ' + formatScenarioTitle(sc) + ' · ' + statusLabel(sc.status) + (sc.durationMs !== undefined ? ' · ' + fmtMs(sc.durationMs) : '') + (isSlowest ? ' · Slowest' : ''));
             const isSel = snapshot.selection.scenarioId === sc.id;
-            return '<button type="button" class="map-cell ' + esc(sc.status) + (isSel ? ' selected' : '') + (isSlowest ? ' slowest' : '') + '" ' +
-                'role="gridcell" data-map-nav-item="1" data-row-key="' + esc(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
-                'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
-                'aria-label="' + esc(title) + '">' + statusSymbol(sc.status) + '</button>';
+            return '<button type="button" class="map-cell ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + (isSlowest ? ' slowest' : '') + '" ' +
+                'role="gridcell" data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
+                'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
+                'aria-label="' + escAttr(title) + '">' + statusSymbol(sc.status) + '</button>';
         };
 
         const renderListCard = (sc, hideFeatureSub) => {
@@ -376,10 +376,10 @@ export function getOverviewViewScript(): string {
             const isSel = snapshot.selection.scenarioId === sc.id;
             const showSub = !hideFeatureSub && distinctFeatures > 1;
             const maxTitleChars = getOutlineCellMaxChars();
-            return '<button type="button" class="map-list-card ' + esc(sc.status) + (isSel ? ' selected' : '') + '" ' +
-                'data-map-nav-item="1" data-row-key="' + esc(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
-                'data-action="inspect-scenario" data-hover-scenario="' + esc(sc.id) + '" data-scenario-id="' + esc(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
-                '<span class="map-card-badge ' + esc(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
+            return '<button type="button" class="map-list-card ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + '" ' +
+                'data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
+                'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
+                '<span class="map-card-badge ' + safeCssToken(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
                     '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(formatScenarioTitle(sc), maxTitleChars)) + '</div>' +
                     (showSub ? '<div class="map-card-sub">' + esc(formatBoundedCellText(sc.featureName, 80)) + '</div>' : '') +
@@ -741,15 +741,15 @@ export function getOverviewViewScript(): string {
                                     '</span>' +
                                     '<span class="feature-rate-wrap">' +
                                         '<span class="feature-bar">' +
-                                            '<span class="progress-seg-passed" style="width:' + ((f.passed / fTot) * 100).toFixed(1) + '%"></span>' +
-                                            '<span class="progress-seg-failed" style="width:' + ((fFail / fTot) * 100).toFixed(1) + '%"></span>' +
-                                            '<span class="progress-seg-skipped" style="width:' + ((fNonExec / fTot) * 100).toFixed(1) + '%"></span>' +
+                                            '<span class="progress-seg-passed" style="width:' + safePct((safeNum(f.passed, 0) / fTot) * 100, 0, 100).toFixed(1) + '%"></span>' +
+                                            '<span class="progress-seg-failed" style="width:' + safePct((safeNum(fFail, 0) / fTot) * 100, 0, 100).toFixed(1) + '%"></span>' +
+                                            '<span class="progress-seg-skipped" style="width:' + safePct((safeNum(fNonExec, 0) / fTot) * 100, 0, 100).toFixed(1) + '%"></span>' +
                                         '</span>' +
-                                        '<span style="font-variant-numeric:tabular-nums;color:var(--ei-muted);font-size:11.5px;min-width:36px;text-align:right;">' + (f.passRatePercent !== undefined ? f.passRatePercent + '%' : '—') + '</span>' +
+                                        '<span style="font-variant-numeric:tabular-nums;color:var(--ei-muted);font-size:11.5px;min-width:36px;text-align:right;">' + (typeof f.passRatePercent === 'number' && Number.isFinite(f.passRatePercent) ? f.passRatePercent + '%' : '—') + '</span>' +
                                     '</span>' +
                                     '<span class="bar-val" style="min-width:44px;">' + esc(fmtMs(f.totalDurationMs)) + '</span>' +
-                                    (f.featureUri && run.capabilities.sourceNavigation
-                                        ? '<button type="button" class="btn compact feature-open-btn" data-action="open-source" data-uri="' + esc(f.featureUri) + '" data-line="1" title="Open ' + esc(shortFile || f.featureName) + '" aria-label="Open feature file">' + svgIcon('file', 12) + '</button>'
+                                    (isSafeSourceUri(f.featureUri) && run.capabilities.sourceNavigation
+                                        ? '<button type="button" class="btn compact feature-open-btn" data-action="open-source" data-uri="' + escAttr(f.featureUri) + '" data-line="1" title="Open ' + escAttr(shortFile || f.featureName) + '" aria-label="Open feature file">' + svgIcon('file', 12) + '</button>'
                                         : '') +
                                 '</div>' +
                             '</div>';
@@ -827,8 +827,8 @@ export function getOverviewViewScript(): string {
                                 '</span>' +
                             '</button>' +
                             '<div class="failure-card-actions">' +
-                                (srcUri && run.capabilities.sourceNavigation
-                                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open source at ' + esc(srcLabel) + '">' + svgIcon('file', 12) + '<span>' + esc(srcLabel) + '</span></button>'
+                                (isSafeSourceUri(srcUri) && run.capabilities.sourceNavigation
+                                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(srcUri) + '" data-line="' + safeLine(srcLine, 1) + '" title="Open source at ' + escAttr(srcLabel) + '">' + svgIcon('file', 12) + '<span>' + esc(srcLabel) + '</span></button>'
                                     : '') +
                                 '<button type="button" class="btn compact" data-action="open-failure-cluster" data-cluster-id="' + esc(cl.id) + '" data-scenario-id="' + esc(firstScId) + '" title="Inspect all ' + cl.count + ' similar failures in Failures"><span>Inspect</span>' + svgIcon('chevronRight', 12) + '</button>' +
                             '</div>' +
@@ -910,8 +910,8 @@ export function getOverviewViewScript(): string {
                                 '</button>' +
                                 '<div class="failure-card-actions">' +
                                     (sc.durationMs !== undefined ? '<span class="bar-val" style="margin-right:4px;">' + esc(fmtMs(sc.durationMs)) + '</span>' : '') +
-                                    (srcUri && run.capabilities.sourceNavigation
-                                        ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(srcUri) + '" data-line="' + esc(srcLine) + '" title="Open failing line in source">' + svgIcon('file', 12) + '<span>Source</span></button>'
+                                    (isSafeSourceUri(srcUri) && run.capabilities.sourceNavigation
+                                        ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(srcUri) + '" data-line="' + safeLine(srcLine, 1) + '" title="Open failing line in source">' + svgIcon('file', 12) + '<span>Source</span></button>'
                                         : '') +
                                     (canRerunSc
                                         ? '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(sc.id) + '" title="Rerun this scenario">' + svgIcon('play', 11) + '<span>Rerun</span></button>'
@@ -1015,8 +1015,10 @@ export function getOverviewViewScript(): string {
                         : (hasMeasured && !isSubMs && st.sharePercent >= 1 ? '<span class="bar-share-muted">' + st.sharePercent + '%</span>' : '');
                     const srcBtnHtml = run.capabilities.sourceNavigation
                         ? (implLoc
-                            ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line || 1) + '" title="Open step implementation: ' + esc(implLabel) + '" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>'
-                            : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(st.sampleScenarioId) + '" data-step-id="' + esc(st.sampleStepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
+                            ? (isSafeSourceUri(implLoc.uri)
+                                ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + escAttr(implLoc.uri) + '" data-line="' + safeLine(implLoc.line, 1) + '" title="Open step implementation: ' + escAttr(implLabel) + '" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>'
+                                : '')
+                            : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(st.sampleScenarioId) + '" data-step-id="' + escAttr(st.sampleStepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
                         : '';
                     const rowTitle = labelText + (st.implementationId ? ' [' + st.implementationId + ']' : '');
                     return '<div class="bar-item' + (isTopHot ? ' is-top-hot' : '') + '">' +
@@ -1050,8 +1052,10 @@ export function getOverviewViewScript(): string {
                             : (!isSubMs && pctShare >= 1 ? '<span class="bar-share-muted">' + pctShare + '%</span>' : '');
                         const srcBtnHtml = run.capabilities.sourceNavigation
                             ? (implLoc
-                                ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line || 1) + '" title="Open step implementation: ' + esc(implLabel) + '" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>'
-                                : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(st.scenarioId) + '" data-step-id="' + esc(st.stepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
+                                ? (isSafeSourceUri(implLoc.uri)
+                                    ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + escAttr(implLoc.uri) + '" data-line="' + safeLine(implLoc.line, 1) + '" title="Open step implementation: ' + escAttr(implLabel) + '" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>'
+                                    : '')
+                                : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(st.scenarioId) + '" data-step-id="' + escAttr(st.stepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
                             : '';
                         return '<div class="bar-item' + (isTopHot ? ' is-top-hot' : '') + '">' +
                             '<button type="button" class="bar-row" data-action="open-timeline-scenario" data-scenario-id="' + esc(st.scenarioId) + '" data-step-id="' + esc(st.stepId) + '" title="' + esc(st.stepText) + '">' +
@@ -1089,8 +1093,8 @@ export function getOverviewViewScript(): string {
                                 scFileLabel = '';
                             }
                         }
-                        const srcBtnHtml = (s.featureUri && run.capabilities.sourceNavigation)
-                            ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + esc(s.featureUri) + '" data-line="' + esc(s.line || 1) + '" title="Open scenario source: ' + esc(scFileLabel || s.featureName) + '" aria-label="Open scenario source">' + svgIcon('file', 12) + '</button>'
+                        const srcBtnHtml = (isSafeSourceUri(s.featureUri) && run.capabilities.sourceNavigation)
+                            ? '<button type="button" class="btn compact bar-src-btn" data-action="open-source" data-uri="' + escAttr(s.featureUri) + '" data-line="' + safeLine(s.line, 1) + '" title="Open scenario source: ' + escAttr(scFileLabel || s.featureName) + '" aria-label="Open scenario source">' + svgIcon('file', 12) + '</button>'
                             : '';
                         return '<div class="bar-item' + (isTopHot ? ' is-top-hot' : '') + '">' +
                             '<button type="button" class="bar-row" data-action="open-timeline-scenario" data-scenario-id="' + esc(s.scenarioId) + '">' +

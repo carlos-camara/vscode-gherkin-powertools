@@ -17,10 +17,14 @@ import {
     assertValidWebviewNonce,
     buildWebviewCsp,
     escapeHtml,
+    escapeHtmlAttribute,
     generateWebviewNonce,
     isAllowedLocalWebviewAssetUri,
     isAllowedOpenFileUri,
-    safeJsonForInlineScript
+    safeJsonForInlineScript,
+    sanitizeCssClassToken,
+    sanitizeCssPercentage,
+    sanitizeNonNegativeInt
 } from './webview/security';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
@@ -565,10 +569,29 @@ export function getDashboardHtml(
         : '';
 
     const renderLink = (uri: string, line: number, text: string) => {
-        return `<a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="${line}">${escapeHtml(text)}</a>`;
+        const safeText = escapeHtml(text);
+        if (!isAllowedOpenFileUri(uri)) {
+            return `<span class="file-link-inert">${safeText}</span>`;
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}">${safeText}</a>`;
     };
 
+    const renderOpenFileIconLink = (uri: string, line: number, opacity: string) => {
+        if (!isAllowedOpenFileUri(uri)) {
+            return '';
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" style="opacity: ${opacity}; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Go to line">↗</a>`;
+    };
 
+    const renderAutoFixIconLink = (ruleId: string, uri: string, line: number) => {
+        if (!isAllowedOpenFileUri(uri)) {
+            return '';
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(ruleId)}" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Fix this step automatically">🛠️</a>`;
+    };
 
     const prevSnapshot = snapshots.length > 1 ? snapshots[snapshots.length - 2] : undefined;
 
@@ -593,9 +616,12 @@ export function getDashboardHtml(
         if (rec.affectedItems) rec.affectedItems.forEach(i => allFiles.add(i.uri));
         if (rec.affectedFiles) rec.affectedFiles.forEach(f => allFiles.add(f));
     });
-    const uniqueFiles = Array.from(allFiles).map(f => {
-        const uri = vscode.Uri.parse(f);
-        return { uri: f, basename: SourceLocationPresenter.formatShort(uri) };
+    const uniqueFiles = Array.from(allFiles).flatMap(f => {
+        const parsed = isAllowedOpenFileUri(f);
+        if (!parsed) {
+            return [];
+        }
+        return [{ uri: f, basename: SourceLocationPresenter.formatShort(parsed) }];
     }).sort((a, b) => a.basename.localeCompare(b.basename));
 
     return `<!DOCTYPE html>
@@ -1047,12 +1073,33 @@ export function getDashboardHtml(
         });
 
         const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        function isSafeDashboardUri(rawUri) {
+            if (typeof rawUri !== 'string') return false;
+            const trimmed = rawUri.trim();
+            if (!trimmed || trimmed.length > 2048 || /[\\x00-\\x1F\\x7F]/.test(trimmed)) return false;
+            if (!/^(?:file|untitled|vscode-remote|vscode-vfs):/i.test(trimmed)) return false;
+            if (/(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)/.test(trimmed) || /(?:^|[\\\\/]|%2f|%5c)(?:\\.%2e|%2e\\.|%2e%2e)(?:[\\\\/]|%2f|%5c|$)/i.test(trimmed)) return false;
+            const lower = trimmed.toLowerCase();
+            if (!lower.startsWith('untitled:')) {
+                const afterScheme = trimmed.slice(trimmed.indexOf(':') + 1);
+                if (!afterScheme || afterScheme === '/' || afterScheme === '//' || afterScheme === '///') return false;
+            }
+            return true;
+        }
         function postDashboardMessage(msg) {
             vscode.postMessage(Object.assign({ protocolVersion: DASHBOARD_PROTOCOL_VERSION }, msg));
         }
         function refreshDashboard() { postDashboardMessage({ command: 'refresh' }); }
-        function openFile(uri, line) { postDashboardMessage({ command: 'openFile', uri, line }); }
-        function autoFix(ruleId, uri, line) { postDashboardMessage({ command: 'autoFix', ruleId, uri, line }); }
+        function openFile(uri, line) {
+            if (!isSafeDashboardUri(uri)) return;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            postDashboardMessage({ command: 'openFile', uri, line: safeLine });
+        }
+        function autoFix(ruleId, uri, line) {
+            if (uri !== undefined && !isSafeDashboardUri(uri)) return;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : undefined;
+            postDashboardMessage({ command: 'autoFix', ruleId, uri, line: safeLine });
+        }
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
@@ -1213,50 +1260,92 @@ export function getDashboardHtml(
 
         const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies)};
 
-        function escapeClientHtml(str) {
-            return String(str)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#039;');
-        }
-
         function renderTopTags(fileFilter) {
             const container = document.getElementById('tags-leaderboard-container');
             if (!container) return;
 
-            let filteredTags = tagsData;
+            let filteredTags = Array.isArray(tagsData) ? tagsData : [];
             if (fileFilter && fileFilter.length > 0) {
                 const lowerFilter = fileFilter.toLowerCase();
-                filteredTags = tagsData.filter(t => t.files.some(f => f.toLowerCase().includes(lowerFilter)));
+                filteredTags = filteredTags.filter(t => Array.isArray(t.files) && t.files.some(f => String(f).toLowerCase().includes(lowerFilter)));
             }
 
-            filteredTags = [...filteredTags].sort((a, b) => b.count - a.count).slice(0, 10);
+            filteredTags = [...filteredTags]
+                .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
+                .slice(0, 10);
+
+            container.textContent = '';
 
             if (filteredTags.length === 0) {
-                container.innerHTML = '<div class="empty-state"><span class="emoji">🎉</span><span>No tags match.</span></div>';
+                const empty = document.createElement('div');
+                empty.className = 'empty-state';
+                const emoji = document.createElement('span');
+                emoji.className = 'emoji';
+                emoji.textContent = '🎉';
+                const label = document.createElement('span');
+                label.textContent = 'No tags match.';
+                empty.appendChild(emoji);
+                empty.appendChild(label);
+                container.appendChild(empty);
                 return;
             }
 
-            const max = Math.max(...filteredTags.map(t => t.count), 1);
+            const max = Math.max(...filteredTags.map(t => (typeof t.count === 'number' && Number.isFinite(t.count) ? t.count : 0)), 1);
 
-            container.innerHTML = filteredTags.map((t, i) => {
-                const rank = (i + 1) + '.';
-                const barWidth = (t.count / max) * 100;
-                const safeTagName = escapeClientHtml(t.name);
+            filteredTags.forEach((t, i) => {
+                const safeCount = typeof t.count === 'number' && Number.isFinite(t.count) && t.count >= 0 ? Math.floor(t.count) : 0;
+                const barWidth = Math.max(0, Math.min(100, (safeCount / max) * 100));
 
-                return '<div class="leaderboard-item">' +
-                    '<div class="leaderboard-rank">' + rank + '</div>' +
-                    '<div class="leaderboard-content">' +
-                        '<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px;">' +
-                            '<span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">' + safeTagName + '</span>' +
-                            '<span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: inherit; border: none; padding: 0;">' + t.count + ' usages</span>' +
-                        '</div>' +
-                        '<div class="leaderboard-bar" style="width: ' + barWidth + '%; background: linear-gradient(90deg, #34c759, #30d158);"></div>' +
-                    '</div>' +
-                '</div>';
-            }).join('');
+                const item = document.createElement('div');
+                item.className = 'leaderboard-item';
+
+                const rankEl = document.createElement('div');
+                rankEl.className = 'leaderboard-rank';
+                rankEl.textContent = (i + 1) + '.';
+
+                const contentEl = document.createElement('div');
+                contentEl.className = 'leaderboard-content';
+
+                const rowEl = document.createElement('div');
+                rowEl.style.display = 'flex';
+                rowEl.style.justifyContent = 'space-between';
+                rowEl.style.alignItems = 'center';
+                rowEl.style.marginBottom = '4px';
+                rowEl.style.gap = '8px';
+
+                const nameEl = document.createElement('span');
+                nameEl.style.flex = '1';
+                nameEl.style.minWidth = '0';
+                nameEl.style.whiteSpace = 'nowrap';
+                nameEl.style.overflow = 'hidden';
+                nameEl.style.textOverflow = 'ellipsis';
+                nameEl.style.fontWeight = '500';
+                nameEl.textContent = t && t.name !== undefined && t.name !== null ? String(t.name) : '';
+
+                const countEl = document.createElement('span');
+                countEl.className = 'badge';
+                countEl.style.flexShrink = '0';
+                countEl.style.whiteSpace = 'nowrap';
+                countEl.style.background = 'transparent';
+                countEl.style.color = 'inherit';
+                countEl.style.border = 'none';
+                countEl.style.padding = '0';
+                countEl.textContent = safeCount + ' usages';
+
+                rowEl.appendChild(nameEl);
+                rowEl.appendChild(countEl);
+
+                const barEl = document.createElement('div');
+                barEl.className = 'leaderboard-bar';
+                barEl.style.width = barWidth + '%';
+                barEl.style.background = 'linear-gradient(90deg, #34c759, #30d158)';
+
+                contentEl.appendChild(rowEl);
+                contentEl.appendChild(barEl);
+                item.appendChild(rankEl);
+                item.appendChild(contentEl);
+                container.appendChild(item);
+            });
         }
 
         function filterByTag(tagName) {
@@ -1529,17 +1618,17 @@ export function getDashboardHtml(
             const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
             const originalCount = (rec.affectedItems && rec.affectedItems.length) || (rec.affectedFiles && rec.affectedFiles.length) || 1;
             return `
-            <div class="premium-card rec-card" data-type="${escapeHtml(type)}">
+            <div class="premium-card rec-card" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
-                    <span class="severity-badge severity-${rec.severity}">${rec.severity}</span>
+                    <span class="severity-badge severity-${sanitizeCssClassToken(rec.severity, 'info')}">${escapeHtml(String(rec.severity ?? ''))}</span>
                 </div>
-                <p class="rec-explanation" data-original-text="${escapeHtml(rec.explanation)}" data-original-count="${originalCount}">${escapeHtml(rec.explanation)}</p>
+                <p class="rec-explanation" data-original-text="${escapeHtmlAttribute(rec.explanation)}" data-original-count="${sanitizeNonNegativeInt(originalCount, 1)}">${escapeHtml(rec.explanation)}</p>
                 <div class="rec-fix">
                     <strong>Suggested Fix:</strong> ${escapeHtml(rec.suggestedFix)}
                     ${rec.id === 'undefined-steps' ? `
                     <div style="margin-top: 12px;">
-                        <button type="button" data-action="auto-fix" data-rule-id="${escapeHtml(rec.id)}" style="background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-family: var(--vscode-font-family); font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+                        <button type="button" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(rec.id)}" style="background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-family: var(--vscode-font-family); font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
                             <span style="font-size: 14px;">🛠️</span> Fix all automatically
                         </button>
                     </div>
@@ -1566,38 +1655,44 @@ export function getDashboardHtml(
                                     const items = grouped[uri];
                                     const renderedItems = items.slice(0, MAX_ITEMS);
                                     return `
-                                    <div data-file="${escapeHtml(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''} margin-bottom: 12px; background: rgba(128,128,128,0.04); border: 1px solid var(--glass-border); border-radius: 8px; padding: 12px;">
+                                    <div data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''} margin-bottom: 12px; background: rgba(128,128,128,0.04); border: 1px solid var(--glass-border); border-radius: 8px; padding: 12px;">
                                         <div style="font-weight: 600; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
                                             <div>
                                                 <span style="opacity: 0.8; margin-right: 6px;">📁</span>
-                                                <a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="0">${escapeHtml(uri.split('/').pop() || uri)}</a>
+                                                ${renderLink(uri, 0, uri.split('/').pop() || uri)}
                                             </div>
                                             <span class="badge" style="background: transparent; border: 1px solid var(--vscode-badge-background); color: var(--vscode-foreground);">${items.length} items</span>
                                         </div>
                                         <div class="inner-items-container" data-visible="10" style="padding-left: 28px; display: flex; flex-direction: column; gap: 6px;">
-                                            ${renderedItems.map((item: any, j: number) => `
+                                            ${renderedItems.map((item: any, j: number) => {
+                                                const itemLine = sanitizeNonNegativeInt(item.line, 0);
+                                                return `
                                                 <div class="inner-item" style="display: ${j >= 10 ? 'none' : 'flex'}; gap: 8px; font-size: 0.95em; align-items: flex-start;">
-                                                    <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 35px;">L${item.line || 0}</span>
+                                                    <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 35px;">L${itemLine}</span>
                                                     <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">
                                                         ${escapeHtml(item.label)}
                                                         ${item.description ? `<div style="font-size: 0.9em; opacity: 0.8; margin-top: 6px; margin-bottom: 4px; padding-left: 8px; border-left: 2px solid var(--vscode-focusBorder); line-height: 1.4;">${escapeHtml(item.description).replace(/\\n/g, '<br>')}
                                                             ${item.subItems && item.subItems.length > 0 ? `
                                                                 <div style="margin-top: 6px; display: flex; flex-direction: column; gap: 4px;">
-                                                                    ${item.subItems.map((sub: any) => `
+                                                                    ${item.subItems.map((sub: any) => {
+                                                                        const subLine = sanitizeNonNegativeInt(sub.line, 0);
+                                                                        return `
                                                                         <div style="display: flex; gap: 8px; font-size: 1em; align-items: center; width: 100%;">
-                                                                            <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 30px;">L${sub.line || 0}</span>
-                                                                            <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">${escapeHtml(sub.label)} <span style="opacity: 0.6; font-size: 0.9em;">(${escapeHtml(sub.uri.split('/').pop() || sub.uri)})</span></span>
-                                                                            <a href="#" style="opacity: 0.5; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtml(sub.uri)}" data-line="${sub.line || 0}" title="Go to line">↗</a>
+                                                                            <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 30px;">L${subLine}</span>
+                                                                            <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">${escapeHtml(sub.label)} <span style="opacity: 0.6; font-size: 0.9em;">(${escapeHtml(String(sub.uri ?? '').split('/').pop() || String(sub.uri ?? ''))})</span></span>
+                                                                            ${renderOpenFileIconLink(sub.uri, subLine, '0.5')}
                                                                         </div>
-                                                                    `).join('')}
+                                                                        `;
+                                                                    }).join('')}
                                                                 </div>
                                                             ` : ''}
                                                         </div>` : ''}
                                                     </span>
-                                                    ${rec.id === 'undefined-steps' ? `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtml(rec.id)}" data-uri="${escapeHtml(uri)}" data-line="${item.line || 0}" title="Fix this step automatically">🛠️</a>` : ''}
-                                                    <a href="#" style="opacity: 0.7; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="${item.line || 0}" title="Go to line">↗</a>
+                                                    ${rec.id === 'undefined-steps' ? renderAutoFixIconLink(rec.id, uri, itemLine) : ''}
+                                                    ${renderOpenFileIconLink(uri, itemLine, '0.7')}
                                                 </div>
-                                            `).join('')}
+                                                `;
+                                            }).join('')}
                                         </div>
                                         ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
                                         ${items.length > MAX_ITEMS ? `<div style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
@@ -1620,7 +1715,7 @@ export function getDashboardHtml(
                                 const MAX_FILES = 30;
                                 const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
                                 return renderedFiles.map((uri, i) => `
-                                    <li data-file="${escapeHtml(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}"><a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="0">${escapeHtml(uri.split('/').pop() || uri)}</a></li>
+                                    <li data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}">${renderLink(uri, 0, uri.split('/').pop() || uri)}</li>
                                 `).join('') +
                                 (renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} hidden)</button>` : '') +
                                 (rec.affectedFiles.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
@@ -1671,9 +1766,9 @@ export function getDashboardHtml(
                                     <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">
                                         ${renderLink(s.uri, s.line, s.name || 'Unnamed')}
                                     </span>
-                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${s.size} steps</span>
+                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${sanitizeNonNegativeInt(s.size, 0)} steps</span>
                                 </div>
-                                <div class="leaderboard-bar" style="width: ${(s.size / max) * 100}%;"></div>
+                                <div class="leaderboard-bar" style="width: ${sanitizeCssPercentage((s.size / max) * 100, 0, 100)}%;"></div>
                             </div>
                         </div>`;
                     }).join('');
@@ -1703,9 +1798,9 @@ export function getDashboardHtml(
                                     <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">
                                         ${renderLink(f.uri, 0, f.name || 'Unnamed')}
                                     </span>
-                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${f.size} steps</span>
+                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${sanitizeNonNegativeInt(f.size, 0)} steps</span>
                                 </div>
-                                <div class="leaderboard-bar" style="width: ${(f.size / max) * 100}%;"></div>
+                                <div class="leaderboard-bar" style="width: ${sanitizeCssPercentage((f.size / max) * 100, 0, 100)}%;"></div>
                             </div>
                         </div>`;
                     }).join('');

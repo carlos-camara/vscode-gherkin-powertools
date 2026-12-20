@@ -399,7 +399,7 @@ export function getOutputAndEventsScript(): string {
         pop.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">' +
                 '<span style="display:inline-flex;align-items:center;gap:5px;">' +
-                    '<span class="meta-pill status-' + esc(sc.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(sc.status) + ' ' + esc(statusLabel(sc.status)) + '</span>' +
+                    '<span class="meta-pill status-' + safeCssToken(sc.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(sc.status) + ' ' + esc(statusLabel(sc.status)) + '</span>' +
                     (isSlowest ? '<span class="slow-tag" style="margin-left:0;">Slowest</span>' : '') +
                 '</span>' +
                 '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(fmtMs(sc.durationMs)) + '</span>' +
@@ -465,7 +465,7 @@ export function getOutputAndEventsScript(): string {
             html = '<div class="popover-title"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock Time & Overhead</span></div>' +
                 '<div class="popover-body">Total real elapsed time from run start to finish (<strong>' + esc(fmtMs(run.durationMs)) + '</strong>).</div>' +
                 '<ul class="popover-list">' +
-                    (perf.throughputScenariosPerSec ? '<li><strong>' + perf.throughputScenariosPerSec + ' sc/s:</strong> average throughput in scenarios completed per second.</li>' : '') +
+                    (perf.throughputScenariosPerSec ? '<li><strong>' + esc(perf.throughputScenariosPerSec) + ' sc/s:</strong> average throughput in scenarios completed per second.</li>' : '') +
                     (overheadMs !== null ? '<li><strong>' + esc(fmtMs(overheadMs)) + ' overhead:</strong> time spent outside measured steps (runner startup, feature parsing, hooks, and teardown) vs <strong>' + esc(fmtMs(stepMs)) + '</strong> in steps.</li>' : '') +
                 '</ul>';
         } else if (kind === 'latency') {
@@ -947,8 +947,8 @@ export function getOutputAndEventsScript(): string {
                 const uri = target.getAttribute('data-uri');
                 const lineAttr = target.getAttribute('data-line');
                 const line = lineAttr ? parseInt(lineAttr, 10) : undefined;
-                if (uri) {
-                    postToHost({ type: 'openSource', uri, line: Number.isFinite(line) ? line : undefined });
+                if (uri && isSafeSourceUri(uri)) {
+                    postToHost({ type: 'openSource', uri, line: Number.isFinite(line) && line >= 1 ? Math.floor(line) : undefined });
                 }
                 break;
             }
