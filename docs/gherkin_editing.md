@@ -120,7 +120,10 @@ Locations use exact UTF-16 token ranges (safe with emojis, CJK, and accented cha
 
 ### Impact-Aware Step Rename
 When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) from a `.feature` step, from any line of a single-line or multiline Python decorator, or from its implementing `def` signature.
-Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly. If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
+Rename is fully dialect-aware across all 70+ Gherkin languages (preserving localized keywords such as `Dado`, `Cuando`, `Y`, `Wenn`, `Angenommen`, `Gegeben sei`, `Und`, `Lorsqu'`, `Et`, `And`, `But`, and `*`, indentation, and extra spacing) and preserves both typed Python `{param}` specifiers and `Scenario Outline` `<placeholder>` tokens across usages.
+Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly.
+If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
+Ambiguous, unsupported/dynamic, empty, or untrusted renames abort cleanly without partial edits.
 
 ### Stale Reference & Remote Navigation Safety
 Across Go to Definition, Impact Details QuickPick, the Project Health Dashboard, and the Execution Inspector, navigation targets are verified against canonical resource identity and live file availability (both local `file://` and remote `vscode-remote://` / `vscode-vfs://` workspaces).
