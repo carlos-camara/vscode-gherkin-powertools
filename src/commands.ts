@@ -80,6 +80,11 @@ export const GherkinPowerToolsCommands = {
         title: 'Diagnose Workspace',
         category: CommandCategory
     },
+    showIndexingStatus: {
+        id: 'gherkinPowerTools.showIndexingStatus',
+        title: 'Show Indexing Status',
+        category: CommandCategory
+    },
     testExplorerEditAndRun: {
         id: 'gherkinPowerTools.testExplorerEditAndRun',
         title: 'Edit Behave args & Run',

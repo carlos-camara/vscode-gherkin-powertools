@@ -84,6 +84,11 @@ export async function showCommandCenter() {
             label: '$(stethoscope) Diagnose Workspace',
             description: 'Generate workspace troubleshooting report',
             commandId: GherkinPowerToolsCommands.diagnoseWorkspace.id
+        },
+        {
+            label: '$(info) Show Indexing Status',
+            description: 'Inspect background readiness, degraded services, or retry indexing',
+            commandId: GherkinPowerToolsCommands.showIndexingStatus.id
         }
     ];
 

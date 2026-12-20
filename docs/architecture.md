@@ -135,6 +135,8 @@ Explicit resource ownership and idempotent teardown are enforced across every lo
   `antiPatternDiagnostics`, `executionStore`, and `execution` session arguments so removed roots release watchers, debounce timers, caches, graph nodes, diagnostics, and `TestItem`s without disrupting sibling roots.
 - **Module-Level Panels, Channels & Active Runs:** `ExtensionLifecycle` owns `registerExecutionListeners()` and `completionContextCache`.
   `deactivate()` idempotently tears down the Project Health Dashboard panel (`disposeProjectHealthDashboard`), diagnostic output channels (`disposeDiagnosticsChannel`, `disposeCompletionDiagnosticsChannel`), `MetricsLogger`, `disposeAllActiveExecutions()`, and discovery services so resource counts return to baseline `0`.
+- **Truthful Loading & Indexing Feedback (`src/indexingFeedback.ts`, `src/bootstrap.ts`):** `DeferredBootstrap` emits real state transitions via `onDidChangeState` and exposes `canRetry()` / `retryFailedCapabilities()` strictly for terminal failed capabilities without re-running healthy services.
+  `IndexingFeedbackController` surfaces a non-blocking status bar indicator (delayed `250 ms` so fast startups never flicker, with zero fabricated percentages) and the `gherkinPowerTools.showIndexingStatus` QuickPick, reconciling recovered services back into `ExtensionLifecycle` and clearing all timers on cancellation or disposal.
 
 ## First-Run Onboarding Experience
 

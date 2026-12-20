@@ -47,6 +47,7 @@ import { ContextualFeatureDiscoveryService } from './contextualDiscovery';
 import { ImpactCodeLensProvider } from './impactCodeLens';
 import { AntiPatternDiagnosticsManager } from './antiPatternDiagnostics';
 import { DeferredBootstrap } from './bootstrap';
+import { IndexingFeedbackController } from './indexingFeedback';
 import { EnvironmentIndexService } from './environmentIndex';
 import { GherkinInlayHintsProvider } from './inlayHints';
 
@@ -330,11 +331,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     for (const failed of failures) {
                         lifecycle.reportEssentialFailure(failed.id, failed.error || 'Initialization failed', false);
                     }
+                },
+                onRecovered: () => {
+                    const recoveredIds = bootstrap
+                        .getDiagnostics()
+                        .filter(cap => cap.state === 'ready')
+                        .map(cap => cap.id);
+                    lifecycle.clearRecoveredComponents(recoveredIds);
                 }
             }
         );
         activeBootstrapRef = bootstrap;
-        if (!lifecycle.register(bootstrap)) {
+        const indexingFeedback = new IndexingFeedbackController(bootstrap);
+        if (!lifecycle.register(bootstrap, indexingFeedback)) {
             return;
         }
 
@@ -373,6 +382,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             }),
             vscode.commands.registerCommand('gherkinPowerTools.diagnoseWorkspace', () => {
                 return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap);
+            }),
+            vscode.commands.registerCommand('gherkinPowerTools.showIndexingStatus', () => {
+                return indexingFeedback.showStatusQuickPick();
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.openInspector', (arg?: { runId?: string; tab?: 'overview' | 'timeline' | 'failures'; scenarioId?: string; showOutput?: boolean }) => {
                 getOrCreateExecutionInspector().open(arg);

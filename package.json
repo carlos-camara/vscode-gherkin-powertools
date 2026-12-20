@@ -533,6 +533,11 @@
         "category": "Gherkin PowerTools"
       },
       {
+        "command": "gherkinPowerTools.showIndexingStatus",
+        "title": "Show Indexing Status",
+        "category": "Gherkin PowerTools"
+      },
+      {
         "command": "gherkinPowerTools.testExplorerEditAndRun",
         "title": "Edit Behave args & Run",
         "category": "Gherkin PowerTools",
