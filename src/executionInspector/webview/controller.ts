@@ -36,6 +36,13 @@ import {
 } from './messageValidation';
 import { buildInspectorSnapshot, resolveSelectionForRun } from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
+import {
+    buildPersistedInspectorViewState,
+    getCurrentWorkspaceStateSignature,
+    loadPersistedInspectorState,
+    reconcileInspectorUiStateForRun,
+    savePersistedInspectorState
+} from '../../webview/statePersistence';
 
 const MAX_COALESCED_OUTPUT_PATCH_CHARS = 64 * 1024;
 
@@ -60,6 +67,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private compareRunId: string | undefined;
     private dismissedRunId: string | undefined;
     private uiState: InspectorUiState = createDefaultInspectorUiState();
+    private workspaceSignature: string = getCurrentWorkspaceStateSignature();
+    private activeRunIdForUi: string | undefined;
     private disposed = false;
 
     private updateVersion = 0;
@@ -90,13 +99,23 @@ export class ExecutionInspectorController implements vscode.Disposable {
         private readonly symbolCache: SymbolCache,
         private readonly runner: ExecutionTargetRunner,
         throttleMs: number = 100,
-        private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource
+        private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource,
+        private readonly workspaceState?: vscode.Memento
     ) {
         this.throttleMs = throttleMs;
+        this.restorePersistedViewState();
+        this.activeRunIdForUi = this.store.getSelectedRun()?.id;
         this.disposables.push(
             this.store.onDidChange((event) => this.handleStoreChange(event)),
             this.store.onDidChangeSelection(() => this.handleSelectionOrVisibilityChange())
         );
+        if (typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
+            this.disposables.push(
+                vscode.workspace.onDidChangeWorkspaceFolders(() => {
+                    this.handleWorkspaceFoldersChanged();
+                })
+            );
+        }
         if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
             this.disposables.push(
                 vscode.workspace.onDidGrantWorkspaceTrust(() => {
@@ -164,9 +183,13 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.suppressSelectionPush = false;
         }
         const activeStep = this.store.getSelection().stepId;
+        const selectedRun = this.store.getSelectedRun();
+        this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, selectedRun);
+        this.activeRunIdForUi = selectedRun?.id;
         if (activeStep !== undefined) {
             this.uiState.selectedStepId = activeStep;
         }
+        this.persistCurrentViewState();
 
         if (this.panel) {
             const wasHidden = !this.isPanelVisible();
@@ -301,10 +324,79 @@ export class ExecutionInspectorController implements vscode.Disposable {
         return formatExecutionSummaryMarkdown(run, delta);
     }
 
+    private restorePersistedViewState(): void {
+        const persisted = loadPersistedInspectorState(this.workspaceState, this.workspaceSignature);
+        if (!persisted) {
+            return;
+        }
+        this.uiState = {
+            ...createDefaultInspectorUiState(),
+            ...persisted.uiPreferences
+        };
+        this.suppressSelectionPush = true;
+        try {
+            this.store.selectTab(persisted.tab);
+            this.store.setShowOutput(persisted.showOutput);
+        } finally {
+            this.suppressSelectionPush = false;
+        }
+    }
+
+    private persistCurrentViewState(): void {
+        if (!this.workspaceState || this.disposed) {
+            return;
+        }
+        const payload = buildPersistedInspectorViewState(
+            this.workspaceSignature,
+            this.store.getSelection(),
+            this.uiState
+        );
+        void savePersistedInspectorState(this.workspaceState, payload);
+    }
+
+    private handleWorkspaceFoldersChanged(): void {
+        if (this.disposed) {
+            return;
+        }
+        const nextSignature = getCurrentWorkspaceStateSignature();
+        if (nextSignature === this.workspaceSignature) {
+            return;
+        }
+        this.workspaceSignature = nextSignature;
+        // Reset workspace-scoped stale references so previous workspace state cannot leak
+        this.compareRunId = undefined;
+        this.dismissedRunId = undefined;
+        const currentRun = this.store.getSelectedRun();
+        this.uiState = reconcileInspectorUiStateForRun(
+            createDefaultInspectorUiState(),
+            this.activeRunIdForUi,
+            currentRun
+        );
+        this.activeRunIdForUi = currentRun?.id;
+        if (!currentRun) {
+            this.suppressSelectionPush = true;
+            try {
+                this.store.selectTab('overview');
+                this.store.setShowOutput(false);
+            } finally {
+                this.suppressSelectionPush = false;
+            }
+        }
+        this.persistCurrentViewState();
+        this.dirtyData = true;
+        this.pendingOutputPatch = undefined;
+        if (this.panel?.visible) {
+            this.pushUpdateImmediate();
+        }
+    }
+
     private buildSnapshotForPanel(): InspectorSnapshot {
         if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
             this.compareRunId = undefined;
         }
+        const selectedRun = this.store.getSelectedRun();
+        this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, selectedRun);
+        this.activeRunIdForUi = selectedRun?.id;
         return buildInspectorSnapshot(
             this.store,
             this.compareRunId,
@@ -398,6 +490,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
         if (this.dismissedRunId && this.dismissedRunId !== '__empty__' && !this.store.getRun(this.dismissedRunId)) {
             this.dismissedRunId = undefined;
+        }
+        const activeRun = this.store.getSelectedRun();
+        if (activeRun?.id !== this.activeRunIdForUi) {
+            this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, activeRun);
+            this.activeRunIdForUi = activeRun?.id;
         }
         if (!this.panel) {
             return;
@@ -702,6 +799,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 } finally {
                     this.suppressSelectionPush = false;
                 }
+                const nextRun = this.store.getSelectedRun();
+                this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, nextRun);
+                this.activeRunIdForUi = nextRun?.id;
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
                 this.pushUpdateImmediate();
                 return;
@@ -735,6 +835,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     }
                 }
                 this.store.selectTab(msg.tab, validScenarioId, validStepId);
+                this.persistCurrentViewState();
                 return;
             }
 
@@ -760,10 +861,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     ...this.uiState,
                     ...msg.uiState
                 };
+                this.persistCurrentViewState();
                 return;
 
             case 'toggleOutput':
                 this.store.setShowOutput(msg.showOutput);
+                this.persistCurrentViewState();
                 return;
 
             case 'openTestingView':

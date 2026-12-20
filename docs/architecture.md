@@ -89,6 +89,8 @@ All webview surfaces (the **Execution Inspector** and the **Project Health Dashb
    Responsive split-editor and zoom layouts clamp every card and master-detail grid with `minmax(min(100%, ...), 1fr)` and wrap critical action bars cleanly at narrow widths.
    Intentional horizontal table scrolling stays isolated inside keyboard-focusable `.outline-table-wrap` (`tabindex="0"`, `overscroll-behavior-x: contain`), while live resizes dismiss stale popovers and ignore zero or `NaN` hidden-tab widths during active runs.
    Host navigation and rerun/autofix commands enforce strict URI schemes without path traversal (`isAllowedOpenFileUri`), verify targets belong to the workspace, run, or report (`isAllowedRunSourceUri`, `isAllowedDashboardSourceUri`), reject stale run/scenario/step IDs without partial state mutation, and enforce Workspace Trust server-side.
+8. **Scoped Webview State Persistence (`src/webview/statePersistence.ts`)**: `ExecutionInspectorController` persists only allowlisted, workspace-hashed (`computeWorkspaceStateSignature`) view and filter enums (`tab`, `showOutput`, sort/filter modes) in `context.workspaceState`, never storing execution logs, free-text queries, local paths, or ephemeral run IDs.
+   When runs are evicted or workspace roots change, stale run-bound references (`compareRunId`, `selectedStepId`, `failureClusterId`, `outputSearch`) reset safely; the Project Health Dashboard similarly scopes `vscode.getState()`/`setState()` to `workspaceSignature` and clears mismatched or stale state automatically.
 
 ### Performance Characteristics
 - **Debounced Updates**: Groups rapid file system events (e.g. typing or git checkouts) into 300ms windows to prevent thrashing.
