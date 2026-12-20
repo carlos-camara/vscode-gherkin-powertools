@@ -80,6 +80,7 @@ For common structural errors (like a missing colon or misspelled keyword), place
 
 #### Batch Quick Fixes
 Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes across the entire active document without breaking undo history.
+Quick Fixes, Fix All, and batch step creation honor cooperative cancellation tokens and document version checks, aborting without applying partial edits if cancelled or if the document changes mid-operation.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="600" height="340" />
@@ -125,7 +126,7 @@ Applied edits modify only the targeted pattern literal, preserving original quot
 Rename is fully dialect-aware across all 70+ Gherkin languages (preserving localized keywords such as `Dado`, `Cuando`, `Y`, `Wenn`, `Angenommen`, `Gegeben sei`, `Und`, `Lorsqu'`, `Et`, `And`, `But`, and `*`, indentation, and extra spacing) and preserves both typed Python `{param}` specifiers and `Scenario Outline` `<placeholder>` tokens across usages.
 Gherkin PowerTools features **progressive disclosure**: if the blast radius of your rename is small, it applies instantly.
 If the rename is "high impact" (affecting multiple files or many scenarios), it safely triggers VS Code's native Refactor Preview pane, allowing you to manually review all exact changes before committing them.
-Ambiguous, unsupported/dynamic, empty, or untrusted renames abort cleanly without partial edits.
+Ambiguous, unsupported/dynamic, empty, cancelled, stale-document, or untrusted renames and step extractions abort cleanly without partial edits.
 
 ### Stale Reference & Remote Navigation Safety
 Across Go to Definition, Impact Details QuickPick, the Project Health Dashboard, and the Execution Inspector, navigation targets are verified against canonical resource identity and live file availability (both local `file://` and remote `vscode-remote://` / `vscode-vfs://` workspaces).

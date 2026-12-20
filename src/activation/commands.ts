@@ -203,7 +203,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         // Custom command for creating step definitions
         vscode.commands.registerCommand('gherkinPowerTools.createStepDefinition', async (...args) => {
             if (!checkWorkspaceTrust()) return;
-            const uri = await createStepDefinition(...args as [string, string, vscode.Uri?]);
+            const uri = await createStepDefinition(...args as [string, string, vscode.Uri?, vscode.CancellationToken?]);
             if (uri) {
                 await symbolCache.updateFile(uri);
                 eventBus.publish({ type: 'stepFileChanged', uri });
@@ -316,39 +316,68 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         // Refactoring commands
-        vscode.commands.registerCommand('gherkinPowerTools.refactor.extractStep', async () => {
+        vscode.commands.registerCommand('gherkinPowerTools.refactor.extractStep', async (token?: vscode.CancellationToken) => {
+            if (token?.isCancellationRequested) return;
             if (!checkWorkspaceTrust()) return;
             const editor = vscode.window.activeTextEditor;
             if (!editor) return;
+            const sourceDoc = editor.document;
+            const initialDocVersion = sourceDoc.version;
+            const initialSelection = editor.selection;
+            const isStaleOrCancelled = (): boolean =>
+                Boolean(token?.isCancellationRequested) ||
+                Boolean(sourceDoc.isClosed) ||
+                (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion);
+
             // Provide a basic UX via prompts, real implementations would use QuickPicks or input boxes.
             const newName = await vscode.window.showInputBox({ prompt: 'Enter new step name (without Given/When/Then)' });
-            if (!newName) return;
+            if (!newName || token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
 
-            const targetUris = await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**');
+            const targetUris = token
+                ? await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**', undefined, token)
+                : await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**');
+            if (token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
             if (targetUris.length === 0) {
                 vscode.window.showErrorMessage('No Python step definition files found.');
                 return;
             }
             const targetOptions = targetUris.map(uri => ({ label: SourceLocationPresenter.formatShort(uri), uri }));
             const selectedTarget = await vscode.window.showQuickPick(targetOptions, { placeHolder: 'Select target file' });
-            if (!selectedTarget) return;
+            if (!selectedTarget || token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
 
-            const edit = await refactoringService.extractStep(editor.document, editor.selection, newName, selectedTarget.uri);
-            if (edit) {
-                let applied = false;
-                try {
-                    applied = await vscode.workspace.applyEdit(edit);
-                } catch (err) {
-                    vscode.window.showErrorMessage(`Failed to apply step extraction edit: ${err instanceof Error ? err.message : String(err)}`);
-                    return;
+            const edit = await refactoringService.extractStep(sourceDoc, initialSelection, newName, selectedTarget.uri, token);
+            if (!edit || isStaleOrCancelled()) {
+                if (!token?.isCancellationRequested && (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion))) {
+                    vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
                 }
-                if (applied) {
-                    await editor.document.save();
-                    const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
-                    await targetDoc.save();
-                } else {
-                    vscode.window.showWarningMessage('Could not apply step extraction edit. The document may be read-only or have changed.');
-                }
+                return;
+            }
+
+            let applied = false;
+            try {
+                applied = await vscode.workspace.applyEdit(edit);
+            } catch (err) {
+                vscode.window.showErrorMessage(`Failed to apply step extraction edit: ${err instanceof Error ? err.message : String(err)}`);
+                return;
+            }
+            if (applied) {
+                await sourceDoc.save();
+                const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
+                await targetDoc.save();
+            } else {
+                vscode.window.showWarningMessage('Could not apply step extraction edit. The document may be read-only or have changed.');
             }
         }),
 

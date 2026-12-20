@@ -438,14 +438,42 @@ export class StepRefactoringService {
         this.symbolCache = symbolCache;
     }
 
+    private static isDocumentStale(
+        doc: vscode.TextDocument | undefined,
+        expectedVersion: number | undefined
+    ): boolean {
+        if (!doc) {
+            return false;
+        }
+        if (doc.isClosed) {
+            return true;
+        }
+        return expectedVersion !== undefined && doc.version !== expectedVersion;
+    }
+
     /**
      * Rename a step and all its usages.
+     * Supports cooperative cancellation and aborts without partial edits if cancelled
+     * or if any involved document changes while workspace usages are being resolved.
      * @param document The document where the rename was initiated
      * @param position The position of the cursor
      * @param newName The new name for the step
-     * @returns A WorkspaceEdit containing the changes
+     * @param token Optional cancellation token
+     * @returns A WorkspaceEdit containing the changes, or undefined if cancelled/aborted
      */
-    public async renameStep(document: vscode.TextDocument, position: vscode.Position, newName: string): Promise<vscode.WorkspaceEdit | undefined> {
+    public async renameStep(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        newName: string,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.WorkspaceEdit | undefined> {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+        const initialSourceVersion = document.version;
+        if (StepRefactoringService.isDocumentStale(document, initialSourceVersion)) {
+            return undefined;
+        }
         if (!vscode.workspace.isTrusted) {
             vscode.window.showWarningMessage('Renaming steps modifies Python code and requires Workspace Trust.');
             return undefined;
@@ -456,16 +484,23 @@ export class StepRefactoringService {
             return undefined;
         }
 
-        await this.graph.initialize(); // Ensure graph is ready
+        await this.graph.initialize(token); // Ensure graph is ready
+        if (token?.isCancellationRequested || StepRefactoringService.isDocumentStale(document, initialSourceVersion)) {
+            return undefined;
+        }
 
+        const generation = this.graph.currentGeneration;
         const edit = new vscode.WorkspaceEdit();
         const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
         const lowerPath = (document.uri.path || document.uri.fsPath || '').toLowerCase();
+        const touchedDocs: Array<{ doc: vscode.TextDocument; version: number | undefined }> = [
+            { doc: document, version: initialSourceVersion }
+        ];
         let targetDefNode: StepDefNode | undefined;
 
         if (lowerPath.endsWith('.feature')) {
             const stepId = `${uriStr}:${position.line + 1}`;
-            const stepNode = this.graph.currentGeneration.getAllStepNodes().find(n => n.id === stepId);
+            const stepNode = generation.getAllStepNodes().find(n => n.id === stepId);
             if (stepNode?.resolutionStatus === 'ambiguous') {
                 vscode.window.showWarningMessage('Cannot safely rename an ambiguous step that matches multiple step definitions.');
                 return undefined;
@@ -475,7 +510,7 @@ export class StepRefactoringService {
                 return undefined;
             }
             if (stepNode && stepNode.definitionId) {
-                targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(n => n.id === stepNode.definitionId);
+                targetDefNode = generation.getAllStepDefNodes().find(n => n.id === stepNode.definitionId);
             }
         } else if (isPythonResourceUri(document.uri)) {
             if (typeof document.getText === 'function') {
@@ -487,37 +522,59 @@ export class StepRefactoringService {
                 if (resolved.kind !== 'valid') {
                     return undefined;
                 }
-                targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(
+                targetDefNode = generation.getAllStepDefNodes().find(
                     n => n.id === `${uriStr}:${resolved.decorator.startLine}`
                 );
             } else {
-                const cachedDefs = await this.symbolCache.getAllStepDefinitions();
+                const cachedDefs = await this.symbolCache.getAllStepDefinitions(undefined, undefined, token);
+                if (token?.isCancellationRequested || StepRefactoringService.isDocumentStale(document, initialSourceVersion)) {
+                    return undefined;
+                }
                 const sameFileDefs = cachedDefs.filter(d => ResourceIdentity.getCanonicalUriString(d.uri) === uriStr);
                 const matched = sameFileDefs.find(d => d.decoratorRange.contains(position));
                 if (matched) {
-                    targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(
+                    targetDefNode = generation.getAllStepDefNodes().find(
                         n => n.id === `${uriStr}:${matched.decoratorRange.start.line}`
                     );
                 }
                 if (!targetDefNode) {
-                    const allDefs = this.graph.currentGeneration.getAllStepDefNodes().filter(n => n.uri === uriStr);
+                    const allDefs = generation.getAllStepDefNodes().filter(n => n.uri === uriStr);
                     targetDefNode = allDefs.find(n => position.line === n.line);
                 }
             }
         }
 
+        if (token?.isCancellationRequested || StepRefactoringService.isDocumentStale(document, initialSourceVersion)) {
+            return undefined;
+        }
         if (!targetDefNode || targetDefNode.evaluable === false) {
             return undefined;
         }
 
         // 1. Update Python Definition (replacing only the exact pattern literal span)
-        const cachedDefs = await this.symbolCache.getAllStepDefinitions();
+        const cachedDefs = await this.symbolCache.getAllStepDefinitions(undefined, undefined, token);
+        if (
+            token?.isCancellationRequested ||
+            StepRefactoringService.isDocumentStale(document, initialSourceVersion) ||
+            this.graph.currentGeneration.version !== generation.version
+        ) {
+            return undefined;
+        }
         const defDetails = cachedDefs.find(d => `${ResourceIdentity.getCanonicalUriString(d.uri)}:${d.decoratorRange.start.line}` === targetDefNode!.id);
         let liveDecorator: TokenizedDecorator | undefined;
         let liveDecoratorLineOffset = 0;
 
         if (defDetails) {
             const doc = await vscode.workspace.openTextDocument(defDetails.uri);
+            if (token?.isCancellationRequested || StepRefactoringService.isDocumentStale(document, initialSourceVersion)) {
+                return undefined;
+            }
+            const defDocVersion = doc.version;
+            if (StepRefactoringService.isDocumentStale(doc, defDocVersion)) {
+                return undefined;
+            }
+            touchedDocs.push({ doc, version: defDocVersion });
+
             const startLine = defDetails.decoratorRange.start.line;
             const endLine = defDetails.decoratorRange.end.line;
 
@@ -559,7 +616,7 @@ export class StepRefactoringService {
 
         // 2. Update Feature Usages (strictly scoped to the same workspace root)
         const isAllowed = createWorkspaceScopePredicate(document.uri);
-        const rawUsages = this.graph.currentGeneration.getUsages(targetDefNode.id);
+        const rawUsages = generation.getUsages(targetDefNode.id);
         const usages = isAllowed
             ? rawUsages.filter(u => isAllowed(vscode.Uri.parse(u.uri)))
             : rawUsages;
@@ -575,6 +632,14 @@ export class StepRefactoringService {
             : undefined;
 
         for (const usage of usages) {
+            if (
+                token?.isCancellationRequested ||
+                this.graph.currentGeneration.version !== generation.version ||
+                touchedDocs.some(entry => StepRefactoringService.isDocumentStale(entry.doc, entry.version))
+            ) {
+                return undefined;
+            }
+
             uniqueFeatures.add(usage.uri);
             if (usage.parent) {
                 uniqueScenarios.add(usage.parent);
@@ -582,6 +647,20 @@ export class StepRefactoringService {
 
             const usageUri = vscode.Uri.parse(usage.uri);
             const usageDoc = await vscode.workspace.openTextDocument(usageUri);
+            if (
+                token?.isCancellationRequested ||
+                this.graph.currentGeneration.version !== generation.version
+            ) {
+                return undefined;
+            }
+            const usageDocVersion = usageDoc.version;
+            if (StepRefactoringService.isDocumentStale(usageDoc, usageDocVersion)) {
+                return undefined;
+            }
+            if (!touchedDocs.some(entry => entry.doc === usageDoc)) {
+                touchedDocs.push({ doc: usageDoc, version: usageDocVersion });
+            }
+
             const targetUsageUri = usageDoc.uri ?? usageUri;
             const lineIdx = toZeroBasedUsageLine(usage);
             if (lineIdx < 0 || (typeof usageDoc.lineCount === 'number' && lineIdx >= usageDoc.lineCount)) {
@@ -619,6 +698,15 @@ export class StepRefactoringService {
             }
         }
 
+        // Final cancellation, graph generation, and document freshness check before returning any edit
+        if (
+            token?.isCancellationRequested ||
+            this.graph.currentGeneration.version !== generation.version ||
+            touchedDocs.some(entry => StepRefactoringService.isDocumentStale(entry.doc, entry.version))
+        ) {
+            return undefined;
+        }
+
         // 3. Progressive Disclosure / Impact Analysis Warning
         // If graph is still initializing or out of sync, unique counts might be 0, so we just do a simple replacement.
         // If impact is high (many scenarios or across features), force VS Code Refactor Preview.
@@ -636,6 +724,13 @@ export class StepRefactoringService {
                     finalEdit.replace(uri, textEdit.range, textEdit.newText, metadata);
                 }
             }
+            if (
+                token?.isCancellationRequested ||
+                this.graph.currentGeneration.version !== generation.version ||
+                touchedDocs.some(entry => StepRefactoringService.isDocumentStale(entry.doc, entry.version))
+            ) {
+                return undefined;
+            }
             return finalEdit;
         }
 
@@ -644,8 +739,23 @@ export class StepRefactoringService {
 
     /**
      * Extract a selected block of steps into a single step definition.
+     * Supports cooperative cancellation and aborts cleanly if source or target documents change mid-operation.
      */
-    public async extractStep(document: vscode.TextDocument, range: vscode.Range, newName: string, targetPythonUri?: vscode.Uri): Promise<vscode.WorkspaceEdit | undefined> {
+    public async extractStep(
+        document: vscode.TextDocument,
+        range: vscode.Range,
+        newName: string,
+        targetPythonUri?: vscode.Uri,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.WorkspaceEdit | undefined> {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+        const initialDocVersion = document.version;
+        if (StepRefactoringService.isDocumentStale(document, initialDocVersion)) {
+            return undefined;
+        }
+
         const edit = new vscode.WorkspaceEdit();
         
         // 1. Get original text
@@ -679,16 +789,37 @@ export class StepRefactoringService {
         edit.replace(document.uri, range, newStepLine);
 
         // 3. Create Python stub
+        let pyDoc: vscode.TextDocument | undefined;
+        let pyDocVersion: number | undefined;
         if (targetPythonUri) {
-            const pyDoc = await vscode.workspace.openTextDocument(targetPythonUri);
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
+            pyDoc = await vscode.workspace.openTextDocument(targetPythonUri);
+            pyDocVersion = pyDoc.version;
+            if (
+                token?.isCancellationRequested ||
+                StepRefactoringService.isDocumentStale(document, initialDocVersion) ||
+                StepRefactoringService.isDocumentStale(pyDoc, pyDocVersion)
+            ) {
+                return undefined;
+            }
             let newPyCode = `\n\n@${keyword}('${newName}')\ndef step_impl(context):\n    context.execute_steps(u'''\n`;
             
             // Indent the original text for the triple-quoted string
             const indentedOriginal = originalText.split('\n').map(line => `        ${line.trim()}`).join('\n');
             newPyCode += indentedOriginal + `\n    ''')\n`;
             
-            const eof = new vscode.Position(pyDoc.lineCount, 0);
+            const eof = new vscode.Position(pyDoc.lineCount ?? 0, 0);
             edit.insert(targetPythonUri, eof, newPyCode);
+        }
+
+        if (
+            token?.isCancellationRequested ||
+            StepRefactoringService.isDocumentStale(document, initialDocVersion) ||
+            StepRefactoringService.isDocumentStale(pyDoc, pyDocVersion)
+        ) {
+            return undefined;
         }
         
         return edit;
