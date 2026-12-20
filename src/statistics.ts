@@ -967,7 +967,7 @@ export function getDashboardHtml(
             border-style: dotted;
             color: var(--gpt-status-info);
         }
-        .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; }
+        .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; overflow-wrap: anywhere; word-break: break-word; }
         .rec-fix {
             background-color: var(--gpt-code-bg);
             border-left: 3px solid var(--gpt-link);
@@ -976,9 +976,12 @@ export function getDashboardHtml(
             margin-bottom: 20px;
             font-size: 0.9em;
             line-height: 1.4;
+            overflow-wrap: anywhere;
+            word-break: break-word;
         }
-        .rec-affected { font-size: 0.9em; }
+        .rec-affected { font-size: 0.9em; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
         .rec-affected ul { margin: 8px 0 0 0; padding-left: 20px; }
+        .inner-item { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 
         /* Metrics Grid */
         .metrics-grid {
@@ -1005,7 +1008,7 @@ export function getDashboardHtml(
             padding: 16px 20px;
             font-size: 1.05rem;
             font-weight: 600;
-            display: flex; justify-content: space-between; align-items: center;
+            display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
             cursor: pointer; user-select: none;
             background: transparent;
             transition: background 0.2s var(--gpt-ease);

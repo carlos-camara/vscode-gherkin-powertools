@@ -120,3 +120,40 @@ export function computeRovingIndex(
             return safeCurrent;
     }
 }
+
+export type ResponsiveViewportTier = 'compact' | 'medium' | 'wide';
+
+/**
+ * Classifies an effective viewport width (accounting for split-editor width or
+ * VS Code zoom levels) into a responsive tier. Preserves `fallbackTier` when
+ * `width` is missing, zero (hidden tab), negative, or non-finite.
+ */
+export function computeResponsiveViewportTier(
+    width: number | null | undefined,
+    fallbackTier: ResponsiveViewportTier = 'wide'
+): ResponsiveViewportTier {
+    if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0) {
+        return fallbackTier;
+    }
+    if (width < 640) {
+        return 'compact';
+    }
+    if (width < 960) {
+        return 'medium';
+    }
+    return 'wide';
+}
+
+/**
+ * Returns the bounded visible character budget for Scenario Outline table cells
+ * at the given responsive tier so wide tables remain scannable and scrollable.
+ */
+export function getOutlineCellCharBudget(tier: ResponsiveViewportTier): number {
+    if (tier === 'compact') {
+        return 56;
+    }
+    if (tier === 'medium') {
+        return 96;
+    }
+    return 160;
+}
