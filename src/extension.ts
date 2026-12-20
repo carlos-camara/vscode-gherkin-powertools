@@ -50,12 +50,13 @@ import { DeferredBootstrap } from './bootstrap';
 import { EnvironmentIndexService } from './environmentIndex';
 import { GherkinInlayHintsProvider } from './inlayHints';
 
-import { executeMigrations } from './activation/migration';
+import { executeMigrations, migrateLegacyExecutionSettings } from './activation/migration';
 import { GherkinContextService } from './activation/contextService';
 import { registerWalkthroughCommands } from './activation/walkthrough';
 import { registerProductionCommands } from './activation/commands';
 import { ExtensionLifecycle, LifecycleSnapshot } from './activation/lifecycle';
 import { FileLifecycleCoordinator } from './fileLifecycle';
+import { requireWorkspaceTrust } from './utils/workspaceTrust';
 
 export interface ActivateOptions {
     /** Optional async hook executed before configuration initialization (used by lifecycle tests). */
@@ -460,8 +461,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         if (!lifecycle.register(
             vscode.commands.registerCommand('gherkinPowerTools.suppressFinding', async (ruleId: string, uriString: string, scopeType?: string, scopeValue?: string) => {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage('Workspace Trust is required to modify workspace suppression files.');
+                if (!requireWorkspaceTrust('suppression')) {
                     return;
                 }
                 const uri = vscode.Uri.parse(uriString);
@@ -686,7 +686,33 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 if (!lifecycle.isCancelledOrDisposed) {
                     eventBus.publish({ type: 'activeEditorChanged', editor });
                 }
-            })
+            }),
+            ...(typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function'
+                ? [
+                    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+                        if (lifecycle.isCancelledOrDisposed) {
+                            return;
+                        }
+                        logger.info('Workspace Trust granted; refreshing configuration, deferred migrations, and open documents.');
+                        void migrateLegacyExecutionSettings().catch(err => {
+                            logger.error(`Error during post-trust legacy migration: ${err}`);
+                        });
+                        configService.invalidateCache();
+                        for (const doc of vscode.workspace.textDocuments) {
+                            if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
+                                linter.immediateLint(doc);
+                            }
+                        }
+                        if (!options.skipOnboarding) {
+                            void runDeferredOnboarding(context, configService, lifecycle.token).catch(err => {
+                                if (!lifecycle.isCancelledOrDisposed) {
+                                    lifecycle.recordDegraded('onboarding', 'optional', err);
+                                }
+                            });
+                        }
+                    })
+                ]
+                : [])
         )) {
             return;
         }

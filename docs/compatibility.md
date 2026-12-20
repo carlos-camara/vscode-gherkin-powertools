@@ -42,6 +42,29 @@ remote host context while preserving `vscode-remote://` authorities and spaces a
 | **VS Code for the Web (`vscode.dev`, `github.dev` browser host)** | Unsupported | No browser-only (`browser` entry point) bundle is shipped because Behave execution and debugging require a Node.js Extension Host with OS process spawning. |
 | **Untrusted Workspaces (Restricted Mode)** | Limited Support | Editing, formatting, linting, and static navigation remain active; Behave execution, debugging, and workspace file writes require Workspace Trust. |
 
+### Workspace Trust & Restricted Mode Policy
+
+Gherkin PowerTools declares `capabilities.untrustedWorkspaces.supported: "limited"` and restricts
+`gherkinPowerTools.behave.execution`, `gherkinPowerTools.behave.localExecutable`, and
+`gherkinPowerTools.behave.additionalArguments` in `package.json`.
+Workspace Trust is enforced consistently at command boundaries, webview message handlers, and backend services:
+
+- **Allowed in Restricted Mode (read-only and single-buffer editing):** Gherkin parsing, syntax highlighting,
+  formatting, real-time linting, anti-pattern inspection, Go to Definition, Hover, References, IntelliSense,
+  in-memory single-document safe Quick Fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`,
+  table and Examples column edits), read-only Project Health Dashboard views, and read-only Execution Inspector
+  views/exports.
+- **Blocked in Restricted Mode (command, webview, and backend):** Behave test execution and debugging
+  (`run*`, `debug*`, `testExplorerEditAndRun`, native Test Explorer runs, and Execution Inspector rerun/debug
+  messages), Python step definition generation (`createStepDefinition`, `batchCreateStepDefinitions`,
+  Health Dashboard `autoFix`), cross-file refactoring (`refactor.extractStep`, `refactor.renameStep`),
+  workspace suppression writes (`.gherkin-pt-suppressions.json`), onboarding configuration writes
+  (`.vscode/settings.json`, `.gherkin-powertoolsrc.json`), workspace settings migrations, and execution overrides
+  from `.gherkin-powertoolsrc.json`.
+- **Dynamic Trust Grant:** When you trust the workspace during a session (`onDidGrantWorkspaceTrust`),
+  deferred workspace migrations run, restricted project execution settings reload automatically, open Gherkin
+  diagnostics refresh, and any open Execution Inspector panel updates live.
+
 ---
 
 ## Python & Behave Requirements

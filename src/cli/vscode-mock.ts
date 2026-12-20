@@ -219,6 +219,8 @@ class TextDocument {
 }
 
 export const workspace = {
+    isTrusted: true,
+    onDidGrantWorkspaceTrust: new EventEmitter<void>().event,
     workspaceFolders: [{ uri: Uri.file(process.cwd()), name: path.basename(process.cwd()), index: 0 }],
     getWorkspaceFolder: (_uri: Uri) => ({ uri: Uri.file(process.cwd()), name: path.basename(process.cwd()), index: 0 }),
     asRelativePath: (pathOrUri: string | Uri, _includeWorkspaceFolder?: boolean) => {

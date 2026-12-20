@@ -4,6 +4,7 @@ import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, Ta
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
+import { getWorkspaceTrustMessage, isWorkspaceTrusted, promptWorkspaceTrustWarning } from './utils/workspaceTrust';
 import { StepAnalyzer } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
 import { ConfigurationService } from './configuration';
@@ -132,13 +133,9 @@ export async function handleHealthDashboardMessage(
         }
 
         case 'autoFix': {
-            const trusted = deps.isWorkspaceTrusted ? deps.isWorkspaceTrusted() : vscode.workspace.isTrusted;
+            const trusted = deps.isWorkspaceTrusted ? deps.isWorkspaceTrusted() : isWorkspaceTrusted();
             if (!trusted) {
-                vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
-                    if (res === "Manage Workspace Trust") {
-                        vscode.commands.executeCommand("workbench.trust.manage");
-                    }
-                });
+                promptWorkspaceTrustWarning(getWorkspaceTrustMessage('step_generation'));
                 return false;
             }
             if (msg.ruleId === 'undefined-steps') {

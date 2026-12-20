@@ -6,6 +6,7 @@ import { diagnosticRegistry, antiPatternRegistry, RULES_REGISTRY, RuleDiagnostic
 import { detectActiveStepMatcher } from './tokenizer';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import { requireWorkspaceTrust } from './utils/workspaceTrust';
 import {
     buildGeneratedStepDefinition,
     extractGeneratedStepParameters,
@@ -737,8 +738,7 @@ export async function createStepDefinition(
     token?: vscode.CancellationToken
 ): Promise<vscode.Uri | undefined> {
     if (!stepText || token?.isCancellationRequested) return undefined;
-    if (!vscode.workspace.isTrusted) {
-        vscode.window.showWarningMessage('Workspace Trust is required to create or modify Python step definition files.');
+    if (!requireWorkspaceTrust('step_generation')) {
         return undefined;
     }
 
@@ -892,8 +892,7 @@ export async function batchCreateStepDefinitions(
     token?: vscode.CancellationToken
 ): Promise<vscode.Uri | undefined> {
     if (!steps || steps.length === 0 || token?.isCancellationRequested) return undefined;
-    if (!vscode.workspace.isTrusted) {
-        vscode.window.showWarningMessage('Workspace Trust is required to create or modify Python step definition files.');
+    if (!requireWorkspaceTrust('step_generation')) {
         return undefined;
     }
 

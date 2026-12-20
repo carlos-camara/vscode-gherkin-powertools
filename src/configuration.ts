@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { isWorkspaceTrusted } from './utils/workspaceTrust';
 import { isAllowedOpenFileUri } from './webview/security';
 import { logger } from './logger';
 import {
@@ -344,11 +345,12 @@ function formatMultiValidationSummary(
 export function validateAndMergeConfig(
     parsed: any,
     baseConfig?: Configuration,
-    options?: { resource?: string }
+    options?: { resource?: string; allowExecutionOverrides?: boolean }
 ): { errors: ConfigError[], config: Configuration } {
     const errors: ConfigError[] = [];
     const config: Configuration = JSON.parse(JSON.stringify(baseConfig || DEFAULT_CONFIG));
     const resource = options?.resource;
+    const allowExecutionOverrides = options?.allowExecutionOverrides !== false;
 
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
         errors.push(buildConfigError({
@@ -666,7 +668,7 @@ export function validateAndMergeConfig(
                     } else {
                         if (subKey === 'stepGlobs') { config.behave.stepGlobs = section[subKey]; }
                         if (subKey === 'ignoreGlobs') { config.behave.ignoreGlobs = section[subKey]; }
-                        if (subKey === 'additionalArguments') { config.behave.additionalArguments = section[subKey]; }
+                        if (subKey === 'additionalArguments' && allowExecutionOverrides) { config.behave.additionalArguments = section[subKey]; }
                     }
                 } else if (subKey === 'execution') {
                     const execObj = section[subKey];
@@ -683,7 +685,9 @@ export function validateAndMergeConfig(
                             const execPath = `behave.execution.${execKey}`;
                             if (execKey === 'executable') {
                                 if (typeof execObj.executable === 'string') {
-                                    config.behave.execution.executable = execObj.executable;
+                                    if (allowExecutionOverrides) {
+                                        config.behave.execution.executable = execObj.executable;
+                                    }
                                 } else {
                                     errors.push(buildConfigError({
                                         key: 'execution.executable',
@@ -695,7 +699,9 @@ export function validateAndMergeConfig(
                                 }
                             } else if (execKey === 'arguments') {
                                 if (Array.isArray(execObj.arguments) && execObj.arguments.every((i: any) => typeof i === 'string')) {
-                                    config.behave.execution.arguments = execObj.arguments;
+                                    if (allowExecutionOverrides) {
+                                        config.behave.execution.arguments = execObj.arguments;
+                                    }
                                 } else {
                                     errors.push(buildConfigError({
                                         key: 'execution.arguments',
@@ -957,7 +963,9 @@ export class ConfigurationService {
             return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
         }
         const baseWithProfile = this.getVsCodeSettings(uri, snapshot.profile);
-        const { config } = validateAndMergeConfig(snapshot.parsed, baseWithProfile);
+        const { config } = validateAndMergeConfig(snapshot.parsed, baseWithProfile, {
+            allowExecutionOverrides: isWorkspaceTrusted()
+        });
         return {
             config,
             usingLastValidSnapshot: true,
@@ -1216,7 +1224,10 @@ export class ConfigurationService {
             return vsCodeConfig;
         }
 
-        const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig, { resource: resourceLabel });
+        const { errors, config } = validateAndMergeConfig(parsedProjectConfig, vsCodeConfig, {
+            resource: resourceLabel,
+            allowExecutionOverrides: isWorkspaceTrusted()
+        });
         this.lastNotifiedAccessError.delete(folderKey);
 
         if (errors.length > 0) {

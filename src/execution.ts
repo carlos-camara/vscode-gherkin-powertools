@@ -14,6 +14,7 @@ import {
     validateExecutionWorkspaceHost
 } from './utils/remoteEnvironment';
 import { getUriBaseName } from './utils/sourceNavigation';
+import { getWorkspaceTrustMessage, isWorkspaceTrusted, requireWorkspaceTrust } from './utils/workspaceTrust';
 import { stripAnsi } from './executionInspector/core';
 
 export type ExecutionFrameworkId = 'behave' | string;
@@ -1012,6 +1013,9 @@ export async function isDeletedWorkspaceFeatureFile(
 }
 
 export async function runBehave(uri: vscode.Uri, line: number | undefined, configService: ConfigurationService) {
+    if (!requireWorkspaceTrust('execution')) {
+        return;
+    }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     if (!workspaceFolder) {
         vscode.window.showErrorMessage('Open a workspace to execute tests.');
@@ -1091,6 +1095,9 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 }
 
 export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undefined, configService: ConfigurationService) {
+    if (!requireWorkspaceTrust('execution')) {
+        return;
+    }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
     const existingSessionArgs = getSessionExecutionArgs(uri, 'behave', workspaceFolder);
     const config = configService.getConfiguration(uri);
@@ -1185,6 +1192,9 @@ export async function debugBehave(
     preSnapshottedAdditionalArgs?: readonly string[]
 ): Promise<boolean> {
     if (token?.isCancellationRequested) {
+        return false;
+    }
+    if (!requireWorkspaceTrust('debug')) {
         return false;
     }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
@@ -1513,6 +1523,16 @@ export async function runBehaveForTestRun(
     preSnapshottedAdditionalArgs?: readonly string[]
 ): Promise<number | null> {
     if (token.isCancellationRequested) {
+        return null;
+    }
+    if (!isWorkspaceTrusted()) {
+        const trustMsg = getWorkspaceTrustMessage('execution');
+        onDiagnostic?.({
+            kind: 'spawn_error',
+            code: 'ERR_WORKSPACE_UNTRUSTED',
+            message: trustMsg
+        });
+        onOutput(`\r\n\x1b[31m[Gherkin PowerTools] ${trustMsg}\x1b[0m\r\n`);
         return null;
     }
 

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { isWorkspaceTrusted, WorkspaceTrustRequiredError } from './utils/workspaceTrust';
 
 export interface Suppression {
     ruleId: string;
@@ -112,6 +113,9 @@ export class SuppressionEngine {
     }
 
     public addSuppression(suppression: Suppression) {
+        if (!isWorkspaceTrusted()) {
+            throw new WorkspaceTrustRequiredError('suppression');
+        }
         if (suppression.uri) {
             suppression.uri = this.toRelative(suppression.uri);
         }
