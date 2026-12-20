@@ -151,9 +151,10 @@ Effective scenario expansion follows Gherkin and Behave scoping rules consistent
 
 ### Tag & `@fixture.*` Autocompletion (`@`)
 Typing `@` on a Gherkin tag line triggers instant in-memory IntelliSense backed by `FeatureCache` and `EnvironmentIndexService`:
-- **Behave `@fixture.*` & Hooks (`environment.py`):** Surfaces `@fixture.<name>` definitions and tags handled by `before_tag`/`after_tag` hooks right at the top with their Python docstrings and source file locations.
-- **Workspace Tags by Frequency:** Suggests existing project tags (e.g., `@smoke`, `@regression`) ordered by scenario usage count so teams avoid silent tag typos.
-- **Context-Aware Guardrails:** Automatically excludes tags already placed on the same line and never triggers inside step prose (such as emails), `#` comments, Data Tables, or `"""` / ```` ``` ```` DocStrings.
+- **Behave `@fixture.*` & Hooks (`environment.py`):** Surfaces `@fixture.<name>` definitions and tags handled by `before_tag`/`after_tag` hooks right at the top with their Python docstrings and source file locations, strictly scoped to the active workspace folder.
+- **Workspace Tags by Frequency:** Suggests existing project tags (e.g., `@smoke`, `@regression`) ordered by scenario usage count within the same workspace root so teams avoid silent tag typos and cross-root leakage.
+- **Context-Aware Guardrails & Deterministic Ranking:** Automatically excludes tags already placed on the same line and never triggers tag, placeholder, or step completions inside `#` comments or `"""` / ```` ``` ```` DocStrings.
+  Step suggestions rank exact literal, parameterized, prefix, and partial matches deterministically, demote custom/unsupported matchers, group same-file `step_impl` duplicates as ambiguous definitions, escape `$` and `{{`/`}}` literals safely in snippets, and mark results `isIncomplete` while indexing is in progress.
 
 ### Breadcrumbs
 VS Code’s breadcrumb navigation at the top of the editor is fully populated, allowing you to quickly jump between scenarios in large files.
