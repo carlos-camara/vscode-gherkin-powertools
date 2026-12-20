@@ -16,6 +16,7 @@ import {
 import { getUriBaseName } from './utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted, requireWorkspaceTrust } from './utils/workspaceTrust';
 import { stripAnsi } from './executionInspector/core';
+import { logger } from './logger';
 
 export type ExecutionFrameworkId = 'behave' | string;
 
@@ -32,7 +33,11 @@ interface SessionExecutionArgsEntry {
  */
 const sessionAdditionalArgs = new Map<string, SessionExecutionArgsEntry>();
 
-const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)\s*=\s*\S+/i;
+const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*\S+/i;
+const SENSITIVE_KV_REPLACE_PATTERN = /((?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*)([^\s'"]+|'[^']*'|"[^"]*")/gi;
+const SENSITIVE_BEARER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SENSITIVE_URL_CRED_PATTERN = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g;
+const KNOWN_SECRET_TOKEN_PATTERN = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
 const SENSITIVE_FLAG_NAMES = new Set([
     '--password',
     '--passwd',
@@ -40,10 +45,14 @@ const SENSITIVE_FLAG_NAMES = new Set([
     '--token',
     '--api-key',
     '--apikey',
+    '--access-key',
     '--auth-token',
+    '--bearer',
+    '--credential',
     '--client-secret',
     '--private-key'
 ]);
+const SENSITIVE_FLAG_TEXT_PATTERN = /(--(?:password|passwd|secret|token|api-key|apikey|access-key|auth-token|bearer|credential|client-secret|private-key)(?:\s+|=))([^\s'"]+|'[^']*'|"[^"]*")/gi;
 
 function normalizeFrameworkKey(framework: ExecutionFrameworkId = 'behave'): string {
     const trimmed = String(framework || 'behave').trim().toLowerCase();
@@ -74,15 +83,83 @@ export function getSessionExecutionArgsKey(
 export function containsSensitiveExecutionArg(args: readonly string[]): boolean {
     for (let i = 0; i < args.length; i++) {
         const arg = args[i];
-        if (SENSITIVE_ARG_PATTERN.test(arg)) {
+        if (
+            SENSITIVE_ARG_PATTERN.test(arg) ||
+            SENSITIVE_BEARER_PATTERN.test(arg) ||
+            SENSITIVE_URL_CRED_PATTERN.test(arg) ||
+            KNOWN_SECRET_TOKEN_PATTERN.test(arg)
+        ) {
+            SENSITIVE_BEARER_PATTERN.lastIndex = 0;
+            SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
+            KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
             return true;
         }
+        SENSITIVE_BEARER_PATTERN.lastIndex = 0;
+        SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
+        KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
         const normalizedFlag = arg.trim().toLowerCase();
         if (SENSITIVE_FLAG_NAMES.has(normalizedFlag) && i + 1 < args.length && args[i + 1].trim().length > 0) {
             return true;
         }
+        const eqIdx = normalizedFlag.indexOf('=');
+        if (eqIdx > 0 && SENSITIVE_FLAG_NAMES.has(normalizedFlag.slice(0, eqIdx)) && normalizedFlag.slice(eqIdx + 1).length > 0) {
+            return true;
+        }
     }
     return false;
+}
+
+/**
+ * Redacts potential secrets, tokens, bearer headers, and embedded URL credentials
+ * from arbitrary command log lines or spawn diagnostic text.
+ */
+export function redactCommandLogText(text: string): string {
+    if (!text) {
+        return text;
+    }
+    return text
+        .replace(SENSITIVE_URL_CRED_PATTERN, '$1<redacted>$3')
+        .replace(SENSITIVE_BEARER_PATTERN, '$1 <redacted>')
+        .replace(SENSITIVE_FLAG_TEXT_PATTERN, '$1<redacted>')
+        .replace(SENSITIVE_KV_REPLACE_PATTERN, '$1<redacted>')
+        .replace(KNOWN_SECRET_TOKEN_PATTERN, '<redacted>');
+}
+
+/**
+ * Returns a redacted copy of an argument vector safe for diagnostic output and
+ * debug logging without modifying the live argument vector passed to the runner.
+ */
+export function redactExecutionArgs(args: readonly string[]): string[] {
+    const redacted: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+        const arg = String(args[i] ?? '');
+        const normalizedFlag = arg.trim().toLowerCase();
+        if (SENSITIVE_FLAG_NAMES.has(normalizedFlag)) {
+            redacted.push(arg);
+            if (i + 1 < args.length) {
+                redacted.push('<redacted>');
+                i++;
+            }
+            continue;
+        }
+        const eqIdx = normalizedFlag.indexOf('=');
+        if (eqIdx > 0 && SENSITIVE_FLAG_NAMES.has(normalizedFlag.slice(0, eqIdx))) {
+            redacted.push(`${arg.slice(0, eqIdx + 1)}<redacted>`);
+            continue;
+        }
+        redacted.push(redactCommandLogText(arg));
+    }
+    return redacted;
+}
+
+/**
+ * Formats an executable and argument vector into a redacted, human-readable
+ * display string strictly for logging and diagnostics (never for shell execution).
+ */
+export function formatRedactedCommandForLog(executable: string, args: readonly string[]): string {
+    const safeExe = redactCommandLogText(executable);
+    const safeArgs = redactExecutionArgs(args);
+    return formatArgsVectorForPrompt([safeExe, ...safeArgs]);
 }
 
 /**
@@ -198,11 +275,14 @@ export function snapshotExecutionAdditionalArgs(
 }
 
 export function formatArgsVectorForPrompt(args: readonly string[]): string {
-    return args.map(arg => (
-        /[\s"']/.test(arg)
+    return args.map(arg => {
+        if (arg.length === 0) {
+            return '""';
+        }
+        return /[\s"']/.test(arg)
             ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-            : arg
-    )).join(' ');
+            : arg;
+    }).join(' ');
 }
 
 export type ExecutionModeKind = 'task' | 'debug' | 'testrun';
@@ -602,7 +682,8 @@ export function classifySpawnError(
     remoteName: string | undefined = vscode.env.remoteName
 ): ProcessFailureDiagnostic {
     const errObj = err as (Error & { code?: string }) | undefined;
-    const rawMsg = errObj instanceof Error ? errObj.message : String(err ?? 'Unknown spawn error');
+    const rawMsg = redactCommandLogText(errObj instanceof Error ? errObj.message : String(err ?? 'Unknown spawn error'));
+    const safeExe = redactCommandLogText(executable);
     const code = typeof errObj?.code === 'string' ? errObj.code : undefined;
     const remoteHint = remoteName && remoteName.trim().length > 0
         ? ` In remote "${remoteName.trim()}" workspaces, ensure the interpreter is installed on the remote host rather than your local machine.`
@@ -612,7 +693,7 @@ export function classifySpawnError(
         return {
             kind: 'missing_executable',
             code: 'ENOENT',
-            message: `Executable "${executable}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".${remoteHint}`,
+            message: `Executable "${safeExe}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".${remoteHint}`,
             rawDetail: rawMsg
         };
     }
@@ -622,7 +703,16 @@ export function classifySpawnError(
         return {
             kind: 'permission_denied',
             code: permCode,
-            message: `Permission denied when launching "${executable}" (${permCode}). Verify execute permissions or OS security policy for this executable.${remoteHint}`,
+            message: `Permission denied when launching "${safeExe}" (${permCode}). Verify execute permissions or OS security policy for this executable.${remoteHint}`,
+            rawDetail: rawMsg
+        };
+    }
+
+    if (code === 'EINVAL' || code === 'ERR_INVALID_ARG_VALUE' || /\bEINVAL\b/i.test(rawMsg)) {
+        return {
+            kind: 'spawn_error',
+            code: code || 'EINVAL',
+            message: `Invalid executable or argument vector when launching "${safeExe}" (${code || 'EINVAL'}). Ensure the executable points directly to a binary (not a shell command string or .bat/.cmd script) and arguments contain no NUL bytes.${remoteHint}`,
             rawDetail: rawMsg
         };
     }
@@ -630,7 +720,7 @@ export function classifySpawnError(
     return {
         kind: 'spawn_error',
         code,
-        message: `Failed to start Behave with "${executable}": ${rawMsg}${remoteHint}`,
+        message: `Failed to start Behave with "${safeExe}": ${rawMsg}${remoteHint}`,
         rawDetail: rawMsg
     };
 }
@@ -719,10 +809,37 @@ function describeResolutionSource(source: ExecutionResolutionSource): string {
     }
 }
 
-async function validateExplicitExecutable(
+const UNSAFE_EXECUTABLE_METACHAR_RE = /[;&|<>`$]/;
+const UNSAFE_BARE_COMMAND_RE = /[\s"'()]/;
+const WINDOWS_BATCH_SCRIPT_RE = /\.(?:bat|cmd)$/i;
+
+/**
+ * Validates that every argument in an execution argv array is a valid string
+ * free of embedded NUL bytes (which cause synchronous Node.js spawn throws).
+ * Preserves spaces, quotes, shell metacharacters, and Unicode untouched because
+ * processes are always launched directly without a shell (`shell: false`).
+ */
+export function validateExecutionArgv(
+    args: readonly string[],
+    source: ExecutionResolutionSource = 'behaveExecution'
+): void {
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (typeof arg !== 'string' || arg.includes('\0')) {
+            throw new InvalidExecutionExecutableError(
+                source,
+                String(arg ?? ''),
+                `Execution argument at index ${i} contains an invalid NUL byte or non-string value.`
+            );
+        }
+    }
+}
+
+export async function validateExplicitExecutable(
     executable: string,
     source: ExecutionResolutionSource,
-    uri: vscode.Uri
+    uri: vscode.Uri,
+    platform: NodeJS.Platform = process.platform
 ): Promise<void> {
     const label = describeResolutionSource(source);
     if (!executable || executable.trim().length === 0) {
@@ -732,7 +849,7 @@ async function validateExplicitExecutable(
             `${label} is empty. Configure a valid Behave or Python executable.`
         );
     }
-    if (/[\0\r\n]/.test(executable)) {
+    if (/[\x00-\x1F\x7F]/.test(executable)) {
         throw new InvalidExecutionExecutableError(
             source,
             executable,
@@ -740,7 +857,32 @@ async function validateExplicitExecutable(
         );
     }
 
-    if (isCrossPlatformPathMismatch(executable, uri)) {
+    if (UNSAFE_EXECUTABLE_METACHAR_RE.test(executable)) {
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} contains disallowed shell metacharacters ("${redactCommandLogText(executable)}"). Configure a single executable binary or path and pass flags in "gherkinPowerTools.behave.execution.arguments".`
+        );
+    }
+
+    const explicitPath = isExplicitFilesystemPath(executable);
+    if (!explicitPath && UNSAFE_BARE_COMMAND_RE.test(executable)) {
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} must be a single executable name or path without spaces or quotes ("${redactCommandLogText(executable)}"). Pass flags and subcommands in "gherkinPowerTools.behave.execution.arguments".`
+        );
+    }
+
+    if (platform === 'win32' && uri.scheme === 'file' && WINDOWS_BATCH_SCRIPT_RE.test(executable)) {
+        throw new InvalidExecutionExecutableError(
+            source,
+            executable,
+            `${label} points to a Windows batch script ("${redactCommandLogText(executable)}"), which cannot be executed directly without a shell (shell: false). Point directly to python.exe or behave.exe instead.`
+        );
+    }
+
+    if (isCrossPlatformPathMismatch(executable, uri, platform)) {
         const envLabel = getRemoteEnvironmentLabel(uri);
         throw new InvalidExecutionExecutableError(
             source,
@@ -751,7 +893,7 @@ async function validateExplicitExecutable(
 
     // Validate explicit local filesystem paths on file:// URIs instead of silently falling back.
     // Remote/virtual schemes skip local fs probes cleanly so remote paths are preserved.
-    if (uri.scheme === 'file' && isExplicitFilesystemPath(executable)) {
+    if (uri.scheme === 'file' && explicitPath) {
         let resolvedPath = executable;
         if (!path.isAbsolute(resolvedPath) && !/^[A-Za-z]:[\\/]/.test(resolvedPath)) {
             const folder = vscode.workspace.getWorkspaceFolder(uri);
@@ -978,6 +1120,7 @@ export async function resolveBehaveExecutionDetails(
     }
 
     const args = [...baseArgs, ...additionalArgs, pathArg];
+    validateExecutionArgv(args, source);
 
     return { executable, args, source };
 }
@@ -1059,6 +1202,7 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
         const taskName = line !== undefined ? `Behave Scenario (Line ${line})` : `Behave Feature`;
 
         const execution = new vscode.ProcessExecution(details.executable, details.args, {
+            cwd: workspaceFolder.uri.scheme === 'file' ? workspaceFolder.uri.fsPath : undefined,
             env: { ...process.env, FORCE_COLOR: '1', BEHAVE_COLOR: 'always' }
         });
 
@@ -1070,13 +1214,16 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
             execution
         );
 
+        const hasSensitiveArgs = containsSensitiveExecutionArg(details.args);
         task.presentationOptions = {
-            echo: true,
+            echo: !hasSensitiveArgs,
             focus: true,
             panel: vscode.TaskPanelKind.Dedicated,
             showReuseMessage: false,
             clear: true
         };
+
+        logger.debug(`Executing Behave task: ${formatRedactedCommandForLog(details.executable, details.args)}`);
 
         try {
             const taskExecution = await vscode.tasks.executeTask(task);
@@ -1149,6 +1296,7 @@ export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undef
 export function parseArgsStringToVector(argsString: string): string[] {
     const args: string[] = [];
     let currentArg = '';
+    let hasToken = false;
     let inQuotes = false;
     let quoteChar = '';
 
@@ -1158,26 +1306,30 @@ export function parseArgsStringToVector(argsString: string): string[] {
             const next = argsString[i + 1];
             if (next === '"' || next === '\\') {
                 currentArg += next;
+                hasToken = true;
                 i++;
                 continue;
             }
         }
-        if (char === ' ' && !inQuotes) {
-            if (currentArg.length > 0) {
+        if (/\s/.test(char) && !inQuotes) {
+            if (hasToken) {
                 args.push(currentArg);
                 currentArg = '';
+                hasToken = false;
             }
         } else if ((char === '"' || char === "'") && !inQuotes) {
             inQuotes = true;
             quoteChar = char;
+            hasToken = true;
         } else if (char === quoteChar && inQuotes) {
             inQuotes = false;
             quoteChar = '';
         } else {
             currentArg += char;
+            hasToken = true;
         }
     }
-    if (currentArg.length > 0) {
+    if (hasToken) {
         args.push(currentArg);
     }
     return args;
@@ -1279,6 +1431,18 @@ export async function debugBehave(
             }
         }
         debugArgs.push(pathArg);
+        try {
+            validateExecutionArgv(debugArgs, 'behaveExecution');
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(msg);
+            if (eventsFilePath) {
+                await fs.promises.rm(eventsFilePath, { force: true }).catch(() => {});
+            }
+            return false;
+        }
+
+        logger.debug(`Starting Behave debug session: ${formatRedactedCommandForLog('python', ['-m', 'behave', ...debugArgs])}`);
 
         const debugSessionId = crypto.randomBytes(6).toString('hex');
         const expectedWorkspaceScope = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
@@ -1630,12 +1794,23 @@ export async function runBehaveForTestRun(
                 env.PYTHONPATH = assetsPath;
             }
 
-            const child = cp.spawn(details!.executable, details!.args, {
-                cwd,
-                shell: false, // Security constraint: Never use shell execution
-                detached: process.platform !== 'win32', // Isolate POSIX process group for clean tree termination
-                env
-            });
+            logger.debug(`Spawning Behave test run: ${formatRedactedCommandForLog(details!.executable, details!.args)}`);
+
+            let child: cp.ChildProcess;
+            try {
+                child = cp.spawn(details!.executable, details!.args, {
+                    cwd,
+                    shell: false, // Security constraint: Never use shell execution
+                    detached: process.platform !== 'win32', // Isolate POSIX process group for clean tree termination
+                    env
+                });
+            } catch (spawnErr) {
+                const diag = classifySpawnError(spawnErr, details!.executable);
+                onDiagnostic?.(diag);
+                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${diag.message}\r\n`);
+                resolve(null);
+                return;
+            }
             reservation.bind(child);
 
             // Isolate stdout and stderr buffers so stderr output can never interleave mid-line

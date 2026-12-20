@@ -16,6 +16,7 @@ import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
 import { resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
 import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
+import { redactCommandLogText, redactExecutionArgs } from './execution';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
@@ -68,7 +69,7 @@ export function redactPath(input: string, customHome?: string, customUser?: stri
 }
 
 export function redactReportText(text: string): string {
-    return redactPath(text);
+    return redactCommandLogText(redactPath(text));
 }
 
 export class DiagnosticEngine {
@@ -102,7 +103,12 @@ export class DiagnosticEngine {
 
         const stepGlobs = config.behave.stepGlobs;
         const ignoreGlobs = config.behave.ignoreGlobs;
-        const behaveExecution = JSON.stringify(config.behave.execution || { executable: 'behave', arguments: [] });
+        const rawExecution = config.behave.execution || { executable: 'behave', arguments: [] };
+        const sanitizedExecution = {
+            executable: redactCommandLogText(rawExecution.executable || 'behave'),
+            arguments: redactExecutionArgs(Array.isArray(rawExecution.arguments) ? rawExecution.arguments : [])
+        };
+        const behaveExecution = JSON.stringify(sanitizedExecution);
 
         // Discovered files
         let featureFilesCount = 0;
@@ -159,7 +165,7 @@ export class DiagnosticEngine {
         // Behave executable check
         let behaveExecutableStatus = 'Configured';
         if (config.behave.execution && config.behave.execution.executable) {
-            behaveExecutableStatus = `Configured as "${config.behave.execution.executable}" (with ${config.behave.execution.arguments.length} args)`;
+            behaveExecutableStatus = `Configured as "${redactCommandLogText(config.behave.execution.executable)}" (with ${config.behave.execution.arguments.length} args)`;
         } else {
             behaveExecutableStatus = 'Not configured';
         }
