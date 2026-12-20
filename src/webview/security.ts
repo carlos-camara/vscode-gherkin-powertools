@@ -1,6 +1,179 @@
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 
 const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
+const ALLOWED_LOCAL_WEBVIEW_ASSET_SCHEMES = new Set([
+    'vscode-resource:',
+    'vscode-webview-resource:',
+    'vscode-webview:'
+]);
+const VALID_NONCE_RE = /^[A-Za-z0-9+/=_-]{8,128}$/;
+const UNSAFE_CSP_TOKEN_RE = /[;'"<>\r\n\t]/;
+const FORBIDDEN_CSP_SOURCE_KEYWORDS = new Set([
+    'unsafe-inline',
+    'unsafe-eval',
+    'unsafe-hashes',
+    'strict-dynamic',
+    'wasm-unsafe-eval',
+    '*'
+]);
+
+export interface WebviewCspOptions {
+    /** Cryptographic nonce required for `<script nonce="...">` or `<style nonce="...">`. */
+    readonly nonce?: string;
+    /** VS Code `webview.cspSource` origin string (sanitized before interpolation). */
+    readonly cspSource?: string;
+    /** Whether scripts with the matching nonce are permitted (defaults to `true`). */
+    readonly allowScripts?: boolean;
+    /** Whether inline `style="..."` attributes are permitted (defaults to `false`). */
+    readonly allowInlineStyles?: boolean;
+    /** Whether `data:` images are permitted in `img-src` (defaults to `false`). */
+    readonly allowDataImages?: boolean;
+}
+
+/**
+ * Generates a fresh 128-bit cryptographically random nonce safe for HTML attributes
+ * and Content Security Policy `'nonce-...'` tokens.
+ */
+export function generateWebviewNonce(): string {
+    return crypto.randomBytes(16).toString('hex');
+}
+
+/**
+ * Validates that a webview CSP nonce is present, sufficiently long, and free of
+ * delimiter/injection characters. Throws on missing or malformed nonces so callers
+ * can never emit a weak or broken CSP header silently.
+ */
+export function assertValidWebviewNonce(nonce: unknown): string {
+    if (typeof nonce !== 'string' || !VALID_NONCE_RE.test(nonce)) {
+        throw new Error('Invalid or missing webview CSP nonce.');
+    }
+    return nonce;
+}
+
+/**
+ * Sanitizes VS Code's `webview.cspSource` into safe space-delimited CSP source tokens,
+ * stripping control characters, delimiters, or unsafe directives.
+ */
+export function sanitizeCspSource(cspSource?: string): string {
+    if (typeof cspSource !== 'string' || cspSource.trim().length === 0) {
+        return '';
+    }
+    // Never allow injected CSP directive separators (`;` or newlines) to leak trailing origins.
+    const primarySegment = cspSource.split(/[;\r\n]/)[0];
+    const tokens = primarySegment
+        .trim()
+        .split(/\s+/)
+        .filter(token => {
+            if (!token || UNSAFE_CSP_TOKEN_RE.test(token)) {
+                return false;
+            }
+            const normalized = token.replace(/^'+|'+$/g, '').toLowerCase();
+            if (FORBIDDEN_CSP_SOURCE_KEYWORDS.has(normalized)) {
+                return false;
+            }
+            return /^[a-z][a-z0-9+.-]*:(?:\/\/[A-Za-z0-9.*+_:-]+)?$/i.test(token);
+        });
+    return tokens.join(' ');
+}
+
+function matchesCspHttpsHost(hostname: string, cspSource?: string): boolean {
+    const lowerHost = hostname.toLowerCase();
+    if (lowerHost.endsWith('.vscode-cdn.net') || lowerHost.endsWith('.vscode-webview.net')) {
+        return true;
+    }
+    const sanitized = sanitizeCspSource(cspSource);
+    if (!sanitized) {
+        return false;
+    }
+    for (const token of sanitized.split(' ')) {
+        if (!token.toLowerCase().startsWith('https://')) {
+            continue;
+        }
+        const hostPattern = token.slice('https://'.length).split('/')[0].toLowerCase();
+        if (hostPattern.startsWith('*.')) {
+            const suffix = hostPattern.slice(1); // `.example.com`
+            if (lowerHost.endsWith(suffix) && lowerHost.length > suffix.length) {
+                return true;
+            }
+        } else if (hostPattern && lowerHost === hostPattern) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Validates that a webview `<script src="...">` or asset URI points strictly to a
+ * local VS Code webview resource URI (never `http:`, `javascript:`, `data:`, or
+ * external public CDNs).
+ */
+export function isAllowedLocalWebviewAssetUri(rawSrc: unknown, cspSource?: string): boolean {
+    if (typeof rawSrc !== 'string' || rawSrc.length === 0 || /[\s<>"'`\x00-\x1F\x7F]/.test(rawSrc)) {
+        return false;
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(rawSrc);
+    } catch {
+        return false;
+    }
+    const protocol = parsed.protocol.toLowerCase();
+    if (ALLOWED_LOCAL_WEBVIEW_ASSET_SCHEMES.has(protocol)) {
+        return true;
+    }
+    if (protocol === 'https:') {
+        return matchesCspHttpsHost(parsed.hostname, cspSource);
+    }
+    return false;
+}
+
+/**
+ * Builds a strict Content Security Policy header for VS Code webviews.
+ * Enforces `default-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `object-src 'none'`,
+ * forbids `'unsafe-eval'`, remote script origins, and inline script execution without a valid nonce.
+ */
+export function buildWebviewCsp(options: WebviewCspOptions): string {
+    const allowScripts = options.allowScripts !== false;
+    const allowInlineStyles = options.allowInlineStyles === true;
+    const allowDataImages = options.allowDataImages === true;
+
+    const needsNonce = allowScripts || !allowInlineStyles;
+    const safeNonce = needsNonce ? assertValidWebviewNonce(options.nonce) : undefined;
+    const safeCspSource = sanitizeCspSource(options.cspSource);
+
+    const directives: string[] = [
+        "default-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "object-src 'none'"
+    ];
+
+    const imgParts: string[] = [];
+    if (safeCspSource) {
+        imgParts.push(safeCspSource);
+    }
+    if (allowDataImages) {
+        imgParts.push('data:');
+    }
+    if (imgParts.length > 0) {
+        directives.push(`img-src ${imgParts.join(' ')}`);
+    }
+
+    if (allowInlineStyles) {
+        directives.push("style-src 'unsafe-inline'");
+    } else if (safeNonce) {
+        directives.push(`style-src 'nonce-${safeNonce}'`);
+    }
+
+    if (allowScripts && safeNonce) {
+        directives.push(`script-src 'nonce-${safeNonce}'`);
+    } else {
+        directives.push("script-src 'none'");
+    }
+
+    return `${directives.join('; ')};`;
+}
 
 /**
  * Escapes HTML meta-characters for safe rendering inside webview templates.

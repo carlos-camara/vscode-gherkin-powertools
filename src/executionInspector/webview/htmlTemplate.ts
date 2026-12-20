@@ -1,4 +1,4 @@
-import { safeJsonForInlineScript } from '../../webview/security';
+import { assertValidWebviewNonce, buildWebviewCsp, safeJsonForInlineScript } from '../../webview/security';
 import { InspectorSnapshot } from './types';
 import { getExecutionInspectorStyles } from './styles';
 import { getSharedHelpersScript } from './renderers/sharedHelpers';
@@ -12,7 +12,13 @@ import { getOutputAndEventsScript } from './renderers/outputAndEvents';
  * Execution Inspector webview. Forbids remote scripts/assets and inline handlers.
  */
 export function buildInspectorCsp(nonce: string, cspSource: string): string {
-    return `default-src 'none'; img-src ${cspSource} data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';`;
+    return buildWebviewCsp({
+        nonce,
+        cspSource,
+        allowScripts: true,
+        allowInlineStyles: true,
+        allowDataImages: true
+    });
 }
 
 /**
@@ -39,8 +45,9 @@ export function getExecutionInspectorHtml(options: {
     cspSource: string;
     initialSnapshot: InspectorSnapshot;
 }): string {
-    const { nonce, cspSource, initialSnapshot } = options;
-    const csp = buildInspectorCsp(nonce, cspSource);
+    const safeNonce = assertValidWebviewNonce(options.nonce);
+    const { cspSource, initialSnapshot } = options;
+    const csp = buildInspectorCsp(safeNonce, cspSource);
     const styles = getExecutionInspectorStyles();
     const script = getExecutionInspectorScript(initialSnapshot);
 
@@ -51,14 +58,14 @@ export function getExecutionInspectorHtml(options: {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>Gherkin Execution Inspector</title>
-<style nonce="${nonce}">
+<style nonce="${safeNonce}">
 ${styles}
 </style>
 </head>
 <body>
 <div id="app" class="app-shell" role="application" aria-label="Gherkin Execution Inspector"></div>
 <div id="map-popover" class="map-popover" role="tooltip" aria-hidden="true"></div>
-<script nonce="${nonce}">
+<script nonce="${safeNonce}">
 ${script}
 </script>
 </body>
