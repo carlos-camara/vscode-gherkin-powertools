@@ -103,8 +103,11 @@ function createMockComponents(overrides: Partial<{
     return { components, eventBus, counts };
 }
 
-function wait(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+async function waitForCondition(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
 }
 
 suite('Loading & Indexing Feedback Audit Suite (ARC-005)', () => {
@@ -167,8 +170,8 @@ suite('Loading & Indexing Feedback Audit Suite (ARC-005)', () => {
 
         try {
             bootstrap.start();
-            // Wait past bootstrap delay + slowIndexThresholdMs while symbolCache is still running
-            await wait(70);
+            // Wait deterministically until bootstrap enters indexing and slow-index spinner is shown
+            await waitForCondition(() => controller.getCurrentViewModel().kind === 'indexing' && mockBar.visible);
 
             const indexingVm = controller.getCurrentViewModel();
             assert.strictEqual(indexingVm.kind, 'indexing');
@@ -189,7 +192,7 @@ suite('Loading & Indexing Feedback Audit Suite (ARC-005)', () => {
             assert.strictEqual(mockBar.item.text, '$(check) Gherkin: Ready');
 
             // Auto-hides cleanly after readyDisplayMs
-            await wait(90);
+            await waitForCondition(() => !mockBar.visible);
             assert.strictEqual(mockBar.visible, false, 'Ready indicator should auto-hide cleanly after display window');
         } finally {
             controller.dispose();
@@ -293,7 +296,7 @@ suite('Loading & Indexing Feedback Audit Suite (ARC-005)', () => {
 
         try {
             bootstrap.start();
-            await wait(45);
+            await waitForCondition(() => controller.getCurrentViewModel().kind === 'indexing' && mockBar.visible);
             assert.strictEqual(controller.getCurrentViewModel().kind, 'indexing');
             assert.strictEqual(mockBar.visible, true);
 
