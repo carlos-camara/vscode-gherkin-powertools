@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { SymbolCache } from './cache';
 import { CompletionRankingService, TextMatchQuality, SemanticMatchQuality } from './completionRanking';
-import { CompletionContextCache } from './completion';
+import { CompletionContextCache, buildStepCompletionRegex } from './completion';
 import { dialectService } from './dialect';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 
@@ -23,11 +23,7 @@ export async function explainCompletionRanking(
     const linePrefix = document.lineAt(position).text.substring(0, position.character);
     const dialect = dialectService.getDialect(document);
 
-    const stepKeywords = dialectService.getStepKeywords(dialect);
-    if (!stepKeywords.includes('* ')) stepKeywords.push('* ');
-    stepKeywords.sort((a, b) => b.length - a.length);
-    const escapedSteps = stepKeywords.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const stepRegex = new RegExp(`^(\\s*(?:${escapedSteps.join('|')}))`);
+    const stepRegex = buildStepCompletionRegex(dialect);
 
     const match = linePrefix.match(stepRegex);
     if (!match) {
@@ -47,7 +43,7 @@ export async function explainCompletionRanking(
         currentFeatureStepTexts: snapshot.featureStepTexts
     };
 
-    const definitions = await symbolCache.getAllStepDefinitions(semanticType);
+    const definitions = await symbolCache.getAllStepDefinitions(semanticType, document.uri);
     
     // Compute scores
     const scoredItems = definitions.map(def => {
@@ -56,8 +52,8 @@ export async function explainCompletionRanking(
         return { def, score, sortText };
     });
 
-    // Sort matching VS Code default sort (lexicographical A-Z)
-    scoredItems.sort((a, b) => a.sortText.localeCompare(b.sortText));
+    // Sort matching VS Code default sort (deterministic ASCII lexicographical order)
+    scoredItems.sort((a, b) => (a.sortText < b.sortText ? -1 : a.sortText > b.sortText ? 1 : 0));
 
     const topItems = scoredItems.slice(0, 50); // Analyze top 50 for quickpick
 

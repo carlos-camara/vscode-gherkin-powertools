@@ -103,7 +103,7 @@ export interface StepResolutionResult {
     readonly uncertainCustomTypes: readonly string[];
 }
 
-function compareStepDefinitions(a: StepDefinition, b: StepDefinition): number {
+export function compareStepDefinitions(a: StepDefinition, b: StepDefinition): number {
     const uriA = ResourceIdentity.getCanonicalUriString(a.uri);
     const uriB = ResourceIdentity.getCanonicalUriString(b.uri);
     if (uriA !== uriB) {
