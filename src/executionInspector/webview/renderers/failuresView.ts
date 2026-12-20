@@ -7,34 +7,76 @@ export function getFailuresViewScript(): string {
         const c = run.counts;
         const allFailed = run.scenarios.filter(s => isFail(s.status));
         if (allFailed.length === 0 && !run.processError) {
+            let stateKind = 'no-failures';
+            let iconChar = '✓';
+            let iconColor = 'var(--ei-passed)';
             let emptyHeading = 'Zero Failures in Run #' + run.sequenceNumber;
             let emptyDesc = 'Every executed scenario passed cleanly.';
-            if (c.total === 0) {
+            let actionsHtml =
+                '<button class="btn primary compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button>' +
+                '<button class="btn compact" type="button" data-action="select-tab" data-tab="timeline">Open Timeline</button>';
+
+            if (run.status === 'cancelled') {
+                stateKind = 'cancelled';
+                iconChar = '⊘';
+                iconColor = 'var(--ei-warning)';
+                emptyHeading = 'Execution Cancelled — No Failures Recorded (Run #' + run.sequenceNumber + ')';
+                emptyDesc = c.executed > 0
+                    ? ('Run was cancelled after ' + c.executed + ' executed scenario' + (c.executed === 1 ? '' : 's') + ' (' + c.completed + '/' + c.total + ' completed) with no reported failures.')
+                    : 'Run was cancelled before any scenarios finished executing.';
+                actionsHtml =
+                    '<button class="btn primary compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button>' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>';
+            } else if (c.total === 0) {
+                stateKind = 'no-results';
+                iconChar = '○';
+                iconColor = 'var(--ei-muted)';
                 emptyHeading = 'No Test Cases Selected in Run #' + run.sequenceNumber;
                 emptyDesc = 'No executable scenarios or Scenario Outline rows were selected or discovered in this run.';
+                actionsHtml =
+                    '<button class="btn primary compact" type="button" data-action="open-testing-view">Open Testing View</button>' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>';
             } else if (c.executed === 0) {
+                stateKind = 'no-results';
+                iconChar = '○';
+                iconColor = 'var(--ei-muted)';
                 emptyHeading = 'No Failures — 0 Executed in Run #' + run.sequenceNumber;
                 emptyDesc = 'No scenarios executed to a pass/fail outcome (' + c.completed + '/' + c.total + ' completed as skipped, not executed, cancelled, or unknown).';
+                actionsHtml =
+                    '<button class="btn primary compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button>' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>';
             } else if (c.unknown > 0 || c.notExecuted > 0 || c.cancelled > 0) {
+                iconChar = c.unknown > 0 ? '○' : '✓';
+                iconColor = c.unknown > 0 ? 'var(--ei-muted)' : 'var(--ei-passed)';
                 const nonExecBits = [];
                 if (c.notExecuted > 0) { nonExecBits.push(c.notExecuted + ' not executed'); }
                 if (c.unknown > 0) { nonExecBits.push(c.unknown + ' unknown'); }
                 if (c.cancelled > 0) { nonExecBits.push(c.cancelled + ' cancelled'); }
                 emptyDesc = 'All ' + c.executed + ' executed scenario' + (c.executed === 1 ? '' : 's') + ' passed (' + nonExecBits.join(', ') + ').';
             }
-            return '<div class="empty-state">' +
-                '<div style="font-size:28px;color:' + (c.executed > 0 && c.unknown === 0 ? 'var(--ei-passed)' : 'var(--ei-muted)') + ';">' + (c.executed > 0 && c.unknown === 0 ? '✓' : '○') + '</div>' +
+            return '<div class="empty-state" data-state-kind="' + stateKind + '">' +
+                '<div style="font-size:28px;color:' + iconColor + ';" aria-hidden="true">' + iconChar + '</div>' +
                 '<h2>' + esc(emptyHeading) + '</h2>' +
                 '<p>' + esc(emptyDesc) + '</p>' +
+                '<div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">' + actionsHtml + '</div>' +
             '</div>';
         }
 
         if (allFailed.length === 0 && run.processError) {
-            return '<section class="section-card">' +
+            const procMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+                ? run.processError.message
+                : 'The test runner failed without producing an error message. Inspect the output panel or run workspace diagnostics.';
+            return '<section class="section-card" data-state-kind="process-error">' +
                 '<div class="section-header"><h3 class="section-title">Execution Process Failure</h3>' +
-                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Process error" data-text="' + esc(run.processError.message) + '">Copy Error</button>' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                        '<button class="btn primary compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-native-output">VS Code Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                        '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
+                        '<button class="btn compact" type="button" data-action="copy-text" data-label="Process error" data-text="' + esc(procMsg) + '">Copy Error</button>' +
+                    '</div>' +
                 '</div>' +
-                '<pre class="code-block">' + esc(run.processError.message) + '</pre>' +
+                '<pre class="code-block">' + esc(procMsg) + '</pre>' +
             '</section>';
         }
 

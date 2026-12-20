@@ -5,8 +5,43 @@
 export function getTimelineViewScript(): string {
     return `    function renderTimeline(run) {
         if (!run.scenarios.length) {
-            return '<div class="section-card"><p style="color:var(--ei-muted);margin:0;">No scenarios recorded in this execution yet.</p></div>';
+            if (run.processError) {
+                const errLine = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+                    ? run.processError.message.trim().split('\\n')[0]
+                    : 'The test runner exited with an error before recording any scenarios.';
+                return '<div class="empty-state" data-state-kind="process-error">' +
+                    '<div style="font-size:26px;color:var(--ei-failed);" aria-hidden="true">✗</div>' +
+                    '<h2>Timeline Unavailable Due to Process Error</h2>' +
+                    '<p>' + esc(errLine) + '</p>' +
+                    '<div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">' +
+                        '<button class="btn primary compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                        '<button class="btn compact" type="button" data-action="select-tab" data-tab="failures">Open Failures</button>' +
+                        '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                    '</div></div>';
+            }
+            if (run.status === 'cancelled') {
+                return '<div class="empty-state" data-state-kind="cancelled">' +
+                    '<div style="font-size:26px;color:var(--ei-warning);" aria-hidden="true">⊘</div>' +
+                    '<h2>Execution Cancelled Before Scenarios Ran</h2>' +
+                    '<p>No scenario timeline events were recorded before cancellation.</p>' +
+                    '<div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">' +
+                        '<button class="btn primary compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-testing-view">Open Testing View</button>' +
+                    '</div></div>';
+            }
+            return '<div class="empty-state" data-state-kind="no-results">' +
+                '<div style="font-size:26px;color:var(--ei-muted);" aria-hidden="true">○</div>' +
+                '<h2>' + (run.isActive ? 'Waiting for Scenario Events...' : 'No Scenarios Recorded in This Run') + '</h2>' +
+                '<p>' + (run.isActive ? 'The test runner is active and has not reported its first scenario yet.' : 'No scenarios or Scenario Outline rows were recorded in this execution.') + '</p>' +
+                '<div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">' +
+                    '<button class="btn primary compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                    '<button class="btn compact" type="button" data-action="open-testing-view">Open Testing View</button>' +
+                '</div></div>';
         }
+        const unsupportedStepsBanner = (run.capabilities && run.capabilities.stepStatus === false)
+            ? '<div class="banner warning" role="status" data-state-kind="unsupported" style="margin-bottom:10px;"><div><strong>Step-level timeline unsupported:</strong> ' + esc(run.framework || 'This framework') + ' reports scenario outcomes only.</div>' +
+                '<button class="btn compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button></div>'
+            : '';
         const filtered = getFilteredTimelineScenarios(run);
         const hasTimelineFilter = Boolean(ui.timelineSearch.trim() || ui.timelineStatusFilter !== 'all');
         const explicitInFiltered = snapshot.selection.scenarioId
@@ -400,6 +435,6 @@ export function getTimelineViewScript(): string {
             '</section>';
         }
 
-        return selectorBar + hiddenSelectionBanner + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
+        return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
     }`;
 }

@@ -264,6 +264,8 @@ All in-page interactions preserve your scroll position automatically, and the to
   - Interactive **Step Trail**, **Expected vs Actual** diffs when reported, collapsible **Stack Trace** with clickable frames and inline **Copy Stack**, deduplicated source navigation buttons, and **Rerun / Debug** via `GherkinTestController`.
 - **Execution Output Drawer:** Collapsible, searchable, ANSI-stripped output viewer supporting **Complete Run** and always-interactive **Selected Scenario** scopes (clearly explaining when no scenario-scoped output was emitted).
   Includes a collapsible **Late Diagnostics** log whenever late or out-of-order events arrive after a terminal transition, plus a **VS Code Output** shortcut to VS Code's native Test Results panel.
+- **Explicit Empty, Unsupported, Cancelled & Error States:** Both the Activity Bar sidebar and the Execution Inspector distinguish `no-run`, `no-selection`, `no-results`, `unsupported`, `cancelled`, `no-failures`, and `process-error` states.
+  Each state provides verified actionable shortcuts (**Open Testing View**, **Manage Workspace Trust**, **Diagnose Workspace**, **Execution Settings**, and **View Output**).
 
 ### Framework Compatibility, Privacy & Known Limitations
 

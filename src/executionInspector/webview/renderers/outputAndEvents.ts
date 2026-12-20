@@ -734,6 +734,22 @@ export function getOutputAndEventsScript(): string {
             case 'open-native-output':
                 postToHost({ type: 'openNativeOutput' });
                 break;
+            case 'open-manage-trust':
+                postToHost({ type: 'openManageTrust' });
+                break;
+            case 'open-diagnostics':
+                postToHost({ type: 'openDiagnostics' });
+                break;
+            case 'open-execution-settings':
+                postToHost({ type: 'openExecutionSettings' });
+                break;
+            case 'select-run-button': {
+                const targetRunId = target.getAttribute('data-run-id');
+                if (targetRunId) {
+                    postToHost({ type: 'selectRun', runId: targetRunId });
+                }
+                break;
+            }
             case 'export-markdown': {
                 const runId = target.getAttribute('data-run-id');
                 if (runId) {

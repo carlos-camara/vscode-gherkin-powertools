@@ -11,6 +11,8 @@ import {
 } from './models';
 import { ExecutionResultStore } from './store';
 import { escapeMarkdownText } from '../webview/security';
+import { isWorkspaceTrusted } from '../utils/workspaceTrust';
+import { classifySidebarAnalysisState, normalizeRunMetadataText } from './webview/emptyErrorStates';
 
 export class ExecutionSidebarItem extends vscode.TreeItem {
     constructor(
@@ -116,6 +118,20 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         }
         const run = this.store.getSelectedRun();
         if (!run) {
+            if (!isWorkspaceTrusted()) {
+                return [
+                    new ExecutionSidebarItem('Restricted Mode', {
+                        description: 'Execution disabled',
+                        tooltip: 'This workspace is untrusted. Trust the workspace to run or debug Gherkin tests.',
+                        iconPath: new vscode.ThemeIcon('shield', new vscode.ThemeColor('editorWarning.foreground')),
+                        command: {
+                            command: 'workbench.action.manageTrust',
+                            title: 'Manage Workspace Trust'
+                        },
+                        contextValue: 'restrictedWorkspaceNotice'
+                    })
+                ];
+            }
             return []; // Triggers native viewsWelcome onboarding message
         }
 
@@ -123,11 +139,14 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         const availability = computeExecutionAvailability(run);
         const failedTotal = counts.failedTotal;
         const elapsedMs = computeRunDurationMs(run);
+        const safeRunName = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
+        const safeFramework = normalizeRunMetadataText(run.framework, 'Unknown');
+        const safeMode = normalizeRunMetadataText(run.mode, 'run');
 
         const items: ExecutionSidebarItem[] = [
-            new ExecutionSidebarItem(run.name, {
+            new ExecutionSidebarItem(safeRunName, {
                 description: formatRunStatusLabel(run.status),
-                tooltip: `${run.name} — Run #${run.sequenceNumber} (${run.framework}, ${run.mode})`,
+                tooltip: `${safeRunName} — Run #${run.sequenceNumber} (${safeFramework}, ${safeMode})`,
                 iconPath: getRunStatusIcon(run.status),
                 command: {
                     command: 'gherkinPowerTools.execution.openInspector',
@@ -136,10 +155,39 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
                 contextValue: 'currentRunHeader'
             }),
             new ExecutionSidebarItem('Framework', {
-                description: run.mode === 'debug' ? `${run.framework} (Debug)` : run.framework,
+                description: safeMode === 'debug' ? `${safeFramework} (Debug)` : safeFramework,
                 iconPath: new vscode.ThemeIcon('beaker')
             })
         ];
+
+        if (run.processError) {
+            const firstErrLine = normalizeRunMetadataText(
+                run.processError.message ? run.processError.message.split('\n')[0] : '',
+                'Execution process failed without diagnostic output.'
+            );
+            items.push(
+                new ExecutionSidebarItem('Process Error', {
+                    description: firstErrLine,
+                    tooltip: firstErrLine,
+                    iconPath: new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed')),
+                    command: {
+                        command: 'gherkinPowerTools.execution.showFailures',
+                        title: 'Show Process Error Details'
+                    },
+                    contextValue: 'processErrorSummary'
+                }),
+                new ExecutionSidebarItem('Diagnose Workspace', {
+                    description: 'Check runner & environment',
+                    tooltip: 'Run workspace diagnostics to inspect Behave interpreter and configuration issues.',
+                    iconPath: new vscode.ThemeIcon('tools'),
+                    command: {
+                        command: 'gherkinPowerTools.diagnoseWorkspace',
+                        title: 'Diagnose Workspace'
+                    },
+                    contextValue: 'processErrorDiagnostics'
+                })
+            );
+        }
 
         if (run.workspaceName) {
             items.push(
@@ -360,26 +408,20 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
         const hasLateDiagnostics = Boolean(run?.lateDiagnostics && run.lateDiagnostics.length > 0);
         const isOutputUnsupported = Boolean(availability && availability.executionLogs === 'unsupported' && !hasLateDiagnostics);
         const isStepsUnsupported = Boolean(availability && availability.steps === 'unsupported');
-        const isNonCleanZeroFailures = Boolean(
-            failureCount === 0 &&
-            run &&
-            counts &&
-            (counts.total === 0 || counts.executed === 0 || availability?.isIncompleteRun)
-        );
-        const failuresTooltip = failureCount > 0
-            ? 'Detailed failure inspection, stack traces, and rerun/debug actions'
-            : (run && counts && counts.total === 0
-                ? 'No test cases were selected or discovered in this run'
-                : (run && counts && counts.executed === 0
-                    ? '0 scenarios executed to a pass/fail outcome'
-                    : (availability?.isIncompleteRun
-                        ? '0 failures reported, but the run ended incomplete'
-                        : 'Detailed failure inspection, stack traces, and rerun/debug actions')));
+        const analysisState = classifySidebarAnalysisState(run, isWorkspaceTrusted());
+        const failuresIcon = analysisState.failuresIconKind === 'error'
+            ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
+            : (analysisState.failuresIconKind === 'passed'
+                ? new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))
+                : new vscode.ThemeIcon('circle-outline'));
+        const failuresDesc = isFailuresActive
+            ? (analysisState.failuresDescription ? `Active · ${analysisState.failuresDescription}` : 'Active')
+            : analysisState.failuresDescription;
 
         this.cachedItems = [
             new ExecutionSidebarItem('Overview', {
                 id: 'analysis:overview',
-                description: isOverviewActive ? 'Active' : undefined,
+                description: isOverviewActive ? 'Active' : (!run ? analysisState.failuresDescription : undefined),
                 tooltip: 'Live execution summary, interactive execution map, and performance overview',
                 iconPath: isOverviewActive
                     ? new vscode.ThemeIcon('dashboard', activeIconColor)
@@ -407,13 +449,9 @@ export class ExecutionAnalysisTreeProvider implements vscode.TreeDataProvider<Ex
             }),
             new ExecutionSidebarItem(`Failures (${failureCount})`, {
                 id: 'analysis:failures',
-                description: isFailuresActive ? 'Active' : undefined,
-                tooltip: failuresTooltip,
-                iconPath: failureCount > 0
-                    ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
-                    : (isNonCleanZeroFailures
-                        ? new vscode.ThemeIcon('circle-outline')
-                        : new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))),
+                description: failuresDesc,
+                tooltip: analysisState.failuresTooltip,
+                iconPath: failuresIcon,
                 command: {
                     command: 'gherkinPowerTools.execution.showFailures',
                     title: 'Show Execution Failures'
@@ -490,8 +528,14 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         if (runs.length === 0) {
             this.cachedItems = [
                 new ExecutionSidebarItem('No recent executions', {
-                    description: 'Run tests to populate',
-                    iconPath: new vscode.ThemeIcon('history')
+                    description: 'Open Testing View to run',
+                    tooltip: 'No test executions recorded in this session yet. Click to open the native VS Code Testing view.',
+                    iconPath: new vscode.ThemeIcon('history'),
+                    command: {
+                        command: 'workbench.view.testing.focus',
+                        title: 'Open Native Testing View'
+                    },
+                    contextValue: 'emptyRecentExecutions'
                 })
             ];
             return this.cachedItems;
@@ -511,11 +555,15 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         const symbol = getRunStatusSymbol(run.status);
         const label = `${symbol} Run #${run.sequenceNumber} — ${durationText}`;
 
+        const safeRunName = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
+        const safeFramework = normalizeRunMetadataText(run.framework, 'Unknown');
+        const safeMode = normalizeRunMetadataText(run.mode, 'run');
+
         const descParts: string[] = [];
         if (isSelected) {
             descParts.push('Inspecting');
         }
-        descParts.push(run.name);
+        descParts.push(safeRunName);
         if (run.workspaceName) {
             descParts.push(run.workspaceName);
         }
@@ -524,9 +572,9 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
         const tooltip = new vscode.MarkdownString();
         tooltip.supportHtml = false;
         tooltip.isTrusted = false;
-        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${escapeMarkdownText(run.name)}**\n\n`);
+        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${escapeMarkdownText(safeRunName)}**\n\n`);
         tooltip.appendMarkdown(`- **Status:** ${escapeMarkdownText(formatRunStatusLabel(run.status))}\n`);
-        tooltip.appendMarkdown(`- **Framework:** ${escapeMarkdownText(run.framework)} (${escapeMarkdownText(run.mode)})\n`);
+        tooltip.appendMarkdown(`- **Framework:** ${escapeMarkdownText(safeFramework)} (${escapeMarkdownText(safeMode)})\n`);
         if (run.workspaceName) {
             tooltip.appendMarkdown(`- **Workspace:** ${escapeMarkdownText(run.workspaceName)}\n`);
         }

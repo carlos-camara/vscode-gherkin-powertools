@@ -24,19 +24,41 @@ export function getOverviewViewScript(): string {
         const pct = (n) => safePct((safeNum(n, 0) / totalForBar) * 100, 0, 100).toFixed(2) + '%';
 
         let bannerHtml = '';
+        if (!snapshot.isWorkspaceTrusted) {
+            bannerHtml = '<div class="banner warning" role="status" data-state-kind="unsupported"><div><strong>Restricted Mode:</strong> Test rerun and debug actions are disabled until this workspace is trusted.</div>' +
+                '<button class="btn compact" type="button" data-action="open-manage-trust">Manage Workspace Trust</button></div>';
+        }
         if (run.processError) {
-            bannerHtml = '<div class="banner error" role="alert"><div><strong>Execution process error:</strong> ' + esc(run.processError.message.split('\\n')[0]) + '</div>' +
-                '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button></div>';
+            const rawProcMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+                ? run.processError.message.trim().split('\\n')[0]
+                : 'Execution process failed without diagnostic output.';
+            bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Execution process error:</strong> ' + esc(rawProcMsg) + '</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
+                    '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                    '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
+                '</div></div>';
         } else if (run.status === 'cancelled') {
-            bannerHtml = '<div class="banner warning" role="status"><div><strong>Execution cancelled</strong> — completed ' + c.completed + ' of ' + c.totalSelected + ' selected test cases.</div></div>';
+            const cancelSummary = c.totalSelected > 0
+                ? ('completed ' + c.completed + ' of ' + c.totalSelected + ' selected test cases.')
+                : 'cancelled before any scenarios were reported.';
+            bannerHtml += '<div class="banner warning" role="status" data-state-kind="cancelled"><div><strong>Execution cancelled:</strong> ' + esc(cancelSummary) + '</div>' +
+                '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button></div>';
+        } else if (!run.isActive && run.scenarios.length === 0) {
+            bannerHtml += '<div class="banner warning" role="status" data-state-kind="no-results"><div><strong>No scenarios reported:</strong> The run completed without emitting any scenario or Scenario Outline results.</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
+                    '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                    '<button class="btn compact" type="button" data-action="open-testing-view">Open Testing View</button>' +
+                '</div></div>';
         } else if (run.hasDeletedSources) {
-            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file deleted after run</strong> — historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file deleted after run:</strong> historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
         } else if (run.hasStaleSources) {
-            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source file edited after run</strong> — historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file edited after run:</strong> historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
         } else if (!run.isActive && c.unreportedSelected > 0) {
-            bannerHtml = '<div class="banner warning" role="status"><div><strong>Incomplete execution</strong> — ' + c.unreportedSelected + ' of ' + c.selected + ' selected test case' + (c.unreportedSelected === 1 ? ' was' : 's were') + ' never reported by the runner.</div></div>';
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Incomplete execution:</strong> ' + c.unreportedSelected + ' of ' + c.selected + ' selected test case' + (c.unreportedSelected === 1 ? ' was' : 's were') + ' never reported by the runner.</div></div>';
         } else if (run.availability && run.availability.allSourcesMissing && run.scenarios.length > 0) {
-            bannerHtml = '<div class="banner warning" role="status"><div><strong>Source locations unavailable</strong> — this run did not report source file URIs; source navigation and rerun actions are disabled.</div></div>';
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source locations unavailable:</strong> this run did not report source file URIs; source navigation and rerun actions are disabled.</div></div>';
         }
 
         // In-session comparison pills + baseline picker

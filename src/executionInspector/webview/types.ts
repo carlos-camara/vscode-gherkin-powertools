@@ -185,4 +185,7 @@ export type InspectorWebviewMessage =
     | { protocolVersion?: WebviewProtocolVersion; type: 'exportMarkdown'; runId: string }
     | { protocolVersion?: WebviewProtocolVersion; type: 'openTestingView' }
     | { protocolVersion?: WebviewProtocolVersion; type: 'openExecutionSidebar' }
-    | { protocolVersion?: WebviewProtocolVersion; type: 'openNativeOutput' };
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openNativeOutput' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openManageTrust' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openDiagnostics' }
+    | { protocolVersion?: WebviewProtocolVersion; type: 'openExecutionSettings' };
