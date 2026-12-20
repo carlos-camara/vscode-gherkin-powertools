@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { Dialect } from '@cucumber/gherkin';
 import { WorkspaceGraph, StepDefNode } from './graph';
 import {
     SymbolCache,
@@ -14,6 +15,107 @@ import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
 import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+
+const OUTLINE_PLACEHOLDER_PATTERN = /<[^<>\s][^<>]*>/;
+const OUTLINE_PLACEHOLDER_ATOM = '<[^<>\\s][^<>]*>';
+
+export interface ResolvedStepTextSpan {
+    readonly keyword: string;
+    readonly text: string;
+    readonly startCol: number;
+    readonly endCol: number;
+}
+
+/**
+ * Resolves the exact UTF-16 character range of a Gherkin step's text on a `.feature` line
+ * using the active dialect and optional AST/graph metadata, preserving multi-word keywords
+ * (e.g., `Dado que `, `Gegeben sei `), elided apostrophe keywords (e.g., `Lorsqu'`, `Et qu'`),
+ * continuation keywords (`And`, `But`, `Y`, `Und`, `*`), leading indentation, and extra spacing.
+ */
+export function resolveDialectStepTextSpan(
+    lineText: string,
+    dialect: Dialect,
+    astStepText?: string,
+    astKeyword?: string
+): ResolvedStepTextSpan | undefined {
+    const leadingWsMatch = lineText.match(/^[ \t]*/);
+    const leadingWsLen = leadingWsMatch ? leadingWsMatch[0].length : 0;
+    const afterIndent = lineText.slice(leadingWsLen);
+
+    let matchedKeyword: string | undefined;
+    let afterKeywordCol: number | undefined;
+
+    // 1. Prefer exact AST/graph keyword when it matches the line prefix
+    const trimmedAstKw = astKeyword?.trim();
+    if (trimmedAstKw && afterIndent.startsWith(trimmedAstKw)) {
+        const nextChar = afterIndent[trimmedAstKw.length];
+        const isElided = trimmedAstKw.endsWith("'");
+        if (isElided || nextChar === undefined || nextChar === ' ' || nextChar === '\t') {
+            matchedKeyword = trimmedAstKw;
+            let col = leadingWsLen + trimmedAstKw.length;
+            while (col < lineText.length && (lineText[col] === ' ' || lineText[col] === '\t')) {
+                col++;
+            }
+            afterKeywordCol = col;
+        }
+    }
+
+    // 2. Fall back to dialect-aware step keywords (covers all 70+ Gherkin dialects, including tab separators)
+    if (afterKeywordCol === undefined) {
+        const keywords = dialectService
+            .getStepKeywords(dialect)
+            .map(k => k.trim())
+            .filter(k => k.length > 0);
+        if (!keywords.includes('*')) {
+            keywords.push('*');
+        }
+        keywords.sort((a, b) => b.length - a.length);
+
+        for (const kw of keywords) {
+            if (!afterIndent.startsWith(kw)) {
+                continue;
+            }
+            const nextChar = afterIndent[kw.length];
+            const isElided = kw.endsWith("'");
+            if (isElided || nextChar === ' ' || nextChar === '\t') {
+                matchedKeyword = kw;
+                let col = leadingWsLen + kw.length;
+                while (col < lineText.length && (lineText[col] === ' ' || lineText[col] === '\t')) {
+                    col++;
+                }
+                afterKeywordCol = col;
+                break;
+            }
+        }
+        if (afterKeywordCol === undefined) {
+            return undefined;
+        }
+    }
+
+    // 3. When AST step text is provided and matches verbatim after the keyword, use its exact span
+    if (astStepText && astStepText.length > 0) {
+        const exactIdx = lineText.indexOf(astStepText, afterKeywordCol);
+        if (exactIdx === afterKeywordCol) {
+            return {
+                keyword: matchedKeyword!,
+                text: astStepText,
+                startCol: exactIdx,
+                endCol: exactIdx + astStepText.length
+            };
+        }
+    }
+
+    const rawText = lineText.slice(afterKeywordCol).trimEnd();
+    if (rawText.length === 0) {
+        return undefined;
+    }
+    return {
+        keyword: matchedKeyword!,
+        text: rawText,
+        startCol: afterKeywordCol,
+        endCol: afterKeywordCol + rawText.length
+    };
+}
 
 /**
  * Formats a string as a syntactically valid Python single- or double-quoted string literal.
@@ -84,6 +186,8 @@ export function rewriteStepUsageForRename(
     }
 
     // Build capturing regex for oldPattern to extract concrete argument values
+    // (or Scenario Outline `<placeholder>` tokens when renaming outline steps)
+    const allowOutlinePlaceholders = OUTLINE_PLACEHOLDER_PATTERN.test(oldStepText);
     const parts: string[] = [];
     const paramOrder: string[] = [];
 
@@ -96,11 +200,14 @@ export function rewriteStepUsageForRename(
         if (!compiledAtom.ok || !compiledAtom.atom) {
             return null;
         }
+        const effectiveAtom = allowOutlinePlaceholders
+            ? `(?:${OUTLINE_PLACEHOLDER_ATOM}|${compiledAtom.atom})`
+            : compiledAtom.atom;
         if (token.name) {
             paramOrder.push(token.name);
-            parts.push(`(${compiledAtom.atom})`);
+            parts.push(`(${effectiveAtom})`);
         } else {
-            parts.push(`(?:${compiledAtom.atom})`);
+            parts.push(`(?:${effectiveAtom})`);
         }
     }
 
@@ -155,15 +262,34 @@ export class StepRefactoringService {
      * @returns A WorkspaceEdit containing the changes
      */
     public async renameStep(document: vscode.TextDocument, position: vscode.Position, newName: string): Promise<vscode.WorkspaceEdit | undefined> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Renaming steps modifies Python code and requires Workspace Trust.');
+            return undefined;
+        }
+        const trimmedNewName = (newName ?? '').trim();
+        if (!trimmedNewName) {
+            vscode.window.showWarningMessage('Step rename cancelled: new step name cannot be empty.');
+            return undefined;
+        }
+
         await this.graph.initialize(); // Ensure graph is ready
 
         const edit = new vscode.WorkspaceEdit();
         const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
+        const lowerPath = (document.uri.path || document.uri.fsPath || '').toLowerCase();
         let targetDefNode: StepDefNode | undefined;
 
-        if (uriStr.endsWith('.feature')) {
+        if (lowerPath.endsWith('.feature')) {
             const stepId = `${uriStr}:${position.line + 1}`;
             const stepNode = this.graph.currentGeneration.getAllStepNodes().find(n => n.id === stepId);
+            if (stepNode?.resolutionStatus === 'ambiguous') {
+                vscode.window.showWarningMessage('Cannot safely rename an ambiguous step that matches multiple step definitions.');
+                return undefined;
+            }
+            if (stepNode?.resolutionStatus === 'unsupported') {
+                vscode.window.showWarningMessage('Cannot safely rename a step backed by an unsupported or dynamic matcher.');
+                return undefined;
+            }
             if (stepNode && stepNode.definitionId) {
                 targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(n => n.id === stepNode.definitionId);
             }
@@ -184,7 +310,7 @@ export class StepRefactoringService {
             }
         }
 
-        if (!targetDefNode) {
+        if (!targetDefNode || targetDefNode.evaluable === false) {
             return undefined;
         }
 
@@ -198,16 +324,23 @@ export class StepRefactoringService {
             const startLine = defDetails.decoratorRange.start.line;
             const endLine = defDetails.decoratorRange.end.line;
             const decoratorFirstLineText = doc.lineAt(startLine).text;
+            let originalDecoratorText = '';
+            for (let l = startLine; l <= endLine; l++) {
+                originalDecoratorText += doc.lineAt(l).text + '\n';
+            }
 
             const leadingWhitespaceMatch = decoratorFirstLineText.match(/^([ \t]*)/);
             const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
 
-            // Reconstruct decorator safely with escaped quotes
+            // Reconstruct decorator safely with escaped quotes while preserving original re.compile(...) vs raw string form
             let newDecorator: string;
             if (defDetails.matcherType === 're') {
-                newDecorator = `${leadingWhitespace}@${defDetails.type}(re.compile(${formatPythonStringLiteral(newName, true)}))`;
+                const usesReCompile = /\bre\.compile\s*\(/.test(originalDecoratorText);
+                newDecorator = usesReCompile
+                    ? `${leadingWhitespace}@${defDetails.type}(re.compile(${formatPythonStringLiteral(trimmedNewName, true)}))`
+                    : `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(trimmedNewName, true)})`;
             } else {
-                newDecorator = `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(newName, false)})`;
+                newDecorator = `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(trimmedNewName, false)})`;
             }
 
             const endCol = doc.lineAt(endLine).text.length;
@@ -243,9 +376,9 @@ export class StepRefactoringService {
             }
             const lineText = usageDoc.lineAt(lineIdx).text;
 
-            // Replace the text after the keyword, preserving concrete parameter values when parameterized
+            // Replace the text after the keyword, preserving concrete argument values and outline `<placeholders>`
             const stepText = usage.text;
-            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, newName, matcherType, stepText, customTypes);
+            const rewrittenStepText = rewriteStepUsageForRename(oldPattern, trimmedNewName, matcherType, stepText, customTypes);
             if (rewrittenStepText === null) {
                 vscode.window.showWarningMessage(
                     'Safe step rename aborted: parameterized or regex placeholders could not be preserved without overwriting concrete step arguments.'
@@ -253,10 +386,18 @@ export class StepRefactoringService {
                 return undefined;
             }
 
-            const keyword = usage.keyword.trim();
+            if (!isPythonResourceUri(usageUri)) {
+                const usageDialect = dialectService.getDialect(usageDoc);
+                const span = resolveDialectStepTextSpan(lineText, usageDialect, stepText, usage.keyword);
+                if (span) {
+                    edit.replace(usageUri, new vscode.Range(lineIdx, span.startCol, lineIdx, span.endCol), rewrittenStepText);
+                    continue;
+                }
+            }
 
-            // Find the keyword in the line, and start searching for stepText after it
-            const keywordIdx = lineText.indexOf(keyword);
+            // Fallback for Python `context.execute_steps(...)` usages or minimal test mocks
+            const keyword = usage.keyword.trim();
+            const keywordIdx = keyword ? lineText.indexOf(keyword) : -1;
             const searchStartIdx = keywordIdx !== -1 ? keywordIdx + keyword.length : 0;
             const textStartIdx = lineText.indexOf(stepText, searchStartIdx);
 
