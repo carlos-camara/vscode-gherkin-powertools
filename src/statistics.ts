@@ -748,7 +748,6 @@ export function getDashboardHtml(
             background: var(--gpt-input-bg);
             color: var(--gpt-input-fg);
             box-shadow: var(--shadow-sm);
-            outline: none;
             transition: border-color 0.2s var(--gpt-ease), background 0.2s var(--gpt-ease), box-shadow 0.2s var(--gpt-ease);
             box-sizing: border-box;
             -webkit-backdrop-filter: blur(20px);
@@ -760,9 +759,12 @@ export function getDashboardHtml(
             opacity: 0.85;
         }
 
-        .spotlight-search:focus {
+        .spotlight-search:focus,
+        .spotlight-search:focus-visible {
             background: var(--bg-surface);
             border-color: var(--gpt-focus);
+            outline: 2px solid var(--gpt-focus);
+            outline-offset: 2px;
             box-shadow: 0 0 0 2px color-mix(in srgb, var(--gpt-focus) 25%, transparent), var(--shadow-lg);
         }
 
@@ -936,6 +938,9 @@ export function getDashboardHtml(
         }
         .rec-title { margin: 0; font-size: 1.2rem; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
         .severity-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
             padding: 2px 10px;
             border-radius: 10px;
             font-size: 0.75em;
@@ -947,16 +952,19 @@ export function getDashboardHtml(
         .severity-error {
             background: color-mix(in srgb, var(--gpt-status-failed) 14%, transparent);
             border-color: color-mix(in srgb, var(--gpt-status-failed) 34%, transparent);
+            border-style: solid;
             color: var(--gpt-status-failed);
         }
         .severity-warning {
             background: color-mix(in srgb, var(--gpt-status-warning) 16%, transparent);
             border-color: color-mix(in srgb, var(--gpt-status-warning) 36%, transparent);
+            border-style: dashed;
             color: var(--gpt-status-warning);
         }
         .severity-info {
             background: color-mix(in srgb, var(--gpt-status-info) 14%, transparent);
             border-color: color-mix(in srgb, var(--gpt-status-info) 34%, transparent);
+            border-style: dotted;
             color: var(--gpt-status-info);
         }
         .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; }
@@ -1114,7 +1122,7 @@ export function getDashboardHtml(
             margin-top: 12px;
         }
         summary {
-            font-weight: 500; cursor: pointer; outline: none; user-select: none;
+            font-weight: 500; cursor: pointer; user-select: none;
             color: var(--vscode-textLink-foreground);
         }
         details > ul { margin-top: 12px; margin-bottom: 4px; padding-left: 20px; }
@@ -1782,7 +1790,7 @@ export function getDashboardHtml(
     ${uniqueFiles.length > 0 ? `
     <div style="margin-bottom: 20px; animation: fadeInUp 0.6s ease-out forwards 0.5s;">
         <label for="feature-filter" style="font-weight: 600; margin-right: 8px;">Filter by File:</label>
-        <select id="feature-filter" style="background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); padding: 4px 8px; border-radius: 4px; font-family: inherit; outline: none; cursor: pointer;">
+        <select id="feature-filter" style="background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); padding: 4px 8px; border-radius: 4px; font-family: inherit; cursor: pointer;">
             <option value="">All Files</option>
             ${uniqueFiles.map(f => `<option value="${escapeHtml(f.uri)}">${escapeHtml(f.basename)}</option>`).join('')}
         </select>
@@ -1793,11 +1801,13 @@ export function getDashboardHtml(
         ${recommendations.map(rec => {
             const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
             const originalCount = (rec.affectedItems && rec.affectedItems.length) || (rec.affectedFiles && rec.affectedFiles.length) || 1;
+            const severityToken = sanitizeCssClassToken(rec.severity, 'info');
+            const severitySymbol = severityToken === 'error' ? '✗' : (severityToken === 'warning' ? '⚠' : 'ℹ');
             return `
             <div class="premium-card rec-card" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
-                    <span class="severity-badge severity-${sanitizeCssClassToken(rec.severity, 'info')}">${escapeHtml(String(rec.severity ?? ''))}</span>
+                    <span class="severity-badge severity-${severityToken}" aria-label="Severity: ${escapeHtmlAttribute(String(rec.severity ?? 'info'))}"><span aria-hidden="true">${severitySymbol}</span><span>${escapeHtml(String(rec.severity ?? ''))}</span></span>
                 </div>
                 <p class="rec-explanation" data-original-text="${escapeHtmlAttribute(rec.explanation)}" data-original-count="${sanitizeNonNegativeInt(originalCount, 1)}">${escapeHtml(rec.explanation)}</p>
                 <div class="rec-fix">
@@ -2047,52 +2057,124 @@ export function getDashboardHtml(
         const header = document.getElementById('antipatterns-header');
         if (header) header.textContent = \`Actionable Anti-patterns (\${recs.length})\`;
 
-        const rootStyle = getComputedStyle(document.documentElement);
-        const bodyStyle = getComputedStyle(document.body);
-        const readToken = (name, fallback) => {
-            const val = (bodyStyle.getPropertyValue(name) || rootStyle.getPropertyValue(name) || '').trim();
-            return val || fallback;
-        };
-        const textColor = readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor'));
-        const gridColor = readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)'));
-        const passedColor = readToken('--gpt-status-passed', '#2da44e');
-        const warningColor = readToken('--gpt-status-errored', '#d97706');
-        const failedColor = readToken('--gpt-status-failed', '#cf222e');
+        function readToken(name, fallback) {
+            try {
+                const bodyVal = document.body ? (getComputedStyle(document.body).getPropertyValue(name) || '').trim() : '';
+                if (bodyVal) return bodyVal;
+                const rootVal = document.documentElement ? (getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim() : '';
+                return rootVal || fallback;
+            } catch {
+                return fallback;
+            }
+        }
+
+        function resolveDashboardChartPalette() {
+            return {
+                textColor: readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor')),
+                gridColor: readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)')),
+                fontFamily: readToken('--gpt-font-family', 'sans-serif'),
+                passedColor: readToken('--gpt-status-passed', '#2da44e'),
+                warningColor: readToken('--gpt-status-errored', '#d97706'),
+                failedColor: readToken('--gpt-status-failed', '#cf222e')
+            };
+        }
+
+        let trendsChart = null;
+        function applyDashboardThemeToCharts() {
+            if (typeof Chart === 'undefined') return;
+            try {
+                const palette = resolveDashboardChartPalette();
+                Chart.defaults.color = palette.textColor;
+                if (Chart.defaults.font) {
+                    Chart.defaults.font.family = palette.fontFamily;
+                }
+                if (trendsChart) {
+                    const seriesColors = [palette.passedColor, palette.warningColor, palette.failedColor];
+                    if (trendsChart.data && Array.isArray(trendsChart.data.datasets)) {
+                        trendsChart.data.datasets.forEach((ds, idx) => {
+                            if (seriesColors[idx]) {
+                                ds.borderColor = seriesColors[idx];
+                            }
+                        });
+                    }
+                    if (trendsChart.options && trendsChart.options.scales) {
+                        if (trendsChart.options.scales.x) {
+                            if (trendsChart.options.scales.x.grid) trendsChart.options.scales.x.grid.color = palette.gridColor;
+                            if (trendsChart.options.scales.x.ticks) trendsChart.options.scales.x.ticks.color = palette.textColor;
+                        }
+                        if (trendsChart.options.scales.y) {
+                            if (trendsChart.options.scales.y.grid) trendsChart.options.scales.y.grid.color = palette.gridColor;
+                            if (trendsChart.options.scales.y.ticks) trendsChart.options.scales.y.ticks.color = palette.textColor;
+                        }
+                    }
+                    if (trendsChart.options && trendsChart.options.plugins && trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
+                        trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                    }
+                    trendsChart.update('none');
+                }
+            } catch {
+                // Keep previously rendered chart intact if theme refresh fails
+            }
+        }
 
         if (typeof Chart !== 'undefined') {
-            Chart.defaults.color = textColor;
-            Chart.defaults.font.family = readToken('--gpt-font-family', 'sans-serif');
+            const initialPalette = resolveDashboardChartPalette();
+            Chart.defaults.color = initialPalette.textColor;
+            if (Chart.defaults.font) {
+                Chart.defaults.font.family = initialPalette.fontFamily;
+            }
 
             // 3. Historical Trends (if available)
-            const trendsCtx = document.getElementById('trendsChart')?.getContext('2d');
+            const trendsCanvas = document.getElementById('trendsChart');
+            const trendsCtx = trendsCanvas && typeof trendsCanvas.getContext === 'function' ? trendsCanvas.getContext('2d') : null;
             if (trendsCtx && snapshots.length > 1) {
                 const labels = snapshots.map(s => {
                     const d = new Date(s.timestamp);
                     return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
                 });
-                const pointStyles = snapshots.map((s, i) => i === 0 ? 'circle' : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 'rectRot' : 'circle'));
-                const pointRadii = snapshots.map((s, i) => i === 0 ? 3 : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 6 : 3));
-                new Chart(trendsCtx, {
+                const buildPointStyles = (baseStyle) => snapshots.map((s, i) => i === 0 ? baseStyle : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 'rectRot' : baseStyle));
+                const pointRadii = snapshots.map((s, i) => i === 0 ? 3.5 : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 6 : 3.5));
+                trendsChart = new Chart(trendsCtx, {
                     type: 'line',
                     data: {
                         labels,
                         datasets: [
-                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: passedColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: warningColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: failedColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
+                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: initialPalette.passedColor, backgroundColor: 'transparent', fill: false, borderDash: [], pointStyle: buildPointStyles('circle'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: initialPalette.warningColor, backgroundColor: 'transparent', fill: false, borderDash: [6, 3], pointStyle: buildPointStyles('triangle'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: initialPalette.failedColor, backgroundColor: 'transparent', fill: false, borderDash: [2, 2], pointStyle: buildPointStyles('rect'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
                         ]
                     },
                     options: {
                         responsive: true, maintainAspectRatio: false,
                         scales: {
-                            x: { grid: { color: gridColor, display: false } },
-                            y: { min: 0, max: 100, grid: { color: gridColor, borderDash: [5, 5] } }
+                            x: { grid: { color: initialPalette.gridColor, display: false }, ticks: { color: initialPalette.textColor } },
+                            y: { min: 0, max: 100, grid: { color: initialPalette.gridColor, borderDash: [5, 5] }, ticks: { color: initialPalette.textColor } }
                         },
-                        plugins: { legend: { labels: { color: textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
+                        plugins: { legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
                         interaction: { mode: 'index', intersect: false }
                     }
                 });
             }
+        }
+
+        // Keep Chart.js theme colors synchronized when VS Code switches themes live
+        let themeMutationObserver = null;
+        if (typeof MutationObserver !== 'undefined' && document.body) {
+            themeMutationObserver = new MutationObserver(() => {
+                applyDashboardThemeToCharts();
+            });
+            themeMutationObserver.observe(document.body, {
+                attributes: true,
+                attributeFilter: ['class', 'data-vscode-theme-kind', 'style']
+            });
+            const disconnectThemeObserver = () => {
+                if (themeMutationObserver) {
+                    themeMutationObserver.disconnect();
+                    themeMutationObserver = null;
+                }
+            };
+            window.addEventListener('pagehide', disconnectThemeObserver);
+            window.addEventListener('beforeunload', disconnectThemeObserver);
         }
 
         document.querySelectorAll('.metric-header').forEach(el => {

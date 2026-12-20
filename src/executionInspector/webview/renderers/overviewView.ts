@@ -171,7 +171,7 @@ export function getOverviewViewScript(): string {
         const heroBentoHtml = '<section class="hero-bento" aria-label="Run overview">' +
             '<div class="hero-card tone-' + safeCssToken(run.status) + '">' +
                 '<div class="ring-box" aria-label="Pass rate ' + (passRateNum !== null ? passRateNum + '%' : 'unavailable') + '">' +
-                    '<svg class="ring-svg" width="96" height="96" viewBox="0 0 96 96">' +
+                    '<svg class="ring-svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="' + escAttr('Execution breakdown: ' + (passRateNum !== null ? passRateNum + '% pass rate, ' : 'pass rate unavailable, ') + c.passed + ' passed, ' + failedTotal + ' failed, ' + c.running + ' running, ' + c.skipped + ' skipped') + '">' +
                         '<circle class="ring-track" cx="48" cy="48" r="' + radius + '"/>' +
                         (passArc > 0 ? '<circle class="ring-seg" cx="48" cy="48" r="' + radius + '" stroke="var(--ei-passed)" stroke-dasharray="' + passArc.toFixed(1) + ' ' + circ.toFixed(1) + '" stroke-dashoffset="0"/>' : '') +
                         (failArc > 0 ? '<circle class="ring-seg" cx="48" cy="48" r="' + radius + '" stroke="var(--ei-failed)" stroke-dasharray="' + failArc.toFixed(1) + ' ' + circ.toFixed(1) + '" stroke-dashoffset="' + (-passArc).toFixed(1) + '"/>' : '') +
