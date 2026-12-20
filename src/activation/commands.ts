@@ -335,11 +335,19 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
 
             const edit = await refactoringService.extractStep(editor.document, editor.selection, newName, selectedTarget.uri);
             if (edit) {
-                const applied = await vscode.workspace.applyEdit(edit);
+                let applied = false;
+                try {
+                    applied = await vscode.workspace.applyEdit(edit);
+                } catch (err) {
+                    vscode.window.showErrorMessage(`Failed to apply step extraction edit: ${err instanceof Error ? err.message : String(err)}`);
+                    return;
+                }
                 if (applied) {
                     await editor.document.save();
                     const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
                     await targetDoc.save();
+                } else {
+                    vscode.window.showWarningMessage('Could not apply step extraction edit. The document may be read-only or have changed.');
                 }
             }
         }),

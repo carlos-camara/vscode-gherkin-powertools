@@ -40,12 +40,13 @@ When the linter detects issues, a lightbulb icon (💡) appears, offering instan
 - **Change Keyword**: Corrects misspelled keywords to a valid one for your dialect. It safely detects structural misuses of `Examples` or `Scenarios` aliases and strictly converts them back to valid `Scenario` keywords to enforce BDD best practices.
 - **Convert to Scenario Outline**: Automatically changes a `Scenario` to a `Scenario Outline` when an `Examples:` block is present (`scenario-with-examples`).
 - **Create Empty Step Definition / Change Step Keyword**: For `undefined-step` errors, instantly generates a valid Python stub with extracted parameters (`Create empty step definition`). When the step already exists under another keyword (e.g., `@given`), also offers a dialect-aware **Change keyword to '...'** Quick Fix so you can switch keywords instead of creating a duplicate step.
-- **Fix Table Inconsistency**: Adds missing cells (`Add missing cells`) or removes overflowing cells (`Remove extra cells`) to align the table width.
-- **Add Missing Examples Column (`Add '<param>' column to Examples`)**: Appends the missing `<param>` column to the header and empty cells to every data row of each `Examples:` table lacking it.
+- **Fix Table Inconsistency**: Adds missing cells (`Add missing cells`) or removes overflowing cells (`Remove extra cells`) using unescaped pipe boundaries so escaped `\|` cells and trailing inline `#` comments are preserved intact.
+- **Add Missing Examples Column (`Add '<param>' column to Examples`)**: Appends the missing `<param>` column to the header and empty cells to every data row after the final unescaped pipe delimiter of each `Examples:` table lacking it.
 - **Remove Unused Examples Column (`Remove unused column '<col>'`)**: Cleanly deletes an unreferenced column from the `Examples:` header and body rows (preserving escaped `\|` pipes; disabled if it is the sole column).
 
-#### Batch Quick Fixes
+#### Batch Quick Fixes & Edit Safety
 Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
+Before applying any Quick Fix or Fix All `WorkspaceEdit`, the extension validates document version freshness and range bounds, deduplicates overlapping or no-op edits, enforces Workspace Trust for disk-writing actions (`Create empty step definition`, `Extract Steps`, and `Suppress`), and verifies the `applyEdit` result so rejected or stale edits never report false success.
 
 ---
 

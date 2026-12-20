@@ -12,7 +12,7 @@ import { clearBehaveProjectConfigCache } from './behaveConfig';
 import { GherkinDefinitionProvider } from './definition';
 import { SymbolCache, FeatureCache } from './cache';
 import { logger } from './logger';
-import { GherkinCodeActionProvider, generateSafeFixAllEdit } from './codeAction';
+import { GherkinCodeActionProvider, applySafeFixAll } from './codeAction';
 import { diagnosticRegistry } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { GherkinCompletionProvider, CompletionContextCache } from './completion';
@@ -460,6 +460,10 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         if (!lifecycle.register(
             vscode.commands.registerCommand('gherkinPowerTools.suppressFinding', async (ruleId: string, uriString: string, scopeType?: string, scopeValue?: string) => {
+                if (!vscode.workspace.isTrusted) {
+                    vscode.window.showWarningMessage('Workspace Trust is required to modify workspace suppression files.');
+                    return;
+                }
                 const uri = vscode.Uri.parse(uriString);
                 const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
                 const workspaceRoot = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
@@ -503,10 +507,13 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             }),
             vscode.commands.registerCommand('gherkinPowerTools.fixAllAuto', async (uri: vscode.Uri) => {
                 const document = await vscode.workspace.openTextDocument(uri);
-                const edit = generateSafeFixAllEdit(document, diagnosticRegistry.get(document.uri.toString()) || []);
-                if (edit) {
-                    await vscode.workspace.applyEdit(edit);
+                const result = await applySafeFixAll(document, diagnosticRegistry.get(document.uri.toString()) || []);
+                if (result.status === 'applied') {
                     linter.immediateLint(document);
+                } else if (result.status === 'stale-document') {
+                    vscode.window.showWarningMessage('Document changed before fixes could be applied. Please try again.');
+                } else if (result.status === 'rejected' || result.status === 'error') {
+                    vscode.window.showWarningMessage('Could not apply automatic fixes. The document may be read-only or have changed.');
                 }
             }),
             vscode.commands.registerCommand('gherkinPowerTools.fixAllSafe', async () => {
@@ -514,11 +521,15 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 if (!editor) return;
                 const doc = editor.document;
                 const diagnostics = diagnosticRegistry.get(doc.uri.toString()) || [];
-                const edit = generateSafeFixAllEdit(doc, diagnostics);
-                if (edit && edit.size > 0) {
-                    await vscode.workspace.applyEdit(edit);
-                } else {
+                const result = await applySafeFixAll(doc, diagnostics, { expectedVersion: doc.version });
+                if (result.status === 'applied') {
+                    linter.immediateLint(doc);
+                } else if (result.status === 'no-edits') {
                     vscode.window.showInformationMessage("No safe deterministic fixes available in this file.");
+                } else if (result.status === 'stale-document') {
+                    vscode.window.showWarningMessage('Document changed before fixes could be applied. Please try again.');
+                } else if (result.status === 'rejected' || result.status === 'error') {
+                    vscode.window.showWarningMessage('Could not apply safe fixes. The document may be read-only or have changed.');
                 }
             }),
             vscode.languages.registerRenameProvider({ language: 'python' }, renameProvider),
