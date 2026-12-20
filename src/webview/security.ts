@@ -200,16 +200,44 @@ export function safeJsonForInlineScript(value: unknown): string {
         .replace(/\u2029/g, '\\u2029');
 }
 
+const EXPLICIT_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const URI_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const PATH_TRAVERSAL_SEGMENT_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+const ENCODED_TRAVERSAL_SEGMENT_RE = /(?:^|[\\/]|%2f|%5c)(?:\.%2e|%2e\.|%2e%2e)(?:[\\/]|%2f|%5c|$)/i;
+const MAX_ALLOWED_OPEN_URI_LENGTH = 2048;
+
 /**
- * Validates that a raw URI string uses an allowlisted safe scheme before opening
- * or navigating to a workspace resource from a webview message.
+ * Validates that a raw URI string uses an explicit allowlisted safe scheme,
+ * parses strictly without control characters or path traversal segments, and
+ * targets a concrete resource path before opening or navigating from a webview.
  */
 export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
-    if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
+    if (
+        typeof rawUri !== 'string' ||
+        rawUri.trim().length === 0 ||
+        rawUri.length > MAX_ALLOWED_OPEN_URI_LENGTH ||
+        URI_CONTROL_CHAR_RE.test(rawUri) ||
+        !EXPLICIT_URI_SCHEME_RE.test(rawUri)
+    ) {
         return undefined;
     }
-    const uri = vscode.Uri.parse(rawUri);
-    if (!ALLOWED_OPEN_FILE_SCHEMES.has(uri.scheme.toLowerCase())) {
+    if (PATH_TRAVERSAL_SEGMENT_RE.test(rawUri) || ENCODED_TRAVERSAL_SEGMENT_RE.test(rawUri)) {
+        return undefined;
+    }
+    let uri: vscode.Uri;
+    try {
+        uri = vscode.Uri.parse(rawUri, true);
+    } catch {
+        return undefined;
+    }
+    const scheme = uri.scheme.toLowerCase();
+    if (!ALLOWED_OPEN_FILE_SCHEMES.has(scheme)) {
+        return undefined;
+    }
+    if (PATH_TRAVERSAL_SEGMENT_RE.test(uri.path)) {
+        return undefined;
+    }
+    if (scheme !== 'untitled' && (!uri.path || uri.path === '/')) {
         return undefined;
     }
     return uri;

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { ResourceIdentity } from './utils/resourceIdentity';
 import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted, promptWorkspaceTrustWarning } from './utils/workspaceTrust';
 import { StepAnalyzer } from './stepAnalyzer';
@@ -63,9 +64,50 @@ export interface HealthDashboardMessageHostDeps {
     isPanelActive: () => boolean;
     openFile?: (uri: vscode.Uri, line?: number) => Promise<void>;
     probeTarget?: (uri: vscode.Uri) => Promise<NavigationProbeResult>;
-    batchCreateSteps?: (steps: StepNode[]) => Promise<vscode.Uri | undefined>;
+    batchCreateSteps?: (steps: StepNode[], documentUri?: vscode.Uri) => Promise<vscode.Uri | undefined>;
     executeCommand?: (command: string) => Thenable<unknown>;
     isWorkspaceTrusted?: () => boolean;
+    enforceSourceScope?: boolean;
+    workspaceFolders?: readonly vscode.WorkspaceFolder[];
+}
+
+/**
+ * Verifies that a Project Health Dashboard `openFile` URI belongs either to an open
+ * workspace folder, an open editor document, or a resource reported in the current
+ * dashboard metrics snapshot so forged webview messages cannot open arbitrary host files.
+ */
+export function isAllowedDashboardSourceUri(
+    uri: vscode.Uri,
+    metrics?: ProjectHealthMetrics,
+    workspaceFolders: readonly vscode.WorkspaceFolder[] | undefined = vscode.workspace.workspaceFolders
+): boolean {
+    if (workspaceFolders && workspaceFolders.some(folder => ResourceIdentity.isUriUnderRoot(uri, folder.uri))) {
+        return true;
+    }
+    if (vscode.workspace.textDocuments.some(d => !d.isClosed && ResourceIdentity.areEqual(d.uri, uri))) {
+        return true;
+    }
+    if (!metrics) {
+        return false;
+    }
+    const matchesAny = (candidates?: readonly (string | vscode.Uri)[]): boolean =>
+        Boolean(candidates?.some(c => ResourceIdentity.areEqual(c, uri)));
+
+    if (matchesAny(metrics.largestFeatures?.map(f => f.uri))) return true;
+    if (matchesAny(metrics.largestScenarios?.map(s => s.uri))) return true;
+    if (matchesAny(metrics.undefinedSteps?.map(s => s.uri))) return true;
+    if (matchesAny(metrics.parseErrors?.map(p => p.uri))) return true;
+    if (metrics.tagFrequencies?.some(t => matchesAny(t.files))) return true;
+    if (metrics.stepAnalysis) {
+        if (matchesAny(metrics.stepAnalysis.unusedSteps?.map(s => s.stepDef.uri))) return true;
+        if (metrics.stepAnalysis.duplicatedSteps?.some(g => matchesAny(g.stepDefs?.map(d => d.uri)))) return true;
+        if (metrics.stepAnalysis.ambiguousSteps?.some(a =>
+            ResourceIdentity.areEqual(a.step.uri, uri) || matchesAny(a.matchingDefs?.map(d => d.uri))
+        )) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -92,6 +134,13 @@ export async function handleHealthDashboardMessage(
             try {
                 const uri = isAllowedOpenFileUri(msg.uri);
                 if (!uri || !deps.isPanelActive()) {
+                    return false;
+                }
+                const shouldEnforceScope = deps.enforceSourceScope === true || !deps.openFile;
+                if (shouldEnforceScope && !isAllowedDashboardSourceUri(uri, deps.metrics, deps.workspaceFolders)) {
+                    vscode.window.showWarningMessage(
+                        `Cannot open source outside the current workspace or health report (${getUriBaseName(uri)}).`
+                    );
                     return false;
                 }
                 if (deps.probeTarget) {
@@ -144,15 +193,25 @@ export async function handleHealthDashboardMessage(
             if (msg.ruleId === 'undefined-steps') {
                 if (deps.metrics.undefinedSteps && deps.metrics.undefinedSteps.length > 0) {
                     let stepsToFix = deps.metrics.undefinedSteps;
-                    if (msg.uri && typeof msg.line === 'number') {
-                        stepsToFix = deps.metrics.undefinedSteps.filter(s => s.uri.toString() === msg.uri && s.line === msg.line);
-                        if (stepsToFix.length === 0) {
-                            vscode.window.showErrorMessage(`Could not find step to fix at ${msg.uri}:${msg.line}`);
+                    if (msg.uri) {
+                        const targetUri = isAllowedOpenFileUri(msg.uri);
+                        if (!targetUri) {
                             return false;
                         }
+                        stepsToFix = deps.metrics.undefinedSteps.filter(s =>
+                            ResourceIdentity.areEqual(s.uri, targetUri) &&
+                            (typeof msg.line !== 'number' || s.line === msg.line)
+                        );
+                        if (stepsToFix.length === 0) {
+                            vscode.window.showErrorMessage(`Could not find step to fix at ${msg.uri}${typeof msg.line === 'number' ? `:${msg.line}` : ''}`);
+                            return false;
+                        }
+                    } else if (typeof msg.line === 'number') {
+                        return false;
                     }
                     const createSteps = deps.batchCreateSteps ?? batchCreateStepDefinitions;
-                    const targetUri = await createSteps(stepsToFix);
+                    const scopeDocUri = msg.uri ? isAllowedOpenFileUri(msg.uri) : undefined;
+                    const targetUri = await createSteps(stepsToFix, scopeDocUri);
                     if (targetUri && deps.isPanelActive()) {
                         await deps.symbolCache.updateFile(targetUri);
                         const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));

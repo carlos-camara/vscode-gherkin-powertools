@@ -714,17 +714,46 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 this.pushUpdateImmediate();
                 return;
 
-            case 'selectTab':
-                this.store.selectTab(msg.tab, msg.scenarioId, msg.stepId);
+            case 'selectTab': {
+                let validScenarioId = msg.scenarioId;
+                let validStepId = msg.stepId;
+                if (validScenarioId !== undefined) {
+                    const selectedRun = this.store.getSelectedRun();
+                    const scenario = selectedRun?.scenarios.find(s => s.id === validScenarioId);
+                    if (!scenario) {
+                        return; // Reject stale scenarioId without corrupting selection
+                    }
+                    if (validStepId !== undefined && !scenario.steps.some(st => st.id === validStepId)) {
+                        validStepId = undefined;
+                    }
+                } else if (validStepId !== undefined) {
+                    const selectedRun = this.store.getSelectedRun();
+                    const activeScenarioId = this.store.getSelection().scenarioId;
+                    const scenario = selectedRun?.scenarios.find(s => s.id === activeScenarioId);
+                    if (!scenario || !scenario.steps.some(st => st.id === validStepId)) {
+                        validStepId = undefined;
+                    }
+                }
+                this.store.selectTab(msg.tab, validScenarioId, validStepId);
                 return;
+            }
 
-            case 'selectScenario':
-                if (!this.store.getSelectedRun()) {
+            case 'selectScenario': {
+                const selectedRun = this.store.getSelectedRun();
+                if (!selectedRun) {
                     return; // Reject stale scenario selection when no active/selected run exists
                 }
-                this.store.selectScenario(msg.scenarioId, msg.tab, msg.stepId);
+                const scenario = selectedRun.scenarios.find(s => s.id === msg.scenarioId);
+                if (!scenario) {
+                    return; // Reject stale/unknown scenarioId without mutating tab or selection
+                }
+                const validStepId = msg.stepId !== undefined && scenario.steps.some(st => st.id === msg.stepId)
+                    ? msg.stepId
+                    : undefined;
+                this.store.selectScenario(msg.scenarioId, msg.tab, validStepId);
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
                 return;
+            }
 
             case 'syncUiState':
                 this.uiState = {
@@ -740,6 +769,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'openTestingView':
             case 'openExecutionSidebar':
             case 'openNativeOutput':
+                if (!Object.prototype.hasOwnProperty.call(ALLOWED_INSPECTOR_HOST_COMMANDS, msg.type)) {
+                    return;
+                }
                 await vscode.commands.executeCommand(ALLOWED_INSPECTOR_HOST_COMMANDS[msg.type]);
                 return;
 
@@ -839,7 +871,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                         continue;
                     }
                     const uri = isAllowedOpenFileUri(sc.featureUri);
-                    if (uri) {
+                    if (uri && isAllowedRunSourceUri(uri, run)) {
                         targets.push({ uri, line: sc.line });
                     }
                 }
@@ -900,7 +932,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                         continue;
                     }
                     const uri = isAllowedOpenFileUri(sc.featureUri);
-                    if (uri) {
+                    if (uri && isAllowedRunSourceUri(uri, run)) {
                         targets.push({ uri, line: sc.line });
                     }
                 }
@@ -949,7 +981,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     return;
                 }
                 const uri = isAllowedOpenFileUri(scenario.featureUri);
-                if (!uri) {
+                if (!uri || !isAllowedRunSourceUri(uri, run)) {
                     return;
                 }
                 const result = msg.type === 'rerunScenario'
