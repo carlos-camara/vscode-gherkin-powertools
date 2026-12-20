@@ -27,6 +27,7 @@ import {
     sanitizeNonNegativeInt
 } from './webview/security';
 import { getSharedStatusStateStyles, getSharedWebviewThemeStyles } from './webview/themeTokens';
+import { getCurrentWorkspaceStateSignature } from './webview/statePersistence';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
     validateHealthDashboardMessage
@@ -547,6 +548,7 @@ export interface DashboardRenderOptions {
     chartJsSrc?: string;
     cspSource?: string;
     nonce?: string;
+    workspaceSignature?: string;
 }
 
 export function getDashboardHtml(
@@ -557,6 +559,7 @@ export function getDashboardHtml(
     suppressedCount: number = 0,
     options?: DashboardRenderOptions
 ): string {
+    const workspaceSignature = options?.workspaceSignature ?? getCurrentWorkspaceStateSignature();
     const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
         ? assertValidWebviewNonce(options.nonce)
         : generateWebviewNonce();
@@ -1252,6 +1255,67 @@ export function getDashboardHtml(
     </style>
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
+        const DASHBOARD_STATE_VERSION = 1;
+        const DASHBOARD_WORKSPACE_SIGNATURE = ${safeJsonForInlineScript(workspaceSignature)};
+
+        function persistDashboardViewState() {
+            try {
+                if (!vscode || typeof vscode.setState !== 'function') return;
+                const expandedPanels = [];
+                document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
+                    if (btn.getAttribute('aria-expanded') === 'true') {
+                        const ctrl = btn.getAttribute('aria-controls');
+                        if (ctrl) expandedPanels.push(ctrl);
+                    }
+                });
+                let activeFilterType = '';
+                const pressedBadge = document.querySelector('.anti-pattern-badge[aria-pressed="true"]');
+                if (pressedBadge) {
+                    activeFilterType = pressedBadge.getAttribute('data-type') || '';
+                }
+                vscode.setState({
+                    version: DASHBOARD_STATE_VERSION,
+                    workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
+                    expandedPanels,
+                    activeFilterType
+                });
+            } catch {
+                // Non-fatal state persistence
+            }
+        }
+
+        function restoreDashboardViewState() {
+            try {
+                if (!vscode || typeof vscode.getState !== 'function') return;
+                const saved = vscode.getState();
+                if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
+                    if (typeof vscode.setState === 'function') {
+                        vscode.setState(undefined);
+                    }
+                    return;
+                }
+                if (Array.isArray(saved.expandedPanels)) {
+                    const allowedIds = new Set(saved.expandedPanels.filter(id => typeof id === 'string'));
+                    document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
+                        const ctrl = btn.getAttribute('aria-controls');
+                        const panel = btn.closest('.metric-panel');
+                        if (ctrl && panel && allowedIds.has(ctrl)) {
+                            panel.classList.add('expanded');
+                            btn.setAttribute('aria-expanded', 'true');
+                        }
+                    });
+                }
+                if (typeof saved.activeFilterType === 'string' && saved.activeFilterType.length > 0) {
+                    const matchingBadge = Array.from(document.querySelectorAll('.anti-pattern-badge'))
+                        .find(b => b.getAttribute('data-type') === saved.activeFilterType);
+                    if (matchingBadge) {
+                        filterByType(saved.activeFilterType, matchingBadge);
+                    }
+                }
+            } catch {
+                // Ignore corrupted persisted state safely
+            }
+        }
 
         function getDashboardScrollBehavior() {
             try {
@@ -1666,6 +1730,7 @@ export function getDashboardHtml(
                 const scrollAfter = searchContainer.getBoundingClientRect().top;
                 window.scrollBy(0, scrollAfter - scrollBefore);
             }
+            persistDashboardViewState();
         }
 
         function filterDashboard(query) { applyFilters(); }
@@ -2228,6 +2293,9 @@ export function getDashboardHtml(
                     panel.classList.toggle('expanded');
                     const isExpanded = panel.classList.contains('expanded');
                     this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                    if (typeof persistDashboardViewState === 'function') {
+                        persistDashboardViewState();
+                    }
                     if (isExpanded) {
                         const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
                         setTimeout(() => {
@@ -2249,6 +2317,9 @@ export function getDashboardHtml(
         });
 
         filterFeatures('');
+        if (typeof restoreDashboardViewState === 'function') {
+            restoreDashboardViewState();
+        }
     </script>
 </body>
 </html>`;

@@ -241,7 +241,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     symbolCache,
                     testController,
                     100,
-                    executionSidebar
+                    executionSidebar,
+                    context.workspaceState
                 );
                 activeInspectorInstantiated = true;
                 lifecycle.register(executionInspector);
