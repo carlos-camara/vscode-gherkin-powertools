@@ -12,6 +12,7 @@ const CONFIG = {
         'extension/syntaxes/gherkin.tmLanguage.json',
         'extension/dist/extension.js',
         'extension/readme.md',
+        'extension/THIRD_PARTY_NOTICES.txt',
         'extension/assets/logo-transparent.png',
         'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
@@ -19,23 +20,70 @@ const CONFIG = {
         'extension/gherkin-powertools.schema.json',
         'extension/schemas/suppressions.schema.json'
     ],
+    allowedPythonFiles: [
+        'extension/assets/vscode_behave_formatter.py'
+    ],
+    allowedWebviewAssets: [
+        'extension/assets/vendor/chart.umd.min.js'
+    ],
+    staticAllowedFiles: [
+        '[Content_Types].xml',
+        'extension.vsixmanifest',
+        'extension/package.json',
+        'extension/readme.md',
+        'extension/changelog.md',
+        'extension/SECURITY.md',
+        'extension/LICENSE',
+        'extension/LICENSE.txt',
+        'extension/LICENSE.md',
+        'extension/THIRD_PARTY_NOTICES.txt',
+        'extension/language-configuration.json',
+        'extension/snippets.json',
+        'extension/gherkin-powertools.schema.json',
+        'extension/schemas/suppressions.schema.json',
+        'extension/syntaxes/gherkin.tmLanguage.json',
+        'extension/dist/extension.js',
+        'extension/assets/logo-transparent.png',
+        'extension/assets/execution-inspector.svg',
+        'extension/assets/vscode_behave_formatter.py',
+        'extension/assets/vendor/chart.umd.min.js'
+    ],
     forbiddenPatterns: [
-        { pattern: /\.ts$/, description: 'TypeScript source files' },
-        { pattern: /\.map$/, description: 'Source map files' },
-        { pattern: /^extension\/src\//, description: 'Source directory (src/)' },
-        { pattern: /^extension\/out\/test\//, description: 'Compiled test files (out/test/)' },
-        { pattern: /^extension\/docs\//, description: 'Documentation source folder (docs/)' },
-        { pattern: /^extension\/coverage\//, description: 'Test coverage output (coverage/)' },
-        { pattern: /^extension\/test-results\//, description: 'Test results folder (test-results/)' },
-        { pattern: /^extension\/\.[^/]+\//, description: 'Hidden workspace directory' },
-        { pattern: /^extension\/(tmp|temp|venv|skills)\//i, description: 'Internal or temporary directory' },
+        { pattern: /\.ts$/i, description: 'TypeScript source files' },
+        { pattern: /\.map$/i, description: 'Source map files' },
+        { pattern: /^extension\/src\//i, description: 'Source directory (src/)' },
+        { pattern: /^extension\/out\//i, description: 'Compiled test/build directory (out/)' },
+        { pattern: /^extension\/node_modules\//i, description: 'Unbundled node_modules directory (runtime is bundled into dist/extension.js)' },
+        { pattern: /^extension\/docs\//i, description: 'Documentation source folder (docs/)' },
+        { pattern: /^extension\/scripts\//i, description: 'Repository build/CI scripts folder (scripts/)' },
+        { pattern: /^extension\/security\//i, description: 'Internal policy folder (security/)' },
+        { pattern: /^extension\/coverage\//i, description: 'Test coverage output (coverage/)' },
+        { pattern: /^extension\/test-results\//i, description: 'Test results folder (test-results/)' },
+        { pattern: /^extension\/(tmp|temp|venv|skills|private|test-fixtures|features)\//i, description: 'Internal, private fixture, or temporary directory' },
+        { pattern: /\.feature$/i, description: 'Private or sample Gherkin .feature fixture' },
         { pattern: /\.(gif|mp4|webm|webp)$/i, description: 'Heavy media asset' },
+        { pattern: /\.(pem|key|p12|pfx|jks)$/i, description: 'Private key or certificate material' },
+        { pattern: /(?:^|\/)\.env(?:\..+)?$/i, description: 'Environment secret file (.env)' },
+        { pattern: /(?:^|\/)__pycache__(?:\/|$)|\.(?:pyc|pyo)$/i, description: 'Python bytecode cache' },
         { pattern: /^extension\/(?!node_modules\/)(?!(readme|changelog|security|license|assets\/walkthrough\/)).*\.md$/i, description: 'Unapproved markdown document' },
         { pattern: /tsconfig\.json$/i, description: 'TypeScript configuration file' },
         { pattern: /esbuild\.js$/i, description: 'Build script file' },
         { pattern: /package-lock\.json$/i, description: 'NPM package lock file' },
-        { pattern: /^extension\/dist\/cli\.js$/i, description: 'Standalone CLI bundle (distributed via npm, not VSIX)' }
-    ]
+        { pattern: /^extension\/dist\/cli\.js$/i, description: 'Standalone CLI bundle (distributed via npm, not VSIX)' },
+        { pattern: /^extension\/(checksums\.txt|provenance\.json|release_notes\.md|skip_upload\.marker)$/i, description: 'Release pipeline provenance/metadata artifact' }
+    ],
+    secretContentPatterns: [
+        { name: 'Private Key Block', pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
+        { name: 'GitHub Personal Access Token', pattern: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+        { name: 'AWS Access Key ID', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
+        { name: 'Slack API Token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+        { name: 'Live API Secret Key', pattern: /\bsk-live-[A-Za-z0-9_-]{16,}\b/ },
+        { name: 'Embedded Database Credentials', pattern: /\b(?:postgres|postgresql|mysql|mongodb|redis):\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i }
+    ],
+    textFileExtensions: new Set([
+        '.js', '.cjs', '.mjs', '.json', '.md', '.txt', '.py', '.xml', '.svg',
+        '.yml', '.yaml', '.css', '.html', '.htm', '.env', '.ini', '.cfg', '.vsixmanifest', ''
+    ])
 };
 
 function getManifestWalkthroughFiles(pkg) {
@@ -91,6 +139,60 @@ function formatBytes(bytes) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
+function isHiddenArchivePath(relPath) {
+    return relPath.split('/').some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..');
+}
+
+function isTextScannableFile(relPath, sizeBytes) {
+    if (sizeBytes === 0 || sizeBytes > 5 * 1024 * 1024) {
+        return false;
+    }
+    const base = path.posix.basename(relPath);
+    if (base.startsWith('.')) {
+        return true;
+    }
+    const ext = path.posix.extname(relPath).toLowerCase();
+    return CONFIG.textFileExtensions.has(ext);
+}
+
+/**
+ * Scans text content for high-confidence credential/secret patterns.
+ * Returns matched rule names only (never echoing raw secret material).
+ */
+function scanContentForSecrets(content) {
+    if (!content || typeof content !== 'string') {
+        return [];
+    }
+    const matches = [];
+    for (const rule of CONFIG.secretContentPatterns) {
+        if (rule.pattern.test(content)) {
+            matches.push(rule.name);
+        }
+    }
+    return matches;
+}
+
+function findExistingCaseInsensitive(extractedDir, relPath) {
+    const direct = path.join(extractedDir, relPath);
+    if (fs.existsSync(direct)) {
+        return direct;
+    }
+    const parts = relPath.split('/');
+    let cur = extractedDir;
+    for (const part of parts) {
+        if (!fs.existsSync(cur) || !fs.statSync(cur).isDirectory()) {
+            return null;
+        }
+        const entries = fs.readdirSync(cur);
+        const match = entries.find(e => e.toLowerCase() === part.toLowerCase());
+        if (!match) {
+            return null;
+        }
+        cur = path.join(cur, match);
+    }
+    return cur;
+}
+
 function extractZip(zipPath, targetDir) {
     if (process.platform === 'win32') {
         try {
@@ -107,16 +209,17 @@ function extractZip(zipPath, targetDir) {
     }
 }
 
-function verifyVsix(vsixPath, reportOutputPath = null) {
-    if (!fs.existsSync(vsixPath)) {
-        throw new Error(`VSIX file not found at: ${vsixPath}`);
-    }
-
-    const compressedSizeBytes = fs.statSync(vsixPath).size;
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsix-verify-'));
+/**
+ * Audits an extracted VSIX directory against the strict asset allowlist,
+ * hidden-file rules, Python-script and webview-asset rules, secret content
+ * scanner, license verification, manifest integrity, and size thresholds.
+ */
+function auditExtractedDirectory(extractedDir, options = {}) {
+    const vsixLabel = options.vsixPath || extractedDir;
+    const compressedSizeBytes = typeof options.compressedSizeBytes === 'number' ? options.compressedSizeBytes : 0;
 
     const validation = {
-        vsixPath,
+        vsixPath: vsixLabel,
         compressedSizeBytes,
         uncompressedSizeBytes: 0,
         totalFileCount: 0,
@@ -127,148 +230,174 @@ function verifyVsix(vsixPath, reportOutputPath = null) {
         fileList: []
     };
 
-    try {
-        // Unpack VSIX file cross-platform
-        extractZip(vsixPath, tempDir);
+    const addViolation = (type, file, description) => {
+        validation.violations.push({ type, file, description });
+        validation.checksPassed = false;
+    };
 
-        const allExtractedFiles = getAllFiles(tempDir);
-        validation.totalFileCount = allExtractedFiles.length;
+    const allExtractedFiles = getAllFiles(extractedDir);
+    validation.totalFileCount = allExtractedFiles.length;
 
-        let totalUncompressed = 0;
-        allExtractedFiles.forEach((filePath) => {
-            const relPath = path.relative(tempDir, filePath).replace(/\\/g, '/');
-            const size = fs.statSync(filePath).size;
-            totalUncompressed += size;
-            validation.fileList.push({ path: relPath, size });
-
-            // Check forbidden patterns
-            CONFIG.forbiddenPatterns.forEach(({ pattern, description }) => {
-                if (pattern.test(relPath)) {
-                    validation.violations.push({
-                        type: 'Forbidden File Detected',
-                        file: relPath,
-                        description: `${description} matching pattern ${pattern}`
-                    });
-                    validation.checksPassed = false;
-                }
-            });
-        });
-        validation.uncompressedSizeBytes = totalUncompressed;
-
-        // Check required files
-        CONFIG.requiredFiles.forEach((reqFile) => {
-            const fullPath = path.join(tempDir, reqFile);
-            const exists = fs.existsSync(fullPath);
-            validation.requiredAssetsCheck.push({ file: reqFile, exists });
-            if (!exists) {
-                validation.violations.push({
-                    type: 'Missing Required Asset',
-                    file: reqFile,
-                    description: 'Required file is missing from VSIX package'
-                });
-                validation.checksPassed = false;
+    // Parse package.json first so dynamic walkthrough allowlist entries are known
+    let manifestWalkthroughFiles = [];
+    const packageJsonPath = path.join(extractedDir, 'extension', 'package.json');
+    if (fs.existsSync(packageJsonPath)) {
+        try {
+            const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+            if (!pkg.name || !pkg.version || !pkg.publisher) {
+                addViolation('Invalid Extension Manifest', 'extension/package.json', 'Manifest missing name, version, or publisher fields');
             }
-        });
-
-        // Check license file (LICENSE or LICENSE.txt)
-        const hasLicense = fs.existsSync(path.join(tempDir, 'extension', 'LICENSE')) ||
-                           fs.existsSync(path.join(tempDir, 'extension', 'LICENSE.txt')) ||
-                           fs.existsSync(path.join(tempDir, 'extension', 'LICENSE.md'));
-        validation.requiredAssetsCheck.push({ file: 'extension/LICENSE[.txt]', exists: hasLicense });
-        if (!hasLicense) {
-            validation.violations.push({
-                type: 'Missing Required Asset',
-                file: 'extension/LICENSE',
-                description: 'Required license file is missing from VSIX package'
-            });
-            validation.checksPassed = false;
-        }
-
-        // Check size thresholds
-        if (compressedSizeBytes > CONFIG.maxCompressedSizeBytes) {
-            validation.violations.push({
-                type: 'Package Size Threshold Exceeded',
-                file: vsixPath,
-                description: `Compressed size ${formatBytes(compressedSizeBytes)} exceeds limit of ${formatBytes(CONFIG.maxCompressedSizeBytes)}`
-            });
-            validation.checksPassed = false;
-        }
-
-        if (totalUncompressed > CONFIG.maxUncompressedSizeBytes) {
-            validation.violations.push({
-                type: 'Package Uncompressed Size Exceeded',
-                file: vsixPath,
-                description: `Uncompressed size ${formatBytes(totalUncompressed)} exceeds limit of ${formatBytes(CONFIG.maxUncompressedSizeBytes)}`
-            });
-            validation.checksPassed = false;
-        }
-
-        // Validate package.json inside VSIX
-        const packageJsonPath = path.join(tempDir, 'extension', 'package.json');
-        if (fs.existsSync(packageJsonPath)) {
-            try {
-                const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-                if (!pkg.name || !pkg.version || !pkg.publisher) {
-                    validation.violations.push({
-                        type: 'Invalid Extension Manifest',
-                        file: 'extension/package.json',
-                        description: 'Manifest missing name, version, or publisher fields'
-                    });
-                    validation.checksPassed = false;
-                }
-                const mainFile = path.join(tempDir, 'extension', pkg.main || '');
-                if (!fs.existsSync(mainFile)) {
-                    validation.violations.push({
-                        type: 'Missing Main Entry Point',
-                        file: pkg.main || 'undefined',
-                        description: `Main entry point declared in package.json does not exist in VSIX`
-                    });
-                    validation.checksPassed = false;
-                }
-
-                // Dynamically validate every walkthrough media asset declared in package.json
-                const manifestWalkthroughFiles = getManifestWalkthroughFiles(pkg);
-                const manifestWalkthroughSet = new Set(manifestWalkthroughFiles);
-                manifestWalkthroughFiles.forEach((wtFile) => {
-                    const exists = fs.existsSync(path.join(tempDir, wtFile));
-                    validation.requiredAssetsCheck.push({ file: wtFile, exists });
-                    if (!exists) {
-                        validation.violations.push({
-                            type: 'Missing Walkthrough Asset',
-                            file: wtFile,
-                            description: 'Walkthrough media file declared in package.json contributes.walkthroughs is missing from VSIX'
-                        });
-                        validation.checksPassed = false;
-                    }
-                });
-
-                // Detect orphaned walkthrough markdown files packaged in VSIX but not linked in package.json
-                validation.fileList.forEach(({ path: relPath }) => {
-                    if (/^extension\/assets\/walkthrough\/.*\.md$/i.test(relPath) && !manifestWalkthroughSet.has(relPath)) {
-                        validation.violations.push({
-                            type: 'Orphaned Walkthrough Asset',
-                            file: relPath,
-                            description: 'Walkthrough markdown file is packaged in VSIX but not referenced in package.json contributes.walkthroughs'
-                        });
-                        validation.checksPassed = false;
-                    }
-                });
-            } catch (err) {
-                validation.violations.push({
-                    type: 'Corrupt Extension Manifest',
-                    file: 'extension/package.json',
-                    description: `Failed to parse package.json: ${err.message}`
-                });
-                validation.checksPassed = false;
+            if (!pkg.license || typeof pkg.license !== 'string' || !pkg.license.trim()) {
+                addViolation('Missing Manifest License', 'extension/package.json', 'Manifest is missing a non-empty "license" field');
             }
-        }
+            const mainFile = path.join(extractedDir, 'extension', pkg.main || '');
+            if (!pkg.main || !fs.existsSync(mainFile)) {
+                addViolation('Missing Main Entry Point', pkg.main || 'undefined', 'Main entry point declared in package.json does not exist in VSIX');
+            }
 
-    } finally {
-        // Clean up extracted files
-        fs.rmSync(tempDir, { recursive: true, force: true });
+            manifestWalkthroughFiles = getManifestWalkthroughFiles(pkg);
+            manifestWalkthroughFiles.forEach((wtFile) => {
+                const exists = Boolean(findExistingCaseInsensitive(extractedDir, wtFile));
+                validation.requiredAssetsCheck.push({ file: wtFile, exists });
+                if (!exists) {
+                    addViolation('Missing Walkthrough Asset', wtFile, 'Walkthrough media file declared in package.json contributes.walkthroughs is missing from VSIX');
+                }
+            });
+        } catch (err) {
+            addViolation('Corrupt Extension Manifest', 'extension/package.json', `Failed to parse package.json: ${err.message}`);
+        }
     }
 
-    // Build Report Content
+    const allowedLowerSet = new Set([
+        ...CONFIG.staticAllowedFiles.map(f => f.toLowerCase()),
+        ...manifestWalkthroughFiles.map(f => f.toLowerCase())
+    ]);
+    const allowedPythonLowerSet = new Set(CONFIG.allowedPythonFiles.map(f => f.toLowerCase()));
+    const allowedWebviewLowerSet = new Set(CONFIG.allowedWebviewAssets.map(f => f.toLowerCase()));
+    const manifestWalkthroughLowerSet = new Set(manifestWalkthroughFiles.map(f => f.toLowerCase()));
+
+    let totalUncompressed = 0;
+    allExtractedFiles.forEach((filePath) => {
+        const relPath = path.relative(extractedDir, filePath).replace(/\\/g, '/');
+        const relLower = relPath.toLowerCase();
+        const size = fs.statSync(filePath).size;
+        totalUncompressed += size;
+        validation.fileList.push({ path: relPath, size });
+
+        let flaggedSpecifically = false;
+
+        // 1. Hidden files or directories anywhere in the archive
+        if (isHiddenArchivePath(relPath)) {
+            addViolation('Hidden File or Directory Detected', relPath, 'Hidden dotfiles and dot-directories must not be packaged in the VSIX');
+            flaggedSpecifically = true;
+        }
+
+        // 2. Strict Python script allowlist
+        if (/\.py$/i.test(relPath) && !allowedPythonLowerSet.has(relLower)) {
+            addViolation('Unapproved Python Script', relPath, 'Only allowlisted runtime Python helper scripts may be packaged in the VSIX');
+            flaggedSpecifically = true;
+        }
+
+        // 3. Strict webview vendor asset allowlist
+        if (/^extension\/assets\/vendor\//i.test(relPath) && !allowedWebviewLowerSet.has(relLower)) {
+            addViolation('Unapproved Webview Asset', relPath, 'Only explicitly allowlisted offline webview assets may exist under assets/vendor/');
+            flaggedSpecifically = true;
+        }
+
+        // 4. Orphaned walkthrough markdown files
+        if (/^extension\/assets\/walkthrough\/.*\.md$/i.test(relPath) && !manifestWalkthroughLowerSet.has(relLower)) {
+            addViolation('Orphaned Walkthrough Asset', relPath, 'Walkthrough markdown file is packaged in VSIX but not referenced in package.json contributes.walkthroughs');
+            flaggedSpecifically = true;
+        }
+
+        // 5. Explicit forbidden patterns
+        CONFIG.forbiddenPatterns.forEach(({ pattern, description }) => {
+            if (pattern.test(relPath)) {
+                addViolation('Forbidden File Detected', relPath, `${description} matching pattern ${pattern}`);
+                flaggedSpecifically = true;
+            }
+        });
+
+        // 6. Strict allowlist enforcement (catches any unexpected root/asset/fixture file)
+        if (!allowedLowerSet.has(relLower) && !flaggedSpecifically) {
+            addViolation('Unapproved File (Outside Allowlist)', relPath, 'File is not in the VSIX packaging allowlist; exclude it in .vscodeignore or explicitly allowlist it');
+        }
+
+        // 7. Secret content scan across packaged text files
+        if (isTextScannableFile(relPath, size)) {
+            try {
+                const content = fs.readFileSync(filePath, 'utf8');
+                const secretHits = scanContentForSecrets(content);
+                if (secretHits.length > 0) {
+                    addViolation('Potential Secret Detected', relPath, `Detected secret pattern(s): ${secretHits.join(', ')}`);
+                }
+            } catch {
+                // Skip unreadable binary-like files
+            }
+        }
+    });
+
+    validation.uncompressedSizeBytes = totalUncompressed;
+
+    // Check required files (case-insensitive to match VSIX archive conventions such as readme.md vs README.md)
+    CONFIG.requiredFiles.forEach((reqFile) => {
+        const foundPath = findExistingCaseInsensitive(extractedDir, reqFile);
+        const exists = Boolean(foundPath);
+        validation.requiredAssetsCheck.push({ file: reqFile, exists });
+        if (!exists) {
+            addViolation('Missing Required Asset', reqFile, 'Required file is missing from VSIX package');
+        }
+    });
+
+    // Validate vendored Chart.js webview asset integrity
+    const chartVendorPath = findExistingCaseInsensitive(extractedDir, 'extension/assets/vendor/chart.umd.min.js');
+    if (chartVendorPath) {
+        const chartHead = fs.readFileSync(chartVendorPath, 'utf8').slice(0, 512);
+        if (!/Chart\.js v\d+\.\d+\.\d+/i.test(chartHead)) {
+            addViolation('Corrupt Webview Asset', 'extension/assets/vendor/chart.umd.min.js', 'Vendored Chart.js bundle is missing a valid Chart.js version header');
+        }
+    }
+
+    // Check primary license file (LICENSE / LICENSE.txt / LICENSE.md) exists and has real license text
+    const licenseCandidate =
+        findExistingCaseInsensitive(extractedDir, 'extension/LICENSE') ||
+        findExistingCaseInsensitive(extractedDir, 'extension/LICENSE.txt') ||
+        findExistingCaseInsensitive(extractedDir, 'extension/LICENSE.md');
+    const hasLicense = Boolean(licenseCandidate);
+    validation.requiredAssetsCheck.push({ file: 'extension/LICENSE[.txt]', exists: hasLicense });
+    if (!hasLicense) {
+        addViolation('Missing Required License', 'extension/LICENSE', 'Required license file is missing from VSIX package');
+    } else {
+        const licenseText = fs.readFileSync(licenseCandidate, 'utf8').trim();
+        if (licenseText.length < 40 || !/(license|permission is hereby granted|copyright)/i.test(licenseText)) {
+            addViolation('Invalid License File', 'extension/LICENSE', 'License file appears empty or missing standard license text');
+        }
+    }
+
+    // Check bundled third-party notices file content
+    const noticesPath = findExistingCaseInsensitive(extractedDir, 'extension/THIRD_PARTY_NOTICES.txt');
+    if (noticesPath) {
+        const noticesText = fs.readFileSync(noticesPath, 'utf8');
+        for (const requiredNotice of ['@cucumber/gherkin', 'fast-glob', 'Chart.js']) {
+            if (!noticesText.includes(requiredNotice)) {
+                addViolation('Incomplete Third-Party Notices', 'extension/THIRD_PARTY_NOTICES.txt', `Missing third-party license notice for bundled component "${requiredNotice}"`);
+            }
+        }
+    }
+
+    // Check size thresholds
+    if (compressedSizeBytes > CONFIG.maxCompressedSizeBytes) {
+        addViolation('Package Size Threshold Exceeded', vsixLabel, `Compressed size ${formatBytes(compressedSizeBytes)} exceeds limit of ${formatBytes(CONFIG.maxCompressedSizeBytes)}`);
+    }
+
+    if (totalUncompressed > CONFIG.maxUncompressedSizeBytes) {
+        addViolation('Package Uncompressed Size Exceeded', vsixLabel, `Uncompressed size ${formatBytes(totalUncompressed)} exceeds limit of ${formatBytes(CONFIG.maxUncompressedSizeBytes)}`);
+    }
+
+    return validation;
+}
+
+function buildReportMarkdown(validation, vsixPath) {
     const reportLines = [
         `# VSIX Package Validation Report`,
         ``,
@@ -302,7 +431,29 @@ function verifyVsix(vsixPath, reportOutputPath = null) {
         });
     }
 
-    const reportMarkdown = reportLines.join('\n');
+    return reportLines.join('\n');
+}
+
+function verifyVsix(vsixPath, reportOutputPath = null) {
+    if (!fs.existsSync(vsixPath)) {
+        throw new Error(`VSIX file not found at: ${vsixPath}`);
+    }
+
+    const compressedSizeBytes = fs.statSync(vsixPath).size;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsix-verify-'));
+    let validation;
+
+    try {
+        extractZip(vsixPath, tempDir);
+        validation = auditExtractedDirectory(tempDir, {
+            vsixPath,
+            compressedSizeBytes
+        });
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    const reportMarkdown = buildReportMarkdown(validation, vsixPath);
 
     if (reportOutputPath) {
         fs.writeFileSync(reportOutputPath, reportMarkdown, 'utf8');
@@ -316,12 +467,11 @@ function verifyVsix(vsixPath, reportOutputPath = null) {
 
 // CLI Execution Support
 if (require.main === module) {
-    try {
-        let vsixFile = process.argv[2];
-        let createdTempPackage = false;
+    let vsixFile = process.argv[2];
+    let createdTempPackage = false;
 
+    try {
         if (!vsixFile) {
-            // Find existing .vsix files in cwd
             const vsixFiles = fs.readdirSync(process.cwd()).filter(f => f.endsWith('.vsix'));
             if (vsixFiles.length > 0) {
                 vsixFile = path.resolve(process.cwd(), vsixFiles[0]);
@@ -352,25 +502,29 @@ if (require.main === module) {
                 console.error(`  ${index + 1}. [${v.type}] ${v.file}: ${v.description}`);
             });
             console.error(`\n❌ Publication blocked! Validation report written to ${reportPath}\n`);
+            process.exitCode = 1;
         } else {
             console.log(`✨ All verification checks passed! Report written to ${reportPath}\n`);
         }
-
-        if (createdTempPackage && fs.existsSync(vsixFile)) {
-            fs.unlinkSync(vsixFile);
-        }
-
-        if (!result.checksPassed) {
-            process.exit(1);
-        }
     } catch (err) {
         console.error(`💥 Verification error: ${err.message}`);
-        process.exit(1);
+        process.exitCode = 1;
+    } finally {
+        if (createdTempPackage && vsixFile && fs.existsSync(vsixFile)) {
+            try {
+                fs.unlinkSync(vsixFile);
+            } catch {
+                // Best-effort temp package cleanup
+            }
+        }
     }
 }
 
 module.exports = {
     verifyVsix,
+    auditExtractedDirectory,
+    scanContentForSecrets,
+    isHiddenArchivePath,
     getManifestWalkthroughFiles,
     CONFIG,
     formatBytes
