@@ -26,6 +26,7 @@ import {
     sanitizeCssPercentage,
     sanitizeNonNegativeInt
 } from './webview/security';
+import { getSharedStatusStateStyles, getSharedWebviewThemeStyles } from './webview/themeTokens';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
     validateHealthDashboardMessage
@@ -523,7 +524,8 @@ export function getLoadingHtml(options?: { nonce?: string }): string {
         allowInlineStyles: false,
         allowDataImages: false
     });
-    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health</title><style nonce="${nonce}">body { padding: 20px; font-family: sans-serif; }</style></head><body><h2>Analyzing Project Health...</h2><p>Scanning project...</p></body></html>`;
+    const styles = getSharedStatusStateStyles();
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health</title><style nonce="${nonce}">${styles}</style></head><body><main class="gpt-state-shell" role="status" aria-live="polite"><h2>Analyzing Project Health...</h2><p>Scanning project...</p></main></body></html>`;
 }
 
 export function getDashboardErrorHtml(error: unknown, options?: { nonce?: string }): string {
@@ -537,7 +539,8 @@ export function getDashboardErrorHtml(error: unknown, options?: { nonce?: string
         allowDataImages: false
     });
     const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
-    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health Error</title><style nonce="${nonce}">body { padding: 20px; font-family: sans-serif; } pre { white-space: pre-wrap; word-break: break-word; }</style></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
+    const styles = getSharedStatusStateStyles();
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health Error</title><style nonce="${nonce}">${styles}</style></head><body><main class="gpt-state-shell" role="alert"><h1>Error generating dashboard</h1><pre class="gpt-state-error-pre">${safeErr}</pre></main></body></html>`;
 }
 
 export interface DashboardRenderOptions {
@@ -598,16 +601,16 @@ export function getDashboardHtml(
     const renderDelta = (current: number, previous: number | undefined, timestamp?: string, inverse = false) => {
         if (previous === undefined) return '';
         const diff = current - previous;
-        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= No change</div>';
+        if (diff === 0) return '<div class="delta-neutral">= No change</div>';
 
         const isGood = inverse ? diff < 0 : diff > 0;
-        const color = isGood ? '#10b981' : '#ef4444';
+        const deltaClass = isGood ? 'delta-good' : 'delta-bad';
         const arrow = diff > 0 ? '↑' : '↓';
         const agoText = timestamp ? formatRelativeTime(timestamp) : 'last analysis';
 
-        return `<div style="font-size: 14px; margin-top: 4px; font-weight: 500; letter-spacing: normal; display: flex; align-items: center; justify-content: center; gap: 6px;">
-            <span style="color: ${color}; background: ${color}15; padding: 2px 8px; border-radius: 12px; font-weight: 700; border: 1px solid ${color}30;">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
-            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">since ${escapeHtml(agoText)}</span>
+        return `<div class="delta-row">
+            <span class="delta-pill ${deltaClass}">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
+            <span class="delta-since">since ${escapeHtml(agoText)}</span>
         </div>`;
     };
 
@@ -633,20 +636,22 @@ export function getDashboardHtml(
     ${chartJsTag}
     <title>Gherkin Health</title>
     <style nonce="${nonce}">
+        ${getSharedWebviewThemeStyles()}
+
         :root {
-            --radius-xl: 20px;
-            --radius-lg: 16px;
-            --radius-md: 10px;
-            --spacing: 32px;
-            --glass-border: rgba(128, 128, 128, 0.15);
-            --glass-border-light: rgba(255, 255, 255, 0.1);
-            --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.05);
-            --shadow-lg: 0 10px 40px rgba(0, 0, 0, 0.12);
-            --apple-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            --text-primary: var(--vscode-foreground);
-            --text-secondary: var(--vscode-descriptionForeground);
-            --bg-base: var(--vscode-editor-background);
-            --bg-surface: var(--vscode-editorWidget-background);
+            --radius-xl: var(--gpt-radius-xl);
+            --radius-lg: var(--gpt-radius-lg);
+            --radius-md: var(--gpt-radius-md);
+            --spacing: var(--gpt-space-6);
+            --glass-border: var(--gpt-border);
+            --glass-border-light: var(--gpt-border-strong);
+            --shadow-sm: var(--gpt-shadow-sm);
+            --shadow-lg: var(--gpt-shadow-lg);
+            --apple-font: var(--gpt-font-family);
+            --text-primary: var(--gpt-fg);
+            --text-secondary: var(--gpt-muted);
+            --bg-base: var(--gpt-bg);
+            --bg-surface: var(--gpt-surface);
         }
 
         @keyframes fadeInUp {
@@ -655,35 +660,61 @@ export function getDashboardHtml(
         }
 
         body {
-            font-family: var(--apple-font);
+            font-family: var(--gpt-font-family);
+            font-size: var(--gpt-font-size);
             padding: 40px 32px;
             color: var(--text-primary);
             margin: 0 auto;
-            line-height: 1.4;
+            line-height: var(--gpt-line-height);
             max-width: 1000px;
             background-color: var(--bg-base);
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
+            overflow-x: hidden;
         }
 
         .header {
             margin-bottom: 48px;
-            display: flex; justify-content: space-between; align-items: baseline;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 12px 16px;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards;
         }
         .header h1 {
             margin: 0;
-            font-size: 3rem;
+            font-size: clamp(1.75rem, 4vw, 3rem);
             font-weight: 700;
             letter-spacing: -0.03em;
             color: var(--text-primary);
         }
+        .header-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
         .header .badge {
-            font-size: 13px; padding: 4px 12px; background: rgba(128,128,128,0.1); border-radius: 12px; font-weight: 500;
+            font-size: 13px;
+            padding: 4px 12px;
+            background: var(--gpt-btn2-bg);
+            border: 1px solid var(--glass-border);
+            border-radius: 12px;
+            font-weight: 500;
+            color: var(--text-primary);
+        }
+        .badge-suppressed {
+            background: color-mix(in srgb, var(--gpt-status-warning) 18%, var(--bg-base));
+            border: 1px solid color-mix(in srgb, var(--gpt-status-warning) 45%, var(--glass-border));
+            color: var(--gpt-status-warning);
+            padding: 6px 14px;
+            font-size: 12px;
+            cursor: help;
         }
 
         .refresh-btn {
-            background: rgba(128,128,128,0.05);
+            background: var(--gpt-btn2-bg);
             border: 1px solid var(--glass-border);
             color: var(--text-primary);
             width: 32px;
@@ -693,32 +724,32 @@ export function getDashboardHtml(
             align-items: center;
             justify-content: center;
             cursor: pointer;
-            transition: all 0.2s ease;
+            transition: background 0.2s var(--gpt-ease), transform 0.2s var(--gpt-ease);
         }
 
         .refresh-btn:hover {
-            background: rgba(128,128,128,0.12);
+            background: var(--gpt-btn2-hover);
             transform: scale(1.05);
         }
 
         .search-container {
             position: relative;
             margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.05s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.05s;
         }
 
         .spotlight-search {
             width: 100%;
             padding: 16px 20px;
-            font-size: 1.2rem;
-            font-family: var(--apple-font);
-            border: 1px solid var(--glass-border);
+            font-size: 1.05rem;
+            font-family: var(--gpt-font-family);
+            border: 1px solid var(--gpt-input-border);
             border-radius: var(--radius-lg);
-            background: rgba(128,128,128,0.03);
-            color: var(--text-primary);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), var(--shadow-sm);
+            background: var(--gpt-input-bg);
+            color: var(--gpt-input-fg);
+            box-shadow: var(--shadow-sm);
             outline: none;
-            transition: all 0.2s ease;
+            transition: border-color 0.2s var(--gpt-ease), background 0.2s var(--gpt-ease), box-shadow 0.2s var(--gpt-ease);
             box-sizing: border-box;
             -webkit-backdrop-filter: blur(20px);
             backdrop-filter: blur(20px);
@@ -726,13 +757,13 @@ export function getDashboardHtml(
 
         .spotlight-search::placeholder {
             color: var(--text-secondary);
-            opacity: 0.8;
+            opacity: 0.85;
         }
 
         .spotlight-search:focus {
             background: var(--bg-surface);
-            border-color: var(--vscode-focusBorder, rgba(0,122,255,0.5));
-            box-shadow: 0 0 0 3px rgba(0,122,255,0.15), var(--shadow-lg);
+            border-color: var(--gpt-focus);
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--gpt-focus) 25%, transparent), var(--shadow-lg);
         }
 
         /* Card Base Styles */
@@ -741,9 +772,10 @@ export function getDashboardHtml(
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
             box-shadow: var(--shadow-sm);
-            transition: all 0.3s ease;
+            transition: transform 0.25s var(--gpt-ease), box-shadow 0.25s var(--gpt-ease);
             position: relative;
             overflow: hidden;
+            min-width: 0;
         }
         .premium-card:hover {
             transform: translateY(-2px);
@@ -753,10 +785,10 @@ export function getDashboardHtml(
         /* Scores Grid */
         .scores-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
             gap: 20px;
             margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.1s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.1s;
         }
 
         .score-card {
@@ -764,10 +796,53 @@ export function getDashboardHtml(
             padding: 32px 24px;
             text-align: center;
             display: flex; flex-direction: column; justify-content: center; align-items: center;
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             -webkit-backdrop-filter: blur(20px);
             backdrop-filter: blur(20px);
+            min-width: 0;
+        }
+
+        .delta-neutral {
+            font-size: 13px;
+            color: var(--text-secondary);
+            margin-top: 4px;
+            font-weight: normal;
+            letter-spacing: normal;
+        }
+        .delta-row {
+            font-size: 13px;
+            margin-top: 4px;
+            font-weight: 500;
+            letter-spacing: normal;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+        }
+        .delta-pill {
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-weight: 700;
+            border: 1px solid var(--glass-border);
+        }
+        .delta-pill.delta-good {
+            color: var(--gpt-status-passed);
+            background: color-mix(in srgb, var(--gpt-status-passed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-passed) 34%, transparent);
+        }
+        .delta-pill.delta-bad {
+            color: var(--gpt-status-failed);
+            background: color-mix(in srgb, var(--gpt-status-failed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-failed) 34%, transparent);
+        }
+        .delta-since {
+            color: var(--text-secondary);
+        }
+        .status-perfect {
+            color: var(--gpt-status-passed);
+            font-weight: 600;
         }
 
         .score-value {
@@ -803,10 +878,10 @@ export function getDashboardHtml(
         /* Charts Grid */
         .charts-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
             gap: 24px;
             margin-bottom: 64px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.2s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.2s;
         }
         .chart-card {
             padding: 32px;
@@ -817,6 +892,7 @@ export function getDashboardHtml(
             background: var(--bg-surface);
             border-radius: var(--radius-lg);
             border: 1px solid var(--glass-border);
+            min-width: 0;
         }
         .chart-card h3 {
             margin-top: 0;
@@ -835,34 +911,58 @@ export function getDashboardHtml(
         /* Anti-Patterns Grid */
         .rec-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
             gap: 24px;
             margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.25s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.25s;
         }
 
         .rec-card {
             padding: 24px;
             display: flex;
             flex-direction: column;
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
+            min-width: 0;
         }
         .rec-header {
-            display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 8px;
+            margin-bottom: 16px;
         }
-        .rec-title { margin: 0; font-size: 1.3rem; font-weight: 600; letter-spacing: -0.01em; }
+        .rec-title { margin: 0; font-size: 1.2rem; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
         .severity-badge {
-            padding: 2px 10px; border-radius: 10px; font-size: 0.75em; font-weight: 600; letter-spacing: 0.3px; text-transform: uppercase;
+            padding: 2px 10px;
+            border-radius: 10px;
+            font-size: 0.75em;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            text-transform: uppercase;
+            border: 1px solid transparent;
         }
-        .severity-error { background: rgba(255, 59, 48, 0.1); color: #ff3b30; }
-        .severity-warning { background: rgba(255, 149, 0, 0.1); color: #ff9500; }
-        .severity-info { background: rgba(0, 122, 255, 0.1); color: #007aff; }
+        .severity-error {
+            background: color-mix(in srgb, var(--gpt-status-failed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-failed) 34%, transparent);
+            color: var(--gpt-status-failed);
+        }
+        .severity-warning {
+            background: color-mix(in srgb, var(--gpt-status-warning) 16%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-warning) 36%, transparent);
+            color: var(--gpt-status-warning);
+        }
+        .severity-info {
+            background: color-mix(in srgb, var(--gpt-status-info) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-info) 34%, transparent);
+            color: var(--gpt-status-info);
+        }
         .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; }
         .rec-fix {
-            background-color: rgba(128, 128, 128, 0.04);
-            border-left: 3px solid var(--vscode-textLink-foreground);
+            background-color: var(--gpt-code-bg);
+            border-left: 3px solid var(--gpt-link);
             padding: 12px 16px;
             border-radius: 6px;
             margin-bottom: 20px;
@@ -875,9 +975,9 @@ export function getDashboardHtml(
         /* Metrics Grid */
         .metrics-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
             gap: 20px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.3s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.3s;
         }
 
         .metric-panel {
@@ -886,6 +986,7 @@ export function getDashboardHtml(
             border-radius: var(--radius-lg);
             overflow: hidden;
             padding: 0;
+            min-width: 0;
         }
         .metric-header {
             padding: 16px 20px;
@@ -894,9 +995,9 @@ export function getDashboardHtml(
             display: flex; justify-content: space-between; align-items: center;
             cursor: pointer; user-select: none;
             background: transparent;
-            transition: background 0.2s ease;
+            transition: background 0.2s var(--gpt-ease);
         }
-        .metric-header:hover { background: rgba(128,128,128,0.03); }
+        .metric-header:hover { background: var(--gpt-hover); }
         .metric-header .icon-title { display: flex; align-items: center; gap: 12px; }
         .chevron-icon {
             transition: transform 0.2s ease;
@@ -1050,13 +1151,88 @@ export function getDashboardHtml(
 
         .load-more-btn {
             background: none; border: none;
-            color: var(--vscode-textLink-foreground);
+            color: var(--gpt-link);
             cursor: pointer; font-size: 12px; padding: 4px 0;
             margin-top: 8px; margin-left: 16px; font-weight: 500;
         }
         .load-more-btn:hover { text-decoration: underline; }
         .fix-btn { font-size: 1.1em; cursor: pointer; opacity: 0.7; transition: opacity 0.2s; }
         .fix-btn:hover { opacity: 1; }
+
+        /* High-contrast adaptations for Dashboard */
+        body.vscode-high-contrast .premium-card,
+        body.vscode-high-contrast-light .premium-card,
+        body.vscode-high-contrast .score-card,
+        body.vscode-high-contrast-light .score-card,
+        body.vscode-high-contrast .rec-card,
+        body.vscode-high-contrast-light .rec-card,
+        body.vscode-high-contrast .metric-panel,
+        body.vscode-high-contrast-light .metric-panel,
+        body.vscode-high-contrast .bento-card,
+        body.vscode-high-contrast-light .bento-card,
+        body.vscode-high-contrast .severity-badge,
+        body.vscode-high-contrast-light .severity-badge,
+        body.vscode-high-contrast .delta-pill,
+        body.vscode-high-contrast-light .delta-pill,
+        body.vscode-high-contrast .spotlight-search,
+        body.vscode-high-contrast-light .spotlight-search,
+        body.vscode-high-contrast .refresh-btn,
+        body.vscode-high-contrast-light .refresh-btn {
+            border-color: var(--vscode-contrastBorder, currentColor);
+            box-shadow: none;
+        }
+
+        /* Narrow-panel responsive layout */
+        @media (max-width: 720px) {
+            body {
+                padding: 24px 16px;
+            }
+            .header {
+                margin-bottom: 24px;
+            }
+            .search-container {
+                margin-bottom: 24px;
+            }
+            h2.section-title {
+                margin: 36px 0 16px 0;
+                font-size: 1.4rem;
+            }
+            .chart-card {
+                padding: 20px;
+            }
+        }
+        @media (max-width: 480px) {
+            body {
+                padding: 16px 12px;
+            }
+            .score-card {
+                padding: 20px 16px;
+            }
+            .score-value {
+                font-size: 44px;
+            }
+            .rec-card {
+                padding: 16px;
+            }
+            .scores-grid,
+            .charts-grid,
+            .rec-grid,
+            .metrics-grid {
+                grid-template-columns: 1fr;
+                gap: 14px;
+            }
+            .bento-grid {
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+                gap: 10px;
+            }
+            .bento-card {
+                aspect-ratio: auto;
+                padding: 14px;
+            }
+            .bento-value {
+                font-size: 2rem;
+            }
+        }
     </style>
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
@@ -1338,7 +1514,7 @@ export function getDashboardHtml(
                 const barEl = document.createElement('div');
                 barEl.className = 'leaderboard-bar';
                 barEl.style.width = barWidth + '%';
-                barEl.style.background = 'linear-gradient(90deg, #34c759, #30d158)';
+                barEl.style.background = 'var(--gpt-status-passed)';
 
                 contentEl.appendChild(rowEl);
                 contentEl.appendChild(barEl);
@@ -1502,8 +1678,8 @@ export function getDashboardHtml(
 <body>
     <div class="header">
         <h1>Gherkin Health</h1>
-        <div style="display: flex; align-items: center; gap: 12px;">
-            ${suppressedCount > 0 ? `<span class="badge" style="background:var(--vscode-charts-yellow); color:#000; padding: 6px 14px; font-size:12px; cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>` : ''}
+        <div class="header-controls">
+            ${suppressedCount > 0 ? `<span class="badge badge-suppressed" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>` : ''}
             <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-9.21l5.67-5.67"/>
@@ -1538,7 +1714,7 @@ export function getDashboardHtml(
                     ${metrics.scores.maintainabilityPenalties.unused > 0 ? `<div>- Unused Steps: <strong>-${metrics.scores.maintainabilityPenalties.unused}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.duplicate > 0 ? `<div>- Duplicate Steps: <strong>-${metrics.scores.maintainabilityPenalties.duplicate}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.undefined > 0 ? `<div>- Undefined Steps: <strong>-${metrics.scores.maintainabilityPenalties.undefined}</strong></div>` : ''}
-                    ${metrics.scores.maintainability === 100 ? `<div style="color: #10b981;">Perfect Maintainability</div>` : ''}
+                    ${metrics.scores.maintainability === 100 ? `<div class="status-perfect">Perfect Maintainability</div>` : ''}
                 </div>
             </details>
         </div>
@@ -1555,7 +1731,7 @@ export function getDashboardHtml(
                     ${metrics.scores.complexityPenalties.largestScenario > 0 ? `<div>+ Largest Scenario: <strong>+${metrics.scores.complexityPenalties.largestScenario}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.backgroundLength > 0 ? `<div>+ Avg Background: <strong>+${metrics.scores.complexityPenalties.backgroundLength}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.largestFeature > 0 ? `<div>+ Largest Feature: <strong>+${metrics.scores.complexityPenalties.largestFeature}</strong></div>` : ''}
-                    ${metrics.scores.complexity === 0 ? `<div style="color: #10b981;">Perfectly Simple</div>` : ''}
+                    ${metrics.scores.complexity === 0 ? `<div class="status-perfect">Perfectly Simple</div>` : ''}
                 </div>
             </details>
         </div>
@@ -1871,13 +2047,21 @@ export function getDashboardHtml(
         const header = document.getElementById('antipatterns-header');
         if (header) header.textContent = \`Actionable Anti-patterns (\${recs.length})\`;
 
-        const style = getComputedStyle(document.body);
-        const textColor = style.getPropertyValue('--vscode-foreground') || '#cccccc';
-        const gridColor = style.getPropertyValue('--vscode-editorWidget-border') || 'rgba(128,128,128,0.2)';
+        const rootStyle = getComputedStyle(document.documentElement);
+        const bodyStyle = getComputedStyle(document.body);
+        const readToken = (name, fallback) => {
+            const val = (bodyStyle.getPropertyValue(name) || rootStyle.getPropertyValue(name) || '').trim();
+            return val || fallback;
+        };
+        const textColor = readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor'));
+        const gridColor = readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)'));
+        const passedColor = readToken('--gpt-status-passed', '#2da44e');
+        const warningColor = readToken('--gpt-status-errored', '#d97706');
+        const failedColor = readToken('--gpt-status-failed', '#cf222e');
 
         if (typeof Chart !== 'undefined') {
             Chart.defaults.color = textColor;
-            Chart.defaults.font.family = style.getPropertyValue('--apple-font') || 'sans-serif';
+            Chart.defaults.font.family = readToken('--gpt-font-family', 'sans-serif');
 
             // 3. Historical Trends (if available)
             const trendsCtx = document.getElementById('trendsChart')?.getContext('2d');
@@ -1893,9 +2077,9 @@ export function getDashboardHtml(
                     data: {
                         labels,
                         datasets: [
-                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: '#30d158', backgroundColor: 'rgba(48, 209, 88, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: '#ff9f0a', backgroundColor: 'rgba(255, 159, 10, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: '#ff453a', backgroundColor: 'rgba(255, 69, 58, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
+                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: passedColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: warningColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: failedColor, backgroundColor: 'transparent', fill: false, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
                         ]
                     },
                     options: {

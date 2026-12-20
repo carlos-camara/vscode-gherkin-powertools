@@ -1,56 +1,59 @@
+import { getSharedWebviewThemeStyles } from '../../webview/themeTokens';
+
 /**
  * Shared theme-native VS Code stylesheet for the Gherkin Execution Inspector webview.
- * Kept pure CSS with VS Code theme variables and zero external assets or CDNs.
+ * Reuses the unified `--gpt-*` design token layer from `src/webview/themeTokens.ts`
+ * with zero external assets or CDNs.
  */
 export function getExecutionInspectorStyles(): string {
-    return `:root {
-    --ei-bg: var(--vscode-editor-background);
-    --ei-surface: color-mix(in srgb, var(--vscode-sideBar-background, var(--vscode-editorWidget-background)) 78%, var(--vscode-editor-background));
-    --ei-card: color-mix(in srgb, var(--vscode-foreground) 3%, var(--vscode-editor-background));
-    --ei-card-hover: color-mix(in srgb, var(--vscode-foreground) 5.5%, var(--vscode-editor-background));
-    --ei-fg: var(--vscode-foreground);
-    --ei-muted: var(--vscode-descriptionForeground);
-    --ei-hairline: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
-    --ei-hairline-strong: color-mix(in srgb, var(--vscode-foreground) 17%, transparent);
-    --ei-hover: color-mix(in srgb, var(--vscode-foreground) 6.5%, transparent);
-    --ei-active: var(--vscode-list-activeSelectionBackground, rgba(10,132,255,0.2));
-    --ei-focus: var(--vscode-focusBorder, #0a84ff);
-    --ei-btn-bg: var(--vscode-button-background, #0a84ff);
-    --ei-btn-fg: var(--vscode-button-foreground, #ffffff);
-    --ei-btn-hover: var(--vscode-button-hoverBackground, #0070e0);
-    --ei-btn2-bg: color-mix(in srgb, var(--vscode-foreground) 6.5%, transparent);
-    --ei-btn2-fg: var(--vscode-foreground);
-    --ei-btn2-hover: color-mix(in srgb, var(--vscode-foreground) 11.5%, transparent);
-    --ei-input-bg: color-mix(in srgb, var(--vscode-input-background, var(--vscode-editor-background)) 88%, transparent);
-    --ei-input-fg: var(--vscode-input-foreground, var(--vscode-foreground));
-    --ei-input-border: var(--vscode-input-border, var(--ei-hairline));
-    --ei-passed: var(--vscode-testing-iconPassed, #30d158);
-    --ei-failed: var(--vscode-testing-iconFailed, #ff453a);
-    --ei-errored: var(--vscode-testing-iconErrored, #ff9f0a);
-    --ei-amber: var(--vscode-charts-orange, #d97706);
-    --ei-running: var(--vscode-charts-blue, #0a84ff);
-    --ei-pending: var(--vscode-descriptionForeground, #8e8e93);
-    --ei-skipped: var(--vscode-testing-iconSkipped, #8e8e93);
-    --ei-warning: var(--vscode-editorWarning-foreground, #ffd60a);
-    --ei-purple: var(--vscode-charts-purple, #bf5af2);
-    --ei-code-bg: color-mix(in srgb, var(--vscode-foreground) 4.5%, var(--vscode-editor-background));
-    --ei-link: var(--vscode-textLink-foreground, #0a84ff);
-    --ei-radius-sm: 7px;
-    --ei-radius: 12px;
-    --ei-radius-lg: 16px;
-    --ei-ease: cubic-bezier(0.22, 1, 0.36, 1);
-    --ei-mono: var(--vscode-editor-font-family, 'SF Mono', Consolas, 'Courier New', monospace);
+    return `${getSharedWebviewThemeStyles()}
+:root {
+    --ei-bg: var(--gpt-bg);
+    --ei-surface: var(--gpt-surface);
+    --ei-card: var(--gpt-card);
+    --ei-card-hover: var(--gpt-card-hover);
+    --ei-fg: var(--gpt-fg);
+    --ei-muted: var(--gpt-muted);
+    --ei-hairline: var(--gpt-border);
+    --ei-hairline-strong: var(--gpt-border-strong);
+    --ei-hover: var(--gpt-hover);
+    --ei-active: var(--gpt-active);
+    --ei-focus: var(--gpt-focus);
+    --ei-btn-bg: var(--gpt-btn-bg);
+    --ei-btn-fg: var(--gpt-btn-fg);
+    --ei-btn-hover: var(--gpt-btn-hover);
+    --ei-btn2-bg: var(--gpt-btn2-bg);
+    --ei-btn2-fg: var(--gpt-btn2-fg);
+    --ei-btn2-hover: var(--gpt-btn2-hover);
+    --ei-input-bg: var(--gpt-input-bg);
+    --ei-input-fg: var(--gpt-input-fg);
+    --ei-input-border: var(--gpt-input-border);
+    --ei-passed: var(--gpt-status-passed);
+    --ei-failed: var(--gpt-status-failed);
+    --ei-errored: var(--gpt-status-errored);
+    --ei-amber: var(--gpt-status-errored);
+    --ei-running: var(--gpt-status-running);
+    --ei-pending: var(--gpt-status-pending);
+    --ei-skipped: var(--gpt-status-skipped);
+    --ei-warning: var(--gpt-status-warning);
+    --ei-purple: var(--gpt-status-purple);
+    --ei-code-bg: var(--gpt-code-bg);
+    --ei-link: var(--gpt-link);
+    --ei-radius-sm: var(--gpt-radius-sm);
+    --ei-radius: var(--gpt-radius-md);
+    --ei-radius-lg: var(--gpt-radius-lg);
+    --ei-ease: var(--gpt-ease);
+    --ei-mono: var(--gpt-font-mono);
 }
-* { box-sizing: border-box; }
 html, body {
     margin: 0;
     padding: 0;
     height: 100%;
     background: var(--ei-bg);
     color: var(--ei-fg);
-    font-family: var(--vscode-font-family, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
-    font-size: var(--vscode-font-size, 13px);
-    line-height: 1.45;
+    font-family: var(--gpt-font-family);
+    font-size: var(--gpt-font-size);
+    line-height: var(--gpt-line-height);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
 }
@@ -1236,7 +1239,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     justify-content: center;
     font-size: 10px;
     font-weight: 700;
-    color: #ffffff;
+    color: var(--gpt-badge-on-solid);
     flex-shrink: 0;
 }
 .map-card-badge.passed { background: var(--ei-passed); }
@@ -1245,7 +1248,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .map-card-badge.running { background: var(--ei-running); }
 .map-card-badge.pending { background: transparent; color: var(--ei-pending); border: 1px dashed var(--ei-pending); }
 .map-card-badge.skipped { background: var(--ei-skipped); }
-.map-card-badge.cancelled { background: var(--ei-warning); color: #111111; }
+.map-card-badge.cancelled { background: var(--ei-warning); color: var(--gpt-badge-on-warning); }
 .map-card-body {
     flex: 1 1 auto;
     min-width: 0;
@@ -1293,7 +1296,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     width: 22px;
     height: 22px;
     border-radius: 6px;
-    border: 1px solid rgba(128,128,128,0.2);
+    border: 1px solid var(--ei-hairline-strong);
     cursor: pointer;
     padding: 0;
     display: inline-flex;
@@ -1302,7 +1305,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-size: 10.5px;
     font-weight: 700;
     line-height: 1;
-    color: #ffffff;
+    color: var(--gpt-badge-on-solid);
     transition: transform 110ms var(--ei-ease), filter 110ms var(--ei-ease);
 }
 .map-cell.slowest::after {
@@ -1337,7 +1340,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .map-cell.running { background: var(--ei-running); }
 .map-cell.pending { background: transparent; color: var(--ei-pending); border-style: dashed; }
 .map-cell.skipped { background: var(--ei-skipped); }
-.map-cell.cancelled { background: var(--ei-warning); color: #111111; }
+.map-cell.cancelled { background: var(--ei-warning); color: var(--gpt-badge-on-warning); }
 .map-cell.selected { outline: 2px solid var(--ei-focus); outline-offset: 2px; }
 .map-cell:hover { transform: translateY(-1px) scale(1.1); filter: brightness(1.08); }
 
@@ -2445,10 +2448,59 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .empty-state h2 { margin: 14px 0 8px; font-size: 18px; letter-spacing: -0.025em; }
 .empty-state p { margin: 0 0 18px; color: var(--ei-muted); font-size: 13px; }
 
-@media (prefers-reduced-motion: reduce) {
-    * { transition: none !important; animation: none !important; }
+/* High-contrast & narrow-panel adaptations */
+body.vscode-high-contrast .unified-bar,
+body.vscode-high-contrast-light .unified-bar,
+body.vscode-high-contrast .section-card,
+body.vscode-high-contrast-light .section-card,
+body.vscode-high-contrast .hero-card,
+body.vscode-high-contrast-light .hero-card,
+body.vscode-high-contrast .insight-tile,
+body.vscode-high-contrast-light .insight-tile,
+body.vscode-high-contrast .segmented-control,
+body.vscode-high-contrast-light .segmented-control,
+body.vscode-high-contrast .run-picker-trigger,
+body.vscode-high-contrast-light .run-picker-trigger,
+body.vscode-high-contrast .run-picker-menu,
+body.vscode-high-contrast-light .run-picker-menu,
+body.vscode-high-contrast .map-cell,
+body.vscode-high-contrast-light .map-cell,
+body.vscode-high-contrast .btn,
+body.vscode-high-contrast-light .btn {
+    border-color: var(--vscode-contrastBorder, currentColor);
+    box-shadow: none;
 }
+
+@media (max-width: 420px) {
+    .unified-bar {
+        padding: 8px 10px;
+        gap: 6px 8px;
+    }
+    .bar-left,
+    .bar-center,
+    .bar-right {
+        max-width: 100%;
+    }
+    .run-picker-wrap {
+        flex: 1 1 100%;
+        max-width: 100%;
+    }
+    .run-picker-trigger {
+        min-width: 0;
+    }
+    .main-content {
+        padding: 10px 10px 20px;
+    }
+    .section-card,
+    .hero-card {
+        padding: 12px;
+        min-width: 0;
+    }
+}
+
 @media (forced-colors: active) {
-    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control { border: 1px solid CanvasText; }
+    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger {
+        border: 1px solid CanvasText;
+    }
 }`;
 }
