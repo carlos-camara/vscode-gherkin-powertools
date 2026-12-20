@@ -1,9 +1,9 @@
-import * as path from 'path';
 import type { AntiPattern } from '../antiPatternEngine';
 import type { ProjectHealthMetrics } from '../healthMetricsTypes';
 import type { SuppressionEngine } from '../suppressions';
+import { CliFailLevel, sanitizeCliText, toSafeReportArtifactPath } from './security';
 
-export type CliFailLevel = 'error' | 'warning' | 'info' | 'hint' | 'none';
+export type { CliFailLevel };
 
 const SEVERITY_RANK: Record<string, number> = {
     error: 4,
@@ -72,21 +72,7 @@ function toSarifLevel(severity: string): 'error' | 'warning' | 'note' {
 }
 
 function toRelativeArtifactUri(rawUri: string, workspaceRoot: string): string {
-    let fsPath = rawUri;
-    if (rawUri.startsWith('file://')) {
-        try {
-            fsPath = decodeURIComponent(rawUri.replace(/^file:\/\/\/?/, process.platform === 'win32' ? '' : '/'));
-        } catch {
-            fsPath = rawUri.replace(/^file:\/\//, '');
-        }
-    }
-    if (path.isAbsolute(fsPath)) {
-        const rel = path.relative(workspaceRoot, fsPath);
-        if (rel && !rel.startsWith('..')) {
-            return rel.replace(/\\/g, '/');
-        }
-    }
-    return fsPath.replace(/\\/g, '/');
+    return toSafeReportArtifactPath(rawUri, workspaceRoot);
 }
 
 /**
@@ -102,21 +88,28 @@ export function formatAntiPatternsAsSarif(
     const results: any[] = [];
 
     for (const ap of antiPatterns) {
-        if (!ruleMap.has(ap.id)) {
-            ruleMap.set(ap.id, {
-                id: ap.id,
-                name: ap.title,
-                shortDescription: { text: ap.title },
-                fullDescription: { text: ap.rationale },
+        const safeId = sanitizeCliText(ap.id);
+        const safeTitle = sanitizeCliText(ap.title);
+        const safeCategory = sanitizeCliText(ap.category);
+        const safeRationale = sanitizeCliText(ap.rationale, true);
+        const safeExplanation = sanitizeCliText(ap.explanation, true);
+        const safeFix = sanitizeCliText(ap.suggestedFix, true);
+
+        if (!ruleMap.has(safeId)) {
+            ruleMap.set(safeId, {
+                id: safeId,
+                name: safeTitle,
+                shortDescription: { text: safeTitle },
+                fullDescription: { text: safeRationale },
                 help: {
-                    text: `${ap.rationale}\n\nSuggested fix: ${ap.suggestedFix}`
+                    text: `${safeRationale}\n\nSuggested fix: ${safeFix}`
                 },
                 defaultConfiguration: {
                     level: toSarifLevel(ap.severity)
                 },
                 properties: {
-                    category: ap.category,
-                    tags: ['bdd', 'gherkin', ap.category.toLowerCase()]
+                    category: safeCategory,
+                    tags: ['bdd', 'gherkin', safeCategory.toLowerCase()]
                 }
             });
         }
@@ -126,11 +119,12 @@ export function formatAntiPatternsAsSarif(
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems) {
                 const startLine = Math.max(1, (item.line ?? 0) + 1);
+                const safeDetail = sanitizeCliText(item.description || item.label);
                 results.push({
-                    ruleId: ap.id,
+                    ruleId: safeId,
                     level,
                     message: {
-                        text: item.description ? `${ap.title}: ${item.description}` : `${ap.title}: ${item.label}`
+                        text: `${safeTitle}: ${safeDetail}`
                     },
                     locations: [
                         {
@@ -149,10 +143,10 @@ export function formatAntiPatternsAsSarif(
         } else if (ap.affectedFiles && ap.affectedFiles.length > 0) {
             for (const fileUri of ap.affectedFiles) {
                 results.push({
-                    ruleId: ap.id,
+                    ruleId: safeId,
                     level,
                     message: {
-                        text: `${ap.title}: ${ap.explanation}`
+                        text: `${safeTitle}: ${safeExplanation}`
                     },
                     locations: [
                         {
@@ -170,10 +164,10 @@ export function formatAntiPatternsAsSarif(
             }
         } else {
             results.push({
-                ruleId: ap.id,
+                ruleId: safeId,
                 level,
                 message: {
-                    text: `${ap.title}: ${ap.explanation}`
+                    text: `${safeTitle}: ${safeExplanation}`
                 }
             });
         }
@@ -188,7 +182,7 @@ export function formatAntiPatternsAsSarif(
                     driver: {
                         name: 'Gherkin PowerTools',
                         informationUri: 'https://carlos-camara.github.io/vscode-gherkin-powertools/',
-                        version: toolVersion,
+                        version: sanitizeCliText(toolVersion),
                         rules: Array.from(ruleMap.values())
                     }
                 },
@@ -199,14 +193,16 @@ export function formatAntiPatternsAsSarif(
 }
 
 /**
- * Escapes backslashes, pipe separators, and newlines so arbitrary text
- * safely renders inside a single Markdown table cell.
+ * Escapes backslashes, pipe separators, backticks, HTML angle brackets, and newlines,
+ * and redacts sensitive tokens so arbitrary text safely renders inside a single Markdown table cell.
  */
 export function escapeMarkdownTableCell(value: string): string {
-    return value
+    return sanitizeCliText(value, false)
         .replace(/\\/g, '\\\\')
         .replace(/\|/g, '\\|')
-        .replace(/\r?\n/g, ' ');
+        .replace(/`/g, '\\`')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
 }
 
 /**
@@ -241,16 +237,18 @@ export function formatAntiPatternsAsMarkdown(
     lines.push('| :--- | :--- | :--- | :--- | :--- |');
 
     for (const ap of antiPatterns) {
-        const sev = ap.severity.toUpperCase();
+        const sev = escapeMarkdownTableCell(ap.severity.toUpperCase());
+        const ruleId = escapeMarkdownTableCell(ap.id);
+        const category = escapeMarkdownTableCell(ap.category);
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems.slice(0, 20)) {
                 const loc = escapeMarkdownTableCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${(item.line ?? 0) + 1}`);
                 const detail = escapeMarkdownTableCell(item.description || item.label || ap.explanation);
-                lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | \`${loc}\` |`);
+                lines.push(`| \`${sev}\` | \`${ruleId}\` | ${category} | ${detail} | \`${loc}\` |`);
             }
         } else {
             const detail = escapeMarkdownTableCell(ap.explanation);
-            lines.push(`| \`${sev}\` | \`${ap.id}\` | ${ap.category} | ${detail} | Workspace |`);
+            lines.push(`| \`${sev}\` | \`${ruleId}\` | ${category} | ${detail} | Workspace |`);
         }
     }
 
