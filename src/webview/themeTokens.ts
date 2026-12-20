@@ -178,6 +178,38 @@ body.vscode-high-contrast-light .gpt-status-badge {
 
 /* Shared base primitives */
 * { box-sizing: border-box; }
+.gpt-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+.gpt-skip-link {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 10000;
+    padding: 8px 14px;
+    border-radius: var(--gpt-radius-sm);
+    background: var(--gpt-btn-bg);
+    color: var(--gpt-btn-fg);
+    border: 2px solid var(--gpt-focus);
+    font-weight: 600;
+    font-size: 12.5px;
+    text-decoration: none;
+    transform: translateY(-200%);
+}
+.gpt-skip-link:focus,
+.gpt-skip-link:focus-visible {
+    transform: translateY(0);
+    outline: 2px solid var(--gpt-focus);
+    outline-offset: 2px;
+}
 a:focus-visible,
 button:focus-visible,
 select:focus-visible,
