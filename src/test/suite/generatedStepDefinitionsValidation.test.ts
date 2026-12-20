@@ -42,8 +42,8 @@ function assertValidPythonSyntax(source: string, label: string): void {
     }
     const result = cp.spawnSync(
         PYTHON_BIN,
-        ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'],
-        { input: source, encoding: 'utf8', timeout: 5000 }
+        ['-c', 'import ast, sys; ast.parse(sys.stdin.buffer.read())'],
+        { input: Buffer.from(source, 'utf8'), encoding: 'utf8', timeout: 5000 }
     );
     assert.strictEqual(
         result.status,
