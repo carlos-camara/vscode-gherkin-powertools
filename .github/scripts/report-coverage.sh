@@ -31,8 +31,8 @@ EOF
 # Output for GitHub Actions log
 echo "$MARKDOWN_BODY"
 
-# Post the comment to the Pull Request if we are in a PR context
-if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+# Post the comment to the Pull Request if we are in a same-repository PR context
+if [ "${IS_SAME_REPO_PR:-true}" = "true" ] && [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
     echo "Checking for existing coverage comment on PR #$PR_NUMBER..."
     COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("## 📊 Code Coverage Report"))) | .id' | head -n 1)
 
@@ -44,7 +44,7 @@ if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
         gh pr comment "$PR_NUMBER" --body "$MARKDOWN_BODY" || echo "Failed to post comment, check permissions."
     fi
 else
-    echo "Not running in a PR context (or PR_NUMBER is missing). Skipping comment."
+    echo "Skipping PR coverage comment (non-PR or fork PR context)."
 fi
 
 # Optional: Fail the build if lines coverage is below min-coverage

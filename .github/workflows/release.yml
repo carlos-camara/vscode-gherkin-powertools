@@ -10,6 +10,9 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -27,9 +30,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: ⚙️ Setup and Build
+      - name: ⚙️ Setup and Build (No Cache)
         uses: ./.github/actions/setup-build
+        with:
+          use-cache: 'false'
+
+      - name: 🔐 Run Supply-Chain & Security Policy Gates
+        run: |
+          npm run check:workflows
+          npm run check:security
+          npm audit --omit=dev --audit-level=high
+          npm run check:deps
 
       - name: 🧪 Run Tests
         run: |
@@ -73,9 +86,17 @@ jobs:
       contents: write # Privileged job (never runs npm install or build scripts)
 
     steps:
+      - name: 🔒 Enforce Main Branch for Live Publish
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "❌ Refusing to publish a live release from '${GITHUB_REF}'."
+          echo "Live releases (dry_run=false) must run from refs/heads/main."
+          exit 1
+
       - name: 🔍 Checkout Scripts Only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           sparse-checkout: |
             scripts/verify-publish-artifact.js
           sparse-checkout-cone-mode: false
@@ -88,26 +109,28 @@ jobs:
           path: .
 
       - name: 🛡️ Verify Artifact Provenance
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/verify-publish-artifact.js
 
       - name: 🏷️ Ensure Git Tag
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG=$(node -p "require('./provenance.json').tag")
-          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
+          COMMIT_SHA=$(node -p "require('./provenance.json').commit")
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > /dev/null 2>&1; then
             echo "Tag $TAG already exists."
           else
-            echo "Creating tag $TAG..."
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag "$TAG"
-            git push origin "$TAG"
+            echo "Creating tag $TAG at $COMMIT_SHA..."
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${TAG}" \
+              -f sha="${COMMIT_SHA}"
           fi
 
       - name: 🚀 Ensure GitHub Release
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -120,7 +143,7 @@ jobs:
           fi
 
       - name: 📎 Upload VSIX Asset
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
