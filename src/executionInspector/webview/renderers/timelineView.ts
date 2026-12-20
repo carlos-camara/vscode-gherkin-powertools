@@ -133,21 +133,21 @@ export function getTimelineViewScript(): string {
                         : '') +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
-                    '<span class="meta-pill status-' + esc(selected.status) + '">' + esc(statusLabel(selected.status)) + '</span>' +
+                    '<span class="meta-pill status-' + safeCssToken(selected.status) + '">' + esc(statusLabel(selected.status)) + '</span>' +
                     (typeof selected.durationMs === 'number' ? '<span class="meta-pill">' + esc(fmtMs(selected.durationMs)) + '</span>' : '') +
                     (canRunSc
-                        ? '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="Run this scenario via native TestController">' + svgIcon('play', 11) + '<span>Run</span></button>'
+                        ? '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(selected.id) + '" title="Run this scenario via native TestController">' + svgIcon('play', 11) + '<span>Run</span></button>'
                         : '') +
                     (canDebugSc
-                        ? '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(selected.id) + '" title="Debug this scenario">' + svgIcon('bug', 12) + '<span>Debug</span></button>'
                         : '') +
                     (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted'
-                        ? '<span class="meta-pill delta-warn" title="' + esc(selected.sourceFreshness.reason || 'Source file was deleted after this execution') + '">Deleted source</span>'
+                        ? '<span class="meta-pill delta-warn" title="' + escAttr(selected.sourceFreshness.reason || 'Source file was deleted after this execution') + '">Deleted source</span>'
                         : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified'
-                            ? '<span class="meta-pill delta-warn" title="' + esc(selected.sourceFreshness.reason || 'Source file was edited after this execution') + '">Stale source</span>'
+                            ? '<span class="meta-pill delta-warn" title="' + escAttr(selected.sourceFreshness.reason || 'Source file was edited after this execution') + '">Stale source</span>'
                             : '')) +
-                    (selected.featureUri && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '"' + (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted' ? ' disabled title="Source feature file was deleted after this execution"' : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? ' title="Source file was edited after this run; recorded line may be stale"' : '')) + '>' + svgIcon('file', 12) + '<span>' + (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? 'Open Feature (Stale)' : 'Open Feature') + '</span></button>'
+                    (isSafeSourceUri(selected.featureUri) && run.capabilities.sourceNavigation
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(selected.line, 1) + '"' + (selected.sourceFreshness && selected.sourceFreshness.state === 'deleted' ? ' disabled title="Source feature file was deleted after this execution"' : (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? ' title="Source file was edited after this run; recorded line may be stale"' : '')) + '>' + svgIcon('file', 12) + '<span>' + (selected.sourceFreshness && selected.sourceFreshness.state === 'modified' ? 'Open Feature (Stale)' : 'Open Feature') + '</span></button>'
                         : '') +
                     (isFail(selected.status)
                         ? '<button class="btn compact danger" type="button" data-action="open-failure-scenario" data-scenario-id="' + esc(selected.id) + '">Inspect Failure</button>'
@@ -193,11 +193,13 @@ export function getTimelineViewScript(): string {
                 : (selected.featureUri
                     ? (isDeletedSelected
                         ? '<span style="color:var(--ei-muted);">' + esc((srcDisplay || selected.featureUri) + ' (deleted on disk)') + '</span>'
-                        : '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(selected.featureUri) + '" data-line="' + esc(selected.line || 1) + '">' + esc(srcDisplay || selected.featureUri) + '</button>')
+                        : (isSafeSourceUri(selected.featureUri)
+                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(selected.line, 1) + '">' + esc(srcDisplay || selected.featureUri) + '</button>'
+                            : '<span style="color:var(--ei-muted);">' + esc(srcDisplay || selected.featureUri) + '</span>'))
                     : '<span style="color:var(--ei-muted);">Unavailable (not reported)</span>');
             const emptyCard = '<section class="section-card timeline-empty-card" aria-label="Scenario execution status">' +
                 '<div class="timeline-empty-banner">' +
-                    '<span class="timeline-empty-icon ' + esc(selected.status) + '" aria-hidden="true">' + statusSymbol(selected.status) + '</span>' +
+                    '<span class="timeline-empty-icon ' + safeCssToken(selected.status) + '" aria-hidden="true">' + statusSymbol(selected.status) + '</span>' +
                     '<div style="flex:1;min-width:0;">' +
                         '<div style="font-weight:600;font-size:13.5px;">' + esc(emptyHeading) + '</div>' +
                         '<div style="font-size:12px;color:var(--ei-muted);margin-top:3px;line-height:1.5;">' + esc(emptyDesc) + '</div>' +
@@ -211,7 +213,7 @@ export function getTimelineViewScript(): string {
                     (selected.tags && selected.tags.length > 0
                         ? '<div class="detail-k">Tags</div><div style="display:flex;flex-wrap:wrap;gap:4px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
                         : '') +
-                    '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selected.status) + '">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span></div>' +
+                    '<div class="detail-k">Status</div><div><span class="meta-pill status-' + safeCssToken(selected.status) + '">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span></div>' +
                 '</div>' +
             '</section>';
 
@@ -287,23 +289,25 @@ export function getTimelineViewScript(): string {
                   const shareStr = (typeof st.durationMs === 'number' && totalMeasuredMs > 0 && st.durationMs > 0) ? Math.round((st.durationMs / totalMeasuredMs) * 100) + '%' : '';
                   const isSlowest = st.id === slowestStepId && measuredSteps.length > 1 && maxStepDur > 0;
                   const isSel = selectedStep && selectedStep.id === st.id;
+                  const safeLeft = safePct(leftPct, 0, 98);
+                  const safeWidth = safePct(widthPct, 0, 100 - safeLeft);
                   const barStyle = isInstant
-                      ? ('left:' + leftPct.toFixed(2) + '%;')
-                      : ('left:' + leftPct.toFixed(2) + '%;width:' + widthPct.toFixed(2) + '%;');
-                  const durText = st.status === 'running' && typeof st.startTime === 'number'
+                      ? ('left:' + safeLeft.toFixed(2) + '%;')
+                      : ('left:' + safeLeft.toFixed(2) + '%;width:' + safeWidth.toFixed(2) + '%;');
+                  const durText = st.status === 'running' && typeof st.startTime === 'number' && Number.isFinite(st.startTime)
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
                       : (st.status === 'skipped' ? 'skipped' : (st.status === 'not_executed' ? 'not executed' : (st.status === 'unknown' ? 'unknown' : fmtPerfMs(st.durationMs))));
                   const bgBadge = st.isBackground
                       ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;margin-left:6px;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
                       : '';
-                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + esc(st.id) + '">' +
-                      '<div class="waterfall-step-label" title="' + esc(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
+                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '">' +
+                      '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
-                          (typeof st.durationMs === 'number'
-                              ? '<div class="waterfall-bar ' + esc(st.status) + (isInstant ? ' is-instant' : '') + '" style="' + barStyle + '"></div>'
+                          (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)
+                              ? '<div class="waterfall-bar ' + safeCssToken(st.status) + (isInstant ? ' is-instant' : '') + '" style="' + barStyle + '"></div>'
                               : '') +
                       '</div>' +
-                      '<div class="bar-val"' + (st.status === 'running' && typeof st.startTime === 'number' ? ' data-live-step-start="' + st.startTime + '"' : '') + '>' + esc(durText) + (shareStr ? ' <span style="opacity:0.65;">(' + shareStr + ')</span>' : '') + '</div>' +
+                      '<div class="bar-val"' + (st.status === 'running' && typeof st.startTime === 'number' && Number.isFinite(st.startTime) ? ' data-live-step-start="' + Math.floor(st.startTime) + '"' : '') + '>' + esc(durText) + (shareStr ? ' <span style="opacity:0.65;">(' + esc(shareStr) + ')</span>' : '') + '</div>' +
                   '</button>';
               }).join('');
 
@@ -346,17 +350,23 @@ export function getTimelineViewScript(): string {
                 : (selectedStep.isHook && !run.capabilities.hookDurations
                     ? 'Hook timing unsupported by framework'
                     : (!run.capabilities.stepDurations ? 'Unsupported by framework' : 'Timing unavailable'));
+            const gherkinUriSafe = Boolean(gherkinLoc && isSafeSourceUri(gherkinLoc.uri));
+            const implUriSafe = Boolean(implLoc && isSafeSourceUri(implLoc.uri));
             const gherkinSourceValueHtml = !run.capabilities.sourceNavigation
-                ? '<span style="color:var(--ei-muted);">' + esc(gherkinLoc ? ((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
+                ? '<span style="color:var(--ei-muted);">' + esc(gherkinLoc ? ((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + safeLine(gherkinLoc.line, 1) + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
                 : (gherkinLoc
-                    ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + gherkinLoc.line) + '</button>'
+                    ? (gherkinUriSafe
+                        ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + escAttr(gherkinLoc.uri) + '" data-line="' + safeLine(gherkinLoc.line, 1) + '">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + safeLine(gherkinLoc.line, 1)) + '</button>'
+                        : '<span style="color:var(--ei-muted);">' + esc((gherkinLoc.displayPath || gherkinLoc.uri) + ':' + safeLine(gherkinLoc.line, 1)) + '</span>')
                     : '<span style="color:var(--ei-muted);">Unavailable (not reported)</span>');
             const implSourceValueHtml = selectedStep.isHook
                 ? '<span style="color:var(--ei-muted);">' + esc(selectedStep.hookKind ? ('Lifecycle hook (' + selectedStep.hookKind + ')') : 'Lifecycle hook') + '</span>'
                 : (!run.capabilities.sourceNavigation
-                    ? '<span style="color:var(--ei-muted);">' + esc(implLoc ? ((implLoc.displayPath || implLoc.uri) + ':' + implLoc.line + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
+                    ? '<span style="color:var(--ei-muted);">' + esc(implLoc ? ((implLoc.displayPath || implLoc.uri) + ':' + safeLine(implLoc.line, 1) + ' (navigation unsupported)') : 'Unsupported by framework') + '</span>'
                     : (implLoc
-                        ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line) + '">' + esc((implLoc.displayPath || implLoc.uri) + ':' + implLoc.line) + '</button>'
+                        ? (implUriSafe
+                            ? '<button type="button" class="link-btn" data-action="open-source" data-uri="' + escAttr(implLoc.uri) + '" data-line="' + safeLine(implLoc.line, 1) + '">' + esc((implLoc.displayPath || implLoc.uri) + ':' + safeLine(implLoc.line, 1)) + '</button>'
+                            : '<span style="color:var(--ei-muted);">' + esc((implLoc.displayPath || implLoc.uri) + ':' + safeLine(implLoc.line, 1)) + '</span>')
                         : '<span style="color:var(--ei-muted);">Not resolved or ambiguous</span>'));
 
             stepDetailCard = '<section class="section-card" aria-label="Selected step details">' +
@@ -366,21 +376,21 @@ export function getTimelineViewScript(): string {
                         (selectedStepIdx >= 0 ? '<span class="map-count-pill">Step ' + (selectedStepIdx + 1) + ' of ' + steps.length + '</span>' : '') +
                     '</div>' +
                     '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-                        (gherkinLoc && run.capabilities.sourceNavigation
-                            ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + esc(gherkinLoc.uri) + '" data-line="' + esc(gherkinLoc.line) + '">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                        (gherkinUriSafe && run.capabilities.sourceNavigation
+                            ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(gherkinLoc.uri) + '" data-line="' + safeLine(gherkinLoc.line, 1) + '">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
                             : '') +
-                        (implLoc && run.capabilities.sourceNavigation
-                            ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + esc(implLoc.uri) + '" data-line="' + esc(implLoc.line) + '">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
+                        (implUriSafe && run.capabilities.sourceNavigation
+                            ? '<button class="btn compact primary" type="button" data-action="open-source" data-uri="' + escAttr(implLoc.uri) + '" data-line="' + safeLine(implLoc.line, 1) + '">' + svgIcon('code', 12) + '<span>Step Code</span></button>'
                             : '') +
-                        '<button class="btn compact" type="button" data-action="copy-text" data-label="Step text" data-text="' + esc(fullText) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
+                        '<button class="btn compact" type="button" data-action="copy-text" data-label="Step text" data-text="' + escAttr(fullText) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
                         (selectedStep.error
-                            ? '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanStepErr || selectedStep.error.message) + '">' + svgIcon('copy', 12) + '<span>Error</span></button>'
+                            ? '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + escAttr(cleanStepErr || selectedStep.error.message) + '">' + svgIcon('copy', 12) + '<span>Error</span></button>'
                             : '') +
                     '</div>' +
                 '</div>' +
                 '<div class="detail-kv">' +
                     '<div class="detail-k">Step</div><div>' + renderStepMarkup(selectedStep) + '</div>' +
-                    '<div class="detail-k">Status</div><div><span class="meta-pill status-' + esc(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
+                    '<div class="detail-k">Status</div><div><span class="meta-pill status-' + safeCssToken(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
                     '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + (selectedStep.durationMs !== undefined ? (esc(sharePct) + ' of measured scenario time · ') : '') + esc(stepDurProvLabel) + ')</span></div>' +
                     '<div class="detail-k">Gherkin Source</div><div>' + gherkinSourceValueHtml + '</div>' +
                     '<div class="detail-k">Implementation</div><div>' + implSourceValueHtml + '</div>' +

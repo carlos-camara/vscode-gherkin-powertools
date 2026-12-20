@@ -33,6 +33,7 @@ import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
 import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
+import { buildSafeMarkdownErrorMessage } from './webview/security';
 import { requireWorkspaceTrust } from './utils/workspaceTrust';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
@@ -2120,8 +2121,7 @@ export class GherkinTestController {
                                         const msgText = rawMsg.split('\n').filter((l, index, arr) => index === 0 || l !== arr[index - 1]).join('\n');
 
                                         const fenceLang = adapter.errorCodeFenceLanguage || 'text';
-                                        const md = new vscode.MarkdownString();
-                                        md.appendMarkdown(`**Execution Failed**\n\n\`\`\`${fenceLang}\n${msgText}\n\`\`\``);
+                                        const md = buildSafeMarkdownErrorMessage('Execution Failed', msgText, fenceLang);
                                         const msg = new vscode.TestMessage(md);
 
                                         let stepItem: vscode.TestItem | undefined;
@@ -2316,7 +2316,11 @@ export class GherkinTestController {
                                     itemReportedFailure = true;
                                     const exitDetail = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
                                     const errMsg = resolveActionableFailure(`while executing "${crashedScenario.label}"`);
-                                    const md = new vscode.MarkdownString(`**${adapter.displayName} terminated unexpectedly (${exitDetail}).**\n\n\`\`\`text\n${errMsg}\n\`\`\``);
+                                    const md = buildSafeMarkdownErrorMessage(
+                                        `${adapter.displayName} terminated unexpectedly (${exitDetail}).`,
+                                        errMsg,
+                                        'text'
+                                    );
                                     finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(md));
                                     if (store && runId) {
                                         store.applyEvent({
@@ -2354,7 +2358,11 @@ export class GherkinTestController {
                             if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
                                 const exitDesc = exitCode !== null ? `code ${exitCode}` : 'unexpected termination';
                                 const errMessage = resolveActionableFailure();
-                                const md = new vscode.MarkdownString(`**${adapter.displayName} exited with ${exitDesc}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                                const md = buildSafeMarkdownErrorMessage(
+                                    `${adapter.displayName} exited with ${exitDesc}.`,
+                                    errMessage,
+                                    'text'
+                                );
                                 const testMsg = new vscode.TestMessage(md);
                                 finalizeNativeItem(item, 'failed', testMsg);
                                 for (const leaf of targetLeaves) {
@@ -2391,7 +2399,11 @@ export class GherkinTestController {
                                 const errMessage =
                                     adapterResult.missingEventsMessage ||
                                     `${adapter.displayName} exited with code 0 without emitting any execution events.`;
-                                const md = new vscode.MarkdownString(`**No execution events received from ${adapter.displayName}.**\n\n\`\`\`text\n${errMessage}\n\`\`\``);
+                                const md = buildSafeMarkdownErrorMessage(
+                                    `No execution events received from ${adapter.displayName}.`,
+                                    errMessage,
+                                    'text'
+                                );
                                 const testMsg = new vscode.TestMessage(md);
                                 finalizeNativeItem(item, 'errored', testMsg);
                                 for (const leaf of targetLeaves) {

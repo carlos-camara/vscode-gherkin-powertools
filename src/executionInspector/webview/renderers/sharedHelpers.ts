@@ -124,7 +124,55 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
+            .replace(/'/g, '&#039;')
+            .replace(/\\u0060/g, '&#96;');
+    }
+
+    function escAttr(str) {
+        if (str === null || str === undefined) { return ''; }
+        return esc(String(str).replace(/[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]/g, ''));
+    }
+
+    function safeCssToken(str, fallback) {
+        if (typeof str === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(str)) {
+            return str;
+        }
+        return fallback || 'unknown';
+    }
+
+    function safeNum(val, fallback) {
+        return typeof val === 'number' && Number.isFinite(val) ? val : (fallback || 0);
+    }
+
+    function safePct(val, min, max) {
+        const lo = typeof min === 'number' && Number.isFinite(min) ? min : 0;
+        const hi = typeof max === 'number' && Number.isFinite(max) ? max : 100;
+        if (typeof val !== 'number' || !Number.isFinite(val)) { return lo; }
+        return Math.max(lo, Math.min(hi, val));
+    }
+
+    function safeLine(val, fallback) {
+        const fb = typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : 1;
+        if (typeof val !== 'number' || !Number.isFinite(val) || val < 1) { return fb; }
+        return Math.floor(val);
+    }
+
+    function isSafeSourceUri(rawUri) {
+        if (typeof rawUri !== 'string') { return false; }
+        const trimmed = rawUri.trim();
+        if (!trimmed || trimmed.length > 2048 || /[\\x00-\\x1F\\x7F]/.test(trimmed)) { return false; }
+        if (!/^(?:file|untitled|vscode-remote|vscode-vfs):/i.test(trimmed)) { return false; }
+        if (/(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)/.test(trimmed) || /(?:^|[\\\\/]|%2f|%5c)(?:\\.%2e|%2e\\.|%2e%2e)(?:[\\\\/]|%2f|%5c|$)/i.test(trimmed)) {
+            return false;
+        }
+        const lower = trimmed.toLowerCase();
+        if (!lower.startsWith('untitled:')) {
+            const afterScheme = trimmed.slice(trimmed.indexOf(':') + 1);
+            if (!afterScheme || afterScheme === '/' || afterScheme === '//' || afterScheme === '///') {
+                return false;
+            }
+        }
+        return true;
     }
 
     function fmtMs(ms) {
@@ -569,8 +617,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
                 if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
 
-                const blockLineBtn = (view.featureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number')
-                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri) + '" data-line="' + esc(block.groupLine) + '" title="Open Examples block in feature file">L' + esc(block.groupLine) + '</button>'
+                const hasSafeFeatureUri = isSafeSourceUri(view.featureUri);
+                const blockLineBtn = (hasSafeFeatureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number' && Number.isFinite(block.groupLine))
+                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeLine(block.groupLine, 1) + '" title="Open Examples block in feature file">L' + safeLine(block.groupLine, 1) + '</button>'
                     : '';
 
                 const headerColsHtml = block.columns.map(col => '<th scope="col">' + esc(col) + '</th>').join('');
@@ -590,14 +639,16 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const rawVal = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
                         const displayVal = formatBoundedCellText(rawVal, maxCellChars);
                         const titleVal = formatBoundedTooltip(rawVal);
-                        return '<td><span class="outline-cell-val" title="' + esc(titleVal) + '">' + esc(displayVal) + '</span></td>';
+                        return '<td><span class="outline-cell-val" title="' + escAttr(titleVal) + '">' + esc(displayVal) + '</span></td>';
                     }).join('');
+                    const safeRowLine = safeLine(row.line, 1);
+                    const rowCanNav = Boolean(row.canNavigate && hasSafeFeatureUri);
                     const navTitle = row.sourceFreshness && row.sourceFreshness.state === 'deleted'
                         ? 'Source file was deleted after this execution'
                         : (row.sourceFreshness && row.sourceFreshness.state === 'modified'
-                            ? ('Source file edited since this run — recorded line ' + row.line + ' may be stale')
-                            : (row.canNavigate
-                                ? ('Open exact Examples row (line ' + row.line + ')')
+                            ? ('Source file edited since this run — recorded line ' + safeRowLine + ' may be stale')
+                            : (rowCanNav
+                                ? ('Open exact Examples row (line ' + safeRowLine + ')')
                                 : 'Source navigation unavailable for this row'));
                     const rerunTitle = row.canRerun
                         ? 'Rerun this Examples row via TestController'
@@ -612,17 +663,17 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         ? 'Debug this Examples row'
                         : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
                     return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
-                        'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + esc(entry.rowKey) + '" ' +
-                        'data-scenario-id="' + esc(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
+                        'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + escAttr(entry.rowKey) + '" ' +
+                        'data-scenario-id="' + escAttr(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
                         'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
-                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + esc(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (row.line ? ' · L' + row.line : '') + '</button></td>' +
-                        '<td><span class="meta-pill status-' + esc(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button></td>' +
+                        '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
                         cellsHtml +
                         '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
                         '<td><div class="outline-row-actions">' +
-                            '<button type="button" class="btn compact" data-action="open-source" data-uri="' + esc(view.featureUri || '') + '" data-line="' + esc(row.line || 1) + '"' + (row.canNavigate ? '' : ' disabled') + ' title="' + esc(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
-                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + esc(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
-                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + esc(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="open-source"' + (rowCanNav ? ' data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeRowLine + '"' : ' disabled') + ' title="' + escAttr(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + escAttr(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + escAttr(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
                         '</div></td>' +
                     '</tr>';
                 }).join('');
@@ -681,9 +732,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
             '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">Outline Examples (' + siblings.length + '):</span>' +
             visible.map(sib =>
-                '<button type="button" class="sibling-pill ' + esc(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
+                '<button type="button" class="sibling-pill ' + safeCssToken(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
                     'data-action="' + (targetTab === 'failures' && isFail(sib.status) ? 'open-failure-scenario' : 'open-timeline-scenario') + '" ' +
-                    'data-scenario-id="' + esc(sib.id) + '" title="' + esc(formatScenarioTitle(sib) + ' · ' + statusLabel(sib.status)) + '">' +
+                    'data-scenario-id="' + escAttr(sib.id) + '" title="' + escAttr(formatScenarioTitle(sib) + ' · ' + statusLabel(sib.status)) + '">' +
                     statusSymbol(sib.status) + ' ' + esc(formatBoundedCellText(sib.exampleLabel || 'Row', 48)) +
                 '</button>'
             ).join('') +
@@ -696,7 +747,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     }
 
     function svgIcon(name, size) {
-        const s = size || 13;
+        const s = typeof size === 'number' && Number.isFinite(size) && size > 0 ? Math.round(size) : 13;
         const paths = {
             pulse: '<path d="M3 13H7.5L10 6.5L13.5 17.5L16 11L18 13H21"/>',
             refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
@@ -722,16 +773,46 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return '<span class="ico" aria-hidden="true"><svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg></span>';
     }
 
+    const copiedBtnSavedNodes = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+    const copiedBtnTimers = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+
     function flashCopiedButton(btn) {
         if (!btn) { return; }
-        const origHtml = btn.getAttribute('data-orig-html') || btn.innerHTML;
-        btn.setAttribute('data-orig-html', origHtml);
+        if (copiedBtnTimers && copiedBtnTimers.has(btn)) {
+            clearTimeout(copiedBtnTimers.get(btn));
+        }
+        const canCloneNodes = Boolean(
+            copiedBtnSavedNodes &&
+            btn.childNodes &&
+            typeof btn.replaceChildren === 'function'
+        );
+        if (canCloneNodes && !copiedBtnSavedNodes.has(btn)) {
+            copiedBtnSavedNodes.set(btn, Array.from(btn.childNodes).map(n => n.cloneNode(true)));
+        }
+        const fallbackText = !canCloneNodes ? (btn.textContent || '') : '';
         btn.classList.add('copied');
-        btn.innerHTML = svgIcon('check', 12) + '<span>Copied</span>';
-        setTimeout(() => {
+        if (typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof btn.replaceChildren === 'function') {
+            const labelSpan = document.createElement('span');
+            labelSpan.textContent = 'Copied';
+            btn.replaceChildren(labelSpan);
+        } else {
+            btn.textContent = 'Copied';
+        }
+        const timer = setTimeout(() => {
             btn.classList.remove('copied');
-            btn.innerHTML = origHtml;
+            if (canCloneNodes && copiedBtnSavedNodes.has(btn)) {
+                const saved = copiedBtnSavedNodes.get(btn);
+                btn.replaceChildren(...saved.map(n => n.cloneNode(true)));
+            } else {
+                btn.textContent = fallbackText;
+            }
+            if (copiedBtnTimers) {
+                copiedBtnTimers.delete(btn);
+            }
         }, 1500);
+        if (copiedBtnTimers) {
+            copiedBtnTimers.set(btn, timer);
+        }
     }
 
     function renderUnifiedToolbar(run) {
@@ -746,7 +827,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         ];
 
         const statusPill = run
-            ? '<span class="meta-pill status-' + esc(run.status) + '" title="' + esc(run.status === 'errored' ? 'Test runner process exited with an error before completing scenarios' : ('Execution status: ' + runStatusLabel(run.status))) + '" aria-label="Execution status: ' + esc(runStatusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(runStatusLabel(run.status)) + '</span>'
+            ? '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr(run.status === 'errored' ? 'Test runner process exited with an error before completing scenarios' : ('Execution status: ' + runStatusLabel(run.status))) + '" aria-label="Execution status: ' + escAttr(runStatusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(runStatusLabel(run.status)) + '</span>'
             : '';
 
         const outPressed = snapshot.selection.showOutput ? 'true' : 'false';
@@ -761,8 +842,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const rFail = r.counts.failedTotal;
                         const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
-                        return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + esc(r.id) + '">' +
-                            '<span class="run-dot ' + esc(r.status) + '" style="margin-top:5px;"></span>' +
+                        return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '">' +
+                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:5px;"></span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
                                     '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
@@ -787,8 +868,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 : '';
 
             pickerHtml = '<div class="run-picker-wrap">' +
-                '<button type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" title="' + esc(triggerTitle) + '">' +
-                    '<span class="run-dot ' + esc(run.status) + '"></span>' +
+                '<button type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" title="' + escAttr(triggerTitle) + '">' +
+                    '<span class="run-dot ' + safeCssToken(run.status) + '"></span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
                     '<span class="run-picker-name">' + esc(run.name) + '</span>' +
                     '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +

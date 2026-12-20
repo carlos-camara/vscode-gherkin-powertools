@@ -10,6 +10,7 @@ import {
     isTerminalRunStatus
 } from './models';
 import { ExecutionResultStore } from './store';
+import { escapeMarkdownText } from '../webview/security';
 
 export class ExecutionSidebarItem extends vscode.TreeItem {
     constructor(
@@ -521,11 +522,13 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
 
         const startedAt = new Date(run.startTime).toLocaleTimeString();
         const tooltip = new vscode.MarkdownString();
-        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${run.name}**\n\n`);
-        tooltip.appendMarkdown(`- **Status:** ${formatRunStatusLabel(run.status)}\n`);
-        tooltip.appendMarkdown(`- **Framework:** ${run.framework} (${run.mode})\n`);
+        tooltip.supportHtml = false;
+        tooltip.isTrusted = false;
+        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${escapeMarkdownText(run.name)}**\n\n`);
+        tooltip.appendMarkdown(`- **Status:** ${escapeMarkdownText(formatRunStatusLabel(run.status))}\n`);
+        tooltip.appendMarkdown(`- **Framework:** ${escapeMarkdownText(run.framework)} (${escapeMarkdownText(run.mode)})\n`);
         if (run.workspaceName) {
-            tooltip.appendMarkdown(`- **Workspace:** ${run.workspaceName}\n`);
+            tooltip.appendMarkdown(`- **Workspace:** ${escapeMarkdownText(run.workspaceName)}\n`);
         }
         tooltip.appendMarkdown(`- **Started:** ${startedAt}\n`);
         tooltip.appendMarkdown(`- **Duration:** ${durationText}\n`);

@@ -176,15 +176,116 @@ export function buildWebviewCsp(options: WebviewCspOptions): string {
 }
 
 /**
- * Escapes HTML meta-characters for safe rendering inside webview templates.
+ * Escapes HTML meta-characters for safe rendering inside webview text and attribute templates.
  */
 export function escapeHtml(unsafe: string): string {
-    return unsafe
+    if (unsafe === null || unsafe === undefined) {
+        return '';
+    }
+    return String(unsafe)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
+        .replace(/'/g, '&#039;')
+        .replace(/`/g, '&#96;');
+}
+
+/**
+ * Escapes untrusted values for context-specific HTML attribute interpolation,
+ * additionally neutralizing ASCII control characters that could corrupt attributes.
+ */
+export function escapeHtmlAttribute(unsafe: unknown): string {
+    if (unsafe === null || unsafe === undefined) {
+        return '';
+    }
+    return escapeHtml(String(unsafe).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ''));
+}
+
+const SAFE_CSS_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Validates a single CSS class token (such as a status or severity identifier),
+ * preventing whitespace-delimited class injection from untrusted payloads.
+ */
+export function sanitizeCssClassToken(raw: unknown, fallback = 'unknown'): string {
+    if (typeof raw === 'string' && SAFE_CSS_TOKEN_RE.test(raw)) {
+        return raw;
+    }
+    return fallback;
+}
+
+/**
+ * Clamps an untrusted numeric value into a finite CSS percentage range (`[min, max]`).
+ */
+export function sanitizeCssPercentage(value: unknown, min = 0, max = 100): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return min;
+    }
+    return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Coerces an untrusted value into a finite non-negative integer for safe DOM/attribute rendering.
+ */
+export function sanitizeNonNegativeInt(value: unknown, fallback = 0): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return fallback;
+    }
+    return Math.max(0, Math.floor(value));
+}
+
+/**
+ * Escapes Markdown metacharacters so untrusted text interpolated into `MarkdownString`
+ * renders inertly without creating links, headings, HTML tags, or code spans.
+ */
+export function escapeMarkdownText(raw: unknown): string {
+    if (raw === null || raw === undefined) {
+        return '';
+    }
+    return String(raw)
+        .replace(/\\/g, '\\\\')
+        .replace(/([`*_[\]()<>#|~])/g, '\\$1');
+}
+
+const SAFE_CODE_FENCE_LANG_RE = /^[A-Za-z0-9_-]{1,24}$/;
+
+/**
+ * Wraps untrusted text in a CommonMark fenced code block using a backtick fence
+ * strictly longer than any backtick run inside the content, preventing fence breakout.
+ */
+export function buildSafeFencedCodeBlock(value: unknown, language = 'text'): string {
+    const content = value === null || value === undefined ? '' : String(value);
+    const safeLang = typeof language === 'string' && SAFE_CODE_FENCE_LANG_RE.test(language)
+        ? language
+        : 'text';
+    const runs = content.match(/`+/g);
+    let maxRun = 0;
+    if (runs) {
+        for (const run of runs) {
+            if (run.length > maxRun) {
+                maxRun = run.length;
+            }
+        }
+    }
+    const fence = '`'.repeat(Math.max(3, maxRun + 1));
+    return `${fence}${safeLang}\n${content}\n${fence}`;
+}
+
+/**
+ * Creates a strictly untrusted `vscode.MarkdownString` (`supportHtml = false`, `isTrusted = false`)
+ * displaying an escaped bold heading followed by an injection-proof fenced code block.
+ */
+export function buildSafeMarkdownErrorMessage(
+    title: string,
+    body: string,
+    language = 'text'
+): vscode.MarkdownString {
+    const md = new vscode.MarkdownString();
+    md.supportHtml = false;
+    md.isTrusted = false;
+    md.appendMarkdown(`**${escapeMarkdownText(title)}**\n\n${buildSafeFencedCodeBlock(body, language)}`);
+    return md;
 }
 
 /**
