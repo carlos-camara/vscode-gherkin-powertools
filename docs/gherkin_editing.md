@@ -116,8 +116,9 @@ Gherkin PowerTools ships a native `language-configuration.json` and an AST-backe
   Works seamlessly with native VS Code folding shortcuts such as **Fold All Block Comments** (<kbd>Ctrl+K Ctrl+/</kbd>), **Fold Level 2** (<kbd>Ctrl+K Ctrl+2</kbd>), **Fold All** (<kbd>Ctrl+K Ctrl+0</kbd>), and **Unfold All** (<kbd>Ctrl+K Ctrl+J</kbd>).
 
 ### Find All References
-When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) resolves all usages of that step across your workspace—including Python `context.execute_steps(...)` calls.
-Locations use exact UTF-16 token ranges (safe with emojis, CJK, and accented characters) and canonical resource identity so remote authorities (`vscode-remote://`, `vscode-vfs://`) and distinct roots never collide, while highlighting the full Python `@step` decorator span (including multiline decorators).
+When using Python Behave, placing your cursor on a Gherkin step and pressing <kbd>Shift+F12</kbd> (or selecting *Find All References* from the right-click menu) resolves all usages of that step across your workspace, including Python `context.execute_steps(...)` calls.
+Hover, Go to Definition, and Find All References share the same dialect-aware matcher, canonical resource identity, and DocString exclusion guard, keeping tag blast radius, `environment.py` symbols, unsupported matchers, and references strictly scoped to the active workspace folder.
+Ambiguous matches report all overlapping candidates in deterministic order, multiline decorators preserve their full start-to-end range and raw string prefixes, and cancelled or missing-index lookups degrade cleanly without stale locations.
 
 ### Impact-Aware Step Rename
 When using Python Behave, you can natively rename Gherkin steps across your entire workspace by pressing <kbd>F2</kbd> (or *Rename Symbol* from the context menu) from a `.feature` step or by placing the cursor inside a static Python step decorator pattern string literal (single-quoted, double-quoted, triple-quoted multiline, raw `r`/`R`, or `re.compile(...)`).

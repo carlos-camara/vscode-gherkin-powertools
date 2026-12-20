@@ -3,15 +3,19 @@ import {
     SymbolCache,
     FeatureCache,
     StepDefinition,
-    findScenarioForLine,
-    resolveOutlineStepWithMatcher
+    compareStepDefinitions
 } from './cache';
-import { dialectService } from './dialect';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
-import { EnvironmentIndexService } from './environmentIndex';
+import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { astRepository } from './ast';
 import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
 import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { isLineInsideDocString } from './utils/sourceNavigation';
+import {
+    resolveFeatureStepAtPosition,
+    formatDecoratorPreview
+} from './utils/providerStepResolution';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
@@ -66,28 +70,61 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
     public async provideHover(
         document: vscode.TextDocument,
         position: vscode.Position,
-        _token: vscode.CancellationToken
+        token: vscode.CancellationToken
     ): Promise<vscode.Hover | undefined> {
+        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+            return undefined;
+        }
 
         // First, check if the user is hovering over a tag
         const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
         if (tagRange) {
             const tagName = document.getText(tagRange);
-            const blastRadius = await this.featureCache.getTagBlastRadius(tagName);
+            let blastRadius = 0;
+            let hasStaleOrPartial = false;
+            try {
+                blastRadius = await this.featureCache.getTagBlastRadius(tagName, document.uri);
+                if (token?.isCancellationRequested) {
+                    return undefined;
+                }
+                if (typeof this.featureCache.hasStaleOrPartialFilesForTag === 'function') {
+                    hasStaleOrPartial = await this.featureCache.hasStaleOrPartialFilesForTag(tagName);
+                }
+            } catch {
+                hasStaleOrPartial = true;
+            }
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
             
             const hoverContent = new vscode.MarkdownString();
             hoverContent.appendMarkdown(`🏷️ **${tagName}**\n\nApplies to **${blastRadius}** scenarios across the workspace.`);
             
-            if (await this.featureCache.hasStaleOrPartialFilesForTag(tagName)) {
+            if (hasStaleOrPartial) {
                 hoverContent.appendMarkdown(`\n\n> ⚠️ **Warning:** Some files containing this tag have unsaved syntax errors or are currently unreachable. The scenario count might be inaccurate.`);
             }
 
             if (this.environmentIndex) {
-                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
+                let envSymbols: EnvironmentSymbol[] = [];
+                try {
+                    envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
+                } catch {
+                    envSymbols = [];
+                }
+                if (token?.isCancellationRequested) {
+                    return undefined;
+                }
                 if (envSymbols.length > 0) {
+                    const sortedEnv = [...envSymbols].sort((a, b) => {
+                        const uriA = ResourceIdentity.getCanonicalUriString(a.uri);
+                        const uriB = ResourceIdentity.getCanonicalUriString(b.uri);
+                        if (uriA !== uriB) return uriA < uriB ? -1 : 1;
+                        if (a.line !== b.line) return a.line - b.line;
+                        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+                    });
                     hoverContent.supportThemeIcons = true;
                     hoverContent.appendMarkdown(`\n\n---\n\n**Behave Hooks & Fixtures (\`environment.py\`)**\n\n`);
-                    for (const sym of envSymbols) {
+                    for (const sym of sortedEnv) {
                         const link = SourceLocationPresenter.formatMarkdownLink(sym.uri, sym.line + 1);
                         const badge = sym.kind === 'fixture' ? '$(plug) `@fixture`' : '$(zap) hook';
                         hoverContent.appendMarkdown(`- ${badge} **\`${sym.name}\`** — ${link}\n`);
@@ -98,7 +135,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 }
             }
 
-            return new vscode.Hover(hoverContent);
+            return new vscode.Hover(hoverContent, tagRange);
         }
 
         // Next, check if hovering over a Scenario Outline Examples data table row
@@ -106,45 +143,29 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         if (lineText.trim().startsWith('|')) {
             try {
                 const { document: docAST } = await astRepository.getAST(document);
+                if (token?.isCancellationRequested) {
+                    return undefined;
+                }
                 const preview = buildScenarioOutlineRowPreview(docAST, position.line);
                 if (preview) {
                     const md = new vscode.MarkdownString();
                     md.appendMarkdown(`**${preview.title}**\n\n`);
                     md.appendCodeblock(preview.rendered, 'gherkin');
-                    return new vscode.Hover(md);
+                    return new vscode.Hover(md, document.lineAt(position.line).range);
                 }
             } catch {
                 // Fall through if AST cannot be parsed
             }
         }
 
-        // Otherwise, check if hovering over a step
-        const dialect = dialectService.getDialect(document);
-        const match = lineText.match(dialectService.getStepRegex(dialect));
-
-        if (!match) {
+        // Otherwise, resolve the Gherkin step using the shared dialect-aware resolver
+        const resolved = await resolveFeatureStepAtPosition(document, position, this.symbolCache, token);
+        if (!resolved || token?.isCancellationRequested) {
             return undefined;
         }
 
-
-        if (_token.isCancellationRequested) {
-            return undefined;
-        }
-
-        const stepText = match[2].trim();
-        const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
-        const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
-        if (_token.isCancellationRequested) {
-            return undefined;
-        }
-
-        const resolution = await resolveOutlineStepWithMatcher(
-            stepText,
-            semanticType,
-            (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
-            scenario
-        );
-        const stepDefs: StepDefinition[] = [...resolution.uniqueDefinitions];
+        const { stepText, semanticType, stepRange, resolution } = resolved;
+        const stepDefs: StepDefinition[] = [...resolved.uniqueDefinitions];
 
         const hasOutlineSummary =
             resolution.rowOutcomes.length > 0 &&
@@ -154,12 +175,17 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 resolution.expansion.isIncomplete ||
                 stepDefs.length > 1);
 
-        const unsupportedInScope =
-            stepDefs.length === 0 && typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
-                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType)
-                : [];
+        let unsupportedInScope: StepDefinition[] = [];
+        if (stepDefs.length === 0 && typeof this.symbolCache.getUnsupportedStepDefinitions === 'function') {
+            try {
+                unsupportedInScope = [...await this.symbolCache.getUnsupportedStepDefinitions(semanticType, document.uri)]
+                    .sort(compareStepDefinitions);
+            } catch {
+                unsupportedInScope = [];
+            }
+        }
 
-        if (_token.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length === 0)) {
+        if (token?.isCancellationRequested || (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length === 0)) {
             return undefined; // No underlying implementation found
         }
 
@@ -182,7 +208,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             if (unsupportedInScope.length > 5) {
                 hoverContent.appendMarkdown(`- _...and ${unsupportedInScope.length - 5} more_\n`);
             }
-            return new vscode.Hover(hoverContent);
+            return new vscode.Hover(hoverContent, stepRange);
         }
 
         if (hasOutlineSummary) {
@@ -225,15 +251,17 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 hoverContent.appendMarkdown(`\n\n---\n\n`);
             }
 
-            const line = stepDef.decoratorRange ? stepDef.decoratorRange.start.line + 1 : 1;
-            const displayLink = SourceLocationPresenter.formatMarkdownLink(stepDef.uri, line);
+            const startLine = stepDef.decoratorRange ? stepDef.decoratorRange.start.line + 1 : 1;
+            const endLine = stepDef.decoratorRange ? stepDef.decoratorRange.end.line + 1 : startLine;
+            const displayLink = SourceLocationPresenter.formatMarkdownLink(stepDef.uri, startLine);
+            const spanNote = endLine > startLine ? ` (lines ${startLine}-${endLine})` : '';
             
             let icon = 'symbol-function';
             if (stepDef.type === 'given') icon = 'symbol-event';
             else if (stepDef.type === 'when') icon = 'symbol-method';
             else if (stepDef.type === 'then') icon = 'symbol-constant';
 
-            hoverContent.appendMarkdown(`$(${icon}) **${stepDef.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink} &nbsp;•&nbsp; $(gear) \`${stepDef.matcherType}\`\n\n`);
+            hoverContent.appendMarkdown(`$(${icon}) **${stepDef.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink}${spanNote} &nbsp;•&nbsp; $(gear) \`${stepDef.matcherType}\`\n\n`);
             
             if (!stepDef.evaluable) {
                 hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${stepDef.compilationError || 'Dynamic expression is not supported'}\n\n`);
@@ -243,8 +271,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
             
             if (stepDef.rawPattern) {
-                const quote = stepDef.rawPattern.includes('\n') ? '"""' : "'";
-                hoverContent.appendCodeblock(`@${stepDef.type}(${quote}${stepDef.rawPattern}${quote})\ndef ${stepDef.functionName || 'step_impl'}(context, ...):`, 'python');
+                hoverContent.appendCodeblock(formatDecoratorPreview(stepDef), 'python');
             }
 
             // Add the docstring safely
@@ -254,6 +281,6 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
         }
 
-        return new vscode.Hover(hoverContent);
+        return new vscode.Hover(hoverContent, stepRange);
     }
 }
