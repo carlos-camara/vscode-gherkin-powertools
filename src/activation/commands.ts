@@ -15,6 +15,7 @@ import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { ImpactReport } from '../impactAnalysis';
 import { parseGherkin } from '../parser';
 import { getUriBaseName, isFeatureResourceUri, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
+import { createWorkspaceScopePredicate } from '../utils/workspaceScope';
 
 /**
  * Resolves the exact 1-based Behave target line (Scenario, Scenario Outline, or
@@ -337,9 +338,11 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 return;
             }
 
-            const targetUris = token
+            const foundTargetUris = token
                 ? await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**', undefined, token)
                 : await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**');
+            const scopePredicate = createWorkspaceScopePredicate(sourceDoc.uri);
+            const targetUris = scopePredicate ? foundTargetUris.filter(scopePredicate) : foundTargetUris;
             if (token?.isCancellationRequested) return;
             if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
                 vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
@@ -376,6 +379,12 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 await sourceDoc.save();
                 const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
                 await targetDoc.save();
+                if (typeof symbolCache?.updateFile === 'function') {
+                    await symbolCache.updateFile(selectedTarget.uri);
+                }
+                if (typeof eventBus?.publish === 'function') {
+                    eventBus.publish({ type: 'stepFileChanged', uri: selectedTarget.uri });
+                }
             } else {
                 vscode.window.showWarningMessage('Could not apply step extraction edit. The document may be read-only or have changed.');
             }

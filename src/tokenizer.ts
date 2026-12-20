@@ -38,7 +38,24 @@ function hasFStringInterpolation(text: string): boolean {
     return strippedEscapes.includes('{') || strippedEscapes.includes('}');
 }
 
+export interface ParsedPythonDecoratorsResult {
+    readonly decorators: TokenizedDecorator[];
+    readonly activeMatcher: StepMatcherType;
+}
+
 export function parsePythonDecorators(content: string): TokenizedDecorator[] {
+    return parsePythonDecoratorsWithContext(content).decorators;
+}
+
+/**
+ * Returns the Behave step matcher active at the end of a Python file
+ * (defaults to `'parse'` when no `use_step_matcher(...)` call is present).
+ */
+export function detectActiveStepMatcher(content: string): StepMatcherType {
+    return parsePythonDecoratorsWithContext(content).activeMatcher;
+}
+
+export function parsePythonDecoratorsWithContext(content: string): ParsedPythonDecoratorsResult {
     const decorators: TokenizedDecorator[] = [];
     const len = content.length;
     let line = 0;
@@ -391,7 +408,10 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
         }
     }
 
-    return decorators;
+    return {
+        decorators,
+        activeMatcher: currentMatcher ?? 'parse'
+    };
 
     function skipStringLiteral() {
         const quoteChar = content[i];

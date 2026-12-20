@@ -11,6 +11,7 @@ import {
 } from './cache';
 import { escapeRegexLiteral, unescapePythonStringLiteral } from './stepMatcher';
 import {
+    detectActiveStepMatcher,
     parsePythonDecorators,
     TokenizedDecorator,
     PythonQuoteDelimiter,
@@ -20,6 +21,14 @@ import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
 import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
+import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import {
+    encodeTripleSingleQuotedBody,
+    generateStepFunctionName,
+    hasExistingStepDefinition,
+    resolveUniquePythonFunctionName,
+    serializeToPythonRegexLiteral
+} from './utils/stepDefinitionGenerator';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 
 const OUTLINE_PLACEHOLDER_PATTERN = /<[^<>\s][^<>]*>/;
@@ -124,18 +133,42 @@ export function resolveDialectStepTextSpan(
 }
 
 /**
- * Formats a string as a syntactically valid Python single- or double-quoted string literal.
+ * Formats a string as a syntactically valid Python single- or double-quoted string literal,
+ * escaping backslashes, quotes, newlines, and control characters so arbitrary text cannot
+ * break Python syntax or inject code.
  */
 export function formatPythonStringLiteral(value: string, isRaw: boolean = false): string {
-    const prefix = isRaw ? 'r' : '';
+    if (isRaw) {
+        const hasUnsafeControl = /[\x00-\x1F\x7F-\x9F\u2028\u2029]/.test(value);
+        if (!hasUnsafeControl && !hasOddTrailingBackslashes(value)) {
+            if (!value.includes("'")) {
+                return `r'${value}'`;
+            }
+            if (!value.includes('"')) {
+                return `r"${value}"`;
+            }
+        }
+        // Raw string syntax cannot represent this value safely; fall back to an escaped literal.
+    }
+
+    const escapeControlAndSlashes = (input: string): string =>
+        input
+            .replace(/\\/g, '\\\\')
+            .replace(/\n/g, '\\n')
+            .replace(/\r/g, '\\r')
+            .replace(/\t/g, '\\t')
+            .replace(/[\x00-\x1F\x7F-\x9F]/g, char => '\\x' + ('00' + char.charCodeAt(0).toString(16)).slice(-2))
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+
     if (!value.includes("'")) {
-        return `${prefix}'${value}'`;
+        return `'${escapeControlAndSlashes(value)}'`;
     }
     if (!value.includes('"')) {
-        return `${prefix}"${value}"`;
+        return `"${escapeControlAndSlashes(value)}"`;
     }
-    const escaped = value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    return `${prefix}'${escaped}'`;
+    const escaped = escapeControlAndSlashes(value).replace(/'/g, "\\'");
+    return `'${escaped}'`;
 }
 
 export interface EncodedPythonPatternEdit {
@@ -751,6 +784,14 @@ export class StepRefactoringService {
         if (token?.isCancellationRequested) {
             return undefined;
         }
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage('Workspace Trust is required to extract or modify Python step definitions.');
+            return undefined;
+        }
+        const cleanNewName = newName.replace(/[\r\n]+/g, ' ').trim();
+        if (!cleanNewName) {
+            return undefined;
+        }
         const initialDocVersion = document.version;
         if (StepRefactoringService.isDocumentStale(document, initialDocVersion)) {
             return undefined;
@@ -785,7 +826,7 @@ export class StepRefactoringService {
         const leadingWhitespaceMatch = originalText.match(/^([ \t]*)/);
         const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
         const separator = featureKeyword.endsWith("'") ? '' : ' ';
-        const newStepLine = `${leadingWhitespace}${featureKeyword}${separator}${newName}`;
+        const newStepLine = `${leadingWhitespace}${featureKeyword}${separator}${cleanNewName}`;
         edit.replace(document.uri, range, newStepLine);
 
         // 3. Create Python stub
@@ -804,11 +845,34 @@ export class StepRefactoringService {
             ) {
                 return undefined;
             }
-            let newPyCode = `\n\n@${keyword}('${newName}')\ndef step_impl(context):\n    context.execute_steps(u'''\n`;
-            
-            // Indent the original text for the triple-quoted string
-            const indentedOriginal = originalText.split('\n').map(line => `        ${line.trim()}`).join('\n');
-            newPyCode += indentedOriginal + `\n    ''')\n`;
+            const pyContent = typeof pyDoc.getText === 'function' ? pyDoc.getText() : '';
+            const activeMatcher = detectActiveStepMatcher(pyContent);
+            const effectiveMatcher = activeMatcher === 're' || activeMatcher === 'cfparse' ? activeMatcher : 'parse';
+            const effectivePattern = effectiveMatcher === 're'
+                ? `^${escapeRegexLiteral(cleanNewName)}$`
+                : cleanNewName.replace(/\{/g, '{{').replace(/\}/g, '}}');
+
+            if (hasExistingStepDefinition(pyContent, effectivePattern, keyword, effectiveMatcher, cleanNewName)) {
+                vscode.window.showWarningMessage(
+                    `A matching @${keyword} step definition already exists in ${SourceLocationPresenter.formatShort(targetPythonUri)}.`
+                );
+                return undefined;
+            }
+
+            const decoratorLiteral = effectiveMatcher === 're'
+                ? serializeToPythonRegexLiteral(effectivePattern)
+                : formatPythonStringLiteral(effectivePattern, false);
+            const funcName = resolveUniquePythonFunctionName(generateStepFunctionName(cleanNewName), pyContent);
+
+            // Indent and safely escape the original text for the triple-quoted string
+            const indentedOriginal = originalText
+                .replace(/\r\n/g, '\n')
+                .replace(/\r/g, '\n')
+                .split('\n')
+                .map(line => `        ${line.trim()}`)
+                .join('\n');
+            const safeExecuteBody = encodeTripleSingleQuotedBody(indentedOriginal);
+            const newPyCode = `\n\n@${keyword}(${decoratorLiteral})\ndef ${funcName}(context):\n    context.execute_steps(u'''\n${safeExecuteBody}\n    ''')\n`;
             
             const eof = new vscode.Position(pyDoc.lineCount ?? 0, 0);
             edit.insert(targetPythonUri, eof, newPyCode);

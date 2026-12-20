@@ -3,7 +3,34 @@ import * as vscode from 'vscode';
 import { dialectService } from './dialect';
 import { discoveryService } from './discovery';
 import { diagnosticRegistry, antiPatternRegistry, RULES_REGISTRY, RuleDiagnostic } from './rules';
+import { detectActiveStepMatcher } from './tokenizer';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import {
+    buildGeneratedStepDefinition,
+    extractGeneratedStepParameters,
+    generateStepFunctionName,
+    hasExistingStepDefinition,
+    normalizePythonStepKeyword,
+    PYTHON_RESERVED_KEYWORDS,
+    resolveUniquePythonFunctionName,
+    sanitizePythonParameterName,
+    serializeToPythonRegexLiteral,
+    serializeToPythonString
+} from './utils/stepDefinitionGenerator';
+
+export {
+    buildGeneratedStepDefinition,
+    extractGeneratedStepParameters,
+    generateStepFunctionName,
+    hasExistingStepDefinition,
+    normalizePythonStepKeyword,
+    PYTHON_RESERVED_KEYWORDS,
+    resolveUniquePythonFunctionName,
+    sanitizePythonParameterName,
+    serializeToPythonRegexLiteral,
+    serializeToPythonString
+};
 
 export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
     public static readonly providedCodeActionKinds = [
@@ -534,63 +561,6 @@ export async function applySafeFixAll(
 }
 
 /**
- * Serializes arbitrary text to a safe Python string literal (e.g. u'Hello').
- */
-export function serializeToPythonString(text: string): string {
-    let escaped = text.replace(/\\/g, '\\\\');
-    escaped = escaped.replace(/'/g, "\\'");
-    escaped = escaped.replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t');
-    escaped = escaped.replace(/[\x00-\x1F\x7F-\x9F]/g, char => '\\x' + ('00' + char.charCodeAt(0).toString(16)).slice(-2));
-    return `u'${escaped}'`;
-}
-
-/**
- * Extracts parameters (quoted strings, standalone numbers) from step text.
- * Returns the modified pattern string and the list of parameter names.
- */
-function extractStepParameters(text: string): { pattern: string, funcArgs: string[] } {
-    let pattern = text;
-    const funcArgs: string[] = [];
-    let paramIndex = 1;
-
-    // 1. Extract double-quoted strings
-    pattern = pattern.replace(/"([^"\\]*(\\.[^"\\]*)*)"/g, () => {
-        const argName = `arg${paramIndex++}`;
-        funcArgs.push(argName);
-        return `"{${argName}}"`;
-    });
-
-    // 2. Extract integers/decimals (only if they are standalone)
-    // Avoid replacing numbers inside `{arg1}` markers
-    pattern = pattern.replace(/(^|[^a-zA-Z0-9_{])(\d+(?:\.\d+)?)(?=[^a-zA-Z0-9_}]|$)/g, (_match, p1) => {
-        const argName = `arg${paramIndex++}`;
-        funcArgs.push(argName);
-        return `${p1}{${argName}}`;
-    });
-
-    return { pattern, funcArgs };
-}
-
-/**
- * Generates a deterministic, valid, non-colliding Python function name.
- */
-export function generateStepFunctionName(text: string): string {
-    // Replace non-alphanumeric chars (including unicode emojis) with underscore
-    let name = text.replace(/[^a-zA-Z0-9]/g, '_');
-    // Collapse multiple underscores
-    name = name.replace(/_+/g, '_');
-    // Trim underscores from start and end
-    name = name.replace(/^_|_$/g, '');
-    name = name.toLowerCase();
-
-    // Must start with a letter or underscore
-    if (!name || /^[0-9]/.test(name)) {
-        name = 'step_' + (name || 'impl');
-    }
-    return name;
-}
-
-/**
  * Resolves the destination for a newly generated step definition file,
  * respecting stepGlobs and workspace architecture.
  */
@@ -772,15 +742,14 @@ export async function createStepDefinition(
         return undefined;
     }
 
-    let pyKeyword = keyword.toLowerCase().trim();
-    if (!['given', 'when', 'then', 'step'].includes(pyKeyword)) {
-        pyKeyword = 'step';
-    }
+    const pyKeyword = normalizePythonStepKeyword(keyword);
 
-    const pyFiles = await discoveryService.getStepFiles(token);
+    const allPyFiles = await discoveryService.getStepFiles(token);
     if (token?.isCancellationRequested) {
         return undefined;
     }
+    const scopePredicate = createWorkspaceScopePredicate(documentUri);
+    const pyFiles = scopePredicate ? allPyFiles.filter(scopePredicate) : allPyFiles;
 
     let targetUri: vscode.Uri | undefined;
     let isNewFile = false;
@@ -840,15 +809,26 @@ export async function createStepDefinition(
             return undefined;
         }
 
-        const { pattern, funcArgs } = extractStepParameters(stepText);
-        const safeString = serializeToPythonString(pattern);
-        const baseFuncName = generateStepFunctionName(stepText);
+        const activeMatcher = detectActiveStepMatcher(fileContent);
+        const generated = buildGeneratedStepDefinition(stepText, pyKeyword, {
+            matcherType: activeMatcher,
+            existingContent: fileContent
+        });
 
-        let funcName = baseFuncName;
-        let suffix = 1;
-        while (new RegExp(`^def\\s+${funcName}\\s*\\(`, 'm').test(fileContent)) {
-            funcName = `${baseFuncName}_${suffix}`;
-            suffix++;
+        if (
+            !isNewFile &&
+            hasExistingStepDefinition(
+                fileContent,
+                generated.pattern,
+                generated.pyKeyword,
+                generated.matcherType,
+                stepText
+            )
+        ) {
+            vscode.window.showInformationMessage(
+                `A matching @${generated.pyKeyword} step definition already exists in ${SourceLocationPresenter.formatShort(targetUri)}.`
+            );
+            return undefined;
         }
 
         let snippet = '';
@@ -858,8 +838,7 @@ export async function createStepDefinition(
             snippet = fileContent.length === 0 || fileContent.endsWith('\n') ? '\n' : '\n\n';
         }
 
-        const argsString = ['context', ...funcArgs].join(', ');
-        snippet += `@${pyKeyword}(${safeString})\ndef ${funcName}(${argsString}):\n    raise NotImplementedError(${safeString})\n`;
+        snippet += generated.code;
 
         if (token?.isCancellationRequested) {
             return undefined;
@@ -918,10 +897,12 @@ export async function batchCreateStepDefinitions(
         return undefined;
     }
 
-    const pyFiles = await discoveryService.getStepFiles(token);
+    const allPyFiles = await discoveryService.getStepFiles(token);
     if (token?.isCancellationRequested) {
         return undefined;
     }
+    const scopePredicate = createWorkspaceScopePredicate(documentUri);
+    const pyFiles = scopePredicate ? allPyFiles.filter(scopePredicate) : allPyFiles;
     let targetUri: vscode.Uri | undefined;
     let isNewFile = false;
 
@@ -987,42 +968,48 @@ export async function batchCreateStepDefinitions(
             snippet = fileContent.length === 0 || fileContent.endsWith('\n') ? '\n' : '\n\n';
         }
 
-        const generatedPatterns = new Set<string>();
+        const activeMatcher = detectActiveStepMatcher(fileContent);
+        const generatedKeys = new Set<string>();
+        const reservedFuncNames = new Set<string>();
         let addedCount = 0;
 
         for (const step of steps) {
             if (token?.isCancellationRequested) {
                 return undefined;
             }
-            const { pattern, funcArgs } = extractStepParameters(step.text);
+            if (!step.text) {
+                continue;
+            }
+            const generated = buildGeneratedStepDefinition(step.text, step.keyword, {
+                matcherType: activeMatcher,
+                existingContent: fileContent,
+                reservedFuncNames
+            });
 
-            // Avoid generating duplicate patterns in the same batch or if they already exist
-            if (generatedPatterns.has(pattern)) continue;
-
-            // Check if it already exists in the file (basic check)
-            const safeString = serializeToPythonString(pattern);
-            if (fileContent.includes(safeString)) {
+            // Avoid generating duplicate patterns in the same batch or when a compatible decorator already exists
+            const batchKey = `${generated.pyKeyword}\0${generated.pattern}`;
+            const genericBatchKey = `step\0${generated.pattern}`;
+            if (generatedKeys.has(batchKey) || generatedKeys.has(genericBatchKey)) {
                 continue;
             }
 
-            generatedPatterns.add(pattern);
+            if (
+                !isNewFile &&
+                hasExistingStepDefinition(
+                    fileContent,
+                    generated.pattern,
+                    generated.pyKeyword,
+                    generated.matcherType,
+                    step.text
+                )
+            ) {
+                continue;
+            }
+
+            generatedKeys.add(batchKey);
+            reservedFuncNames.add(generated.funcName);
             addedCount++;
-
-            let pyKeyword = step.keyword.toLowerCase().trim();
-            if (!['given', 'when', 'then', 'step'].includes(pyKeyword)) {
-                pyKeyword = 'step';
-            }
-
-            const baseFuncName = generateStepFunctionName(step.text);
-            let funcName = baseFuncName;
-            let suffix = 1;
-            while (new RegExp(`^def\\s+${funcName}\\s*\\(`, 'm').test(fileContent) || snippet.includes(`def ${funcName}(`)) {
-                funcName = `${baseFuncName}_${suffix}`;
-                suffix++;
-            }
-
-            const argsString = ['context', ...funcArgs].join(', ');
-            snippet += `@${pyKeyword}(${safeString})\ndef ${funcName}(${argsString}):\n    raise NotImplementedError(${safeString})\n\n`;
+            snippet += `${generated.code}\n`;
         }
 
         if (token?.isCancellationRequested) {
