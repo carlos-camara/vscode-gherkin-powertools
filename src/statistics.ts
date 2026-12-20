@@ -585,7 +585,7 @@ export function getDashboardHtml(
             return '';
         }
         const safeLine = sanitizeNonNegativeInt(line, 0);
-        return `<a href="#" style="opacity: ${opacity}; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Go to line">↗</a>`;
+        return `<a href="#" style="opacity: ${opacity}; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Go to line ${safeLine}" aria-label="Open file at line ${safeLine}"><span aria-hidden="true">↗</span></a>`;
     };
 
     const renderAutoFixIconLink = (ruleId: string, uri: string, line: number) => {
@@ -593,7 +593,7 @@ export function getDashboardHtml(
             return '';
         }
         const safeLine = sanitizeNonNegativeInt(line, 0);
-        return `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(ruleId)}" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Fix this step automatically">🛠️</a>`;
+        return `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(ruleId)}" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Fix this step automatically" aria-label="Fix step automatically at line ${safeLine}"><span aria-hidden="true">🛠️</span></a>`;
     };
 
     const prevSnapshot = snapshots.length > 1 ? snapshots[snapshots.length - 2] : undefined;
@@ -997,6 +997,11 @@ export function getDashboardHtml(
             min-width: 0;
         }
         .metric-header {
+            width: 100%;
+            border: none;
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
             padding: 16px 20px;
             font-size: 1.05rem;
             font-weight: 600;
@@ -1245,12 +1250,39 @@ export function getDashboardHtml(
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
 
-        // Auto-scroll details elements when they open
+        function getDashboardScrollBehavior() {
+            try {
+                return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+            } catch {
+                return 'auto';
+            }
+        }
+
+        let lastDashboardAnnouncement = '';
+        let lastDashboardAnnouncementTs = 0;
+        function announceDashboardStatus(rawMessage) {
+            try {
+                const region = document.getElementById('dashboard-live-region');
+                if (!region || typeof rawMessage !== 'string') return;
+                const cleaned = rawMessage.replace(/[\\x00-\\x1F\\x7F]+/g, ' ').replace(/\\s+/g, ' ').trim();
+                if (!cleaned) return;
+                const nowTs = Date.now();
+                if (cleaned === lastDashboardAnnouncement && (nowTs - lastDashboardAnnouncementTs) < 1000) return;
+                if ((nowTs - lastDashboardAnnouncementTs) < 250) return;
+                lastDashboardAnnouncement = cleaned;
+                lastDashboardAnnouncementTs = nowTs;
+                region.textContent = cleaned;
+            } catch {
+                // Non-fatal assistive announcement
+            }
+        }
+
+        // Auto-scroll details elements when they open (honoring prefers-reduced-motion)
         document.querySelectorAll('details').forEach(detail => {
             detail.addEventListener('toggle', (e) => {
                 if (detail.open) {
                     setTimeout(() => {
-                        detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        detail.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
                     }, 50);
                 }
             });
@@ -1603,23 +1635,28 @@ export function getDashboardHtml(
             if (searchInput.value === type) {
                 searchInput.value = '';
                 applyFilters();
+                el.setAttribute('aria-pressed', 'false');
                 el.style.boxShadow = '';
                 el.style.border = '1px solid var(--glass-border)';
                 el.style.background = 'rgba(128,128,128,0.15)';
                 el.style.color = '';
+                announceDashboardStatus('Cleared anti-pattern filter');
             } else {
                 searchInput.value = type;
                 applyFilters();
                 document.querySelectorAll('.anti-pattern-badge').forEach(b => {
+                    b.setAttribute('aria-pressed', 'false');
                     b.style.boxShadow = '';
                     b.style.border = '1px solid var(--glass-border)';
                     b.style.background = 'rgba(128,128,128,0.15)';
                     b.style.color = '';
                 });
+                el.setAttribute('aria-pressed', 'true');
                 el.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
                 el.style.border = '1px solid transparent';
                 el.style.background = 'var(--vscode-button-background)';
                 el.style.color = 'var(--vscode-button-foreground)';
+                announceDashboardStatus('Filtered by ' + type);
             }
 
             if (searchContainer) {
@@ -1684,21 +1721,24 @@ export function getDashboardHtml(
     </script>
 </head>
 <body>
-    <div class="header">
+    <a href="#dashboard-main" class="gpt-skip-link">Skip to main content</a>
+    <div id="dashboard-live-region" class="gpt-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <header class="header">
         <h1>Gherkin Health</h1>
         <div class="header-controls">
             ${suppressedCount > 0 ? `<span class="badge badge-suppressed" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>` : ''}
-            <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard" aria-label="Refresh Dashboard">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-9.21l5.67-5.67"/>
                 </svg>
             </button>
             <span class="badge" style="font-size: 14px; padding: 6px 14px;">v${escapeHtml(version)}</span>
         </div>
-    </div>
+    </header>
 
-    <div class="search-container">
-        <input type="text" id="search-input" class="spotlight-search" placeholder="🔍 Search features, files, or anti-patterns...">
+    <main id="dashboard-main" tabindex="-1">
+    <div class="search-container" role="search">
+        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, or anti-patterns...">
     </div>
 
     <div class="hide-on-search">
@@ -1749,7 +1789,7 @@ export function getDashboardHtml(
     ${snapshots.length > 1 ? `
     <h2 class="section-title">Historical Trends</h2>
     <div class="premium-card" style="padding: 32px; margin-bottom: 60px;">
-        <canvas id="trendsChart" width="1000" height="250"></canvas>
+        <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
     </div>
     ` : ''}
 
@@ -1780,9 +1820,9 @@ export function getDashboardHtml(
             };
             return Object.entries(aggregated).map(([type, count]) => {
                 const emoji = emojis[type] || '⚠️';
-                return `<span class="anti-pattern-badge" data-action="filter-type" data-type="${escapeHtml(type)}" style="cursor: pointer; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
-                    <span>${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
-                </span>`;
+                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}" style="cursor: pointer; color: inherit; font-family: inherit; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                    <span aria-hidden="true">${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
+                </button>`;
             }).join('');
         })()}
     </div>
@@ -1931,14 +1971,14 @@ export function getDashboardHtml(
     <h2 class="section-title">Architecture & Size</h2>
     <div class="metrics-grid">
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>🐘</span> <span>Largest Scenarios</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-scenarios">
+                <span class="icon-title"><span aria-hidden="true">🐘</span> <span>Largest Scenarios</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-scenarios" class="metric-body">
                 ${(() => {
                     if (!metrics.largestScenarios.length) return '<div class="empty-state"><span class="emoji">🎉</span><span>No scenarios found.</span></div>';
                     const max = Math.max(...metrics.largestScenarios.map(s => s.size), 1);
@@ -1963,14 +2003,14 @@ export function getDashboardHtml(
         </div>
 
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>📚</span> <span>Largest Features</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-features">
+                <span class="icon-title"><span aria-hidden="true">📚</span> <span>Largest Features</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-features" class="metric-body">
                 ${(() => {
                     if (!metrics.largestFeatures.length) return '<div class="empty-state"><span class="emoji">🎉</span><span>No features found.</span></div>';
                     const max = Math.max(...metrics.largestFeatures.map(f => f.size), 1);
@@ -1995,14 +2035,14 @@ export function getDashboardHtml(
         </div>
 
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>🏷️</span> <span>Top Tags</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-tags">
+                <span class="icon-title"><span aria-hidden="true">🏷️</span> <span>Top Tags</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-tags" class="metric-body">
                 <div id="tags-leaderboard-container">
                     <!-- Rendered by JS -->
                 </div>
@@ -2048,6 +2088,7 @@ export function getDashboardHtml(
 
     </div>
     </div> <!-- end second hide-on-search -->
+    </main>
 
     <script nonce="${nonce}">
         const snapshots = ${safeJsonForInlineScript(snapshots)};
@@ -2182,10 +2223,13 @@ export function getDashboardHtml(
                 const panel = this.closest('.metric-panel');
                 if (panel) {
                     panel.classList.toggle('expanded');
-                    if (panel.classList.contains('expanded')) {
+                    const isExpanded = panel.classList.contains('expanded');
+                    this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                    if (isExpanded) {
+                        const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
                         setTimeout(() => {
-                            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                        }, 400); // Wait for the 0.4s CSS transition
+                            panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                        }, delay);
                     }
                 }
             });
@@ -2195,7 +2239,7 @@ export function getDashboardHtml(
             el.addEventListener('toggle', function() {
                 if (this.open) {
                     setTimeout(() => {
-                        this.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
                     }, 50);
                 }
             });

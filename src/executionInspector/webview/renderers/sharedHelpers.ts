@@ -10,6 +10,31 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         if (!msg || typeof msg !== 'object') { return; }
         vscode.postMessage(Object.assign({ protocolVersion: PROTOCOL_VERSION }, msg));
     }
+    let lastLiveAnnouncement = '';
+    let lastLiveAnnouncementTs = 0;
+    function announcePolite(rawMessage) {
+        try {
+            const region = document.getElementById('ei-live-region');
+            if (!region || typeof rawMessage !== 'string') { return; }
+            const normalized = rawMessage.replace(/[\\x00-\\x1F\\x7F]+/g, ' ').replace(/\\s+/g, ' ').trim();
+            if (!normalized) { return; }
+            const nowTs = Date.now();
+            if (normalized === lastLiveAnnouncement && (nowTs - lastLiveAnnouncementTs) < 1000) { return; }
+            if ((nowTs - lastLiveAnnouncementTs) < 250) { return; }
+            lastLiveAnnouncement = normalized;
+            lastLiveAnnouncementTs = nowTs;
+            region.textContent = normalized;
+        } catch {
+            // Live announcements are non-fatal enhancements
+        }
+    }
+    function prefersReducedMotion() {
+        try {
+            return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        } catch {
+            return false;
+        }
+    }
     let snapshot = ${serializedSnapshot};
 
     const initialUi = (snapshot && snapshot.uiState) || {};
@@ -671,9 +696,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         cellsHtml +
                         '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
                         '<td><div class="outline-row-actions">' +
-                            '<button type="button" class="btn compact" data-action="open-source"' + (rowCanNav ? ' data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeRowLine + '"' : ' disabled') + ' title="' + escAttr(navTitle) + '">' + svgIcon('file', 11) + '</button>' +
-                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + escAttr(rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
-                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + escAttr(debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="open-source"' + (rowCanNav ? ' data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeRowLine + '"' : ' disabled') + ' title="' + escAttr(navTitle) + '" aria-label="' + escAttr('Open source for row #' + (entry.rowIdx + 1) + ': ' + navTitle) + '">' + svgIcon('file', 11) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + escAttr(rerunTitle) + '" aria-label="' + escAttr('Rerun row #' + (entry.rowIdx + 1) + ': ' + rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
+                            '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + escAttr(debugTitle) + '" aria-label="' + escAttr('Debug row #' + (entry.rowIdx + 1) + ': ' + debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
                         '</div></td>' +
                     '</tr>';
                 }).join('');
@@ -684,7 +709,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
                     '</div>' +
                     '<div class="outline-table-wrap">' +
-                        '<table class="outline-table" role="grid" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
+                        '<table class="outline-table" role="grid" aria-label="' + escAttr('Scenario Outline Results: ' + block.groupName) + '" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
                             '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col">Duration</th><th scope="col">Actions</th></tr></thead>' +
                             '<tbody>' + rowsHtml + '</tbody>' +
                         '</table>' +
@@ -836,13 +861,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         if (runs.length > 0 && run) {
             const triggerTitle = 'Run #' + run.sequenceNumber + ' · ' + run.name + ' (' + runStatusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')';
             const menuItemsHtml = ui.runPickerOpen
-                ? '<div class="run-picker-menu" role="listbox" aria-label="Execution history">' +
+                ? '<div id="run-picker-listbox" class="run-picker-menu" role="listbox" aria-label="Execution history">' +
                     runs.map((r, idx) => {
                         const isSel = r.id === run.id;
                         const rFail = r.counts.failedTotal;
                         const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
-                        return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '">' +
+                        return '<button type="button" role="option" tabindex="' + (isSel ? '0' : '-1') + '" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '">' +
                             '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" title="' + escAttr(runStatusLabel(r.status)) + '" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
@@ -868,7 +893,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 : '';
 
             pickerHtml = '<div class="run-picker-wrap">' +
-                '<button type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" title="' + escAttr(triggerTitle) + '">' +
+                '<button id="run-picker-trigger" type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-controls="run-picker-listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" aria-label="' + escAttr('Select execution run: ' + triggerTitle) + '" title="' + escAttr(triggerTitle) + '">' +
                     '<span class="run-dot ' + safeCssToken(run.status) + '" aria-hidden="true">' + statusSymbol(run.status) + '</span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
                     '<span class="run-picker-name">' + esc(run.name) + '</span>' +
@@ -886,9 +911,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 (run && run.isHistorical ? '<span class="meta-pill historical" title="Viewing a retained in-memory historical run">History</span>' : '') +
             '</div>' +
             '<nav class="bar-center" aria-label="Inspector sections">' +
-                '<div class="segmented-control" role="tablist">' +
+                '<div class="segmented-control" role="tablist" aria-label="Execution Inspector views">' +
                     tabDef.map(t =>
-                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
+                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" tabindex="' + (activeTab === t.id ? '0' : '-1') + '" aria-controls="ei-main-slot" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
                             '<span>' + esc(t.label) + '</span>' +
                             (t.badge ? '<span class="seg-badge' + (t.isFail ? ' has-failures' : '') + '">' + esc(t.badge) + '</span>' : '') +
                         '</button>'

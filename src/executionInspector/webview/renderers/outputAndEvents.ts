@@ -131,7 +131,7 @@ export function getOutputAndEventsScript(): string {
         if (!toolbarSlot || !mainSlot || !mainContent || !outputSlot) {
             app.innerHTML =
                 '<div id="ei-toolbar-slot" class="ei-slot-contents"></div>' +
-                '<main id="ei-main-slot" class="main-content" role="tabpanel"><div id="ei-main-content" class="content-wrap"></div></main>' +
+                '<main id="ei-main-slot" class="main-content" role="tabpanel" aria-labelledby="tab-overview" tabindex="-1"><div id="ei-main-content" class="content-wrap"></div></main>' +
                 '<div id="ei-output-slot" class="ei-slot-contents"></div>';
             toolbarSlot = document.getElementById('ei-toolbar-slot');
             mainSlot = document.getElementById('ei-main-slot');
@@ -219,6 +219,9 @@ export function getOutputAndEventsScript(): string {
 
         const run = snapshot.selectedRun || null;
         const curTab = snapshot.selection.tab || 'overview';
+        if (slots.mainSlot && typeof slots.mainSlot.setAttribute === 'function') {
+            slots.mainSlot.setAttribute('aria-labelledby', 'tab-' + curTab);
+        }
         const curRunId = run ? run.id : null;
         const sameContext = lastRenderedTab === curTab && lastRenderedRunId === curRunId;
         if (!sameContext) {
@@ -564,7 +567,20 @@ export function getOutputAndEventsScript(): string {
         switch (action) {
             case 'toggle-run-picker': {
                 ui.runPickerOpen = !ui.runPickerOpen;
-                render();
+                render({ onlySlot: 'toolbar' });
+                if (ui.runPickerOpen) {
+                    const selectedOpt = document.querySelector('#run-picker-listbox [role="option"][aria-selected="true"]')
+                        || document.querySelector('#run-picker-listbox [role="option"]');
+                    if (selectedOpt && typeof selectedOpt.focus === 'function') {
+                        selectedOpt.focus();
+                    }
+                    announcePolite('Execution history menu opened');
+                } else {
+                    const triggerBtn = document.getElementById('run-picker-trigger');
+                    if (triggerBtn && typeof triggerBtn.focus === 'function') {
+                        triggerBtn.focus();
+                    }
+                }
                 break;
             }
             case 'choose-run': {
@@ -577,8 +593,13 @@ export function getOutputAndEventsScript(): string {
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
                     postToHost({ type: 'selectRun', runId });
+                    announcePolite('Selected execution run');
                 }
                 render();
+                const triggerBtn = document.getElementById('run-picker-trigger');
+                if (triggerBtn && typeof triggerBtn.focus === 'function') {
+                    triggerBtn.focus();
+                }
                 break;
             }
             case 'reset-timeline-filters': {
@@ -594,6 +615,7 @@ export function getOutputAndEventsScript(): string {
                     snapshot.selection.tab = tab;
                     postToHost({ type: 'selectTab', tab });
                     render();
+                    announcePolite('Switched to ' + tab + ' tab');
                 }
                 break;
             }
@@ -723,6 +745,13 @@ export function getOutputAndEventsScript(): string {
                 snapshot.selection.showOutput = next;
                 postToHost({ type: 'toggleOutput', showOutput: next });
                 render();
+                announcePolite(next ? 'Execution output drawer opened' : 'Execution output drawer closed');
+                if (!next) {
+                    const outToggleBtn = document.querySelector('#ei-toolbar-slot [data-action="toggle-output"]');
+                    if (outToggleBtn && typeof outToggleBtn.focus === 'function') {
+                        outToggleBtn.focus();
+                    }
+                }
                 break;
             }
             case 'open-testing-view':
@@ -982,6 +1011,7 @@ export function getOutputAndEventsScript(): string {
                 const label = target.getAttribute('data-label') || 'Text';
                 flashCopiedButton(target);
                 postToHost({ type: 'copyText', text, label });
+                announcePolite(label + ' copied');
                 break;
             }
             case 'rerun-scenario': {
@@ -1106,21 +1136,122 @@ export function getOutputAndEventsScript(): string {
         }
     });
 
-    // Keyboard shortcuts (1/2/3 tabs, / focus search, ArrowLeft/ArrowRight on segmented control)
+    // Keyboard shortcuts & accessible focus management (no focus traps)
     document.addEventListener('keydown', (e) => {
         const target = e.target;
         const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
         const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
 
-        if (e.key === 'Escape' && ui.runPickerOpen) {
-            ui.runPickerOpen = false;
-            render({ onlySlot: 'toolbar' });
-            return;
+        // 1. Run-picker listbox keyboard navigation (ArrowUp/Down/Home/End/Escape/Tab)
+        if (ui.runPickerOpen) {
+            const listbox = document.getElementById('run-picker-listbox');
+            const options = listbox && typeof listbox.querySelectorAll === 'function'
+                ? Array.from(listbox.querySelectorAll('[role="option"]'))
+                : [];
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                ui.runPickerOpen = false;
+                render({ onlySlot: 'toolbar' });
+                const triggerBtn = document.getElementById('run-picker-trigger');
+                if (triggerBtn && typeof triggerBtn.focus === 'function') {
+                    triggerBtn.focus();
+                }
+                announcePolite('Execution history menu closed');
+                return;
+            }
+            if (e.key === 'Tab') {
+                // Close menu smoothly on Tab instead of creating a focus trap
+                ui.runPickerOpen = false;
+                render({ onlySlot: 'toolbar' });
+                return;
+            }
+            if (options.length > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
+                e.preventDefault();
+                const curOptIdx = Math.max(0, options.indexOf(target));
+                let nextOptIdx = curOptIdx;
+                if (e.key === 'ArrowDown') {
+                    nextOptIdx = (curOptIdx + 1) % options.length;
+                } else if (e.key === 'ArrowUp') {
+                    nextOptIdx = (curOptIdx - 1 + options.length) % options.length;
+                } else if (e.key === 'Home') {
+                    nextOptIdx = 0;
+                } else if (e.key === 'End') {
+                    nextOptIdx = options.length - 1;
+                }
+                options.forEach((opt, i) => opt.setAttribute('tabindex', i === nextOptIdx ? '0' : '-1'));
+                if (options[nextOptIdx] && typeof options[nextOptIdx].focus === 'function') {
+                    options[nextOptIdx].focus();
+                }
+                return;
+            }
         }
+
+        // 2. Escape dismisses visible hover/focus tooltip (WCAG 1.4.13) or closes output drawer returning focus
+        if (e.key === 'Escape') {
+            const pop = document.getElementById('map-popover');
+            if (pop && pop.classList && pop.classList.contains('visible')) {
+                e.preventDefault();
+                hideMapPopover();
+                return;
+            }
+            const inOutputDrawer = target && typeof target.closest === 'function' ? target.closest('.output-drawer') : null;
+            if (inOutputDrawer && snapshot.selection && snapshot.selection.showOutput) {
+                e.preventDefault();
+                snapshot.selection.showOutput = false;
+                postToHost({ type: 'toggleOutput', showOutput: false });
+                render();
+                const outToggleBtn = document.querySelector('#ei-toolbar-slot [data-action="toggle-output"]');
+                if (outToggleBtn && typeof outToggleBtn.focus === 'function') {
+                    outToggleBtn.focus();
+                }
+                announcePolite('Execution output drawer closed');
+                return;
+            }
+        }
+
         if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
             // Accessible keyboard navigation inside Scenario Outline Results grid
             const outlineRowEl = target && typeof target.closest === 'function' ? target.closest('[data-outline-nav-row="1"]') : null;
             if (outlineRowEl && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
+                const actionButtonEl = target && typeof target.closest === 'function' ? target.closest('.outline-row-actions button') : null;
+                if (actionButtonEl) {
+                    const rowButtons = Array.from(outlineRowEl.querySelectorAll('.outline-row-actions button:not(:disabled)'));
+                    const btnIdx = rowButtons.indexOf(actionButtonEl);
+                    if (e.key === 'Escape') {
+                        e.preventDefault();
+                        if (typeof outlineRowEl.focus === 'function') {
+                            outlineRowEl.focus();
+                        }
+                        return;
+                    }
+                    if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && rowButtons.length > 0 && btnIdx >= 0) {
+                        e.preventDefault();
+                        if (e.key === 'ArrowLeft' && btnIdx === 0) {
+                            if (typeof outlineRowEl.focus === 'function') {
+                                outlineRowEl.focus();
+                            }
+                        } else {
+                            const nextBtnIdx = e.key === 'ArrowRight'
+                                ? Math.min(rowButtons.length - 1, btnIdx + 1)
+                                : Math.max(0, btnIdx - 1);
+                            if (rowButtons[nextBtnIdx] && typeof rowButtons[nextBtnIdx].focus === 'function') {
+                                rowButtons[nextBtnIdx].focus();
+                            }
+                        }
+                        return;
+                    }
+                    // Allow native Enter / Space activation on row action buttons without hijacking
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        return;
+                    }
+                } else if (e.key === 'ArrowRight') {
+                    const firstEnabledBtn = outlineRowEl.querySelector('.outline-row-actions button:not(:disabled)');
+                    if (firstEnabledBtn && typeof firstEnabledBtn.focus === 'function') {
+                        e.preventDefault();
+                        firstEnabledBtn.focus();
+                        return;
+                    }
+                }
                 const run = snapshot.selectedRun;
                 const activeSc = getSelectedScenario(run, false);
                 const activeOutline = getActiveOutlineView(run, activeSc);
@@ -1248,15 +1379,25 @@ export function getOutputAndEventsScript(): string {
         const current = target.getAttribute('data-tab');
         const idx = order.indexOf(current);
         if (idx === -1) { return; }
-        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
-            const nextIdx = e.key === 'ArrowRight' ? (idx + 1) % order.length : (idx - 1 + order.length) % order.length;
+            let nextIdx = idx;
+            if (e.key === 'ArrowRight') {
+                nextIdx = (idx + 1) % order.length;
+            } else if (e.key === 'ArrowLeft') {
+                nextIdx = (idx - 1 + order.length) % order.length;
+            } else if (e.key === 'Home') {
+                nextIdx = 0;
+            } else if (e.key === 'End') {
+                nextIdx = order.length - 1;
+            }
             const nextTab = order[nextIdx];
             snapshot.selection.tab = nextTab;
             postToHost({ type: 'selectTab', tab: nextTab });
             render();
             const nextBtn = document.getElementById('tab-' + nextTab);
             if (nextBtn) { nextBtn.focus(); }
+            announcePolite('Switched to ' + nextTab + ' tab');
         }
     });
 

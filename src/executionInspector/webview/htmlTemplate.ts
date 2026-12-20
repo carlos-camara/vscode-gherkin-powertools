@@ -63,7 +63,9 @@ ${styles}
 </style>
 </head>
 <body>
-<div id="app" class="app-shell" role="application" aria-label="Gherkin Execution Inspector"></div>
+<a href="#ei-main-slot" class="gpt-skip-link">Skip to main content</a>
+<div id="app" class="app-shell"></div>
+<div id="ei-live-region" class="gpt-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="map-popover" class="map-popover" role="tooltip" aria-hidden="true"></div>
 <script nonce="${safeNonce}">
 ${script}
