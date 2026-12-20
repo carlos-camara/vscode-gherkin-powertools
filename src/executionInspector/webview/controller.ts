@@ -21,6 +21,7 @@ import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
+import { requireWorkspaceTrust } from '../../utils/workspaceTrust';
 import { dialectService } from '../../dialect';
 import {
     ExecutionSidebarVisibilitySource,
@@ -97,6 +98,19 @@ export class ExecutionInspectorController implements vscode.Disposable {
             this.store.onDidChange((event) => this.handleStoreChange(event)),
             this.store.onDidChangeSelection(() => this.handleSelectionOrVisibilityChange())
         );
+        if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+            this.disposables.push(
+                vscode.workspace.onDidGrantWorkspaceTrust(() => {
+                    if (this.disposed) {
+                        return;
+                    }
+                    this.dirtyData = true;
+                    if (this.panel?.visible) {
+                        this.pushUpdateImmediate();
+                    }
+                })
+            );
+        }
         if (this.sidebarVisibility) {
             this.disposables.push(
                 this.sidebarVisibility.onDidChangeVisibility((visible) => {
@@ -807,8 +821,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             }
 
             case 'rerunFailed': {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+                if (!requireWorkspaceTrust('execution')) {
                     return;
                 }
                 const run = this.store.getRun(msg.runId);
@@ -857,8 +870,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             }
 
             case 'rerunRun': {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+                if (!requireWorkspaceTrust('execution')) {
                     return;
                 }
                 const run = this.store.getRun(msg.runId);
@@ -920,8 +932,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
             case 'rerunScenario':
             case 'debugScenario': {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+                if (!requireWorkspaceTrust(msg.type === 'debugScenario' ? 'debug' : 'execution')) {
                     return;
                 }
                 const run = this.store.getRun(msg.runId);

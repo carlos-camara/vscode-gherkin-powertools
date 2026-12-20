@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { logger } from '../logger';
 import { parseArgsStringToVector } from '../execution';
+import { isWorkspaceTrusted } from '../utils/workspaceTrust';
 
 /**
  * Executes all state cleanup and configuration migrations required 
@@ -49,7 +50,11 @@ export async function migrateLegacyExecutionSettings(): Promise<void> {
         }
     };
 
-    // Migrate in order of priority to ensure all overrides are migrated
+    // Migrate global settings unconditionally; only migrate workspace settings when trusted.
     await migrateTarget(inspection.globalValue, vscode.ConfigurationTarget.Global);
-    await migrateTarget(inspection.workspaceValue, vscode.ConfigurationTarget.Workspace);
+    if (isWorkspaceTrusted()) {
+        await migrateTarget(inspection.workspaceValue, vscode.ConfigurationTarget.Workspace);
+    } else if (inspection.workspaceValue !== undefined) {
+        logger.info('Deferred workspace behave.command migration until Workspace Trust is granted.');
+    }
 }

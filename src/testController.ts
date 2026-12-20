@@ -33,6 +33,7 @@ import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
 import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
+import { requireWorkspaceTrust } from './utils/workspaceTrust';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -1010,8 +1011,7 @@ export class GherkinTestController {
     public async rerunTargets(
         targets: Array<{ uri: vscode.Uri; line?: number }>
     ): Promise<{ executed: boolean; resolvedCount: number; skippedCount: number; reason?: string }> {
-        if (!vscode.workspace.isTrusted) {
-            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+        if (!requireWorkspaceTrust('execution')) {
             return { executed: false, resolvedCount: 0, skippedCount: targets.length, reason: 'Workspace is untrusted.' };
         }
         if (targets.length === 0) {
@@ -1071,8 +1071,7 @@ export class GherkinTestController {
      * previously recorded run after re-validating every source target on disk.
      */
     public async rerunRun(runId: string): Promise<{ executed: boolean; reason?: string }> {
-        if (!vscode.workspace.isTrusted) {
-            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+        if (!requireWorkspaceTrust('execution')) {
             return { executed: false, reason: 'Workspace is untrusted.' };
         }
         const origin = this.runOriginItems.get(runId);
@@ -1146,11 +1145,9 @@ export class GherkinTestController {
         line: number | undefined,
         mode: 'run' | 'debug'
     ): Promise<{ executed: boolean; reason?: string }> {
-        if (!vscode.workspace.isTrusted) {
-            vscode.window.showWarningMessage('Test execution disabled in untrusted workspace.');
+        if (!requireWorkspaceTrust(mode === 'debug' ? 'debug' : 'execution')) {
             return { executed: false, reason: 'Workspace is untrusted.' };
         }
-
         const resolved = await this.resolveLiveTargetItem(uri, line);
         if (!resolved.ok) {
             return { executed: false, reason: resolved.reason };
@@ -1364,8 +1361,7 @@ export class GherkinTestController {
         token: vscode.CancellationToken,
         mode: 'run' | 'debug' | 'edit'
     ): Promise<boolean> {
-        if (!vscode.workspace.isTrusted) {
-            vscode.window.showWarningMessage("Test execution disabled in untrusted workspace.");
+        if (!requireWorkspaceTrust(mode === 'debug' ? 'debug' : 'execution')) {
             return false;
         }
 

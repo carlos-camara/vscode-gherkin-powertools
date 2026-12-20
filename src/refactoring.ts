@@ -30,6 +30,7 @@ import {
     serializeToPythonRegexLiteral
 } from './utils/stepDefinitionGenerator';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import { requireWorkspaceTrust } from './utils/workspaceTrust';
 
 const OUTLINE_PLACEHOLDER_PATTERN = /<[^<>\s][^<>]*>/;
 const OUTLINE_PLACEHOLDER_ATOM = '<[^<>\\s][^<>]*>';
@@ -784,8 +785,7 @@ export class StepRefactoringService {
         if (token?.isCancellationRequested) {
             return undefined;
         }
-        if (!vscode.workspace.isTrusted) {
-            vscode.window.showWarningMessage('Workspace Trust is required to extract or modify Python step definitions.');
+        if (!requireWorkspaceTrust('refactoring')) {
             return undefined;
         }
         const cleanNewName = newName.replace(/[\r\n]+/g, ' ').trim();

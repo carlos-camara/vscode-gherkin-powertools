@@ -3,6 +3,7 @@ import * as path from 'path';
 import { ConfigurationService } from '../configuration';
 import { resolvePathUnderWorkspaceUri } from '../utils/remoteEnvironment';
 import { getUriBaseName } from '../utils/sourceNavigation';
+import { getWorkspaceTrustMessage, isWorkspaceTrusted } from '../utils/workspaceTrust';
 import {
     classifyRunnerOutputFailure,
     runBehaveForTestRun
@@ -516,6 +517,22 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
     }
 
     public async runTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
+        if (!isWorkspaceTrusted()) {
+            const msg = getWorkspaceTrustMessage('execution');
+            context.onDiagnostic?.({
+                kind: 'spawn_error',
+                code: 'ERR_WORKSPACE_UNTRUSTED',
+                message: msg,
+                priority: 'startup'
+            });
+            context.onOutput(`\r\n\x1b[31m[Gherkin PowerTools] ${msg}\x1b[0m\r\n`);
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                missingEventsMessage: msg
+            };
+        }
         const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri);
         let capturedOutput = '';
         let executionEventsEmitted = 0;
@@ -597,6 +614,21 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
     }
 
     public async debugTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
+        if (!isWorkspaceTrusted()) {
+            const msg = getWorkspaceTrustMessage('debug');
+            context.onDiagnostic?.({
+                kind: 'spawn_error',
+                code: 'ERR_WORKSPACE_UNTRUSTED',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: 1,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                missingEventsMessage: msg
+            };
+        }
         const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri);
         let executionEventsEmitted = 0;
 

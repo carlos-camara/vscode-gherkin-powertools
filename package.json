@@ -52,7 +52,12 @@
     },
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Gherkin editing, formatting, linting, and static navigation work in Restricted Mode; Behave test execution, debugging, and workspace file modifications require a trusted workspace."
+      "description": "Gherkin editing, formatting, linting, and static navigation work in Restricted Mode; Behave test execution, debugging, and workspace file modifications require a trusted workspace.",
+      "restrictedConfigurations": [
+        "gherkinPowerTools.behave.execution",
+        "gherkinPowerTools.behave.localExecutable",
+        "gherkinPowerTools.behave.additionalArguments"
+      ]
     }
   },
   "contributes": {

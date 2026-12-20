@@ -7,6 +7,7 @@ import { formatVsCodeGlobPattern, matchesAnyGlob } from './utils/globMatcher';
 import { featureDiscoveryService } from './featureDiscovery';
 import { probeFileStat, readTextFileAsync } from './utils/asyncFs';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { isWorkspaceTrusted, requireWorkspaceTrust } from './utils/workspaceTrust';
 import { PRIMARY_PROJECT_CONFIG_FILENAME, resolveNodeProjectConfig, resolveVsCodeProjectConfig } from './projectConfigResolution';
 
 export interface OnboardingAnalysis {
@@ -401,14 +402,21 @@ export async function showOnboardingNotificationIfNeeded(
             if (hasUncovered) {
                 notificationShown = true;
                 const stepCount = analysis.uncoveredStepFiles.length;
+                const actions = isWorkspaceTrusted()
+                    ? ['⚙️ Settings', '📄 Config', '🩺 Diagnostics']
+                    : ['🩺 Diagnostics'];
+                const promptMsg = isWorkspaceTrusted()
+                    ? `Discovered ${stepCount} Python step file(s) outside stepGlobs. Update configuration?`
+                    : `Discovered ${stepCount} Python step file(s) outside stepGlobs. Trust this workspace to update configuration automatically.`;
 
             vscode.window.showInformationMessage(
-                `Discovered ${stepCount} Python step file(s) outside stepGlobs. Update configuration?`,
-                '⚙️ Settings',
-                '📄 Config',
-                '🩺 Diagnostics'
+                promptMsg,
+                ...actions
             ).then(async selection => {
                 if (selection === '⚙️ Settings') {
+                    if (!requireWorkspaceTrust('workspace_config')) {
+                        return;
+                    }
                     if (folder.uri.scheme === 'file') {
                         const vscodeDir = path.join(folder.uri.fsPath, '.vscode');
                         const settingsPath = path.join(vscodeDir, 'settings.json');
@@ -432,6 +440,9 @@ export async function showOnboardingNotificationIfNeeded(
                     }
                     vscode.window.showInformationMessage('Workspace settings updated with suggested step definitions pattern.');
                 } else if (selection === '📄 Config') {
+                    if (!requireWorkspaceTrust('workspace_config')) {
+                        return;
+                    }
                     if (folder.uri.scheme === 'file') {
                         const existingProjectConfig = await resolveNodeProjectConfig(folder.uri.fsPath);
                         const targetFileName = existingProjectConfig?.fileName || PRIMARY_PROJECT_CONFIG_FILENAME;

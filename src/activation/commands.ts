@@ -16,6 +16,7 @@ import { ImpactReport } from '../impactAnalysis';
 import { parseGherkin } from '../parser';
 import { getUriBaseName, isFeatureResourceUri, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
 import { createWorkspaceScopePredicate } from '../utils/workspaceScope';
+import { requireWorkspaceTrust, WorkspaceTrustAction } from '../utils/workspaceTrust';
 
 /**
  * Resolves the exact 1-based Behave target line (Scenario, Scenario Outline, or
@@ -108,16 +109,8 @@ interface CommandServices {
 /**
  * Utility function to enforce Workspace Trust before executing commands.
  */
-function checkWorkspaceTrust(): boolean {
-    if (!vscode.workspace.isTrusted) {
-        vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
-            if (res === "Manage Workspace Trust") {
-                vscode.commands.executeCommand("workbench.trust.manage");
-            }
-        });
-        return false;
-    }
-    return true;
+function checkWorkspaceTrust(action: WorkspaceTrustAction = 'execution'): boolean {
+    return requireWorkspaceTrust(action);
 }
 
 /**
@@ -203,7 +196,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
 
         // Custom command for creating step definitions
         vscode.commands.registerCommand('gherkinPowerTools.createStepDefinition', async (...args) => {
-            if (!checkWorkspaceTrust()) return;
+            if (!checkWorkspaceTrust('step_generation')) return;
             const uri = await createStepDefinition(...args as [string, string, vscode.Uri?, vscode.CancellationToken?]);
             if (uri) {
                 await symbolCache.updateFile(uri);
@@ -263,7 +256,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.debugScenario', async (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
-            if (!checkWorkspaceTrust()) return false;
+            if (!checkWorkspaceTrust('debug')) return false;
             const activeEditor = vscode.window.activeTextEditor;
             const finalUri = uri || activeEditor?.document.uri;
             if (!finalUri || !isFeatureResourceUri(finalUri)) {
@@ -286,7 +279,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.debugFeature', async (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
-            if (!checkWorkspaceTrust()) return false;
+            if (!checkWorkspaceTrust('debug')) return false;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
             if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to debug it.");
@@ -319,7 +312,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         // Refactoring commands
         vscode.commands.registerCommand('gherkinPowerTools.refactor.extractStep', async (token?: vscode.CancellationToken) => {
             if (token?.isCancellationRequested) return;
-            if (!checkWorkspaceTrust()) return;
+            if (!checkWorkspaceTrust('refactoring')) return;
             const editor = vscode.window.activeTextEditor;
             if (!editor) return;
             const sourceDoc = editor.document;
@@ -391,6 +384,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.refactor.renameStep', async () => {
+            if (!checkWorkspaceTrust('refactoring')) return;
             await vscode.commands.executeCommand('editor.action.rename');
         })
     ];
