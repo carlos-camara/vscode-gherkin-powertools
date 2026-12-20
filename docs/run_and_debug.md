@@ -172,6 +172,13 @@ You can choose **Just for this session** (scoped strictly in memory to the curre
 You can also choose **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` and clears that folder's session override) or **Reset to Workspace Settings** when an override is active.
 Arguments containing secret-like values (such as `api_key=...`, `token=...`, or `password=...`) are kept in volatile session memory only and are never written to Workspace Settings.
 
+### Process Execution & Argument Security
+- **Direct Executable + Argv (No Shell):** Test Explorer runs (`child_process.spawn` with `shell: false`), VS Code Task runs (`vscode.ProcessExecution`), and debug launches (`debugpy` `args` array) always pass executable and argument vectors directly without shell concatenation.
+  Spaces, quotes, shell metacharacters, and Unicode in file paths, tags, or `-D` definitions arrive unchanged at Behave without shell interpretation.
+- **Executable & Argv Policy:** Bare `PATH` executable names containing spaces or shell metacharacters, control characters, NUL bytes in arguments, and Windows `.bat`/`.cmd` wrapper scripts (blocked under `shell: false`) are rejected with actionable errors before spawning any process.
+- **Command Log & Terminal Redaction:** Debug logs, spawn error diagnostics, and `DiagnosticEngine` reports redact secret flags (`--token`, `--password`, `--api-key`, etc.), `-D key=secret` values, `Bearer`/`Basic` tokens, and credentials embedded in URLs.
+  When VS Code Task runs include sensitive arguments, terminal command echo (`presentationOptions.echo`) is automatically disabled so secrets are not printed to the Tasks terminal.
+
 ---
 
 ## Remote & Virtual Workspaces (WSL, SSH, Dev Containers, Codespaces)

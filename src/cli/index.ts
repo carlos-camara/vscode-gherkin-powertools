@@ -190,6 +190,12 @@ program.command('format')
             let targetFiles: vscode.Uri[] = [];
 
             if (files.length > 0) {
+                for (const f of files) {
+                    if (typeof f !== 'string' || f.length === 0 || f.includes('\0')) {
+                        console.error('[Error] Invalid file path argument (empty or contains NUL byte).');
+                        process.exit(2);
+                    }
+                }
                 targetFiles = files.map(f => vscode.Uri.file(path.resolve(f)));
             } else {
                 console.log('[Info] Searching for feature files...');
