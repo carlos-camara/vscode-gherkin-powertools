@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "policyOwner": "carlos-camara",
+  "failOnRuntimeSeverities": [
+    "critical",
+    "high"
+  ],
+  "failOnDevSeverities": [
+    "critical",
+    "high"
+  ],
+  "vendoredAssets": [
+    {
+      "path": "assets/vendor/chart.umd.min.js",
+      "packageName": "chart.js",
+      "sourceInNodeModules": "node_modules/chart.js/dist/chart.umd.min.js",
+      "versionHeaderPattern": "Chart\\.js v([0-9]+\\.[0-9]+\\.[0-9]+)"
+    }
+  ],
+  "exceptions": []
+}
