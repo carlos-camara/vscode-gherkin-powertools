@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  statuses: write # Required for Super-Linter to post commit statuses
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,11 +19,15 @@ jobs:
     name: Lint & Compile
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write # Required for Super-Linter to post commit statuses
     steps:
       - name: 🔍 Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: ⚙️ Setup and Build
         uses: ./.github/actions/setup-build

@@ -10,8 +10,6 @@ on:
 
 permissions:
   contents: read
-  # Required for publish-unit-test-result-action to post check runs
-  checks: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +20,10 @@ jobs:
     name: Run E2E UI Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    permissions:
+      contents: read
+      # Required for publish-unit-test-result-action to post check runs
+      checks: write
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +31,8 @@ jobs:
     steps:
       - name: 🔍 Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: ⚙️ Setup and Build
         uses: ./.github/actions/setup-build
@@ -54,7 +58,8 @@ jobs:
         if: >
           always() &&
           runner.os == 'Linux' &&
-          github.event_name == 'pull_request'
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
         # v2
         uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f
         with:
@@ -67,7 +72,8 @@ jobs:
         if: >
           always() &&
           runner.os == 'Windows' &&
-          github.event_name == 'pull_request'
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
         # v2
         uses: EnricoMi/publish-unit-test-result-action/windows@da5b7be67623cd59bbbd1a0ce4f022050a55605f
         with:
@@ -80,7 +86,8 @@ jobs:
         if: >
           always() &&
           runner.os == 'macOS' &&
-          github.event_name == 'pull_request'
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
         # v2
         uses: EnricoMi/publish-unit-test-result-action/macos@da5b7be67623cd59bbbd1a0ce4f022050a55605f
         with:
