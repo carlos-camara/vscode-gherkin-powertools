@@ -28,7 +28,9 @@ We respect your privacy and your proprietary codebase.
 To protect our users from supply-chain attacks, we have redesigned our release engineering to enforce strict artifact provenance.
 - **Immutable SHAs**: All third-party GitHub Actions used in our CI/CD pipelines are strictly pinned to full 40-character commit SHAs.
 - **Decoupled Publishing**: VSIX package creation is isolated from the publishing step. The build environment does not have access to deployment credentials.
-- **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit. We also extract and validate the internal `extension/package.json` to guarantee the packaged version matches the exact source code version, preventing tampering or clobbering.
+- **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit and checks that internal `extension/package.json` matches the exact source code version.
+- **VSIX Strict Asset Allowlist**: `npm run verify:vsix` (`scripts/verify-vsix.js`) enforces an explicit allowlist synced with `package.json` walkthrough assets, excludes `node_modules/`, hidden files, private fixtures, sourcemaps, and build artifacts, and permits only `assets/vscode_behave_formatter.py` and `assets/vendor/chart.umd.min.js`.
+- **VSIX Secret & License Verification**: The verifier scans packaged text files for secret patterns without echoing raw values and checks that both `LICENSE` and `THIRD_PARTY_NOTICES.txt` are present and complete.
 
 ### Dependency Vulnerability & Vendored Asset Auditing
 Every pull request and release runs automated dependency auditing (`npm audit --omit=dev --audit-level=high` and `npm run check:deps` via `scripts/audit-dependencies.js`) against `package-lock.json` and `security/dependency-audit-policy.json`:
