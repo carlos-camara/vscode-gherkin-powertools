@@ -926,9 +926,16 @@ export class SymbolCache {
 
     public async getAllStepDefinitions(
         semanticType?: 'given' | 'when' | 'then' | 'step',
-        scopeUri?: vscode.Uri
+        scopeUri?: vscode.Uri,
+        token?: vscode.CancellationToken
     ): Promise<StepDefinition[]> {
-        await this.ensureInitialized();
+        if (token?.isCancellationRequested) {
+            return [];
+        }
+        await this.ensureInitialized(token);
+        if (token?.isCancellationRequested) {
+            return [];
+        }
         const all = semanticType && semanticType !== 'step'
             ? [...this.semanticBuckets[semanticType], ...this.semanticBuckets.step]
             : [

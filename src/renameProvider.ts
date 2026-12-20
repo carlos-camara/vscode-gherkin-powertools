@@ -56,11 +56,23 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
         this.graph = graph;
     }
 
-    public async prepareRename(document: vscode.TextDocument, position: vscode.Position, _token: vscode.CancellationToken): Promise<vscode.Range | { range: vscode.Range; placeholder: string } | undefined> {
+    public async prepareRename(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken): Promise<vscode.Range | { range: vscode.Range; placeholder: string } | undefined> {
+        if (token?.isCancellationRequested || document.isClosed) {
+            return undefined;
+        }
+        const initialVersion = document.version;
+        const isStale = (): boolean =>
+            Boolean(token?.isCancellationRequested) ||
+            Boolean(document.isClosed) ||
+            (initialVersion !== undefined && document.version !== initialVersion);
+
         if (!vscode.workspace.isTrusted) {
             throw new Error('Renaming steps modifies Python code and requires Workspace Trust.');
         }
-        await this.graph.initialize();
+        await this.graph.initialize(token);
+        if (isStale()) {
+            return undefined;
+        }
         const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
         const lowerPath = (document.uri.path || document.uri.fsPath || '').toLowerCase();
 
@@ -88,6 +100,9 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
                 let astStep: Step | undefined;
                 if (typeof document.getText === 'function') {
                     const parsed = await astRepository.getAST(document);
+                    if (isStale()) {
+                        return undefined;
+                    }
                     if (parsed.document?.feature) {
                         astStep = findAstStepAtOneBasedLine(parsed.document, position.line + 1);
                         if (!astStep) {
@@ -154,6 +169,10 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
             }
         }
 
+        if (isStale()) {
+            return undefined;
+        }
+
         if (!isValid) {
             throw new Error('You cannot rename this element. Only steps and step definitions can be renamed.');
         }
@@ -161,10 +180,10 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
         return range ? { range, placeholder } : undefined;
     }
 
-    public async provideRenameEdits(document: vscode.TextDocument, position: vscode.Position, newName: string, _token: vscode.CancellationToken): Promise<vscode.WorkspaceEdit | undefined> {
-        if (_token?.isCancellationRequested || !vscode.workspace.isTrusted) {
+    public async provideRenameEdits(document: vscode.TextDocument, position: vscode.Position, newName: string, token: vscode.CancellationToken): Promise<vscode.WorkspaceEdit | undefined> {
+        if (token?.isCancellationRequested || !vscode.workspace.isTrusted) {
             return undefined;
         }
-        return this.refactoringService.renameStep(document, position, newName);
+        return this.refactoringService.renameStep(document, position, newName, token);
     }
 }

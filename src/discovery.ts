@@ -148,13 +148,16 @@ export class BehaveFileDiscoveryService {
             .join(';;');
     }
 
-    public async getStepFiles(): Promise<vscode.Uri[]> {
+    public async getStepFiles(token?: vscode.CancellationToken): Promise<vscode.Uri[]> {
+        if (token?.isCancellationRequested) {
+            return [];
+        }
         if (this.lastFindFilesRef !== vscode.workspace.findFiles) {
             this.scanCache.clear();
             this.lastFindFilesRef = vscode.workspace.findFiles;
         }
-        const cacheKey = this.buildScanCacheKey();
-        const cached = await this.scanCache.getOrProbe(cacheKey, async () => {
+
+        const scanFiles = async (scanToken?: vscode.CancellationToken): Promise<vscode.Uri[]> => {
             const fileMap = new Map<string, vscode.Uri>();
 
             if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
@@ -162,7 +165,15 @@ export class BehaveFileDiscoveryService {
                 const excludePattern = this.getExcludePattern(undefined);
                 const ignoreGlobs = this.getIgnoreGlobs(undefined);
                 for (const pattern of stepGlobs) {
-                    const files = await vscode.workspace.findFiles(pattern, excludePattern);
+                    if (scanToken?.isCancellationRequested) {
+                        return [];
+                    }
+                    const files = scanToken
+                        ? await vscode.workspace.findFiles(pattern, excludePattern, undefined, scanToken)
+                        : await vscode.workspace.findFiles(pattern, excludePattern);
+                    if (scanToken?.isCancellationRequested) {
+                        return [];
+                    }
                     for (const file of files) {
                         if (this.isEligibleStepFile(file, stepGlobs, ignoreGlobs)) {
                             fileMap.set(ResourceIdentity.getCanonicalUriString(file), file);
@@ -173,12 +184,23 @@ export class BehaveFileDiscoveryService {
             }
 
             for (const folder of vscode.workspace.workspaceFolders) {
+                if (scanToken?.isCancellationRequested) {
+                    return [];
+                }
                 const stepGlobs = this.deduplicateStepGlobsForScan(this.getStepGlobs(folder.uri));
                 const excludePattern = this.getExcludePattern(folder.uri);
                 const ignoreGlobs = this.getIgnoreGlobs(folder.uri);
                 for (const pattern of stepGlobs) {
+                    if (scanToken?.isCancellationRequested) {
+                        return [];
+                    }
                     const relativePattern = new vscode.RelativePattern(folder, pattern);
-                    const files = await vscode.workspace.findFiles(relativePattern, excludePattern);
+                    const files = scanToken
+                        ? await vscode.workspace.findFiles(relativePattern, excludePattern, undefined, scanToken)
+                        : await vscode.workspace.findFiles(relativePattern, excludePattern);
+                    if (scanToken?.isCancellationRequested) {
+                        return [];
+                    }
                     for (const file of files) {
                         if (this.isEligibleStepFile(file, stepGlobs, ignoreGlobs, folder.uri)) {
                             fileMap.set(ResourceIdentity.getCanonicalUriString(file), file);
@@ -188,7 +210,15 @@ export class BehaveFileDiscoveryService {
             }
 
             return Array.from(fileMap.values());
-        });
+        };
+
+        // Never share or cache partial results from a cancellable probe in scanCache.
+        if (token) {
+            return scanFiles(token);
+        }
+
+        const cacheKey = this.buildScanCacheKey();
+        const cached = await this.scanCache.getOrProbe(cacheKey, () => scanFiles(undefined));
         return [...cached];
     }
 

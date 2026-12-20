@@ -16,6 +16,11 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
         if (_token?.isCancellationRequested || document.isClosed) {
             return [];
         }
+        const initialVersion = document.version;
+        const isCancelledOrStale = (): boolean =>
+            Boolean(_token?.isCancellationRequested) ||
+            Boolean(document.isClosed) ||
+            (initialVersion !== undefined && document.version !== initialVersion);
         const actions: vscode.CodeAction[] = [];
 
         // 1. Handle rich diagnostics from Linter (has actionPayload)
@@ -26,14 +31,14 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
 
         // Fix All
         if (_context.only && _context.only.contains(vscode.CodeActionKind.SourceFixAll)) {
-            const fixAllEdit = generateSafeFixAllEdit(document, allRichDiagnostics);
-            if (fixAllEdit && fixAllEdit.size > 0) {
+            const fixAllEdit = generateSafeFixAllEdit(document, allRichDiagnostics, _token);
+            if (!isCancelledOrStale() && fixAllEdit && fixAllEdit.size > 0) {
                 const action = new vscode.CodeAction("Fix All Safe Gherkin Issues", vscode.CodeActionKind.SourceFixAll);
                 action.edit = fixAllEdit;
                 action.isPreferred = true;
                 actions.push(action);
             }
-            return actions;
+            return isCancelledOrStale() ? [] : actions;
         }
 
         const relevantRichDiagnostics = allRichDiagnostics.filter(d =>
@@ -41,8 +46,8 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
         );
 
         for (const diagnostic of relevantRichDiagnostics) {
-            if (_token?.isCancellationRequested) {
-                return actions;
+            if (isCancelledOrStale()) {
+                return [];
             }
             // Prevent applying Code Actions for stale diagnostics where line ranges or text may have shifted.
             if (diagnostic.documentVersion !== document.version) {
@@ -325,12 +330,12 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             actions.push(extractAction);
         }
 
-        return actions;
+        return isCancelledOrStale() ? [] : actions;
     }
 }
 
 export interface ApplyFixAllResult {
-    readonly status: 'applied' | 'no-edits' | 'stale-document' | 'rejected' | 'error';
+    readonly status: 'applied' | 'no-edits' | 'stale-document' | 'cancelled' | 'rejected' | 'error';
     readonly editCount: number;
     readonly errorMessage?: string;
 }
@@ -379,10 +384,15 @@ function rangesOverlapOrTouch(a: vscode.Range, b: vscode.Range): boolean {
  * Generates a WorkspaceEdit that fixes all safe, deterministic issues in the document.
  * Validates document bounds, deduplicates identical/no-op edits, and resolves overlapping conflicts deterministically.
  */
-export function generateSafeFixAllEdit(document: vscode.TextDocument, diagnostics: readonly RuleDiagnostic[]): vscode.WorkspaceEdit | undefined {
-    if (document.isClosed || document.lineCount <= 0) {
+export function generateSafeFixAllEdit(
+    document: vscode.TextDocument,
+    diagnostics: readonly RuleDiagnostic[],
+    token?: vscode.CancellationToken
+): vscode.WorkspaceEdit | undefined {
+    if (token?.isCancellationRequested || document.isClosed || document.lineCount <= 0) {
         return undefined;
     }
+    const initialVersion = document.version;
 
     // 1. Filter for safe rules, current document version, and valid in-bounds ranges
     const safeDiagnostics = diagnostics.filter(d => {
@@ -392,7 +402,7 @@ export function generateSafeFixAllEdit(document: vscode.TextDocument, diagnostic
         return isValidRangeInDocument(document, d.range);
     });
 
-    if (safeDiagnostics.length === 0) {
+    if (token?.isCancellationRequested || safeDiagnostics.length === 0) {
         return undefined;
     }
 
@@ -411,6 +421,13 @@ export function generateSafeFixAllEdit(document: vscode.TextDocument, diagnostic
     let appliedCount = 0;
 
     for (const diagnostic of safeDiagnostics) {
+        if (
+            token?.isCancellationRequested ||
+            document.isClosed ||
+            (initialVersion !== undefined && document.version !== initialVersion)
+        ) {
+            return undefined;
+        }
         let replacement: string | undefined;
 
         if (diagnostic.ruleId === 'missing-colon') {
@@ -449,19 +466,30 @@ export function generateSafeFixAllEdit(document: vscode.TextDocument, diagnostic
         appliedCount++;
     }
 
+    if (
+        token?.isCancellationRequested ||
+        document.isClosed ||
+        (initialVersion !== undefined && document.version !== initialVersion)
+    ) {
+        return undefined;
+    }
+
     return appliedCount > 0 ? edit : undefined;
 }
 
 /**
- * Safely computes and applies a batch Fix All edit, checking document freshness
- * and the boolean result of `vscode.workspace.applyEdit` so rejected or stale edits
+ * Safely computes and applies a batch Fix All edit, checking cancellation, document freshness,
+ * and the boolean result of `vscode.workspace.applyEdit` so cancelled, rejected, or stale edits
  * never report false success or leave inconsistent state.
  */
 export async function applySafeFixAll(
     document: vscode.TextDocument,
     diagnostics: readonly RuleDiagnostic[],
-    options?: { expectedVersion?: number }
+    options?: { expectedVersion?: number; token?: vscode.CancellationToken }
 ): Promise<ApplyFixAllResult> {
+    if (options?.token?.isCancellationRequested) {
+        return { status: 'cancelled', editCount: 0 };
+    }
     if (document.isClosed) {
         return { status: 'stale-document', editCount: 0 };
     }
@@ -470,7 +498,10 @@ export async function applySafeFixAll(
     }
 
     const preVersion = document.version;
-    const edit = generateSafeFixAllEdit(document, diagnostics);
+    const edit = generateSafeFixAllEdit(document, diagnostics, options?.token);
+    if (options?.token?.isCancellationRequested) {
+        return { status: 'cancelled', editCount: 0 };
+    }
     if (!edit || edit.size === 0) {
         return { status: 'no-edits', editCount: 0 };
     }
@@ -480,6 +511,9 @@ export async function applySafeFixAll(
         return { status: 'no-edits', editCount: 0 };
     }
 
+    if (options?.token?.isCancellationRequested) {
+        return { status: 'cancelled', editCount: 0 };
+    }
     if (document.isClosed || document.version !== preVersion) {
         return { status: 'stale-document', editCount: 0 };
     }
@@ -560,7 +594,14 @@ export function generateStepFunctionName(text: string): string {
  * Resolves the destination for a newly generated step definition file,
  * respecting stepGlobs and workspace architecture.
  */
-async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, promptMessage: string): Promise<{ targetUri: vscode.Uri, isNewFile: boolean } | undefined> {
+async function resolveNewStepDestination(
+    documentUri: vscode.Uri | undefined,
+    promptMessage: string,
+    token?: vscode.CancellationToken
+): Promise<{ targetUri: vscode.Uri, isNewFile: boolean } | undefined> {
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
     let workspaceFolder = documentUri ? discoveryService.getBestWorkspaceFolder(documentUri) : undefined;
 
     if (!workspaceFolder && vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
@@ -575,6 +616,9 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
             const selection = await vscode.window.showQuickPick(items, {
                 placeHolder: 'Select a workspace folder to create step definitions in'
             });
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
             if (selection) {
                 workspaceFolder = selection.folder;
             } else {
@@ -622,6 +666,9 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
     if (possibleDirs.length > 1) {
         const items: vscode.QuickPickItem[] = [];
         for (const dir of possibleDirs) {
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
             const dirUri = vscode.Uri.joinPath(workspaceFolder.uri, dir);
             let exists = false;
             try {
@@ -631,6 +678,9 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
                 }
             } catch (e) {
                 // Doesn't exist
+            }
+            if (token?.isCancellationRequested) {
+                return undefined;
             }
 
             items.push({
@@ -650,12 +700,19 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
         const selection = await vscode.window.showQuickPick(items, {
             placeHolder: 'Select destination directory for new step definitions'
         });
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
 
         if (selection) {
             selectedDir = (selection as any).dir;
         } else {
             return undefined;
         }
+    }
+
+    if (token?.isCancellationRequested) {
+        return undefined;
     }
 
     const stepsDirUri = vscode.Uri.joinPath(workspaceFolder.uri, selectedDir);
@@ -665,6 +722,9 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
     try {
         await vscode.workspace.fs.stat(targetUri);
     } catch {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
         isNewFile = true;
 
         const createAction = `Create ${selectedDir}/step_definitions.py`;
@@ -672,16 +732,26 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
             promptMessage,
             createAction
         );
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
 
         if (selection === createAction) {
             try {
                 await vscode.workspace.fs.stat(stepsDirUri);
             } catch {
+                if (token?.isCancellationRequested) {
+                    return undefined;
+                }
                 await vscode.workspace.fs.createDirectory(stepsDirUri);
             }
         } else {
             return undefined;
         }
+    }
+
+    if (token?.isCancellationRequested) {
+        return undefined;
     }
 
     return { targetUri, isNewFile };
@@ -690,8 +760,13 @@ async function resolveNewStepDestination(documentUri: vscode.Uri | undefined, pr
 /**
  * Handles the creation of a new Python step definition.
  */
-export async function createStepDefinition(stepText: string, keyword: string, documentUri?: vscode.Uri): Promise<vscode.Uri | undefined> {
-    if (!stepText) return undefined;
+export async function createStepDefinition(
+    stepText: string,
+    keyword: string,
+    documentUri?: vscode.Uri,
+    token?: vscode.CancellationToken
+): Promise<vscode.Uri | undefined> {
+    if (!stepText || token?.isCancellationRequested) return undefined;
     if (!vscode.workspace.isTrusted) {
         vscode.window.showWarningMessage('Workspace Trust is required to create or modify Python step definition files.');
         return undefined;
@@ -702,14 +777,17 @@ export async function createStepDefinition(stepText: string, keyword: string, do
         pyKeyword = 'step';
     }
 
-    const pyFiles = await discoveryService.getStepFiles();
+    const pyFiles = await discoveryService.getStepFiles(token);
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
 
     let targetUri: vscode.Uri | undefined;
     let isNewFile = false;
 
     if (pyFiles.length === 0) {
-        const resolution = await resolveNewStepDestination(documentUri, "No Python step files found. Would you like to create one?");
-        if (!resolution) {
+        const resolution = await resolveNewStepDestination(documentUri, "No Python step files found. Would you like to create one?", token);
+        if (!resolution || token?.isCancellationRequested) {
             return undefined;
         }
         targetUri = resolution.targetUri;
@@ -725,6 +803,9 @@ export async function createStepDefinition(stepText: string, keyword: string, do
         const selection = await vscode.window.showQuickPick(items, {
             placeHolder: 'Select a Python file to append the step definition to'
         });
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
 
         if (selection) {
             targetUri = selection.uri;
@@ -747,10 +828,16 @@ export async function createStepDefinition(stepText: string, keyword: string, do
                     const data = await vscode.workspace.fs.readFile(targetUri);
                     fileContent = Buffer.from(data).toString('utf8');
                 } catch (e) {
+                    if (token?.isCancellationRequested) {
+                        return undefined;
+                    }
                     vscode.window.showErrorMessage(`Failed to read target file for step generation: ${SourceLocationPresenter.formatPath(targetUri)}`);
                     return undefined;
                 }
             }
+        }
+        if (token?.isCancellationRequested) {
+            return undefined;
         }
 
         const { pattern, funcArgs } = extractStepParameters(stepText);
@@ -774,6 +861,9 @@ export async function createStepDefinition(stepText: string, keyword: string, do
         const argsString = ['context', ...funcArgs].join(', ');
         snippet += `@${pyKeyword}(${safeString})\ndef ${funcName}(${argsString}):\n    raise NotImplementedError(${safeString})\n`;
 
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
         if (openDocument && (openDocument.isClosed || openDocument.version !== openDocVersion)) {
             vscode.window.showWarningMessage(`Target file changed before step definition could be inserted: ${SourceLocationPresenter.formatPath(targetUri)}`);
             return undefined;
@@ -817,20 +907,27 @@ export async function createStepDefinition(stepText: string, keyword: string, do
 /**
  * Handles batch creation of missing Python step definitions.
  */
-export async function batchCreateStepDefinitions(steps: {text: string, keyword: string}[], documentUri?: vscode.Uri): Promise<vscode.Uri | undefined> {
-    if (!steps || steps.length === 0) return undefined;
+export async function batchCreateStepDefinitions(
+    steps: {text: string, keyword: string}[],
+    documentUri?: vscode.Uri,
+    token?: vscode.CancellationToken
+): Promise<vscode.Uri | undefined> {
+    if (!steps || steps.length === 0 || token?.isCancellationRequested) return undefined;
     if (!vscode.workspace.isTrusted) {
         vscode.window.showWarningMessage('Workspace Trust is required to create or modify Python step definition files.');
         return undefined;
     }
 
-    const pyFiles = await discoveryService.getStepFiles();
+    const pyFiles = await discoveryService.getStepFiles(token);
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
     let targetUri: vscode.Uri | undefined;
     let isNewFile = false;
 
     if (pyFiles.length === 0) {
-        const resolution = await resolveNewStepDestination(documentUri, "No Python step files found. Would you like to create one for all undefined steps?");
-        if (!resolution) {
+        const resolution = await resolveNewStepDestination(documentUri, "No Python step files found. Would you like to create one for all undefined steps?", token);
+        if (!resolution || token?.isCancellationRequested) {
             return undefined;
         }
         targetUri = resolution.targetUri;
@@ -846,6 +943,9 @@ export async function batchCreateStepDefinitions(steps: {text: string, keyword: 
         const selection = await vscode.window.showQuickPick(items, {
             placeHolder: 'Select a Python file to append the step definitions to'
         });
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
 
         if (selection) {
             targetUri = selection.uri;
@@ -868,10 +968,16 @@ export async function batchCreateStepDefinitions(steps: {text: string, keyword: 
                     const data = await vscode.workspace.fs.readFile(targetUri);
                     fileContent = Buffer.from(data).toString('utf8');
                 } catch (e) {
+                    if (token?.isCancellationRequested) {
+                        return undefined;
+                    }
                     vscode.window.showErrorMessage(`Failed to read target file for batch step generation: ${SourceLocationPresenter.formatPath(targetUri)}`);
                     return undefined;
                 }
             }
+        }
+        if (token?.isCancellationRequested) {
+            return undefined;
         }
 
         let snippet = '';
@@ -885,6 +991,9 @@ export async function batchCreateStepDefinitions(steps: {text: string, keyword: 
         let addedCount = 0;
 
         for (const step of steps) {
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
             const { pattern, funcArgs } = extractStepParameters(step.text);
 
             // Avoid generating duplicate patterns in the same batch or if they already exist
@@ -914,6 +1023,10 @@ export async function batchCreateStepDefinitions(steps: {text: string, keyword: 
 
             const argsString = ['context', ...funcArgs].join(', ');
             snippet += `@${pyKeyword}(${safeString})\ndef ${funcName}(${argsString}):\n    raise NotImplementedError(${safeString})\n\n`;
+        }
+
+        if (token?.isCancellationRequested) {
+            return undefined;
         }
 
         if (addedCount === 0) {

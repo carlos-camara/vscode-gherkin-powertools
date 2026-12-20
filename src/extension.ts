@@ -505,25 +505,31 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     vscode.window.showErrorMessage(`Failed to add suppression: ${err}`);
                 }
             }),
-            vscode.commands.registerCommand('gherkinPowerTools.fixAllAuto', async (uri: vscode.Uri) => {
+            vscode.commands.registerCommand('gherkinPowerTools.fixAllAuto', async (uri: vscode.Uri, token?: vscode.CancellationToken) => {
+                if (token?.isCancellationRequested) return;
                 const document = await vscode.workspace.openTextDocument(uri);
-                const result = await applySafeFixAll(document, diagnosticRegistry.get(document.uri.toString()) || []);
+                const result = await applySafeFixAll(document, diagnosticRegistry.get(document.uri.toString()) || [], { token });
                 if (result.status === 'applied') {
                     linter.immediateLint(document);
+                } else if (result.status === 'cancelled') {
+                    return;
                 } else if (result.status === 'stale-document') {
                     vscode.window.showWarningMessage('Document changed before fixes could be applied. Please try again.');
                 } else if (result.status === 'rejected' || result.status === 'error') {
                     vscode.window.showWarningMessage('Could not apply automatic fixes. The document may be read-only or have changed.');
                 }
             }),
-            vscode.commands.registerCommand('gherkinPowerTools.fixAllSafe', async () => {
+            vscode.commands.registerCommand('gherkinPowerTools.fixAllSafe', async (token?: vscode.CancellationToken) => {
+                if (token?.isCancellationRequested) return;
                 const editor = vscode.window.activeTextEditor;
                 if (!editor) return;
                 const doc = editor.document;
                 const diagnostics = diagnosticRegistry.get(doc.uri.toString()) || [];
-                const result = await applySafeFixAll(doc, diagnostics, { expectedVersion: doc.version });
+                const result = await applySafeFixAll(doc, diagnostics, { expectedVersion: doc.version, token });
                 if (result.status === 'applied') {
                     linter.immediateLint(doc);
+                } else if (result.status === 'cancelled') {
+                    return;
                 } else if (result.status === 'no-edits') {
                     vscode.window.showInformationMessage("No safe deterministic fixes available in this file.");
                 } else if (result.status === 'stale-document') {
