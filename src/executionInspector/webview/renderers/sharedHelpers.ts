@@ -74,7 +74,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         outputScope: initialUi.outputScope || 'run',
         outputSearch: initialUi.outputSearch || '',
         runPickerOpen: false,
-        viewportTier: (typeof window !== 'undefined' && typeof window.innerWidth === 'number')
+        viewportTier: (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && Number.isFinite(window.innerWidth) && window.innerWidth > 0)
             ? (window.innerWidth < 640 ? 'compact' : (window.innerWidth < 960 ? 'medium' : 'wide'))
             : 'wide'
     };
@@ -118,7 +118,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     let lastOutputHtml = null;
 
     function computeViewportTier() {
-        const w = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 1200;
+        const w = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : NaN;
+        if (!Number.isFinite(w) || w <= 0) {
+            return (ui && ui.viewportTier) ? ui.viewportTier : 'wide';
+        }
         if (w < 640) { return 'compact'; }
         if (w < 960) { return 'medium'; }
         return 'wide';
@@ -708,7 +711,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
                         '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
                     '</div>' +
-                    '<div class="outline-table-wrap">' +
+                    '<div class="outline-table-wrap" tabindex="0" role="region" aria-label="' + escAttr('Scrollable table: ' + block.groupName) + '">' +
                         '<table class="outline-table" role="grid" aria-label="' + escAttr('Scenario Outline Results: ' + block.groupName) + '" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
                             '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col">Duration</th><th scope="col">Actions</th></tr></thead>' +
                             '<tbody>' + rowsHtml + '</tbody>' +

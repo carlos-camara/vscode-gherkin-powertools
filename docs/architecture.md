@@ -86,6 +86,8 @@ All webview surfaces (the **Execution Inspector** and the **Project Health Dashb
 7. **Keyboard Navigation & Screen-Reader Accessibility (`src/webview/accessibility.ts`)**: Both webviews expose semantic landmarks (`<header>`, `<main>`, `role="search"`, `role="tablist"`/`role="tabpanel"`), keyboard skip links (`.gpt-skip-link`), restrained `aria-live="polite"` status regions, and explicit accessible names on every icon button and chart.
    The Execution Inspector avoids `role="application"`, implements roving `tabindex` and `Arrow`/`Home`/`End` navigation across tabs, run-picker listboxes, and `Scenario Outline` grids without hijacking `Enter`/`Space` on row action buttons.
    Pressing `Escape` returns focus cleanly across menus, tooltips, and the Output Drawer with zero focus traps, and both webviews honor `prefers-reduced-motion` across CSS and programmatic scrolling.
+   Responsive split-editor and zoom layouts clamp every card and master-detail grid with `minmax(min(100%, ...), 1fr)` and wrap critical action bars cleanly at narrow widths.
+   Intentional horizontal table scrolling stays isolated inside keyboard-focusable `.outline-table-wrap` (`tabindex="0"`, `overscroll-behavior-x: contain`), while live resizes dismiss stale popovers and ignore zero or `NaN` hidden-tab widths during active runs.
    Host navigation and rerun/autofix commands enforce strict URI schemes without path traversal (`isAllowedOpenFileUri`), verify targets belong to the workspace, run, or report (`isAllowedRunSourceUri`, `isAllowedDashboardSourceUri`), reject stale run/scenario/step IDs without partial state mutation, and enforce Workspace Trust server-side.
 
 ### Performance Characteristics

@@ -134,6 +134,12 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     }
 }
 @media (max-width: 520px) {
+    .segmented-control,
+    .bar-right,
+    .hero-cta-row,
+    .failures-top-actions {
+        flex-wrap: wrap;
+    }
     .seg-btn {
         padding: 4px 9px;
         font-size: 12px;
@@ -1219,7 +1225,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .exec-map-grid { display: flex; flex-wrap: wrap; gap: 5px; }
 .map-list-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
     gap: 7px;
 }
 .map-list-card {
@@ -1910,9 +1916,20 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-size: 11px;
     color: var(--ei-muted);
 }
+.outline-results-card,
+.outline-block {
+    min-width: 0;
+}
 .outline-table-wrap {
     overflow-x: auto;
     max-width: 100%;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    border-radius: 8px;
+}
+.outline-table-wrap:focus-visible {
+    outline: 2px solid var(--ei-focus);
+    outline-offset: 2px;
 }
 .outline-table {
     width: 100%;
@@ -2013,8 +2030,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .scenario-select {
     border-radius: 8px;
     padding: 5px 28px 5px 10px;
-    min-width: 220px;
-    flex: 1 1 260px;
+    min-width: 0;
+    max-width: 100%;
+    flex: 1 1 200px;
     font-size: 12.5px;
 }
 .timeline-axis {
@@ -2111,10 +2129,15 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 
 .detail-kv {
     display: grid;
-    grid-template-columns: 120px 1fr;
+    grid-template-columns: 120px minmax(0, 1fr);
     gap: 7px 12px;
     font-size: 12.5px;
     margin-bottom: 10px;
+}
+.detail-kv > * {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .detail-k { color: var(--ei-muted); font-size: 12px; }
 .link-btn {
@@ -2126,6 +2149,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     text-decoration: none;
     font-size: inherit;
     text-align: left;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    max-width: 100%;
 }
 .link-btn:hover { text-decoration: underline; }
 
@@ -2163,7 +2189,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 }
 .failures-layout {
     display: grid;
-    grid-template-columns: minmax(250px, 320px) 1fr;
+    grid-template-columns: minmax(min(100%, 250px), 320px) minmax(0, 1fr);
     gap: 14px;
     align-items: start;
 }
@@ -2305,7 +2331,7 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 }
 .assertion-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
     gap: 10px;
     margin: 10px 0;
 }
@@ -2314,6 +2340,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     border-radius: 10px;
     padding: 10px 13px;
     background: var(--ei-code-bg);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .assertion-box.expected { border-top: 3px solid var(--ei-passed); }
 .assertion-box.actual { border-top: 3px solid var(--ei-failed); }
@@ -2522,6 +2551,28 @@ body.vscode-high-contrast-light .map-cell.unknown,
 body.vscode-high-contrast .meta-pill.status-unknown,
 body.vscode-high-contrast-light .meta-pill.status-unknown {
     border-style: dotted;
+}
+
+@media (max-width: 480px) {
+    .insights-bento {
+        grid-template-columns: 1fr;
+    }
+    .detail-kv {
+        grid-template-columns: 1fr;
+        gap: 4px;
+    }
+    .search-wrap {
+        min-width: 0;
+        max-width: 100%;
+        width: 100%;
+    }
+    .output-drawer-header {
+        padding: 7px 10px;
+    }
+    .hero-title {
+        overflow-wrap: anywhere;
+        word-break: break-word;
+    }
 }
 
 @media (max-width: 420px) {

@@ -1476,17 +1476,22 @@ export function getOutputAndEventsScript(): string {
     });
 
     window.addEventListener('resize', () => {
+        hideMapPopover();
         if (resizeDebounceTimer) {
             clearTimeout(resizeDebounceTimer);
         }
         resizeDebounceTimer = setTimeout(() => {
             resizeDebounceTimer = null;
-            const nextTier = computeViewportTier();
-            if (nextTier !== ui.viewportTier) {
-                ui.viewportTier = nextTier;
-                const appEl = document.getElementById('app');
-                applyViewportTierClass(appEl);
-                render({ onlySlot: 'main' });
+            try {
+                const nextTier = computeViewportTier();
+                if (nextTier !== ui.viewportTier) {
+                    ui.viewportTier = nextTier;
+                    const appEl = document.getElementById('app');
+                    applyViewportTierClass(appEl);
+                    render({ onlySlot: 'main' });
+                }
+            } catch {
+                // Preserve current layout state if resize measurement fails
             }
         }, 120);
     });
