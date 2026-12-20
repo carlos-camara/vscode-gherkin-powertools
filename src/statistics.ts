@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import * as crypto from 'crypto';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
@@ -14,7 +13,11 @@ import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
 import { ProjectHealthMetrics } from './healthMetricsTypes';
 import {
+    assertValidWebviewNonce,
+    buildWebviewCsp,
     escapeHtml,
+    generateWebviewNonce,
+    isAllowedLocalWebviewAssetUri,
     isAllowedOpenFileUri,
     safeJsonForInlineScript
 } from './webview/security';
@@ -340,8 +343,7 @@ export async function showProjectHealthDashboard(
         if (!isPanelActive()) {
             return;
         }
-        const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
-        panel.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
+        panel.webview.html = getDashboardErrorHtml(error);
     }
 }
 
@@ -448,13 +450,37 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     };
 }
 
-export function getLoadingHtml() {
-    return `<!DOCTYPE html><html><body style="padding:20px;font-family:sans-serif;"><h2>Analyzing Project Health...</h2><p>Scanning project...</p></body></html>`;
+export function getLoadingHtml(options?: { nonce?: string }): string {
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        allowScripts: false,
+        allowInlineStyles: false,
+        allowDataImages: false
+    });
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health</title><style nonce="${nonce}">body { padding: 20px; font-family: sans-serif; }</style></head><body><h2>Analyzing Project Health...</h2><p>Scanning project...</p></body></html>`;
+}
+
+export function getDashboardErrorHtml(error: unknown, options?: { nonce?: string }): string {
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        allowScripts: false,
+        allowInlineStyles: false,
+        allowDataImages: false
+    });
+    const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health Error</title><style nonce="${nonce}">body { padding: 20px; font-family: sans-serif; } pre { white-space: pre-wrap; word-break: break-word; }</style></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
 }
 
 export interface DashboardRenderOptions {
     chartJsSrc?: string;
     cspSource?: string;
+    nonce?: string;
 }
 
 export function getDashboardHtml(
@@ -465,9 +491,17 @@ export function getDashboardHtml(
     suppressedCount: number = 0,
     options?: DashboardRenderOptions
 ): string {
-    const nonce = crypto.randomBytes(16).toString('base64');
-    const cspSource = options?.cspSource ? `${options.cspSource} ` : '';
-    const chartJsTag = options?.chartJsSrc
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        cspSource: options?.cspSource,
+        allowScripts: true,
+        allowInlineStyles: true,
+        allowDataImages: true
+    });
+    const chartJsTag = options?.chartJsSrc && isAllowedLocalWebviewAssetUri(options.chartJsSrc, options.cspSource)
         ? `<script nonce="${nonce}" src="${escapeHtml(options.chartJsSrc)}"></script>`
         : '';
 
@@ -491,7 +525,7 @@ export function getDashboardHtml(
 
         return `<div style="font-size: 14px; margin-top: 4px; font-weight: 500; letter-spacing: normal; display: flex; align-items: center; justify-content: center; gap: 6px;">
             <span style="color: ${color}; background: ${color}15; padding: 2px 8px; border-radius: 12px; font-weight: 700; border: 1px solid ${color}30;">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
-            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">since ${agoText}</span>
+            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">since ${escapeHtml(agoText)}</span>
         </div>`;
     };
 
@@ -510,10 +544,10 @@ export function getDashboardHtml(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource}data:;">
+    <meta http-equiv="Content-Security-Policy" content="${csp}">
     ${chartJsTag}
     <title>Gherkin Health</title>
-    <style>
+    <style nonce="${nonce}">
         :root {
             --radius-xl: 20px;
             --radius-lg: 16px;
@@ -1327,7 +1361,7 @@ export function getDashboardHtml(
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-9.21l5.67-5.67"/>
                 </svg>
             </button>
-            <span class="badge" style="font-size: 14px; padding: 6px 14px;">v${version}</span>
+            <span class="badge" style="font-size: 14px; padding: 6px 14px;">v${escapeHtml(version)}</span>
         </div>
     </div>
 

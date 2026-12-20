@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import * as crypto from 'crypto';
 import {
     ExecutionRun,
     InspectorTab,
@@ -18,7 +17,7 @@ import {
 } from '../models';
 import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
-import { isAllowedOpenFileUri } from '../../webview/security';
+import { generateWebviewNonce, isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
 import { requireWorkspaceTrust } from '../../utils/workspaceTrust';
@@ -202,7 +201,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
         this.panel = panel;
         try {
-            const nonce = crypto.randomBytes(16).toString('hex');
+            const nonce = generateWebviewNonce();
             const cspSource = panel.webview.cspSource || '';
             const initialSnapshot = this.buildSnapshotForPanel();
             this.updateVersion = 1;
