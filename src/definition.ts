@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
-import { SymbolCache, findScenarioForLine, resolveOutlineStepWithMatcher } from './cache';
-import { dialectService } from './dialect';
-import { EnvironmentIndexService } from './environmentIndex';
+import { SymbolCache } from './cache';
+import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { isLineInsideDocString } from './utils/sourceNavigation';
+import { resolveFeatureStepAtPosition } from './utils/providerStepResolution';
 
 export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
     private cache: SymbolCache;
@@ -17,52 +19,50 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Location | vscode.Location[] | null> {
+        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+            return null;
+        }
 
         // Support Go to Definition on `@tag` -> Behave `environment.py` hooks / `@fixture`
         if (this.environmentIndex) {
             const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
             if (tagRange) {
                 const tagName = document.getText(tagRange);
-                const envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
-                if (!token.isCancellationRequested && envSymbols.length > 0) {
-                    return envSymbols.map(sym => new vscode.Location(sym.uri, new vscode.Position(sym.line, 0)));
+                let envSymbols: EnvironmentSymbol[] = [];
+                try {
+                    envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
+                } catch {
+                    envSymbols = [];
+                }
+                if (token?.isCancellationRequested) {
+                    return null;
+                }
+                if (envSymbols.length > 0) {
+                    const seen = new Set<string>();
+                    const sorted = [...envSymbols].sort((a, b) => {
+                        const uriA = ResourceIdentity.getCanonicalUriString(a.uri);
+                        const uriB = ResourceIdentity.getCanonicalUriString(b.uri);
+                        if (uriA !== uriB) return uriA < uriB ? -1 : 1;
+                        return a.line - b.line;
+                    });
+                    const locations: vscode.Location[] = [];
+                    for (const sym of sorted) {
+                        const key = `${ResourceIdentity.getCanonicalUriString(sym.uri)}:${sym.line}`;
+                        if (!seen.has(key)) {
+                            seen.add(key);
+                            locations.push(new vscode.Location(sym.uri, new vscode.Position(sym.line, 0)));
+                        }
+                    }
+                    return locations;
                 }
             }
         }
 
-        const lineText = document.lineAt(position.line).text.trim();
-        const dialect = dialectService.getDialect(document);
-        
-        // Extract the step text by removing the keyword
-        const match = lineText.match(dialectService.getStepRegex(dialect));
-        
-        if (!match) {
-            return null; // Not a valid step
-        }
-
-        const stepText = match[2].trim();
-
-        if (token.isCancellationRequested) {
+        const resolved = await resolveFeatureStepAtPosition(document, position, this.cache, token);
+        if (!resolved || token?.isCancellationRequested || resolved.uniqueDefinitions.length === 0) {
             return null;
         }
 
-        const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
-        const scenario = stepText.includes('<') ? await findScenarioForLine(document, position.line) : undefined;
-        if (token.isCancellationRequested) {
-            return null;
-        }
-        const resolution = await resolveOutlineStepWithMatcher(
-            stepText,
-            semanticType,
-            (rendered, sem) => this.cache.getStepDefinitions(rendered, sem, document.uri),
-            scenario
-        );
-        const matches = resolution.uniqueDefinitions;
-        
-        if (token.isCancellationRequested || matches.length === 0) {
-            return null;
-        }
-
-        return matches.map(def => new vscode.Location(def.uri, def.decoratorRange));
+        return resolved.uniqueDefinitions.map(def => new vscode.Location(def.uri, def.decoratorRange));
     }
 }

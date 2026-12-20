@@ -89,6 +89,32 @@ export function resolveLineTokenRange(
 }
 
 /**
+ * Returns true when `lineIndex` lies strictly inside a Gherkin `"""` or ```` ``` ```` DocString block.
+ */
+export function isLineInsideDocString(
+    document: Pick<vscode.TextDocument, 'lineAt'>,
+    lineIndex: number
+): boolean {
+    if (lineIndex <= 0) {
+        return false;
+    }
+    let openDelimiter: '"""' | '```' | null = null;
+    for (let i = 0; i < lineIndex; i++) {
+        const trimmed = document.lineAt(i).text.trim();
+        if (openDelimiter === null) {
+            if (trimmed.startsWith('"""')) {
+                openDelimiter = '"""';
+            } else if (trimmed.startsWith('```')) {
+                openDelimiter = '```';
+            }
+        } else if (trimmed === openDelimiter) {
+            openDelimiter = null;
+        }
+    }
+    return openDelimiter !== null;
+}
+
+/**
  * Checks whether a URI or URI string refers to a Python file (ignoring query/fragment and casing).
  */
 export function isPythonResourceUri(uriOrString: vscode.Uri | string): boolean {
