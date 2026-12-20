@@ -304,31 +304,39 @@ suite('COR-009: Source Navigation Accuracy Test Suite', () => {
             'user 🚀 opens café page'
         );
 
-        // 3. RenameProvider.prepareRename supports every line of a 4-line decorator and its def line,
-        //    and rejects unrelated comment lines above the decorator
+        // 3. RenameProvider.prepareRename returns the exact inner pattern range inside a multiline decorator
+        //    and rejects cursor positions outside the static pattern literal (comment, @given, ), def line)
         const refactoring = new StepRefactoringService(graph, symbolCache);
         const renameProvider = new GherkinRenameProvider(refactoring, graph);
         const token = new vscode.CancellationTokenSource().token;
 
-        for (const testPos of [
+        const prepared = await renameProvider.prepareRename(pyDoc, new vscode.Position(5, 8), token) as { range: vscode.Range; placeholder: string };
+        assert.ok(prepared, 'prepareRename must succeed inside the pattern string literal');
+        assert.strictEqual(prepared.placeholder, 'user 🚀 opens café page');
+        assert.strictEqual(prepared.range.start.line, 5);
+        assert.strictEqual(prepared.range.start.character, 5);
+        assert.strictEqual(prepared.range.end.line, 5);
+        assert.strictEqual(prepared.range.end.character, 28);
+        assert.strictEqual(
+            pyDoc.lineAt(5).text.slice(prepared.range.start.character, prepared.range.end.character),
+            'user 🚀 opens café page'
+        );
+
+        for (const outsidePos of [
+            new vscode.Position(2, 5), // # Unrelated comment above decorator
             new vscode.Position(3, 2), // @given(
-            new vscode.Position(5, 8), // "user 🚀 opens café page"
+            new vscode.Position(4, 6), // # Multiline comment inside decorator
             new vscode.Position(6, 0), // )
             new vscode.Position(7, 4)  // def step_open_cafe(context):
         ]) {
-            const prepared = await renameProvider.prepareRename(pyDoc, testPos, token) as { range: vscode.Range; placeholder: string };
-            assert.ok(prepared, `prepareRename must succeed at line ${testPos.line}`);
-            assert.strictEqual(prepared.placeholder, 'user 🚀 opens café page');
-            assert.ok(prepared.range.contains(testPos), `Returned range must contain cursor at line ${testPos.line}`);
+            await assert.rejects(
+                () => renameProvider.prepareRename(pyDoc, outsidePos, token),
+                /cannot rename/i,
+                `Cursor outside valid pattern at line ${outsidePos.line}:${outsidePos.character} must be rejected`
+            );
         }
 
-        await assert.rejects(
-            () => renameProvider.prepareRename(pyDoc, new vscode.Position(2, 5), token),
-            /cannot rename/i,
-            'Unrelated comment above decorator must not be renameable'
-        );
-
-        // 4. Stacked single-line decorators: refactoring targets exact decorator under cursor (line 13 => second stacked step)
+        // 4. Stacked single-line decorators: refactoring targets exact pattern literal under cursor (line 13 => second stacked step)
         const origOpenDoc = vscode.workspace.openTextDocument;
         try {
             (vscode.workspace as any).openTextDocument = async (u: vscode.Uri) => {
@@ -337,12 +345,14 @@ suite('COR-009: Source Navigation Accuracy Test Suite', () => {
                 }
                 return featureDoc;
             };
-            const edit = await refactoring.renameStep(pyDoc, new vscode.Position(13, 6), 'updated second step');
+            const edit = await refactoring.renameStep(pyDoc, new vscode.Position(13, 10), 'updated second step');
             assert.ok(edit, 'WorkspaceEdit must be created for stacked decorator');
             const pyEdits = edit!.get(pyUri);
             assert.strictEqual(pyEdits.length, 1);
             assert.strictEqual(pyEdits[0].range.start.line, 13, 'Must edit decorator on line 13, not line 12');
-            assert.ok(pyEdits[0].newText.includes('updated second step'));
+            assert.strictEqual(pyEdits[0].range.start.character, 7, 'Must start right after opening quote');
+            assert.strictEqual(pyEdits[0].range.end.character, 26, 'Must end right before closing quote');
+            assert.strictEqual(pyEdits[0].newText, 'updated second step');
         } finally {
             (vscode.workspace as any).openTextDocument = origOpenDoc;
         }

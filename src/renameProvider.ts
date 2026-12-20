@@ -1,12 +1,16 @@
 import * as vscode from 'vscode';
 import type { Step } from '@cucumber/messages';
-import { StepRefactoringService, resolveDialectStepTextSpan } from './refactoring';
+import {
+    StepRefactoringService,
+    resolveDialectStepTextSpan,
+    resolvePythonPatternAtPosition
+} from './refactoring';
 import { WorkspaceGraph } from './graph';
 import { extractStepParameters, StepMatcherType } from './cache';
+import { unescapePythonStringLiteral } from './stepMatcher';
 import { astRepository } from './ast';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { dialectService } from './dialect';
-import { parsePythonDecorators } from './tokenizer';
 import { isPythonResourceUri } from './utils/sourceNavigation';
 
 function findAstStepAtOneBasedLine(gherkinDocument: any, oneBasedLine: number): Step | undefined {
@@ -103,12 +107,15 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
                 if (span) {
                     isValid = true;
                     const defMatcherType = (defNode?.matcherType ?? 'parse') as StepMatcherType;
-                    const defParams = defNode?.pattern
-                        ? extractStepParameters(defNode.pattern, defMatcherType)
+                    const effectiveDefPattern = defNode?.pattern
+                        ? unescapePythonStringLiteral(defNode.pattern, defNode.isRawString ?? true)
+                        : '';
+                    const defParams = effectiveDefPattern
+                        ? extractStepParameters(effectiveDefPattern, defMatcherType)
                         : [];
                     // For parameterized or Scenario Outline steps, pre-fill the definition pattern so
                     // renaming from a .feature file preserves `{param}` syntax instead of overwriting it.
-                    placeholder = defNode?.pattern && defParams.length > 0 ? defNode.pattern : span.text;
+                    placeholder = effectiveDefPattern && defParams.length > 0 ? effectiveDefPattern : span.text;
                     range = new vscode.Range(position.line, span.startCol, position.line, span.endCol);
                 }
             }
@@ -116,64 +123,32 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
             const fileDefs = this.graph.currentGeneration
                 .getAllStepDefNodes()
                 .filter(n => n.uri === uriStr);
-            const decorators = typeof document.getText === 'function'
-                ? parsePythonDecorators(document.getText())
-                : [];
 
-            // 1. Exact multiline or single-line decorator span containing the cursor
-            const spanningDec = decorators.find(
-                d => position.line >= d.startLine && position.line <= d.endLine
-            );
-            if (spanningDec) {
-                const defNode = fileDefs.find(n => n.line === spanningDec.startLine);
-                if (defNode) {
-                    isValid = true;
-                    placeholder = defNode.pattern;
-                    const startCol = position.line === spanningDec.startLine
-                        ? Math.min(spanningDec.startCol, position.character)
-                        : spanningDec.startCol;
-                    const endCol = position.line === spanningDec.endLine
-                        ? Math.max(spanningDec.endCol, position.character)
-                        : spanningDec.endCol;
-                    range = new vscode.Range(spanningDec.startLine, startCol, spanningDec.endLine, endCol);
+            if (typeof document.getText === 'function') {
+                const resolved = resolvePythonPatternAtPosition(document.getText(), position);
+                if (resolved.kind === 'unsupported') {
+                    throw new Error('Cannot rename a step backed by an unsupported or dynamic matcher.');
                 }
-            }
-
-            // 2. Cursor on the Python `def ...` line directly following a decorator block
-            if (!isValid) {
-                const lineText = document.lineAt(position.line).text;
-                if (/^\s*(?:async\s+)?def\s+/.test(lineText)) {
-                    const preceding = decorators
-                        .filter(d => d.endLine < position.line)
-                        .sort((a, b) => b.endLine - a.endLine)[0];
-                    if (preceding) {
-                        let onlyDecoratorHeaderBetween = true;
-                        for (let l = preceding.endLine + 1; l < position.line; l++) {
-                            const trimmed = document.lineAt(l).text.trim();
-                            if (trimmed.length === 0 || trimmed.startsWith('#') || trimmed.startsWith('@')) {
-                                continue;
-                            }
-                            onlyDecoratorHeaderBetween = false;
-                            break;
+                if (resolved.kind === 'valid') {
+                    const defNode = fileDefs.find(n => n.line === resolved.decorator.startLine);
+                    if (defNode) {
+                        if (defNode.evaluable === false) {
+                            throw new Error('Cannot rename a step backed by an unsupported or dynamic matcher.');
                         }
-                        if (onlyDecoratorHeaderBetween) {
-                            const defNode = fileDefs.find(n => n.line === preceding.startLine);
-                            if (defNode) {
-                                isValid = true;
-                                placeholder = defNode.pattern;
-                                range = document.lineAt(position.line).range;
-                            }
-                        }
+                        isValid = true;
+                        placeholder = resolved.logicalPattern;
+                        range = resolved.patternRange;
                     }
                 }
-            }
-
-            // 3. Fallback when a synthetic/mock document omits decorator source text
-            if (!isValid && decorators.length === 0) {
+            } else {
+                // Fallback when a synthetic/mock document omits source text
                 const defNode = fileDefs.find(n => n.line === position.line);
                 if (defNode) {
+                    if (defNode.evaluable === false) {
+                        throw new Error('Cannot rename a step backed by an unsupported or dynamic matcher.');
+                    }
                     isValid = true;
-                    placeholder = defNode.pattern;
+                    placeholder = unescapePythonStringLiteral(defNode.pattern, defNode.isRawString ?? true);
                     range = document.lineAt(position.line).range;
                 }
             }
