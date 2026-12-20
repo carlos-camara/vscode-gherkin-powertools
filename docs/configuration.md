@@ -142,6 +142,7 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `unused-example-column` (warning)
   - `undefined-step` (error)
   - `ambiguous-step` (error)
+  - `unsupported-step-matcher` (info)
   - `ambiguous-step-definition` (error)
   - `oversized-scenario` (warning)
   - `oversized-feature` (info)
@@ -150,21 +151,26 @@ Individual settings (like `indentation.steps`) always override the profile defau
   - `excessive-tags` (info)
   - `inconsistent-formatting` (info)
 
-- **Example (VS Code settings with custom `params` thresholds; `.gherkin-powertoolsrc.json` uses severity strings):**
+- **Example (identical across VS Code settings, `.gherkin-powertoolsrc.json`, Editor, Health Dashboard, and CLI):**
   ```json
   {
       "syntax-error": "error",
       "ambiguous-step": "error",
       "oversized-scenario": {
           "severity": "warning",
-          "params": { "maxSteps": 20 }
+          "maxSteps": 20
       },
       "oversized-feature": {
           "severity": "info",
-          "params": { "maxSteps": 100 }
+          "maxSteps": 100
+      },
+      "excessive-tags": {
+          "severity": "info",
+          "maxTags": 8
       }
   }
   ```
+  *(Threshold parameters supported: `maxSteps` for `oversized-scenario` / `oversized-feature`, and `maxTags`, `maxFeatureTags`, `maxScenarioTags` for `excessive-tags`. Omitting `"severity"` preserves the rule's default severity. Legacy nested `"params": { ... }` objects remain supported for backwards compatibility.)*
 
 ---
 
@@ -200,21 +206,30 @@ Core syntax errors cannot be suppressed.
 - **Default:** `["**/steps/**/*.py", "**/features/steps/**/*.py"]`
 
 ### `gherkinPowerTools.behave.ignoreGlobs`
-- **Purpose:** Patterns excluded from step discovery. The extension implements **Zero-Config Virtual Environment Discovery**, which automatically excludes standard virtual environments. Use this setting to exclude additional custom directories to prevent false matches.
+- **Purpose:** Root-relative patterns excluded from both `.feature` and Python step discovery (initial scans, file watchers, and onboarding). Automatically excludes standard virtual environments and `.git`.
+- **Supported Glob Semantics:** Supports globstar (`**`), single-segment wildcards (`*`, `?`), brace expansion (`{a,b}`, nested `{a,{b,c}}`), character classes (`[0-9]`, `[!_]`), and backslash escapes (`\[`, `\]`).
+  Patterns are evaluated relative to each workspace folder root and respect filesystem/remote URI case sensitivity (`Linux`, case-sensitive macOS volumes, and `vscode-remote://` URIs are case-sensitive; local Windows paths are case-insensitive).
 - **Type:** `array` of strings
-- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]`
+- **Default:** `["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]`
 
 ### `gherkinPowerTools.behave.execution`
-- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments.
+- **Purpose:** Portable, shareable framework execution strategy for Behave. This setting specifies the base runner and arguments (preserved separately without shell splitting).
 - **Type:** `object` (with `executable` string and `arguments` array)
 - **Default:** `{"executable": "behave", "arguments": []}`
 - **Example:** `{"executable": "poetry", "arguments": ["run", "behave"]}`
 
 ### `gherkinPowerTools.behave.localExecutable`
-- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution`. **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
+- **Purpose:** Absolute path to a local Behave executable or Python interpreter. Overrides the `executable` specified in `behave.execution` (automatically passing `-m behave` only for Python interpreters when no custom `behave.execution.arguments` are set). **Machine-specific override**, do not put in `.gherkin-powertoolsrc.json`.
 - **Type:** `string`
 - **Default:** *None*
 - **Example:** `"/home/user/.venv/bin/behave"`
+
+### Interpreter Resolution Precedence
+When launching Behave, the extension resolves the executable in strict order and reports an error if an explicit path is invalid instead of silently falling back:
+1. **Explicit extension setting:** `gherkinPowerTools.behave.localExecutable`, then explicit `gherkinPowerTools.behave.execution` (when customized).
+2. **Selected Python interpreter (`ms-python.python`):** Uses the active interpreter configured in VS Code for the target workspace folder (including external Conda, Poetry, or pyenv environments outside the workspace root).
+3. **Local virtual environment fallback:** Checks `.venv`, `venv`, and `env` inside the workspace root only when no explicit setting or selected Python interpreter is present.
+4. **`PATH` fallback:** Runs `behave` from the environment `PATH`.
 
 
 ### `gherkinPowerTools.behave.additionalArguments`
@@ -231,6 +246,11 @@ Core syntax errors cannot be suppressed.
 - **Purpose:** Threshold in milliseconds above which an inline step duration badge is highlighted as slow (`🐢`).
 - **Type:** `number` (50–60000)
 - **Default:** `1000`
+
+### `gherkinPowerTools.execution.autoOpenInspector`
+- **Purpose:** Automatically open the **Gherkin Execution Inspector** editor tab when a test run starts from the Test Explorer. Disabled by default so test runs remain non-intrusive unless opted in.
+- **Type:** `boolean`
+- **Default:** `false`
 
 ### `gherkinPowerTools.inlayHints.enabled`
 - **Purpose:** Show inline Python parameter name inlay hints next to matched step arguments in `.feature` files (automatically skips `<placeholder>` tokens in Scenario Outlines).
@@ -263,12 +283,46 @@ Gherkin PowerTools automatically reads native Behave configuration files (`behav
 
 ## Shared Team Configuration (`.gherkin-powertoolsrc.json`)
 
-You can optionally commit a `.gherkin-powertoolsrc.json` to your repository root to standardize formatting and discovery for the whole team, regardless of their individual VS Code settings. The Standalone CLI (`@carlos-camara/gherkin-pt`) also automatically detects and respects this file.
+You can optionally commit a project configuration file to your workspace folder root to standardize formatting and discovery for the whole team, regardless of individual VS Code settings. Both the VS Code extension (including local, multi-root, nested-root, and remote workspaces) and the Standalone CLI (`@carlos-camara/gherkin-pt`) resolve project configuration identically.
+
+### Supported Filenames & Precedence
+When resolving a workspace folder root, the extension and CLI check these canonical filenames in strict deterministic order (highest precedence first):
+1. `.gherkin-powertoolsrc.json` *(primary, recommended)*
+2. `.gherkin-powertoolsrc` *(legacy alias)*
+3. `.gherkin.json` *(alias)*
+4. `.gherkin` *(alias)*
+
+Only files located directly at the workspace folder root are loaded (and directories matching a config name such as `.gherkin/` are ignored). If multiple aliases exist in the same root, the highest-precedence file wins (even if it contains invalid JSON or cannot be read, preventing silent fallthrough) and lower-precedence aliases receive a warning diagnostic.
+
+### Error Handling & Safe Fallback
+Project configuration load outcomes are explicitly classified so access failures never look like a missing file:
+- **Not Found (`not_found`):** Normal state when no project config file exists; VS Code settings and defaults apply silently.
+- **Permission Denied (`permission`) / I/O or Remote Error (`io_error`):** Emits an actionable error diagnostic (`config-permission-error` / `config-io-error`), logs a warning, surfaces a deduplicated warning notification with an **Open Config** button (or `stderr` warning in the CLI), and safely falls back without falling through to shadowed aliases.
+- **Invalid JSON (`invalid_json`):** Emits an inline error diagnostic (`config-invalid-json`) with redacted parser details and approximate line/column location, safely falling back to VS Code settings and defaults.
+- **Schema Validation Error (`schema_error`):** Emits section-accurate per-property error diagnostics (`config-schema-error`) with the workspace resource label (e.g. `my-project/.gherkin-powertoolsrc.json`), the full dotted invalid key (e.g. `indentation.steps`), the expected type/range/allowed values, and the safe received type without ever echoing raw secret values.
+  Multiple errors are summarized concisely across Problems, Diagnostics Reports (with an **Open Config** button), and CLI warnings, while valid properties still apply cleanly.
+- **Safe Navigation:** Opening configuration files from error notifications or diagnostics validates the URI scheme (`file:`, `vscode-remote:`, `vscode-vfs:`, `untitled:`) and jumps directly to the offending key range without executing untrusted URIs.
+
+Deleting or fixing a failing file immediately clears stale diagnostics and restores normal resolution.
+
+### Last-Valid Snapshot Preservation
+Once a workspace folder has loaded a valid project configuration, `ConfigurationService` retains an immutable per-folder snapshot of those parsed project settings:
+- **Transient Invalid Edits & Partial Saves:** If a subsequent reload encounters malformed JSON, an empty/0-byte partial save, schema validation errors, or a transient read/access error, the last valid project configuration remains active (`usingLastValidSnapshot: true`) layered over live VS Code settings.
+  This prevents unexpected formatting/linter resets or spurious cache invalidation storms while still displaying actionable error diagnostics.
+- **First Load Invalid:** If the very first load for a workspace folder is invalid (no prior valid snapshot exists), the extension safely falls back to VS Code settings and defaults.
+- **Explicit Deletion & Automatic Recovery:** Deleting the project configuration file (`not_found`) or removing the workspace folder clears the retained snapshot and reverts cleanly to VS Code settings and defaults. Saving valid JSON again automatically replaces the snapshot and clears all error diagnostics.
+
+### Multi-Root Workspace Isolation & Cross-Root Navigation Policy
+In multi-root workspaces (including nested workspace roots), every subsystem scopes state to the deepest owning workspace folder:
+- **Configuration, Execution & Arguments:** Each workspace folder resolves its own project configuration file, Python interpreter, native Behave config, and volatile session execution arguments independently.
+- **Index, Language Providers & Cross-Root Navigation:** Step matching, `environment.py` hooks/fixtures, tag blast radius, `WorkspaceGraph` links, Go to Definition, Find All References, Hover, Completion, Inlay Hints, and Step Rename stay strictly within the active file's owning workspace root.
+  Projects with identical filenames or step patterns never produce cross-root ambiguity or jump across roots, while standalone files outside any open workspace folder remain unscoped.
+- **History & Root Removal Cleanup:** Historical health trends (`MetricsHistory`) and execution results are isolated per workspace root. Removing a workspace folder cancels any in-flight test executions owned by that root and purges its caches, diagnostics, TestItems, arguments, and history without affecting remaining roots.
 
 ### Precedence Hierarchy
 Configuration settings are resolved in the following order of precedence (highest to lowest):
 1. **Machine-Specific Overrides**: User Settings (`behave.localExecutable`).
-2. **Project-level `.gherkin-powertoolsrc.json`**: Used to override settings for the entire team and CI/CD.
+2. **Project-level Configuration File**: First matching file in workspace root (`.gherkin-powertoolsrc.json` > `.gherkin-powertoolsrc` > `.gherkin.json` > `.gherkin`).
 3. **VS Code Workspace Settings**: Settings configured in `.vscode/settings.json`.
 4. **VS Code User Settings**: Global settings.
 5. **Profile Defaults**: The base profile specified (e.g. `team` or `strict`).

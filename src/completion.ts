@@ -6,6 +6,8 @@ import type { Dialect } from '@cucumber/gherkin';
 import { CompletionRankingService, RankingContext, RankingScore } from './completionRanking';
 import { astRepository } from './ast';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { SAFE_REGEX_LIMITS, safeRegexTest } from './utils/safeRegex';
 
 interface CompletionContextSnapshot {
     version: number;
@@ -13,14 +15,22 @@ interface CompletionContextSnapshot {
     featureStepTexts: string[];
 }
 
-export class CompletionContextCache {
+export class CompletionContextCache implements vscode.Disposable {
+    private static readonly MAX_ENTRIES = 10;
     private cache = new Map<string, CompletionContextSnapshot>();
 
+    public get size(): number {
+        return this.cache.size;
+    }
+
     public async getSnapshot(document: vscode.TextDocument, stepRegex: RegExp): Promise<CompletionContextSnapshot> {
-        const uriStr = document.uri.toString();
+        const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
         const cached = this.cache.get(uriStr);
 
         if (cached && cached.version === document.version) {
+            // Refresh LRU order
+            this.cache.delete(uriStr);
+            this.cache.set(uriStr, cached);
             return cached;
         }
 
@@ -83,8 +93,8 @@ export class CompletionContextCache {
 
         this.cache.set(uriStr, snapshot);
 
-        // Bound memory to max 10 open documents
-        if (this.cache.size > 10) {
+        // Bound memory to max 10 open documents (LRU)
+        if (this.cache.size > CompletionContextCache.MAX_ENTRIES) {
             const firstKey = this.cache.keys().next().value;
             if (firstKey) this.cache.delete(firstKey);
         }
@@ -92,15 +102,28 @@ export class CompletionContextCache {
         return snapshot;
     }
 
-    public invalidate(uri: vscode.Uri) {
-        this.cache.delete(uri.toString());
+    public invalidate(uri: vscode.Uri): void {
+        this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.cache.delete(key);
+            }
+        }
+    }
+
+    public dispose(): void {
+        this.cache.clear();
     }
 }
 
 export function validateSnippetAgainstRegex(snippet: string, regex: RegExp): boolean {
-    let concrete = snippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
-    const result = regex.test(concrete);
-    return result;
+    const concrete = snippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
+    return safeRegexTest(regex, concrete, {
+        forceIsolation: concrete.length >= SAFE_REGEX_LIMITS.multiWildcardIsolationThreshold
+    }).matched;
 }
 
 /**
@@ -108,21 +131,29 @@ export function validateSnippetAgainstRegex(snippet: string, regex: RegExp): boo
  * If validation fails (e.g. complex lookarounds or failing classes), returns null.
  */
 export function generateSafeRegexSnippet(pattern: string, regex?: RegExp): string | null {
+    if (pattern.length > SAFE_REGEX_LIMITS.maxPatternLength) {
+        return null;
+    }
     let clean = pattern;
     let counter = 1;
+    const maxLoopIterations = 50;
 
     // Resolve alternations ANYWHERE inside parentheses: e.g. (first|second) -> pick first
-    let prev;
+    let prev: string;
+    let iter = 0;
     do {
         prev = clean;
         clean = clean.replace(/\(([^()|]*?)\|[^()]*\)/g, '($1)');
-    } while (clean !== prev);
+        iter++;
+    } while (clean !== prev && iter < maxLoopIterations);
 
     // Resolve non-capturing groups (?:a) -> a
+    iter = 0;
     do {
         prev = clean;
         clean = clean.replace(/\(\?:([^()]*)\)/g, '$1');
-    } while (clean !== prev);
+        iter++;
+    } while (clean !== prev && iter < maxLoopIterations);
 
     // Character classes FIRST
     clean = clean.replace(/\\d\+/g, '123');
@@ -260,7 +291,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         // Determine semantic type of the current step
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
 
-        const definitions = await this.symbolCache.getAllStepDefinitions(semanticType);
+        const definitions = await this.symbolCache.getAllStepDefinitions(semanticType, document.uri);
         const completionItems: vscode.CompletionItem[] = [];
         const seenPatterns = new Set<string>();
 
@@ -560,7 +591,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 } else if (trimmed.startsWith('```')) {
                     openDelimiter = '```';
                 }
-            } else if (trimmed.startsWith(openDelimiter)) {
+            } else if (trimmed === openDelimiter) {
                 openDelimiter = null;
             }
         }

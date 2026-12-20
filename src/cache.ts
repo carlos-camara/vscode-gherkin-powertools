@@ -3,165 +3,123 @@ import { logger } from './logger';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
 import { astRepository } from './ast';
+import { dialectService } from './dialect';
 import { parsePythonDecorators } from './tokenizer';
 import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { generateStepDefId } from './utils/stepIdentity';
-export interface StepParameterInfo {
-    name: string;
-    typeHint?: string;
-    optional?: boolean;
-}
+import {
+    compileSafeRegex,
+    safeRegexTest,
+    RegexSafetyIssue
+} from './utils/safeRegex';
+import {
+    StepMatcherType,
+    StepUnsupportedReason,
+    StepResolutionStatus,
+    CustomTypeDefinition,
+    compileBehavePatternDetails,
+    computeStaticPrefix,
+    unescapePythonStringLiteral,
+    parsePythonCustomTypes
+} from './stepMatcher';
+import {
+    OutlineExpansionOptions,
+    OutlineScenarioLike,
+    OutlineStepResolution,
+    resolveOutlineStepWithMatcher
+} from './outlineInterpolation';
 
-/**
- * Compiles a Behave step pattern (`parse`, `cfparse`, or `re`) into a JS RegExp source string.
- * Supports typed `parse` specifiers (`:d`, `:f`, `:w`, `:S`, `:l`, `:Number`) and `cfparse`
- * cardinality suffixes (`?`, `+`, `*`) to minimize false-positive ambiguous step collisions.
- */
-export function compileBehavePatternToRegex(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): string {
-    let regexPattern = rawPattern;
-    if (matcherType === 're') {
-        regexPattern = regexPattern.replace(/\(\?P<[^>]+>/g, '(');
-    } else {
-        // Escape regex special characters first, then decode escaped \{...\} placeholders
-        regexPattern = regexPattern
-            .replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')
-            .replace(/\\\{([^}]+)\\\}/g, (_match, rawInside: string) => {
-                // Unescape any characters that were escaped inside the placeholder
-                const inside = rawInside.replace(/\\(.)/g, '$1').trim();
-                const colonIdx = inside.indexOf(':');
-                let typeSpec = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : '';
-                let cardinality = '';
-
-                if (matcherType === 'cfparse' || /[?*+]$/.test(typeSpec) || (colonIdx === -1 && /[?*+]$/.test(inside))) {
-                    const target = colonIdx !== -1 ? typeSpec : inside;
-                    const cardMatch = target.match(/([?*+])$/);
-                    if (cardMatch) {
-                        cardinality = cardMatch[1];
-                        if (colonIdx !== -1) {
-                            typeSpec = typeSpec.slice(0, -1).trim();
-                        }
-                    }
-                }
-
-                // Strip alignment/width modifiers from parse specs (e.g. ':02d' -> 'd')
-                const baseSpec = typeSpec.replace(/^[<>=^0-9.,_+-]*/, '');
-                let atom = '.*';
-                if (baseSpec === 'd' || baseSpec === 'n') {
-                    atom = '[+-]?\\d+';
-                } else if (baseSpec === 'Number') {
-                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)';
-                } else if (baseSpec === 'f' || baseSpec === 'g' || baseSpec === 'e' || baseSpec === 'F') {
-                    atom = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
-                } else if (baseSpec === 'w') {
-                    atom = '\\w+';
-                } else if (baseSpec === 'S') {
-                    atom = '\\S+';
-                } else if (baseSpec === 'l') {
-                    atom = '[a-zA-Z]+';
-                } else if (baseSpec === 'b') {
-                    atom = '[01]+';
-                } else if (baseSpec === 'x' || baseSpec === 'X') {
-                    atom = '[0-9a-fA-F]+';
-                }
-
-                // Allow Scenario Outline <placeholder> tokens to match typed specifiers
-                // statically while preserving strict concrete type validation.
-                const typedAtom = atom === '.*' ? atom : `(?:<[^<>]+>|${atom})`;
-
-                if (cardinality === '?') {
-                    return atom === '.*' ? '.*?' : `(?:${typedAtom})?`;
-                }
-                if (cardinality === '+' && atom !== '.*') {
-                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)`;
-                }
-                if (cardinality === '*' && atom !== '.*') {
-                    return `(?:${typedAtom}(?:\\s*,\\s*${typedAtom})*)?`;
-                }
-                return typedAtom;
-            });
-    }
-
-    // Prevent exponential backtracking
-    return regexPattern.replace(/(?:\.\*)+/g, '.*');
-}
-
-/**
- * Interpolates Scenario Outline `<placeholder>` tokens using the first Examples row
- * when available, enabling accurate matcher resolution (including typed `parse` and `re`
- * patterns) without false-positive undefined or ambiguous diagnostics.
- */
-export function interpolateOutlineStepText(
-    stepText: string,
-    scenario?: { readonly examples?: readonly { readonly tableHeader?: { readonly cells?: readonly { readonly value: string }[] }; readonly tableBody?: readonly { readonly cells?: readonly { readonly value: string }[] }[] }[] }
-): string {
-    if (!stepText.includes('<') || !scenario?.examples || scenario.examples.length === 0) {
-        return stepText;
-    }
-    for (const ex of scenario.examples) {
-        const headers = (ex.tableHeader?.cells || []).map(c => c.value);
-        const firstRow = ex.tableBody?.[0];
-        if (headers.length > 0 && firstRow?.cells) {
-            let resolved = stepText;
-            for (let i = 0; i < headers.length; i++) {
-                const header = headers[i];
-                const val = firstRow.cells[i]?.value;
-                if (header && val !== undefined) {
-                    resolved = resolved.split(`<${header}>`).join(val);
-                }
-            }
-            return resolved;
-        }
-    }
-    return stepText;
-}
-
-/**
- * Extracts parameter names and optional type hints from a Behave step pattern.
- */
-export function extractStepParameters(rawPattern: string, matcherType: 'parse' | 'cfparse' | 're'): StepParameterInfo[] {
-    const params: StepParameterInfo[] = [];
-    if (matcherType === 're') {
-        const namedRegex = /\(\?P<([^>]+)>/g;
-        let m: RegExpExecArray | null;
-        while ((m = namedRegex.exec(rawPattern)) !== null) {
-            params.push({ name: m[1] });
-        }
-        return params;
-    }
-
-    const parseRegex = /\{([^}]+)\}/g;
-    let m: RegExpExecArray | null;
-    while ((m = parseRegex.exec(rawPattern)) !== null) {
-        const inside = m[1].trim();
-        const colonIdx = inside.indexOf(':');
-        const rawName = (colonIdx !== -1 ? inside.slice(0, colonIdx) : inside).trim();
-        const rawType = colonIdx !== -1 ? inside.slice(colonIdx + 1).trim() : undefined;
-        const optional = rawName.endsWith('?') || (rawType ? rawType.endsWith('?') : false);
-        const name = rawName.replace(/[?*+]$/, '');
-        const typeHint = rawType ? rawType.replace(/[?*+]$/, '') : undefined;
-        if (name) {
-            params.push({ name, typeHint: typeHint || undefined, optional });
-        }
-    }
-    return params;
-}
+export {
+    BuiltinStepMatcherType,
+    StepMatcherType,
+    StepUnsupportedReason,
+    StepResolutionStatus,
+    StepParameterInfo,
+    CustomTypeDefinition,
+    compileBehavePatternDetails,
+    compileBehavePatternToRegex,
+    extractStepParameters,
+    tokenizeParsePattern,
+    compileParsePlaceholderToken,
+    computeStaticPrefix,
+    unescapePythonStringLiteral,
+    parsePythonCustomTypes
+} from './stepMatcher';
+export {
+    DEFAULT_MAX_OUTLINE_ROWS,
+    DEFAULT_MAX_UNIQUE_RENDERED_TEXTS,
+    OutlineExpansionOptions,
+    OutlineExpansionResult,
+    OutlineRenderedCombination,
+    OutlineRowMatchOutcome,
+    OutlineRowMatchStatus,
+    OutlineRowReference,
+    OutlineScenarioLike,
+    OutlineStepResolution,
+    OutlineStepResolutionStatus,
+    expandOutlineStepCombinations,
+    extractOutlinePlaceholders,
+    findScenarioForLine,
+    interpolateOutlineStepText,
+    resolveOutlineStepWithMatcher
+} from './outlineInterpolation';
 
 export interface StepDefinition {
     id: string;
     type: 'given' | 'when' | 'then' | 'step';
     rawPattern: string;
-    matcherType: 'parse' | 'cfparse' | 're';
+    matcherType: StepMatcherType;
+    customMatcherName?: string;
     regex?: RegExp;
+    regexFlags?: string;
     evaluable: boolean;
+    unsupportedReason?: StepUnsupportedReason;
     compilationError?: string;
+    regexSafetyIssue?: RegexSafetyIssue;
+    resolvedCustomTypes?: string[];
+    opaqueCustomTypes?: string[];
+    unboundedWildcardCount?: number;
+    requiredLiterals?: string[];
     decoratorRange: vscode.Range;
     functionRange?: vscode.Range;
     functionName?: string;
     documentation?: string;
     uri: vscode.Uri;
     staticPrefix?: string;
+    hasCustomTypeReferences?: boolean;
+    isStringLiteral?: boolean;
+    isRawString?: boolean;
+    isInterpolatedFString?: boolean;
+    reFlags?: string;
+}
+
+export interface StepResolutionResult {
+    readonly status: StepResolutionStatus;
+    readonly matches: readonly StepDefinition[];
+    readonly unsupportedDefinitions: readonly StepDefinition[];
+    readonly uncertainCustomTypes: readonly string[];
+}
+
+function compareStepDefinitions(a: StepDefinition, b: StepDefinition): number {
+    const uriA = ResourceIdentity.getCanonicalUriString(a.uri);
+    const uriB = ResourceIdentity.getCanonicalUriString(b.uri);
+    if (uriA !== uriB) {
+        return uriA < uriB ? -1 : 1;
+    }
+    const lineA = a.decoratorRange?.start?.line ?? 0;
+    const lineB = b.decoratorRange?.start?.line ?? 0;
+    if (lineA !== lineB) {
+        return lineA - lineB;
+    }
+    const charA = a.decoratorRange?.start?.character ?? 0;
+    const charB = b.decoratorRange?.start?.character ?? 0;
+    if (charA !== charB) {
+        return charA - charB;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 type CacheState = 'uninitialized' | 'initializing' | 'ready' | 'failed';
@@ -169,6 +127,10 @@ type CacheState = 'uninitialized' | 'initializing' | 'ready' | 'failed';
 export class SymbolCache {
     // Map of file URI string to a list of step definitions in that file
     private cache: Map<string, StepDefinition[]> = new Map();
+    // Registered custom Behave types (`register_type(...)`) indexed by canonical file URI
+    private customTypesByFile: Map<string, CustomTypeDefinition[]> = new Map();
+    private customTypes: Map<string, CustomTypeDefinition> = new Map();
+    private customTypesSignature = '';
     // Global indexes for O(1)/fast lookups
     private prefixBuckets: Map<string, StepDefinition[]> = new Map();
     private semanticBuckets: Record<'given'|'when'|'then'|'step', StepDefinition[]> = { given: [], when: [], then: [], step: [] };
@@ -177,6 +139,145 @@ export class SymbolCache {
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
+    private generation = 0;
+    private clearGeneration = 0;
+    private fileGenerations: Map<string, number> = new Map();
+
+    public getCustomTypes(): ReadonlyMap<string, CustomTypeDefinition> {
+        return this.customTypes;
+    }
+
+    private rebuildCustomTypes(): boolean {
+        const merged = new Map<string, CustomTypeDefinition>();
+        const sortedUris = Array.from(this.customTypesByFile.keys()).sort();
+        for (const uriKey of sortedUris) {
+            const entries = this.customTypesByFile.get(uriKey) || [];
+            for (const entry of entries) {
+                merged.set(entry.name, entry);
+            }
+        }
+        const sig = Array.from(merged.entries())
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+            .join('|');
+        this.customTypes = merged;
+        const changed = sig !== this.customTypesSignature;
+        this.customTypesSignature = sig;
+        return changed;
+    }
+
+    private compileStepDefinition(def: StepDefinition): void {
+        def.regex = undefined;
+        def.regexFlags = undefined;
+        def.evaluable = true;
+        def.unsupportedReason = undefined;
+        def.compilationError = undefined;
+        def.regexSafetyIssue = undefined;
+        def.resolvedCustomTypes = undefined;
+        def.opaqueCustomTypes = undefined;
+        def.unboundedWildcardCount = 0;
+        def.requiredLiterals = undefined;
+        def.hasCustomTypeReferences = false;
+        def.staticPrefix = undefined;
+
+        if (def.isStringLiteral === false) {
+            def.evaluable = false;
+            def.unsupportedReason = 'dynamic_expression';
+            def.compilationError = def.isInterpolatedFString
+                ? 'Dynamic Python f-string decorator contains runtime interpolation and cannot be statically evaluated.'
+                : 'Dynamic Python expression in step decorator cannot be statically evaluated.';
+            return;
+        }
+
+        const effectivePattern = unescapePythonStringLiteral(def.rawPattern, def.isRawString ?? true);
+        const compiledDetails = compileBehavePatternDetails(effectivePattern, def.matcherType, {
+            customTypes: this.customTypes,
+            customMatcherName: def.customMatcherName,
+            reFlags: def.reFlags
+        });
+
+        def.hasCustomTypeReferences = compiledDetails.hasCustomTypeReferences;
+        if (compiledDetails.resolvedCustomTypes.length > 0) {
+            def.resolvedCustomTypes = compiledDetails.resolvedCustomTypes;
+        }
+        if (compiledDetails.opaqueCustomTypes.length > 0) {
+            def.opaqueCustomTypes = compiledDetails.opaqueCustomTypes;
+        }
+
+        if (!compiledDetails.ok || compiledDetails.regexSource === undefined) {
+            def.evaluable = false;
+            def.unsupportedReason = compiledDetails.unsupportedReason || 'invalid_syntax';
+            def.compilationError = compiledDetails.error || 'Unsupported step pattern';
+            def.regexSafetyIssue = compiledDetails.regexSafetyIssue;
+            return;
+        }
+
+        const compiled = compileSafeRegex(compiledDetails.regexSource, {
+            flags: compiledDetails.flags,
+            anchorFullMatch: true,
+            strictWildcards: def.matcherType === 're'
+        });
+
+        if (compiled.ok && compiled.regex) {
+            def.regex = compiled.regex;
+            def.regexFlags = compiledDetails.flags;
+            def.unboundedWildcardCount = compiled.unboundedWildcardCount;
+            def.requiredLiterals = compiled.requiredLiterals;
+            def.staticPrefix = computeStaticPrefix(effectivePattern, def.matcherType);
+        } else {
+            def.evaluable = false;
+            def.regexSafetyIssue = compiled.issue;
+            const isSyntax = compiled.issue?.code === 'syntax_error';
+            def.unsupportedReason = isSyntax ? 'invalid_syntax' : 'unsafe_regex';
+            def.compilationError = isSyntax
+                ? (compiled.issue?.message || 'Invalid regular expression')
+                : `Unsafe regular expression rejected (${compiled.issue?.code || 'unsafe'}): ${compiled.issue?.message || 'Potential catastrophic backtracking'}`;
+            if (isSyntax) {
+                logger.debug(`Skipping regex compilation for step: ${def.rawPattern}. Error: ${def.compilationError}`);
+            } else {
+                logger.warn(`Rejected unsafe regex pattern in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} (${compiled.issue?.code}): ${def.rawPattern}`);
+            }
+        }
+    }
+
+    private recompileCustomTypedDefinitions(): void {
+        for (const defs of this.cache.values()) {
+            for (const def of defs) {
+                if (def.hasCustomTypeReferences) {
+                    this.compileStepDefinition(def);
+                }
+            }
+        }
+    }
+
+    public getGeneration(): number {
+        return this.generation;
+    }
+
+    public getFileGeneration(uri: vscode.Uri | string): number {
+        return this.fileGenerations.get(this.getCanonicalUri(uri)) ?? 0;
+    }
+
+    private bumpFileGeneration(uriString: string): number {
+        const next = (this.fileGenerations.get(uriString) ?? 0) + 1;
+        this.fileGenerations.set(uriString, next);
+        return next;
+    }
+
+    private isStaleWrite(
+        uriString: string,
+        expectedFileGen: number,
+        expectedClearGen: number,
+        token?: vscode.CancellationToken
+    ): boolean {
+        return (
+            this.disposed ||
+            Boolean(token?.isCancellationRequested) ||
+            this.clearGeneration !== expectedClearGen ||
+            this.fileGenerations.get(uriString) !== expectedFileGen
+        );
+    }
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -232,12 +333,18 @@ export class SymbolCache {
     }
 
     public clear(): void {
+        this.clearGeneration++;
+        this.generation++;
         for (const pending of this.updateDebounce.values()) {
             clearTimeout(pending.timeout);
             pending.resolves.forEach(r => r());
         }
         this.updateDebounce.clear();
+        this.fileGenerations.clear();
         this.cache.clear();
+        this.customTypesByFile.clear();
+        this.customTypes.clear();
+        this.customTypesSignature = '';
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
@@ -246,25 +353,73 @@ export class SymbolCache {
     }
 
     public dispose(): void {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.clear();
     }
 
-    public ensureInitialized(): Promise<void> {
+    public ensureInitialized(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return Promise.resolve();
+        }
         if (this.state === 'initializing' || this.state === 'ready') {
             return this.initPromise!;
         }
 
         this.state = 'initializing';
+        const initClearGen = this.clearGeneration;
         this.initPromise = (async () => {
             try {
                 const stepFiles = await discoveryService.getStepFiles();
-                await Promise.all(stepFiles.map(file => this.updateFile(file)));
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
+                    return;
+                }
+                // Cold-start batch indexing: bypass the 300ms interactive typing debounce and
+                // defer global index rebuild until all discovered files finish (O(N) instead of O(F²)).
+                const CONCURRENCY = 12;
+                for (let i = 0; i < stepFiles.length; i += CONCURRENCY) {
+                    if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                        if (this.clearGeneration === initClearGen) {
+                            this.state = 'uninitialized';
+                            this.initPromise = null;
+                        }
+                        return;
+                    }
+                    const batch = stepFiles.slice(i, i + CONCURRENCY);
+                    await Promise.all(
+                        batch.map(file => this.indexFileImmediate(file, token, true))
+                    );
+                }
 
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
+                    return;
+                }
+                this.rebuildCustomTypes();
+                if (this.customTypes.size > 0) {
+                    this.recompileCustomTypedDefinitions();
+                }
+                this.rebuildIndexes();
+                this.generation++;
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Symbol cache initialized with ${stepFiles.length} files.`);
                 this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: vscode.Uri.parse('file:///symbolCache/ready') });
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
+                    return;
+                }
                 this.state = 'failed';
                 logger.error('Error initializing symbol cache:', err);
                 throw err;
@@ -274,10 +429,29 @@ export class SymbolCache {
         return this.initPromise;
     }
 
-    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void> }> = new Map();
-
-    public async updateFile(uri: vscode.Uri): Promise<void> {
+    private async indexFileImmediate(
+        uri: vscode.Uri,
+        token?: vscode.CancellationToken,
+        skipRebuildAndEmit: boolean = false
+    ): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
+        await this.processFile(uri, uriString, fileGen, clearGen, token, skipRebuildAndEmit);
+    }
+
+    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void>, fileGen: number }> = new Map();
+
+    public async updateFile(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
 
         return new Promise<void>((resolve) => {
             const existing = this.updateDebounce.get(uriString);
@@ -290,26 +464,49 @@ export class SymbolCache {
 
             const timeout = setTimeout(async () => {
                 this.updateDebounce.delete(uriString);
-                await this.processFile(uri);
+                if (!this.isStaleWrite(uriString, fileGen, clearGen, token)) {
+                    await this.processFile(uri, uriString, fileGen, clearGen, token);
+                }
                 resolves.forEach(r => r());
             }, 300);
 
-            this.updateDebounce.set(uriString, { timeout, resolves });
+            this.updateDebounce.set(uriString, { timeout, resolves, fileGen });
         });
     }
 
-    private async processFile(uri: vscode.Uri): Promise<void> {
+    private async processFile(
+        uri: vscode.Uri,
+        uriString: string = this.getCanonicalUri(uri),
+        expectedFileGen: number = this.fileGenerations.get(uriString) ?? 0,
+        expectedClearGen: number = this.clearGeneration,
+        token?: vscode.CancellationToken,
+        skipRebuildAndEmit: boolean = false
+    ): Promise<void> {
+        if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+            return;
+        }
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriString);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
                 const rawBytes = await vscode.workspace.fs.readFile(uri);
                 content = new TextDecoder('utf8').decode(rawBytes);
             }
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             const lines = content.split(/\r?\n/);
             const definitions: StepDefinition[] = [];
+
+            const fileCustomTypes = parsePythonCustomTypes(content);
+            if (fileCustomTypes.length > 0) {
+                this.customTypesByFile.set(uriString, fileCustomTypes);
+            } else {
+                this.customTypesByFile.delete(uriString);
+            }
+            const customTypesChanged = this.rebuildCustomTypes();
 
             const decorators = parsePythonDecorators(content);
 
@@ -317,14 +514,14 @@ export class SymbolCache {
                 const stepType = dec.type;
                 const rawPattern = dec.argumentText;
 
-                let matcherType: 'parse' | 'cfparse' | 're' = dec.matcherHint || 'parse';
-                if (dec.rawArg.includes('re.compile') || rawPattern.includes('(?P<')) {
-                    matcherType = 're';
-                } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
-                    matcherType = 'cfparse';
+                let matcherType: StepMatcherType = dec.matcherHint || 'parse';
+                if (matcherType !== 'custom') {
+                    if (dec.rawArg.includes('re.compile') || (!dec.matcherHint && rawPattern.includes('(?P<'))) {
+                        matcherType = 're';
+                    } else if (!dec.matcherHint && /\{[^}]*:[a-zA-Z0-9_]+[?*+]\}/.test(rawPattern)) {
+                        matcherType = 'cfparse';
+                    }
                 }
-
-                const regexPattern = compileBehavePatternToRegex(rawPattern, matcherType);
 
                 const decoratorRange = new vscode.Range(dec.startLine, dec.startCol, dec.endLine, dec.endCol);
 
@@ -385,51 +582,47 @@ export class SymbolCache {
                         }
                     }
 
-                    let regex: RegExp | undefined;
-                    let evaluable = true;
-                    let compilationError: string | undefined;
-
-                    if (!dec.isStringLiteral) {
-                        evaluable = false;
-                        compilationError = 'Dynamic Python expression is not supported';
-                        logger.debug(`Skipping dynamic expression for step: ${rawPattern}.`);
-                    } else {
-                        try {
-                            regex = new RegExp('^' + regexPattern + '$', 'i');
-                        } catch (e: any) {
-                            evaluable = false;
-                            compilationError = e.message;
-                            logger.debug(`Skipping regex compilation for step: ${rawPattern}. Error: ${e.message}`);
-                        }
-                    }
-
-                    let staticPrefix: string | undefined;
-                    const firstWordMatch = rawPattern.match(/^([a-zA-Z0-9_\-]+)/);
-                    if (firstWordMatch && firstWordMatch[1].length > 0) {
-                        staticPrefix = firstWordMatch[1].toLowerCase();
-                    }
-
-                    definitions.push({
+                    const stepDef: StepDefinition = {
                         id: generateStepDefId(stepType, matcherType, rawPattern, uri, functionName),
                         type: stepType,
                         rawPattern,
                         matcherType,
-                        regex,
-                        evaluable,
-                        compilationError,
+                        customMatcherName: dec.customMatcherName,
+                        evaluable: true,
                         decoratorRange,
                         functionRange,
                         functionName,
                         documentation,
                         uri,
-                        staticPrefix
-                    });
+                        isStringLiteral: dec.isStringLiteral,
+                        isRawString: dec.isRawString,
+                        isInterpolatedFString: dec.isInterpolatedFString,
+                        reFlags: dec.reFlags
+                    };
+                    this.compileStepDefinition(stepDef);
+                    if (!stepDef.evaluable && stepDef.unsupportedReason === 'dynamic_expression') {
+                        logger.debug(`Skipping dynamic expression for step: ${rawPattern}.`);
+                    }
+
+                    definitions.push(stepDef);
             }
 
-            this.cache.set(this.getCanonicalUri(uri), definitions);
-            this.rebuildIndexes();
-            this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
+            this.cache.set(uriString, definitions);
+            if (!skipRebuildAndEmit) {
+                if (customTypesChanged) {
+                    this.recompileCustomTypedDefinitions();
+                }
+                this.rebuildIndexes();
+                this.generation++;
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+            }
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error updating cache for file ${uri.fsPath}:`, err);
             this.removeFile(uri);
         }
@@ -437,14 +630,143 @@ export class SymbolCache {
 
     public removeFile(uri: vscode.Uri): void {
         const uriString = this.getCanonicalUri(uri);
+        this.bumpFileGeneration(uriString);
         const existingTimeout = this.updateDebounce.get(uriString);
         if (existingTimeout) {
             clearTimeout(existingTimeout.timeout);
             existingTimeout.resolves.forEach(r => r());
             this.updateDebounce.delete(uriString);
         }
-        this.cache.delete(uriString);
+        const existed = this.cache.delete(uriString);
+        const hadCustomTypes = this.customTypesByFile.delete(uriString);
+        if (hadCustomTypes && this.rebuildCustomTypes()) {
+            this.recompileCustomTypedDefinitions();
+        }
         this.rebuildIndexes();
+        this.generation++;
+        if ((existed || hadCustomTypes) && !this.disposed) {
+            this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri });
+        }
+    }
+
+    /**
+     * Removes all cached step definitions, custom types, and pending debounced updates
+     * whose canonical URI matches or lies under `rootUri`.
+     */
+    public removeUnderRoot(rootUri: vscode.Uri, options?: { silent?: boolean }): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+
+        for (const [key, pending] of Array.from(this.updateDebounce.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                clearTimeout(pending.timeout);
+                pending.resolves.forEach(r => r());
+                this.updateDebounce.delete(key);
+                this.bumpFileGeneration(key);
+            }
+        }
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+            }
+        }
+
+        let removedAny = false;
+        let hadCustomTypes = false;
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.cache.delete(key);
+                removedAny = true;
+            }
+        }
+        for (const key of Array.from(this.customTypesByFile.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+                this.customTypesByFile.delete(key);
+                hadCustomTypes = true;
+            }
+        }
+
+        if (removedAny || hadCustomTypes) {
+            if (hadCustomTypes && this.rebuildCustomTypes()) {
+                this.recompileCustomTypedDefinitions();
+            }
+            this.rebuildIndexes();
+            this.generation++;
+            if (!options?.silent && !this.disposed) {
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: rootUri });
+            }
+        }
+        return removedAny || hadCustomTypes;
+    }
+
+    /**
+     * Atomically replaces old step file/directory subtrees with newly renamed/moved step URIs,
+     * rebuilding custom types and global lookup indexes once so consumers never observe a
+     * transient duplicate-ambiguous or missing-definition state.
+     */
+    public async applyFileRenames(
+        oldRoots: ReadonlyArray<vscode.Uri>,
+        newStepUris: ReadonlyArray<vscode.Uri>,
+        options?: { silent?: boolean; token?: vscode.CancellationToken }
+    ): Promise<boolean> {
+        if (this.disposed || options?.token?.isCancellationRequested) {
+            return false;
+        }
+
+        let mutated = false;
+        for (const oldRoot of oldRoots) {
+            if (this.removeUnderRoot(oldRoot, { silent: true })) {
+                mutated = true;
+            }
+        }
+
+        for (const newUri of newStepUris) {
+            if (this.disposed || options?.token?.isCancellationRequested) {
+                break;
+            }
+            const uriString = this.getCanonicalUri(newUri);
+            const existing = this.updateDebounce.get(uriString);
+            if (existing) {
+                clearTimeout(existing.timeout);
+                existing.resolves.forEach(r => r());
+                this.updateDebounce.delete(uriString);
+            }
+            await this.indexFileImmediate(newUri, options?.token, true);
+            mutated = true;
+        }
+
+        if (mutated && !this.disposed) {
+            const customTypesChanged = this.rebuildCustomTypes();
+            if (customTypesChanged || this.customTypes.size > 0) {
+                this.recompileCustomTypedDefinitions();
+            }
+            this.rebuildIndexes();
+            this.generation++;
+            if (!options?.silent) {
+                const emitUri = newStepUris[0] ?? oldRoots[0] ?? vscode.Uri.parse('file:///symbolCache/rename');
+                this.eventBus?.publish({ type: 'stepDefinitionsUpdated', uri: emitUri });
+            }
+        }
+        return mutated;
+    }
+
+    /**
+     * Immediately indexes a step file (canceling any older pending debounced update).
+     */
+    public async indexFileImmediately(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const existing = this.updateDebounce.get(uriString);
+        if (existing) {
+            clearTimeout(existing.timeout);
+            existing.resolves.forEach(r => r());
+            this.updateDebounce.delete(uriString);
+        }
+        await this.indexFileImmediate(uri, token, false);
     }
 
     private rebuildIndexes(): void {
@@ -474,7 +796,11 @@ export class SymbolCache {
         }
     }
 
-    public async getStepDefinitions(stepText: string, semanticType?: 'given' | 'when' | 'then' | 'step'): Promise<StepDefinition[]> {
+    public async getStepDefinitions(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
         const matches: StepDefinition[] = [];
 
@@ -491,29 +817,152 @@ export class SymbolCache {
         }
         candidates = candidates.concat(this.wildcardBucket);
 
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const def of candidates) {
+            if (isAllowed && !isAllowed(def.uri)) {
+                continue;
+            }
             if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
                 continue;
             }
-            if (def.evaluable && def.regex && def.regex.test(stepText)) {
-                matches.push(def);
+            if (def.evaluable && def.regex) {
+                const matchResult = safeRegexTest(def.regex, stepText, {
+                    requiredLiterals: def.requiredLiterals,
+                    unboundedWildcardCount: def.unboundedWildcardCount,
+                    caseInsensitive: def.regex.ignoreCase
+                });
+                if (matchResult.timedOut) {
+                    def.evaluable = false;
+                    def.regex = undefined;
+                    def.unsupportedReason = 'runtime_timeout';
+                    def.regexSafetyIssue = {
+                        code: 'runtime_timeout',
+                        message: 'Pattern matching exceeded the safe runtime budget and was disabled to keep the Extension Host responsive.'
+                    };
+                    def.compilationError = `Unsafe regular expression rejected (runtime_timeout): ${def.regexSafetyIssue.message}`;
+                    logger.warn(`Disabled slow regex step definition in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} after runtime timeout: ${def.rawPattern}`);
+                    continue;
+                }
+                if (matchResult.matched) {
+                    matches.push(def);
+                }
             }
         }
+        matches.sort(compareStepDefinitions);
         return matches;
     }
 
-    public async getAllStepDefinitions(semanticType?: 'given' | 'when' | 'then' | 'step'): Promise<StepDefinition[]> {
-        await this.ensureInitialized();
-        if (semanticType && semanticType !== 'step') {
-            return [...this.semanticBuckets[semanticType], ...this.semanticBuckets.step];
+    /**
+     * Resolves a single concrete step text deterministically, distinguishing
+     * `resolved`, `ambiguous`, `undefined`, and `unsupported` outcomes without
+     * ever picking an arbitrary winner among overlapping definitions.
+     */
+    public async resolveStep(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): Promise<StepResolutionResult> {
+        const matches = await this.getStepDefinitions(stepText, semanticType, scopeUri);
+        const unsupportedDefinitions = await this.getUnsupportedStepDefinitions(semanticType, scopeUri);
+
+        if (matches.length > 1) {
+            const uncertainCustomTypes = Array.from(
+                new Set(matches.flatMap(m => m.opaqueCustomTypes || []))
+            );
+            return {
+                status: 'ambiguous',
+                matches,
+                unsupportedDefinitions,
+                uncertainCustomTypes
+            };
         }
 
-        return [
-            ...this.semanticBuckets.given,
-            ...this.semanticBuckets.when,
-            ...this.semanticBuckets.then,
-            ...this.semanticBuckets.step
-        ];
+        if (matches.length === 1) {
+            return {
+                status: 'resolved',
+                matches,
+                unsupportedDefinitions,
+                uncertainCustomTypes: matches[0].opaqueCustomTypes ? [...matches[0].opaqueCustomTypes] : []
+            };
+        }
+
+        if (unsupportedDefinitions.length > 0) {
+            return {
+                status: 'unsupported',
+                matches: [],
+                unsupportedDefinitions,
+                uncertainCustomTypes: []
+            };
+        }
+
+        return {
+            status: 'undefined',
+            matches: [],
+            unsupportedDefinitions: [],
+            uncertainCustomTypes: []
+        };
+    }
+
+    /**
+     * Resolves a step across all deduplicated Scenario Outline `Examples` combinations
+     * (falling back to matching `stepText` directly for non-outline steps or empty tables).
+     */
+    public async resolveOutlineStep(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scenario?: OutlineScenarioLike,
+        options?: OutlineExpansionOptions,
+        scopeUri?: vscode.Uri
+    ): Promise<OutlineStepResolution<StepDefinition>> {
+        await this.ensureInitialized();
+        return resolveOutlineStepWithMatcher(
+            stepText,
+            semanticType,
+            (rendered, sem) => this.getStepDefinitions(rendered, sem, scopeUri),
+            scenario,
+            options
+        );
+    }
+
+    public async getAllStepDefinitions(
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri,
+        token?: vscode.CancellationToken
+    ): Promise<StepDefinition[]> {
+        if (token?.isCancellationRequested) {
+            return [];
+        }
+        await this.ensureInitialized(token);
+        if (token?.isCancellationRequested) {
+            return [];
+        }
+        const all = semanticType && semanticType !== 'step'
+            ? [...this.semanticBuckets[semanticType], ...this.semanticBuckets.step]
+            : [
+                ...this.semanticBuckets.given,
+                ...this.semanticBuckets.when,
+                ...this.semanticBuckets.then,
+                ...this.semanticBuckets.step
+            ];
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            return all;
+        }
+        return all.filter(def => isAllowed(def.uri));
+    }
+
+    /**
+     * Returns all indexed step definitions that could not be safely compiled or evaluated
+     * (unsupported custom matchers, dynamic expressions, syntax errors, or ReDoS-rejected / timed-out patterns),
+     * optionally scoped to a semantic keyword (`given` | `when` | `then` | `step`, always including `@step`)
+     * and owning workspace folder (`scopeUri`).
+     */
+    public async getUnsupportedStepDefinitions(
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): Promise<StepDefinition[]> {
+        const all = await this.getAllStepDefinitions(semanticType, scopeUri);
+        return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
     }
 }
 
@@ -526,12 +975,44 @@ interface FileState {
 export class FeatureCache {
     private fileTagCounts: Map<string, FileState> = new Map();
     private globalTagCount: Map<string, number> = new Map();
-    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void> }> = new Map();
+    private updateDebounce: Map<string, { timeout: NodeJS.Timeout, resolves: Array<() => void>, fileGen: number }> = new Map();
 
     public state: CacheState = 'uninitialized';
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
+    private generation = 0;
+    private clearGeneration = 0;
+    private fileGenerations: Map<string, number> = new Map();
+
+    public getGeneration(): number {
+        return this.generation;
+    }
+
+    public getFileGeneration(uri: vscode.Uri | string): number {
+        return this.fileGenerations.get(this.getCanonicalUri(uri)) ?? 0;
+    }
+
+    private bumpFileGeneration(uriString: string): number {
+        const next = (this.fileGenerations.get(uriString) ?? 0) + 1;
+        this.fileGenerations.set(uriString, next);
+        return next;
+    }
+
+    private isStaleWrite(
+        uriString: string,
+        expectedFileGen: number,
+        expectedClearGen: number,
+        token?: vscode.CancellationToken
+    ): boolean {
+        return (
+            this.disposed ||
+            Boolean(token?.isCancellationRequested) ||
+            this.clearGeneration !== expectedClearGen ||
+            this.fileGenerations.get(uriString) !== expectedFileGen
+        );
+    }
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
         return ResourceIdentity.getCanonicalUriString(uri);
@@ -582,21 +1063,49 @@ export class FeatureCache {
         });
     }
 
-    public ensureInitialized(): Promise<void> {
+    public ensureInitialized(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return Promise.resolve();
+        }
         if (this.state === 'ready' || this.state === 'initializing') {
             return this.initPromise!;
         }
 
         this.state = 'initializing';
+        const initClearGen = this.clearGeneration;
         this.initPromise = (async () => {
             try {
                 const featureFiles = await featureDiscoveryService.getFeatureFiles();
-                for (const file of featureFiles) {
-                    await this.updateFile(file);
+                // Cold-start batch indexing: bypass the 300ms interactive typing debounce
+                const CONCURRENCY = 12;
+                for (let i = 0; i < featureFiles.length; i += CONCURRENCY) {
+                    if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                        if (this.clearGeneration === initClearGen) {
+                            this.state = 'uninitialized';
+                            this.initPromise = null;
+                        }
+                        return;
+                    }
+                    const batch = featureFiles.slice(i, i + CONCURRENCY);
+                    await Promise.all(batch.map(file => this.indexFileImmediate(file, token)));
+                }
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
+                    return;
                 }
                 this.state = 'ready';
                 logger.info(`Gherkin PowerTools: Feature cache initialized with ${featureFiles.length} files.`);
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested || this.clearGeneration !== initClearGen) {
+                    if (this.clearGeneration === initClearGen) {
+                        this.state = 'uninitialized';
+                        this.initPromise = null;
+                    }
+                    return;
+                }
                 this.state = 'failed';
                 logger.error('Error initializing feature cache:', err);
                 throw err;
@@ -606,8 +1115,23 @@ export class FeatureCache {
         return this.initPromise;
     }
 
-    public async updateFile(uri: vscode.Uri): Promise<void> {
+    private async indexFileImmediate(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
+        await this.processFile(uri, uriString, fileGen, clearGen, token);
+    }
+
+    public async updateFile(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const fileGen = this.bumpFileGeneration(uriString);
+        const clearGen = this.clearGeneration;
 
         return new Promise<void>((resolve) => {
             const existing = this.updateDebounce.get(uriString);
@@ -620,29 +1144,48 @@ export class FeatureCache {
 
             const timeout = setTimeout(async () => {
                 this.updateDebounce.delete(uriString);
-                await this.processFile(uri);
+                if (!this.isStaleWrite(uriString, fileGen, clearGen, token)) {
+                    await this.processFile(uri, uriString, fileGen, clearGen, token);
+                }
                 resolves.forEach(r => r());
             }, 300);
 
-            this.updateDebounce.set(uriString, { timeout, resolves });
+            this.updateDebounce.set(uriString, { timeout, resolves, fileGen });
         });
     }
 
-    private async processFile(uri: vscode.Uri): Promise<void> {
+    private async processFile(
+        uri: vscode.Uri,
+        uriString: string = this.getCanonicalUri(uri),
+        expectedFileGen: number = this.fileGenerations.get(uriString) ?? 0,
+        expectedClearGen: number = this.clearGeneration,
+        token?: vscode.CancellationToken
+    ): Promise<void> {
+        if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+            return;
+        }
         let content: string;
+        let docVersion = 0;
         try {
-            // Prefer open document
-            const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            // Prefer open document (matched by canonical URI)
+            const doc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriString);
             if (doc) {
                 content = doc.getText();
+                docVersion = doc.version;
             } else {
                 const bytes = await vscode.workspace.fs.readFile(uri);
                 content = new TextDecoder('utf8').decode(bytes);
             }
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error reading feature file ${uri.toString()}:`, err);
             // File read failure (e.g. temporary unreachability for remote fs). Retain old state but mark stale.
-            const existing = this.fileTagCounts.get(this.getCanonicalUri(uri));
+            const existing = this.fileTagCounts.get(uriString);
             if (existing) {
                 existing.status = 'stale';
             }
@@ -650,7 +1193,10 @@ export class FeatureCache {
         }
 
         try {
-            const { document: docAST, errors } = await astRepository.getAST({ uri, version: 0, getText: () => content });
+            const { document: docAST, errors } = await astRepository.getAST({ uri, version: docVersion, getText: () => content });
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             const tagCounts = new Map<string, number>();
 
             const addTagCount = (tag: string, count: number) => {
@@ -704,22 +1250,44 @@ export class FeatureCache {
                     }
                 }
                 const status = errors.length > 0 ? 'partial' : 'current';
-                this.updateIncrementalTagCounts(this.getCanonicalUri(uri), tagCounts, status);
+                this.updateIncrementalTagCounts(uriString, tagCounts, status);
             } else {
                 // Partial or unparsable AST, use fallback
                 const fallbackCounts = this.fallbackParseTags(content);
-                this.updateIncrementalTagCounts(this.getCanonicalUri(uri), fallbackCounts, 'partial');
+                this.updateIncrementalTagCounts(uriString, fallbackCounts, 'partial');
             }
         } catch (err) {
+            if (this.isStaleWrite(uriString, expectedFileGen, expectedClearGen, token)) {
+                return;
+            }
             logger.error(`Error parsing feature file ${uri.toString()}:`, err);
             const fallbackCounts = this.fallbackParseTags(content);
-            this.updateIncrementalTagCounts(this.getCanonicalUri(uri), fallbackCounts, 'partial');
+            this.updateIncrementalTagCounts(uriString, fallbackCounts, 'partial');
         }
     }
 
     private fallbackParseTags(content: string): Map<string, number> {
         const tagCounts = new Map<string, number>();
         const lines = content.split(/\r?\n/);
+        const dialect = dialectService.detectDialect(content);
+
+        const buildColonPrefixMatcher = (keywords: readonly string[]): ((trimmedLine: string) => boolean) => {
+            const normalized = keywords
+                .map(k => k.trim().toLowerCase())
+                .filter(k => k.length > 0);
+            return (trimmedLine: string) => {
+                const lower = trimmedLine.toLowerCase();
+                return normalized.some(k => lower.startsWith(`${k}:`));
+            };
+        };
+
+        const isFeatureLine = buildColonPrefixMatcher(dialect.feature || ['Feature']);
+        const isRuleLine = buildColonPrefixMatcher(dialect.rule || ['Rule']);
+        const isScenarioLine = buildColonPrefixMatcher([
+            ...(dialect.scenario || ['Scenario']),
+            ...(dialect.scenarioOutline || ['Scenario Outline'])
+        ]);
+        const isExamplesLine = buildColonPrefixMatcher(dialect.examples || ['Examples']);
 
         let featureTags: string[] = [];
         let ruleTags: string[] = [];
@@ -743,23 +1311,23 @@ export class FeatureCache {
             if (trimmed.startsWith('@')) {
                 const tagsOnLine = trimmed.split(/\s+/).filter(t => t.startsWith('@'));
                 currentTags.push(...tagsOnLine);
-            } else if (/^Feature:/i.test(trimmed)) {
+            } else if (isFeatureLine(trimmed)) {
                 featureTags = [...currentTags];
                 currentTags = [];
                 ruleTags = [];
                 isInsideExamples = false;
-            } else if (/^Rule:/i.test(trimmed)) {
+            } else if (isRuleLine(trimmed)) {
                 ruleTags = [...currentTags];
                 currentTags = [];
                 isInsideExamples = false;
-            } else if (/^(Scenario|Scenario Outline|Scenario Template|Example):/i.test(trimmed)) {
+            } else if (isScenarioLine(trimmed)) {
                 isInsideExamples = false;
                 isFirstExamplesBlock = true;
                 const allTags = [...new Set([...featureTags, ...ruleTags, ...currentTags])];
                 currentScenarioTags = allTags;
                 addTags(currentScenarioTags, 1);
                 currentTags = [];
-            } else if (/^(Examples|Scenarios):/i.test(trimmed)) {
+            } else if (isExamplesLine(trimmed)) {
                 isInsideExamples = true;
                 exampleHeaderSeen = false;
                 const examplesTags = [...new Set([...currentScenarioTags, ...currentTags])];
@@ -803,10 +1371,12 @@ export class FeatureCache {
         }
 
         this.fileTagCounts.set(uriString, { counts: newCounts, status });
+        this.generation++;
     }
 
     public removeFile(uri: vscode.Uri): void {
         const uriString = this.getCanonicalUri(uri);
+        this.bumpFileGeneration(uriString);
         const existingTimeout = this.updateDebounce.get(uriString);
         if (existingTimeout) {
             clearTimeout(existingTimeout.timeout);
@@ -821,23 +1391,140 @@ export class FeatureCache {
                 this.globalTagCount.set(tag, Math.max(0, currentGlobal - count));
             }
             this.fileTagCounts.delete(uriString);
+            this.generation++;
         }
     }
 
-    public async getTagBlastRadius(tag: string): Promise<number> {
-        await this.ensureInitialized();
-        return this.globalTagCount.get(tag) || 0;
+    /**
+     * Removes all cached feature tag counts and pending debounced updates whose canonical URI
+     * matches or lies under `rootUri`.
+     */
+    public removeUnderRoot(rootUri: vscode.Uri): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.bumpFileGeneration(canonicalRoot);
+
+        for (const [key, pending] of Array.from(this.updateDebounce.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                clearTimeout(pending.timeout);
+                pending.resolves.forEach(r => r());
+                this.updateDebounce.delete(key);
+                this.bumpFileGeneration(key);
+            }
+        }
+        for (const key of Array.from(this.fileGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.bumpFileGeneration(key);
+            }
+        }
+
+        let removedAny = false;
+        for (const key of Array.from(this.fileTagCounts.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                const oldState = this.fileTagCounts.get(key);
+                if (oldState) {
+                    for (const [tag, count] of oldState.counts) {
+                        const currentGlobal = this.globalTagCount.get(tag) || 0;
+                        this.globalTagCount.set(tag, Math.max(0, currentGlobal - count));
+                    }
+                }
+                this.fileTagCounts.delete(key);
+                removedAny = true;
+            }
+        }
+        if (removedAny) {
+            this.generation++;
+        }
+        return removedAny;
     }
 
     /**
-     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count).
+     * Immediately indexes a feature file (canceling any older pending debounced update).
      */
-    public async getAllTagCounts(): Promise<Map<string, number>> {
+    public async indexFileImmediately(uri: vscode.Uri, token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        const uriString = this.getCanonicalUri(uri);
+        const existing = this.updateDebounce.get(uriString);
+        if (existing) {
+            clearTimeout(existing.timeout);
+            existing.resolves.forEach(r => r());
+            this.updateDebounce.delete(uriString);
+        }
+        await this.indexFileImmediate(uri, token);
+    }
+
+    /**
+     * Removes tag counts under `oldRoots` and indexes all newly renamed/moved feature URIs.
+     */
+    public async applyFileRenames(
+        oldRoots: ReadonlyArray<vscode.Uri>,
+        newFeatureUris: ReadonlyArray<vscode.Uri>,
+        token?: vscode.CancellationToken
+    ): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        for (const oldRoot of oldRoots) {
+            this.removeUnderRoot(oldRoot);
+        }
+        for (const newUri of newFeatureUris) {
+            if (this.disposed || token?.isCancellationRequested) {
+                break;
+            }
+            await this.indexFileImmediately(newUri, token);
+        }
+    }
+
+    public async getTagBlastRadius(tag: string, scopeUri?: vscode.Uri): Promise<number> {
+        await this.ensureInitialized();
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            return this.globalTagCount.get(tag) || 0;
+        }
+        let total = 0;
+        for (const [fileKey, state] of this.fileTagCounts.entries()) {
+            const count = state.counts.get(tag);
+            if (!count) { continue; }
+            try {
+                if (isAllowed(vscode.Uri.parse(fileKey))) {
+                    total += count;
+                }
+            } catch {
+                // Ignore malformed key
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Returns all workspace tags with positive usage counts (`@tag` -> scenario/example count),
+     * optionally scoped to the owning workspace folder of `scopeUri`.
+     */
+    public async getAllTagCounts(scopeUri?: vscode.Uri): Promise<Map<string, number>> {
         await this.ensureInitialized();
         const result = new Map<string, number>();
-        for (const [tag, count] of this.globalTagCount.entries()) {
-            if (count > 0) {
-                result.set(tag, count);
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        if (!isAllowed) {
+            for (const [tag, count] of this.globalTagCount.entries()) {
+                if (count > 0) {
+                    result.set(tag, count);
+                }
+            }
+            return result;
+        }
+        for (const [fileKey, state] of this.fileTagCounts.entries()) {
+            try {
+                if (!isAllowed(vscode.Uri.parse(fileKey))) {
+                    continue;
+                }
+            } catch {
+                continue;
+            }
+            for (const [tag, count] of state.counts.entries()) {
+                if (count > 0) {
+                    result.set(tag, (result.get(tag) || 0) + count);
+                }
             }
         }
         return result;
@@ -858,11 +1545,14 @@ export class FeatureCache {
     }
 
     public clear(): void {
+        this.clearGeneration++;
+        this.generation++;
         for (const pending of this.updateDebounce.values()) {
             clearTimeout(pending.timeout);
             pending.resolves.forEach(r => r());
         }
         this.updateDebounce.clear();
+        this.fileGenerations.clear();
         this.fileTagCounts.clear();
         this.globalTagCount.clear();
         this.state = 'uninitialized';
@@ -870,7 +1560,9 @@ export class FeatureCache {
     }
 
     public dispose(): void {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.clear();
     }
 }

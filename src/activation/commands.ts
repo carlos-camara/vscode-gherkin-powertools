@@ -4,10 +4,98 @@ import { ConfigurationService } from '../configuration';
 import { StepRefactoringService } from '../refactoring';
 import { SymbolCache } from '../cache';
 import { WorkspaceEventBus } from '../eventBus';
-import { runBehave, runBehaveWithPrompt, debugBehave } from '../execution';
+import {
+    runBehave,
+    runBehaveWithPrompt,
+    debugBehave,
+    isDeletedWorkspaceFeatureFile
+} from '../execution';
 import { createStepDefinition } from '../codeAction';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { ImpactReport } from '../impactAnalysis';
+import { parseGherkin } from '../parser';
+import { getUriBaseName, isFeatureResourceUri, probeNavigationTarget, toZeroBasedUsageLine } from '../utils/sourceNavigation';
+
+/**
+ * Resolves the exact 1-based Behave target line (Scenario, Scenario Outline, or
+ * specific Examples data row) corresponding to a 0-based cursor line in a Gherkin
+ * document. Returns `undefined` when the cursor is outside any executable scenario
+ * so commands never silently broaden to the entire feature.
+ */
+export async function resolveEditorScenarioLine(documentText: string, zeroBasedLine: number): Promise<number | undefined> {
+    const cursorOneBased = zeroBasedLine + 1;
+    const { document: ast } = await parseGherkin(documentText);
+    const feature = ast?.feature;
+    if (!feature?.children) {
+        return undefined;
+    }
+
+    interface ScenarioSpan {
+        kind: 'scenario' | 'boundary';
+        startLine: number;
+        exampleRowLines: number[];
+    }
+    const spans: ScenarioSpan[] = [];
+
+    const collectScenario = (sc: any) => {
+        if (!sc?.location?.line) {
+            return;
+        }
+        const rowLines: number[] = [];
+        if (Array.isArray(sc.examples)) {
+            for (const ex of sc.examples) {
+                if (Array.isArray(ex.tableBody)) {
+                    for (const row of ex.tableBody) {
+                        if (typeof row?.location?.line === 'number') {
+                            rowLines.push(row.location.line);
+                        }
+                    }
+                }
+            }
+        }
+        spans.push({ kind: 'scenario', startLine: sc.location.line, exampleRowLines: rowLines });
+    };
+    const collectBoundary = (block: any) => {
+        if (typeof block?.location?.line === 'number') {
+            spans.push({ kind: 'boundary', startLine: block.location.line, exampleRowLines: [] });
+        }
+    };
+
+    for (const child of feature.children) {
+        if (child.background) {
+            collectBoundary(child.background);
+        } else if (child.scenario) {
+            collectScenario(child.scenario);
+        } else if (child.rule && Array.isArray(child.rule.children)) {
+            collectBoundary(child.rule);
+            for (const rc of child.rule.children) {
+                if (rc.background) {
+                    collectBoundary(rc.background);
+                } else if (rc.scenario) {
+                    collectScenario(rc.scenario);
+                }
+            }
+        }
+    }
+
+    spans.sort((a, b) => a.startLine - b.startLine);
+
+    for (let i = 0; i < spans.length; i++) {
+        const span = spans[i];
+        const nextStart = i + 1 < spans.length ? spans[i + 1].startLine : Number.MAX_SAFE_INTEGER;
+        if (cursorOneBased >= span.startLine && cursorOneBased < nextStart) {
+            if (span.kind !== 'scenario') {
+                return undefined;
+            }
+            if (span.exampleRowLines.includes(cursorOneBased)) {
+                return cursorOneBased;
+            }
+            return span.startLine;
+        }
+    }
+
+    return undefined;
+}
 
 interface CommandServices {
     configService: ConfigurationService;
@@ -40,13 +128,20 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
     return [
         // Register Impact Analysis details command
         vscode.commands.registerCommand(GherkinPowerToolsCommands.showImpactDetails.id, async (report: ImpactReport) => {
-            if (!report || report.affectedScenarios === 0) {
+            if (!report || (report.affectedScenarios === 0 && !report.isIncomplete)) {
                 vscode.window.showInformationMessage("This step definition is not used in any scenario.");
+                return;
+            }
+            if (report.affectedScenarios === 0 && report.isIncomplete) {
+                const reason = report.unsupportedDependencies?.[0]?.message
+                    || 'Impact cannot be statically determined because this step definition uses an unsupported or dynamic matcher.';
+                vscode.window.showInformationMessage(`Impact analysis incomplete: ${reason}`);
                 return;
             }
             const items = report.usages.map(usage => {
                 const parsedUri = vscode.Uri.parse(usage.uri);
-                const description = `${SourceLocationPresenter.formatShort(parsedUri)}:${usage.line}`;
+                const zeroLine = toZeroBasedUsageLine(usage);
+                const description = `${SourceLocationPresenter.formatShort(parsedUri)}:${zeroLine + 1}`;
                 let icon = 'symbol-event';
                 if (usage.semanticType === 'when') icon = 'symbol-method';
                 else if (usage.semanticType === 'then') icon = 'symbol-constant';
@@ -57,16 +152,46 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                     node: usage
                 };
             });
+            const caveats: string[] = [];
+            if (report.affectedOutlineRows > 0) {
+                caveats.push(`${report.affectedOutlineRows} outline row${report.affectedOutlineRows === 1 ? '' : 's'}`);
+            }
+            if (report.sharedStepDefs && report.sharedStepDefs.length > 0) {
+                caveats.push(`via ${report.sharedStepDefs.length} shared step${report.sharedStepDefs.length === 1 ? '' : 's'}`);
+            }
+            if (report.isIncomplete) {
+                caveats.push('incomplete — unsupported dependencies present');
+            }
+            const suffix = caveats.length > 0 ? ` · ${caveats.join(', ')}` : '';
             const selection = await vscode.window.showQuickPick(items, {
-                placeHolder: `Select a step to navigate to (Impact: ${report.severity})`
+                placeHolder: `Select a step to navigate to (Impact: ${report.severity}${suffix})`
             });
             if (selection) {
                 const uri = vscode.Uri.parse(selection.node.uri);
-                const doc = await vscode.workspace.openTextDocument(uri);
-                const editor = await vscode.window.showTextDocument(doc);
-                const pos = new vscode.Position(Math.max(0, selection.node.line - 1), 0);
-                editor.selection = new vscode.Selection(pos, pos);
-                editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+                const probe = await probeNavigationTarget(uri);
+                if (!probe.exists) {
+                    vscode.window.showWarningMessage(`Source file no longer exists or is unreadable: ${getUriBaseName(uri)}.`);
+                    return;
+                }
+                try {
+                    const doc = await vscode.workspace.openTextDocument(uri);
+                    const editor = await vscode.window.showTextDocument(doc);
+                    const zeroLine = toZeroBasedUsageLine(selection.node);
+                    const clampedLine = Math.min(zeroLine, Math.max(0, doc.lineCount - 1));
+                    const lineLen = doc.lineAt(clampedLine).text.length;
+                    const startCol = typeof selection.node.column === 'number' && selection.node.column >= 0
+                        ? Math.min(selection.node.column, lineLen)
+                        : 0;
+                    const endCol = typeof selection.node.endColumn === 'number' && selection.node.endColumn >= startCol
+                        ? Math.min(selection.node.endColumn, lineLen)
+                        : startCol;
+                    const startPos = new vscode.Position(clampedLine, startCol);
+                    const endPos = new vscode.Position(clampedLine, endCol);
+                    editor.selection = new vscode.Selection(startPos, endPos);
+                    editor.revealRange(new vscode.Range(startPos, endPos), vscode.TextEditorRevealType.InCenter);
+                } catch {
+                    vscode.window.showWarningMessage(`Could not open ${getUriBaseName(uri)} (the file may have been deleted or moved).`);
+                }
             }
         }),
         
@@ -78,7 +203,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         // Custom command for creating step definitions
         vscode.commands.registerCommand('gherkinPowerTools.createStepDefinition', async (...args) => {
             if (!checkWorkspaceTrust()) return;
-            const uri = await createStepDefinition(...args as [string, string, vscode.Uri?]);
+            const uri = await createStepDefinition(...args as [string, string, vscode.Uri?, vscode.CancellationToken?]);
             if (uri) {
                 await symbolCache.updateFile(uri);
                 eventBus.publish({ type: 'stepFileChanged', uri });
@@ -86,21 +211,41 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         // Behave execution commands
-        vscode.commands.registerCommand('gherkinPowerTools.runFeature', (uri?: vscode.Uri) => {
+        vscode.commands.registerCommand('gherkinPowerTools.runFeature', async (uri?: vscode.Uri) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (finalUri && finalUri.fsPath.endsWith('.feature')) {
-                return runBehave(finalUri, undefined, configService);
-            } else {
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
                 vscode.window.showInformationMessage("Open a .feature file to run it.");
+                return;
             }
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
+                return;
+            }
+            return runBehave(finalUri, undefined, configService);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.runScenario', (uri?: vscode.Uri, line?: number) => {
+        vscode.commands.registerCommand('gherkinPowerTools.runScenario', async (uri?: vscode.Uri, line?: number) => {
             if (!checkWorkspaceTrust()) return;
-            const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            const finalLine = line !== undefined ? line : vscode.window.activeTextEditor?.selection.active.line;
-            if (finalUri) return runBehave(finalUri, finalLine, configService);
+            const activeEditor = vscode.window.activeTextEditor;
+            const finalUri = uri || activeEditor?.document.uri;
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
+                vscode.window.showInformationMessage("Open a .feature file to run a scenario.");
+                return;
+            }
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
+                return;
+            }
+            let finalLine = line;
+            if (finalLine === undefined && activeEditor && activeEditor.document.uri.toString() === finalUri.toString()) {
+                finalLine = await resolveEditorScenarioLine(activeEditor.document.getText(), activeEditor.selection.active.line);
+            }
+            if (finalLine === undefined) {
+                vscode.window.showWarningMessage("Place the cursor inside a Scenario or Scenario Outline example row to run it.");
+                return;
+            }
+            return runBehave(finalUri, finalLine, configService);
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.runFeatureWithArgs', (uri?: vscode.Uri) => {
@@ -116,17 +261,41 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (finalUri) runBehaveWithPrompt(finalUri, finalLine, configService);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.debugScenario', (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void) => {
-            if (!checkWorkspaceTrust()) return;
-            const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            const finalLine = line !== undefined ? line : vscode.window.activeTextEditor?.selection.active.line;
-            if (finalUri) return debugBehave(finalUri, finalLine, configService, onEvent);
+        vscode.commands.registerCommand('gherkinPowerTools.debugScenario', async (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
+            if (!checkWorkspaceTrust()) return false;
+            const activeEditor = vscode.window.activeTextEditor;
+            const finalUri = uri || activeEditor?.document.uri;
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
+                vscode.window.showInformationMessage("Open a .feature file to debug a scenario.");
+                return false;
+            }
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
+                return false;
+            }
+            let finalLine = line;
+            if (finalLine === undefined && activeEditor && activeEditor.document.uri.toString() === finalUri.toString()) {
+                finalLine = await resolveEditorScenarioLine(activeEditor.document.getText(), activeEditor.selection.active.line);
+            }
+            if (finalLine === undefined) {
+                vscode.window.showWarningMessage("Place the cursor inside a Scenario or Scenario Outline example row to debug it.");
+                return false;
+            }
+            return debugBehave(finalUri, finalLine, configService, onEvent, token, preSnapshottedAdditionalArgs);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void) => {
-            if (!checkWorkspaceTrust()) return;
+        vscode.commands.registerCommand('gherkinPowerTools.debugFeature', async (uri?: vscode.Uri, _line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
+            if (!checkWorkspaceTrust()) return false;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (finalUri) return debugBehave(finalUri, undefined, configService, onEvent);
+            if (!finalUri || !isFeatureResourceUri(finalUri)) {
+                vscode.window.showInformationMessage("Open a .feature file to debug it.");
+                return false;
+            }
+            if (await isDeletedWorkspaceFeatureFile(finalUri)) {
+                vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
+                return false;
+            }
+            return debugBehave(finalUri, undefined, configService, onEvent, token, preSnapshottedAdditionalArgs);
         }),
 
         // "Edit args & Run" button in the Testing panel toolbar
@@ -134,7 +303,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (!checkWorkspaceTrust()) return;
             const activeEditor = vscode.window.activeTextEditor;
             const uri = activeEditor?.document.uri;
-            if (uri && (activeEditor.document.languageId === 'feature' || uri.fsPath.endsWith('.feature'))) {
+            if (uri && (activeEditor.document.languageId === 'feature' || isFeatureResourceUri(uri))) {
                 await runBehaveWithPrompt(uri, undefined, configService);
             } else {
                 const folders = vscode.workspace.workspaceFolders;
@@ -147,31 +316,68 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         }),
 
         // Refactoring commands
-        vscode.commands.registerCommand('gherkinPowerTools.refactor.extractStep', async () => {
+        vscode.commands.registerCommand('gherkinPowerTools.refactor.extractStep', async (token?: vscode.CancellationToken) => {
+            if (token?.isCancellationRequested) return;
             if (!checkWorkspaceTrust()) return;
             const editor = vscode.window.activeTextEditor;
             if (!editor) return;
+            const sourceDoc = editor.document;
+            const initialDocVersion = sourceDoc.version;
+            const initialSelection = editor.selection;
+            const isStaleOrCancelled = (): boolean =>
+                Boolean(token?.isCancellationRequested) ||
+                Boolean(sourceDoc.isClosed) ||
+                (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion);
+
             // Provide a basic UX via prompts, real implementations would use QuickPicks or input boxes.
             const newName = await vscode.window.showInputBox({ prompt: 'Enter new step name (without Given/When/Then)' });
-            if (!newName) return;
+            if (!newName || token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
 
-            const targetUris = await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**');
+            const targetUris = token
+                ? await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**', undefined, token)
+                : await vscode.workspace.findFiles('**/steps/*.py', '**/node_modules/**');
+            if (token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
             if (targetUris.length === 0) {
                 vscode.window.showErrorMessage('No Python step definition files found.');
                 return;
             }
             const targetOptions = targetUris.map(uri => ({ label: SourceLocationPresenter.formatShort(uri), uri }));
             const selectedTarget = await vscode.window.showQuickPick(targetOptions, { placeHolder: 'Select target file' });
-            if (!selectedTarget) return;
+            if (!selectedTarget || token?.isCancellationRequested) return;
+            if (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion)) {
+                vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
+                return;
+            }
 
-            const edit = await refactoringService.extractStep(editor.document, editor.selection, newName, selectedTarget.uri);
-            if (edit) {
-                const applied = await vscode.workspace.applyEdit(edit);
-                if (applied) {
-                    await editor.document.save();
-                    const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
-                    await targetDoc.save();
+            const edit = await refactoringService.extractStep(sourceDoc, initialSelection, newName, selectedTarget.uri, token);
+            if (!edit || isStaleOrCancelled()) {
+                if (!token?.isCancellationRequested && (sourceDoc.isClosed || (initialDocVersion !== undefined && sourceDoc.version !== initialDocVersion))) {
+                    vscode.window.showWarningMessage('Step extraction aborted because the source document changed.');
                 }
+                return;
+            }
+
+            let applied = false;
+            try {
+                applied = await vscode.workspace.applyEdit(edit);
+            } catch (err) {
+                vscode.window.showErrorMessage(`Failed to apply step extraction edit: ${err instanceof Error ? err.message : String(err)}`);
+                return;
+            }
+            if (applied) {
+                await sourceDoc.save();
+                const targetDoc = await vscode.workspace.openTextDocument(selectedTarget.uri);
+                await targetDoc.save();
+            } else {
+                vscode.window.showWarningMessage('Could not apply step extraction edit. The document may be read-only or have changed.');
             }
         }),
 

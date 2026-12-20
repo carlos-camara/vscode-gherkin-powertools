@@ -1,8 +1,20 @@
 import { WorkspaceGraph, FeatureNode, ScenarioNode, StepNode, StepDefNode } from './graph';
-import { ProjectHealthMetrics } from './statistics';
+import type { ProjectHealthMetrics } from './healthMetricsTypes';
+import {
+    RuleSeverity,
+    RuleConfigValue,
+    getRuleSeverity,
+    getRuleParams,
+    resolveRuleOverride
+} from './rules';
+import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 
-type AntiPatternSeverity = 'error' | 'warning' | 'info' | 'hint' | 'off';
+type AntiPatternSeverity = RuleSeverity;
 type AntiPatternCategory = 'Correctness' | 'Reliability' | 'Maintainability' | 'Style';
+
+function validPositiveThreshold(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? value : undefined;
+}
 
 interface RuleMetadata<T = any> {
     id: string;
@@ -41,9 +53,9 @@ class OversizedFeatureRule implements AntiPatternRule<OversizedFeatureParams> {
         defaultParams: { maxSteps: 50 }
     };
 
-    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: OversizedFeatureParams): AntiPattern[] {
+    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<OversizedFeatureParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limit = params?.maxSteps ?? this.metadata.defaultParams!.maxSteps;
+        const limit = validPositiveThreshold(params?.maxSteps) ?? this.metadata.defaultParams!.maxSteps;
         const antiPatterns: AntiPattern[] = [];
         const oversized = metrics.largestFeatures.filter(f => f.size > limit);
         if (oversized.length > 0) {
@@ -59,7 +71,7 @@ class OversizedFeatureRule implements AntiPatternRule<OversizedFeatureParams> {
                     label: `${f.name || 'Unnamed'} (${f.size} steps)`,
                     description: `This feature contains ${f.size} steps, exceeding the threshold of ${limit}.`,
                     uri: f.uri,
-                    line: 0,
+                    line: f.line ?? 0,
                     scopeType: 'feature',
                     scopeValue: f.name || 'Unnamed'
                 })),
@@ -81,9 +93,9 @@ class OversizedScenarioRule implements AntiPatternRule<OversizedScenarioParams> 
         defaultParams: { maxSteps: 15 }
     };
 
-    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: OversizedScenarioParams): AntiPattern[] {
+    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<OversizedScenarioParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limit = params?.maxSteps ?? this.metadata.defaultParams!.maxSteps;
+        const limit = validPositiveThreshold(params?.maxSteps) ?? this.metadata.defaultParams!.maxSteps;
         const antiPatterns: AntiPattern[] = [];
         const oversized = metrics.largestScenarios.filter(s => s.size > limit);
         if (oversized.length > 0) {
@@ -279,7 +291,7 @@ class AmbiguousStepDefinitionsRule implements AntiPatternRule {
                         ...steps.map(s => ({
                             label: `[Trigger] ${s.text}`,
                             uri: s.uri || '',
-                            line: s.line !== undefined ? s.line + 1 : 1
+                            line: s.line !== undefined ? (s.uri?.endsWith('.py') ? s.line + 1 : s.line) : 1
                         }))
                     ]
                 }],
@@ -322,21 +334,22 @@ class UndefinedStepsRule implements AntiPatternRule {
     }
 }
 
-interface ExcessiveTagsParams { maxFeatureTags: number; maxScenarioTags: number; }
+interface ExcessiveTagsParams { maxTags?: number; maxFeatureTags: number; maxScenarioTags: number; }
 class ExcessiveTagsRule implements AntiPatternRule<ExcessiveTagsParams> {
     metadata: RuleMetadata<ExcessiveTagsParams> = {
         id: 'excessive-tags',
         title: 'Excessive Tags',
         category: 'Style',
         rationale: 'Heavy tagging is often a sign of over-categorization, which clutters the test suite and makes execution filtering difficult.',
-        defaultSeverity: 'hint',
+        defaultSeverity: 'info',
         defaultParams: { maxFeatureTags: 5, maxScenarioTags: 5 }
     };
 
-    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: ExcessiveTagsParams): AntiPattern[] {
+    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity, params?: Partial<ExcessiveTagsParams>): AntiPattern[] {
         if (severity === 'off') return [];
-        const limitFeature = params?.maxFeatureTags ?? this.metadata.defaultParams!.maxFeatureTags;
-        const limitScenario = params?.maxScenarioTags ?? this.metadata.defaultParams!.maxScenarioTags;
+        const sharedLimit = validPositiveThreshold(params?.maxTags);
+        const limitFeature = validPositiveThreshold(params?.maxFeatureTags) ?? sharedLimit ?? this.metadata.defaultParams!.maxFeatureTags;
+        const limitScenario = validPositiveThreshold(params?.maxScenarioTags) ?? sharedLimit ?? this.metadata.defaultParams!.maxScenarioTags;
         const antiPatterns: AntiPattern[] = [];
         
         const allNodes = graph.currentGeneration.getAllNodes();
@@ -398,7 +411,7 @@ class InconsistentFormattingRule implements AntiPatternRule {
         title: 'Inconsistent Formatting: Trailing Spaces',
         category: 'Style',
         rationale: 'Trailing whitespaces cause parsing issues and degrade the readability of source control diffs.',
-        defaultSeverity: 'hint'
+        defaultSeverity: 'info'
     };
 
     analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity): AntiPattern[] {
@@ -407,7 +420,7 @@ class InconsistentFormattingRule implements AntiPatternRule {
         const allNodes = graph.currentGeneration.getAllNodes();
         const steps = allNodes.filter(n => n.type === 'Step') as StepNode[];
         
-        const stepsWithTrailingSpaces = steps.filter(s => s.text.endsWith(' '));
+        const stepsWithTrailingSpaces = steps.filter(s => /[ \t]+$/.test(s.text));
         if (stepsWithTrailingSpaces.length > 0) {
             const uris = Array.from(new Set(stepsWithTrailingSpaces.map(s => s.uri)));
             antiPatterns.push({
@@ -418,6 +431,14 @@ class InconsistentFormattingRule implements AntiPatternRule {
                 explanation: `Found ${stepsWithTrailingSpaces.length} step(s) with trailing spaces.`,
                 severity,
                 affectedFiles: uris,
+                affectedItems: stepsWithTrailingSpaces.map(s => ({
+                    label: `${s.keyword || ''} ${s.text.trim()}`.trim() || 'Step',
+                    description: 'This step line ends with trailing whitespace.',
+                    uri: s.uri,
+                    line: s.line,
+                    scopeType: 'step' as const,
+                    scopeValue: s.text
+                })),
                 suggestedFix: 'Format the Gherkin documents to remove trailing whitespaces.'
             });
         }
@@ -461,16 +482,80 @@ class SyntaxErrorsRule implements AntiPatternRule {
     }
 }
 
-type TeamProfile = 'default' | 'strict' | 'relaxed';
+class UnsupportedStepMatcherRule implements AntiPatternRule {
+    metadata: RuleMetadata = {
+        id: 'unsupported-step-matcher',
+        title: 'Unsupported Step Matcher',
+        category: 'Reliability',
+        rationale:
+            'Dynamic decorators, malformed or unsafe regular expressions, unsupported custom matchers, and unverified custom types prevent complete static verification of Gherkin steps.',
+        defaultSeverity: 'info'
+    };
 
-interface AntiPatternRuleConfig {
-    severity?: AntiPatternSeverity;
-    params?: any;
+    analyze(graph: WorkspaceGraph, _metrics: ProjectHealthMetrics, severity: AntiPatternSeverity): AntiPattern[] {
+        if (severity === 'off') return [];
+        const stepDefs =
+            typeof graph?.currentGeneration?.getAllStepDefNodes === 'function'
+                ? graph.currentGeneration.getAllStepDefNodes()
+                : [];
+        const flagged = stepDefs.filter(
+            d => d.evaluable === false || (Array.isArray(d.opaqueCustomTypes) && d.opaqueCustomTypes.length > 0)
+        );
+        if (flagged.length === 0) {
+            return [];
+        }
+
+        const affectedItems = flagged.map(def => {
+            const diagnosis = describeUnsupportedMatcher({
+                matcherType: def.matcherType,
+                customMatcherName: def.customMatcherName,
+                unsupportedReason: def.unsupportedReason,
+                compilationError: def.compilationError,
+                opaqueCustomTypes: def.opaqueCustomTypes,
+                rawPattern: def.pattern,
+                isInterpolatedFString: def.isInterpolatedFString
+            });
+            return {
+                label: `@${def.semanticType || 'step'}(${def.pattern}) — ${diagnosis.shortLabel}`,
+                description: `${diagnosis.explanation} ${diagnosis.suggestedFix}`,
+                uri: def.uri,
+                line: def.line + 1,
+                scopeType: 'step' as const,
+                scopeValue: def.pattern
+            };
+        });
+
+        const firstDiagnosis = describeUnsupportedMatcher({
+            matcherType: flagged[0].matcherType,
+            customMatcherName: flagged[0].customMatcherName,
+            unsupportedReason: flagged[0].unsupportedReason,
+            compilationError: flagged[0].compilationError,
+            opaqueCustomTypes: flagged[0].opaqueCustomTypes,
+            rawPattern: flagged[0].pattern,
+            isInterpolatedFString: flagged[0].isInterpolatedFString
+        });
+
+        return [
+            {
+                id: this.metadata.id,
+                title: this.metadata.title,
+                category: this.metadata.category,
+                rationale: this.metadata.rationale,
+                explanation: `Found ${flagged.length} step definition(s) using unsupported, dynamic, malformed, or unverified matcher syntax.`,
+                severity,
+                affectedFiles: Array.from(new Set(flagged.map(d => d.uri))),
+                affectedItems,
+                suggestedFix: firstDiagnosis.suggestedFix
+            }
+        ];
+    }
 }
 
-interface AntiPatternConfiguration {
+type TeamProfile = 'default' | 'strict' | 'relaxed';
+
+export interface AntiPatternConfiguration {
     profile?: TeamProfile;
-    rules?: Record<string, AntiPatternRuleConfig | AntiPatternSeverity>;
+    rules?: Record<string, RuleConfigValue>;
 }
 
 export class AntiPatternEngine {
@@ -488,6 +573,7 @@ export class AntiPatternEngine {
 
         this.registerRule(new InconsistentFormattingRule());
         this.registerRule(new SyntaxErrorsRule());
+        this.registerRule(new UnsupportedStepMatcherRule());
     }
 
     registerRule(rule: AntiPatternRule) {
@@ -512,15 +598,17 @@ export class AntiPatternEngine {
 
         for (const rule of this.rules) {
             let severity: AntiPatternSeverity = this.resolveProfileSeverity(rule.metadata.category, profile, rule.metadata.defaultSeverity);
-            let params: any = rule.metadata.defaultParams;
+            let params: Record<string, unknown> | undefined = undefined;
 
-            const ruleOverride = rulesConfig[rule.metadata.id];
-            if (ruleOverride) {
-                if (typeof ruleOverride === 'string') {
-                    severity = ruleOverride as AntiPatternSeverity;
-                } else {
-                    if (ruleOverride.severity !== undefined) severity = ruleOverride.severity;
-                    if (ruleOverride.params !== undefined) params = { ...params, ...ruleOverride.params };
+            const ruleOverride = resolveRuleOverride(rulesConfig, rule.metadata.id);
+            if (ruleOverride !== undefined) {
+                const overrideSeverity = getRuleSeverity(ruleOverride);
+                if (overrideSeverity !== undefined) {
+                    severity = overrideSeverity;
+                }
+                const overrideParams = getRuleParams(ruleOverride);
+                if (Object.keys(overrideParams).length > 0) {
+                    params = overrideParams;
                 }
             }
 

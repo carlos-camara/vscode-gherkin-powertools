@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { BoundedAsyncProbeCache, readTextFileAsync } from './utils/asyncFs';
+import { logger } from './logger';
 
 export interface BehaveProjectConfig {
     sourceFile: string;
@@ -8,6 +10,18 @@ export interface BehaveProjectConfig {
     defaultTags?: string;
     userdata: Record<string, string>;
 }
+
+export interface BehaveConfigLoadError {
+    readonly filePath: string;
+    readonly category: 'permission' | 'io_error';
+    readonly code: string;
+    readonly message: string;
+}
+
+export type BehaveConfigLoadOutcome =
+    | { readonly status: 'ok'; readonly config: BehaveProjectConfig }
+    | { readonly status: 'not_found' }
+    | { readonly status: 'error'; readonly error: BehaveConfigLoadError };
 
 const INI_CANDIDATES = ['behave.ini', '.behaverc', 'setup.cfg'];
 
@@ -158,33 +172,126 @@ function stripTomlQuotes(val: string): string {
     return cleaned;
 }
 
+const behaveConfigProbeCache = new BoundedAsyncProbeCache<BehaveConfigLoadOutcome>(5_000, 32);
+
+export function clearBehaveProjectConfigCache(): void {
+    behaveConfigProbeCache.clear();
+}
+
 /**
- * Discovers and parses native Behave configuration files in a workspace root
- * following Behave's precedence (`behave.ini` > `.behaverc` > `setup.cfg` > `pyproject.toml`).
+ * Asynchronously discovers and parses native Behave configuration files in a workspace root
+ * following Behave's strict precedence (`behave.ini` > `.behaverc` > `setup.cfg` > `pyproject.toml`),
+ * returning structured `ok` / `not_found` / `error` status so permission or I/O failures on a
+ * higher-precedence file are never silently swallowed or cached.
+ */
+export async function loadBehaveProjectConfigWithStatusAsync(workspaceRoot: string): Promise<BehaveConfigLoadOutcome> {
+    return behaveConfigProbeCache.getOrProbe(
+        workspaceRoot,
+        async () => {
+            for (const candidate of INI_CANDIDATES) {
+                const fullPath = path.join(workspaceRoot, candidate);
+                const readRes = await readTextFileAsync(fullPath);
+                if (readRes.ok) {
+                    const parsed = parseBehaveIniContent(readRes.value, fullPath);
+                    if (parsed) {
+                        return { status: 'ok', config: parsed };
+                    }
+                    continue;
+                }
+                if (readRes.kind === 'missing' || readRes.code === 'EISDIR') {
+                    continue;
+                }
+                const category: 'permission' | 'io_error' = readRes.kind === 'permission_denied' ? 'permission' : 'io_error';
+                const message = readRes.message || readRes.code;
+                logger.warn(`BehaveConfig: Unable to read ${candidate} (${readRes.code}): ${message}`);
+                return {
+                    status: 'error',
+                    error: { filePath: fullPath, category, code: readRes.code, message }
+                };
+            }
+
+            const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
+            const pyRes = await readTextFileAsync(pyprojectPath);
+            if (pyRes.ok) {
+                const parsed = parsePyprojectBehaveContent(pyRes.value, pyprojectPath);
+                return parsed ? { status: 'ok', config: parsed } : { status: 'not_found' };
+            }
+            if (pyRes.kind !== 'missing' && pyRes.code !== 'EISDIR') {
+                const category: 'permission' | 'io_error' = pyRes.kind === 'permission_denied' ? 'permission' : 'io_error';
+                const message = pyRes.message || pyRes.code;
+                logger.warn(`BehaveConfig: Unable to read pyproject.toml (${pyRes.code}): ${message}`);
+                return {
+                    status: 'error',
+                    error: { filePath: pyprojectPath, category, code: pyRes.code, message }
+                };
+            }
+
+            return { status: 'not_found' };
+        },
+        { shouldCache: outcome => outcome.status !== 'error' }
+    );
+}
+
+/**
+ * Asynchronously discovers and parses native Behave configuration files in a workspace root
+ * following Behave's strict precedence (`behave.ini` > `.behaverc` > `setup.cfg` > `pyproject.toml`).
+ * Uses a bounded short-TTL probe cache with in-flight coalescing to avoid repeated disk probes.
+ */
+export async function loadBehaveProjectConfigAsync(workspaceRoot: string): Promise<BehaveProjectConfig | null> {
+    const outcome = await loadBehaveProjectConfigWithStatusAsync(workspaceRoot);
+    return outcome.status === 'ok' ? outcome.config : null;
+}
+
+/**
+ * Synchronous Behave project config lookup backed by the shared short-TTL probe cache
+ * so synchronous callers (e.g. `getStepGlobs()`) avoid repeated blocking disk probes.
+ * Prefer `loadBehaveProjectConfigAsync()` in async code paths.
  */
 export function loadBehaveProjectConfig(workspaceRoot: string): BehaveProjectConfig | null {
+    const cached = behaveConfigProbeCache.getCached(workspaceRoot);
+    if (cached.hit) {
+        return cached.value.status === 'ok' ? cached.value.config : null;
+    }
+
+    let result: BehaveProjectConfig | null = null;
+    let hadAccessError = false;
     for (const candidate of INI_CANDIDATES) {
         const fullPath = path.join(workspaceRoot, candidate);
-        if (fs.existsSync(fullPath)) {
-            try {
-                const parsed = parseBehaveIniContent(fs.readFileSync(fullPath, 'utf8'), fullPath);
-                if (parsed) {
-                    return parsed;
-                }
-            } catch {
-                // Ignore unreadable files
+        try {
+            const parsed = parseBehaveIniContent(fs.readFileSync(fullPath, 'utf8'), fullPath);
+            if (parsed) {
+                result = parsed;
+                break;
+            }
+        } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            if (code && code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EISDIR') {
+                hadAccessError = true;
+                logger.warn(`BehaveConfig: Unable to read ${candidate} (${code})`);
+                break;
             }
         }
     }
 
-    const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
-    if (fs.existsSync(pyprojectPath)) {
+    if (!result && !hadAccessError) {
+        const pyprojectPath = path.join(workspaceRoot, 'pyproject.toml');
         try {
-            return parsePyprojectBehaveContent(fs.readFileSync(pyprojectPath, 'utf8'), pyprojectPath);
-        } catch {
-            return null;
+            result = parsePyprojectBehaveContent(fs.readFileSync(pyprojectPath, 'utf8'), pyprojectPath);
+        } catch (err: unknown) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            if (code && code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EISDIR') {
+                hadAccessError = true;
+                logger.warn(`BehaveConfig: Unable to read pyproject.toml (${code})`);
+            }
+            result = null;
         }
     }
 
-    return null;
+    if (!hadAccessError) {
+        behaveConfigProbeCache.setCached(
+            workspaceRoot,
+            result ? { status: 'ok', config: result } : { status: 'not_found' }
+        );
+    }
+    return result;
 }

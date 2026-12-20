@@ -25,13 +25,22 @@ The advanced integrations (Go to Definition, Hover, Autocomplete, Step Generatio
 
 ## Environment Compatibility
 
-| Environment | Support Level | Notes |
+`package.json` declares `"extensionKind": ["workspace"]` together with explicit
+`capabilities.virtualWorkspaces` (`"limited"`) and `capabilities.untrustedWorkspaces` (`"limited"`).
+In remote development hosts, VS Code runs the Extension Host directly inside the remote Linux/container
+environment so filesystem probes, Python interpreter resolution, and Behave processes execute in the
+remote host context while preserving `vscode-remote://` authorities and spaces across URIs.
+
+| Environment | Support Level | Verification & Host Notes |
 |---|---|---|
-| **VS Code Desktop (Windows/macOS/Linux)** | Supported & Tested | Requires VS Code 1.93.0 or later. |
-| **Dev Containers** | Supported & Tested | Fully isolated execution within the container. |
-| **WSL (Windows Subsystem for Linux)** | Supported & Tested | Native file system and process execution. |
-| **SSH Workspaces** | Supported & Tested | |
-| **GitHub Codespaces** | Supported & Tested | |
+| **VS Code Desktop (Windows/macOS/Linux)** | Supported & CI Verified | Requires VS Code 1.93.0+. Validated on every PR across Windows, macOS, and Ubuntu unit & E2E suites. |
+| **WSL (Windows Subsystem for Linux)** | Supported (`workspace` host) | Runs inside the WSL Extension Host with native Linux filesystem/process context. Automated tests verify remote authority, spaces, and interpreter validation; live WSL daemon checks require a host with WSL enabled. |
+| **Remote-SSH Workspaces** | Supported (`workspace` host) | Runs inside the remote SSH Extension Host. Preserves `vscode-remote://ssh-remote+<host>` authorities and rejects mismatched local Windows drive paths (`C:\...`) with actionable guidance. |
+| **Dev Containers** | Supported (`workspace` host) | Runs inside the container Extension Host with isolated container Python/Behave runtimes. Live container execution requires a host with Docker/Dev Containers available. |
+| **GitHub Codespaces** | Supported (`workspace` host) | Runs inside the cloud container Extension Host (`codespaces`). Uses remote `vscode.workspace.fs` and remote Python paths. |
+| **Virtual Workspaces (`vscode-vfs://`, GitHub Repositories on Desktop)** | Limited Support | Editing, formatting, linting, configuration, and static navigation work via `vscode.workspace.fs`. Behave execution and debugging are blocked cleanly because no OS process host exists. |
+| **VS Code for the Web (`vscode.dev`, `github.dev` browser host)** | Unsupported | No browser-only (`browser` entry point) bundle is shipped because Behave execution and debugging require a Node.js Extension Host with OS process spawning. |
+| **Untrusted Workspaces (Restricted Mode)** | Limited Support | Editing, formatting, linting, and static navigation remain active; Behave execution, debugging, and workspace file writes require Workspace Trust. |
 
 ---
 

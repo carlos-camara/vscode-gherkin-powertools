@@ -18,6 +18,14 @@ export class Uri {
         return Uri.file(uriString);
     }
 
+    static joinPath(base: Uri, ...pathSegments: string[]): Uri {
+        if (base.scheme === 'file') {
+            return Uri.file(path.join(base.fsPath, ...pathSegments));
+        }
+        const joined = [base.path.replace(/\/+$/, ''), ...pathSegments.map(s => s.replace(/^\/+/, ''))].join('/');
+        return base.with({ path: joined });
+    }
+
     get fsPath(): string {
         return this.path;
     }
