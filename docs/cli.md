@@ -50,8 +50,10 @@ Scans your workspace (`.feature` files and Python Behave steps) using the **BDD 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `-f, --format <format>` | `text` | Output format: `text`, `json`, `sarif` (SARIF 2.1.0), or `markdown`. |
-| `--json` | `false` | Shortcut for `--format json`. |
+| `--json` | `false` | Shortcut for `--format json` (cannot be combined with a non-`json` `--format`). |
 | `--fail-on <severity>` | `error` | Minimum severity that triggers exit code `1`: `error`, `warning`, `info`, `hint`, or `none`. |
+| `-o, --output <file>` | *(stdout)* | Write the report atomically to a file inside the current workspace (refuses traversal, symlinks, directories, and existing files without `--force`). |
+| `--force` | `false` | Allow overwriting an existing regular `--output` file inside the workspace (never overwrites symlinks or directories). |
 | `--no-suppressions` | *(enabled)* | Ignore `.gherkin-pt-suppressions.json` and report all findings. |
 
 **Examples:**
@@ -98,18 +100,25 @@ Calculates workspace BDD metrics and project health scores (Health, Maintainabil
 
 ```bash
 npx @carlos-camara/gherkin-pt stats
-npx @carlos-camara/gherkin-pt stats --json > bdd_metrics.json
+npx @carlos-camara/gherkin-pt stats --json --output reports/bdd_metrics.json
 ```
 
 ---
+
+## Security & Input Validation
+
+- **Workspace Containment & Symlink Protection:** `format [files...]` and `--output <file>` reject empty or control-character paths, `..` traversal outside the workspace root, symbolic links anywhere in the target or parent directory chain, non-`.feature` targets for `format`, and workspace discovery disables symlink following (`followSymbolicLinks: false`).
+- **Safe Atomic Writes & Overwrite Guard:** `--output` refuses to overwrite existing files unless `--force` is passed (and never overwrites symlinks or directories). Writes use an exclusive sibling temp file (`mode 0o600`) and atomic rename, cleaning up on error without corrupting existing files.
+- **Upfront Batch Validation:** `format [files...]` validates every file argument before modifying any file on disk.
+- **Report Escaping & Secret Redaction:** Markdown table cells escape backslashes, pipes, backticks, and raw HTML tags (`<`, `>`). All CLI output formats (`text`, `json`, `sarif`, `markdown`) and error messages strip ANSI escape sequences/control characters and redact common credentials, API tokens, private keys, credentialed URLs, and local user home paths.
 
 ## Exit Codes
 
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success (no findings meeting `--fail-on`, or all files already formatted under `format --check`). |
-| `1` | Quality gate failure (findings met/exceeded `--fail-on`, or `format --check` detected unformatted files). |
-| `2` | Invalid CLI usage or unsupported flag value (e.g., invalid `--format` or `--fail-on` option). |
+| `1` | Quality gate failure (findings met/exceeded `--fail-on`, `format --check` detected unformatted files) or runtime I/O/permission error (`ENOENT`, `EACCES`/`EPERM`). |
+| `2` | Invalid CLI usage or security validation failure (invalid `--format`/`--fail-on`, conflicting flags, path traversal, symlink target, non-`.feature` file, or existing `--output` without `--force`). |
 
 ---
 

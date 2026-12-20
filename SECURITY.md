@@ -44,6 +44,12 @@ Every pull request and release runs automated dependency auditing (`npm audit --
 When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`.
 Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
 
+### CLI Input Validation, Symlink Isolation & Report Sanitization
+The standalone CLI (`@carlos-camara/gherkin-pt`) validates all command options and file paths before reading or mutating files:
+- **Containment & Symlink Safety**: `format [files...]` and `--output <file>` reject NUL bytes, control characters, path traversal outside the workspace root, symbolic links in targets or parent chains, and non-`.feature` targets for formatting; CLI glob discovery runs with `followSymbolicLinks: false`.
+- **Atomic Writes & Overwrite Protection**: `--output` requires `--force` to overwrite existing regular files and never overwrites directories or symlinks; all writes use atomic sibling temp-file creation and rename with cleanup on failure.
+- **Sanitized & Redacted Output**: Report outputs (`text`, `json`, `sarif`, `markdown`) and stderr diagnostics strip ANSI/control characters, escape Markdown/HTML characters (`\`, `|`, `` ` ``, `<`, `>`), and redact tokens, credentials, private keys, and local home paths.
+
 ### Webview Hardening & Offline Execution
 The Gherkin Health Dashboard Webview runs completely offline using a locally vendored copy of `Chart.js` (`assets/vendor/chart.umd.min.js`) with `localResourceRoots` strictly restricted to `assets/vendor`.
 A strict Content Security Policy (`default-src 'none'; script-src 'nonce-...'`) with a fresh cryptographic nonce per render blocks inline script injection and external CDN requests, and all interactive actions use delegated `data-action` event listeners with sanitized JSON and HTML payloads.

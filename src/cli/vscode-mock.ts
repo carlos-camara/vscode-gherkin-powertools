@@ -245,8 +245,22 @@ export const workspace = {
         
         const ignore = exclude ? (typeof exclude === 'string' ? [exclude] : [exclude.pattern]) : ['**/node_modules/**', '**/.git/**'];
         
-        const files = await glob(incl, { cwd, ignore, absolute: true, suppressErrors: true });
-        return files.slice(0, maxResults || files.length).map(f => Uri.file(f));
+        const files = await glob(incl, {
+            cwd,
+            ignore,
+            absolute: true,
+            suppressErrors: true,
+            followSymbolicLinks: false
+        });
+        const resolvedCwd = path.resolve(cwd);
+        const normCwd = process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd;
+        const safeFiles = files.filter(f => {
+            const resolved = path.resolve(f);
+            const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+            const rel = path.relative(normCwd, normResolved);
+            return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+        });
+        return safeFiles.slice(0, maxResults || safeFiles.length).map(f => Uri.file(f));
     },
     openTextDocument: async (uri: Uri | string): Promise<TextDocument> => {
         const parsed = typeof uri === 'string' ? Uri.parse(uri) : uri;
