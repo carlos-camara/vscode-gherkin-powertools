@@ -9,7 +9,13 @@ import {
     tokenizeParsePattern,
     compileParsePlaceholderToken
 } from './cache';
-import { escapeRegexLiteral } from './stepMatcher';
+import { escapeRegexLiteral, unescapePythonStringLiteral } from './stepMatcher';
+import {
+    parsePythonDecorators,
+    TokenizedDecorator,
+    PythonQuoteDelimiter,
+    TextSpan
+} from './tokenizer';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
 import { dialectService } from './dialect';
@@ -130,6 +136,184 @@ export function formatPythonStringLiteral(value: string, isRaw: boolean = false)
     }
     const escaped = value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     return `${prefix}'${escaped}'`;
+}
+
+export interface EncodedPythonPatternEdit {
+    readonly mode: 'inner' | 'literal';
+    readonly text: string;
+}
+
+function hasOddTrailingBackslashes(value: string): boolean {
+    let count = 0;
+    for (let idx = value.length - 1; idx >= 0 && value[idx] === '\\'; idx--) {
+        count++;
+    }
+    return count % 2 === 1;
+}
+
+function canRepresentInRawQuote(body: string, delimiter: PythonQuoteDelimiter): boolean {
+    if (hasOddTrailingBackslashes(body)) {
+        return false;
+    }
+    if (delimiter.length === 1) {
+        return !body.includes(delimiter) && !body.includes('\n') && !body.includes('\r');
+    }
+    return !body.includes(delimiter) && !body.endsWith(delimiter[0]);
+}
+
+function encodeNonRawBody(value: string, delimiter: PythonQuoteDelimiter, isFString: boolean): string {
+    let encoded = isFString
+        ? value.replace(/\{/g, '{{').replace(/\}/g, '}}')
+        : value;
+    encoded = encoded.replace(/\\/g, '\\\\');
+
+    if (delimiter.length === 1) {
+        encoded = encoded
+            .replace(/\r/g, '\\r')
+            .replace(/\n/g, '\\n')
+            .replace(/\t/g, '\\t');
+        const quoteChar = delimiter;
+        return encoded.split(quoteChar).join(`\\${quoteChar}`);
+    }
+
+    // Triple-quoted non-raw string: preserve literal newlines, escape standalone CR,
+    // break any embedded triple delimiter, and escape trailing quote characters so they
+    // never merge with the closing triple delimiter.
+    const quoteChar = delimiter[0];
+    const escapedTriple = `\\${quoteChar}\\${quoteChar}\\${quoteChar}`;
+    encoded = encoded.replace(/\r(?!\n)/g, '\\r');
+    encoded = encoded.split(delimiter).join(escapedTriple);
+    const trailingQuotesRe = quoteChar === '"' ? /"+$/ : /'+$/;
+    encoded = encoded.replace(trailingQuotesRe, match =>
+        match.split('').map(ch => `\\${ch}`).join('')
+    );
+    return encoded;
+}
+
+/**
+ * Encodes a logical step pattern for replacement inside an existing Python string literal,
+ * preserving the original quote delimiter, string prefix (`r`, `R`, `u`, `rf`, etc.), and escapes.
+ *
+ * Returns `mode: 'inner'` when only the characters inside the existing quotes need to be replaced,
+ * or `mode: 'literal'` when Python syntax requires switching quotes or dropping a raw prefix
+ * (for example, introducing an apostrophe into `r'...'` or a trailing backslash into a raw string).
+ */
+export function encodePythonPatternForLiteral(
+    value: string,
+    options: {
+        prefix: string;
+        quoteDelimiter: PythonQuoteDelimiter;
+        isRaw: boolean;
+    }
+): EncodedPythonPatternEdit {
+    const { prefix, quoteDelimiter, isRaw } = options;
+    const isFString = prefix.toLowerCase().includes('f');
+
+    if (!isRaw) {
+        return {
+            mode: 'inner',
+            text: encodeNonRawBody(value, quoteDelimiter, isFString)
+        };
+    }
+
+    const rawBody = isFString
+        ? value.replace(/\{/g, '{{').replace(/\}/g, '}}')
+        : value;
+
+    if (canRepresentInRawQuote(rawBody, quoteDelimiter)) {
+        return { mode: 'inner', text: rawBody };
+    }
+
+    if (!hasOddTrailingBackslashes(rawBody)) {
+        const candidateQuotes: PythonQuoteDelimiter[] = quoteDelimiter.length === 1
+            ? [quoteDelimiter === "'" ? '"' : "'", '"""', "'''"]
+            : [quoteDelimiter === '"""' ? "'''" : '"""'];
+        for (const candidate of candidateQuotes) {
+            if (canRepresentInRawQuote(rawBody, candidate)) {
+                return {
+                    mode: 'literal',
+                    text: `${prefix}${candidate}${rawBody}${candidate}`
+                };
+            }
+        }
+    }
+
+    // Fallback when the new pattern cannot be represented as any Python raw string
+    // (for example, it ends with an odd number of backslashes).
+    const nonRawPrefix = prefix.replace(/[rR]/g, '');
+    const nonRawBody = encodeNonRawBody(value, quoteDelimiter, isFString);
+    return {
+        mode: 'literal',
+        text: `${nonRawPrefix}${quoteDelimiter}${nonRawBody}${quoteDelimiter}`
+    };
+}
+
+export type PythonPatternPositionResult =
+    | {
+          readonly kind: 'valid';
+          readonly decorator: TokenizedDecorator;
+          readonly patternRange: vscode.Range;
+          readonly literalRange: vscode.Range;
+          readonly logicalPattern: string;
+      }
+    | {
+          readonly kind: 'unsupported';
+          readonly decorator: TokenizedDecorator;
+          readonly reason: 'dynamic_expression' | 'interpolated_fstring';
+      }
+    | {
+          readonly kind: 'outside';
+      };
+
+function spanToRange(span: TextSpan, lineOffset: number = 0): vscode.Range {
+    return new vscode.Range(
+        span.startLine + lineOffset,
+        span.startCol,
+        span.endLine + lineOffset,
+        span.endCol
+    );
+}
+
+/**
+ * Resolves whether `position` in a Python step file lies strictly inside a supported static
+ * step decorator pattern string literal, inside an unsupported/dynamic decorator expression,
+ * or outside any valid step pattern.
+ */
+export function resolvePythonPatternAtPosition(
+    content: string,
+    position: vscode.Position
+): PythonPatternPositionResult {
+    const decorators = parsePythonDecorators(content);
+
+    for (const dec of decorators) {
+        if (dec.isStringLiteral && dec.patternSpan && dec.literalSpan) {
+            const patternRange = spanToRange(dec.patternSpan);
+            if (patternRange.contains(position)) {
+                return {
+                    kind: 'valid',
+                    decorator: dec,
+                    patternRange,
+                    literalRange: spanToRange(dec.literalSpan),
+                    logicalPattern: unescapePythonStringLiteral(dec.argumentText, Boolean(dec.isRawString))
+                };
+            }
+        }
+    }
+
+    for (const dec of decorators) {
+        if (!dec.isStringLiteral) {
+            const decoratorRange = new vscode.Range(dec.startLine, dec.startCol, dec.endLine, dec.endCol);
+            if (decoratorRange.contains(position)) {
+                return {
+                    kind: 'unsupported',
+                    decorator: dec,
+                    reason: dec.isInterpolatedFString ? 'interpolated_fstring' : 'dynamic_expression'
+                };
+            }
+        }
+    }
+
+    return { kind: 'outside' };
 }
 
 /**
@@ -294,19 +478,31 @@ export class StepRefactoringService {
                 targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(n => n.id === stepNode.definitionId);
             }
         } else if (isPythonResourceUri(document.uri)) {
-            const cachedDefs = await this.symbolCache.getAllStepDefinitions();
-            const sameFileDefs = cachedDefs.filter(d => ResourceIdentity.getCanonicalUriString(d.uri) === uriStr);
-            const matched = sameFileDefs.find(d => d.decoratorRange.contains(position))
-                ?? sameFileDefs.find(d => d.functionRange && d.functionRange.contains(position));
-            if (matched) {
+            if (typeof document.getText === 'function') {
+                const resolved = resolvePythonPatternAtPosition(document.getText(), position);
+                if (resolved.kind === 'unsupported') {
+                    vscode.window.showWarningMessage('Cannot safely rename a step backed by an unsupported or dynamic matcher.');
+                    return undefined;
+                }
+                if (resolved.kind !== 'valid') {
+                    return undefined;
+                }
                 targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(
-                    n => n.id === `${uriStr}:${matched.decoratorRange.start.line}`
+                    n => n.id === `${uriStr}:${resolved.decorator.startLine}`
                 );
-            }
-            if (!targetDefNode) {
-                const allDefs = this.graph.currentGeneration.getAllStepDefNodes().filter(n => n.uri === uriStr);
-                targetDefNode = allDefs.find(n => position.line === n.line)
-                    ?? allDefs.find(n => position.line === n.line + 1);
+            } else {
+                const cachedDefs = await this.symbolCache.getAllStepDefinitions();
+                const sameFileDefs = cachedDefs.filter(d => ResourceIdentity.getCanonicalUriString(d.uri) === uriStr);
+                const matched = sameFileDefs.find(d => d.decoratorRange.contains(position));
+                if (matched) {
+                    targetDefNode = this.graph.currentGeneration.getAllStepDefNodes().find(
+                        n => n.id === `${uriStr}:${matched.decoratorRange.start.line}`
+                    );
+                }
+                if (!targetDefNode) {
+                    const allDefs = this.graph.currentGeneration.getAllStepDefNodes().filter(n => n.uri === uriStr);
+                    targetDefNode = allDefs.find(n => position.line === n.line);
+                }
             }
         }
 
@@ -314,37 +510,51 @@ export class StepRefactoringService {
             return undefined;
         }
 
-        // 1. Update Python Definition
+        // 1. Update Python Definition (replacing only the exact pattern literal span)
         const cachedDefs = await this.symbolCache.getAllStepDefinitions();
         const defDetails = cachedDefs.find(d => `${ResourceIdentity.getCanonicalUriString(d.uri)}:${d.decoratorRange.start.line}` === targetDefNode!.id);
-        
+        let liveDecorator: TokenizedDecorator | undefined;
+        let liveDecoratorLineOffset = 0;
+
         if (defDetails) {
-            // Find the full decorator span (supports multiline decorators)
             const doc = await vscode.workspace.openTextDocument(defDetails.uri);
             const startLine = defDetails.decoratorRange.start.line;
             const endLine = defDetails.decoratorRange.end.line;
-            const decoratorFirstLineText = doc.lineAt(startLine).text;
-            let originalDecoratorText = '';
-            for (let l = startLine; l <= endLine; l++) {
-                originalDecoratorText += doc.lineAt(l).text + '\n';
+
+            if (typeof doc.getText === 'function') {
+                const fullDecorators = parsePythonDecorators(doc.getText());
+                liveDecorator = fullDecorators.find(d => d.startLine === startLine);
             }
 
-            const leadingWhitespaceMatch = decoratorFirstLineText.match(/^([ \t]*)/);
-            const leadingWhitespace = leadingWhitespaceMatch ? leadingWhitespaceMatch[1] : '';
-
-            // Reconstruct decorator safely with escaped quotes while preserving original re.compile(...) vs raw string form
-            let newDecorator: string;
-            if (defDetails.matcherType === 're') {
-                const usesReCompile = /\bre\.compile\s*\(/.test(originalDecoratorText);
-                newDecorator = usesReCompile
-                    ? `${leadingWhitespace}@${defDetails.type}(re.compile(${formatPythonStringLiteral(trimmedNewName, true)}))`
-                    : `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(trimmedNewName, true)})`;
-            } else {
-                newDecorator = `${leadingWhitespace}@${defDetails.type}(${formatPythonStringLiteral(trimmedNewName, false)})`;
+            if (!liveDecorator && typeof doc.lineAt === 'function') {
+                const sliceLines: string[] = [];
+                for (let l = startLine; l <= endLine; l++) {
+                    sliceLines.push(doc.lineAt(l).text);
+                }
+                const sliceDecorators = parsePythonDecorators(sliceLines.join('\n'));
+                liveDecorator = sliceDecorators.find(d => d.startLine === 0);
+                if (liveDecorator) {
+                    liveDecoratorLineOffset = startLine;
+                }
             }
 
-            const endCol = doc.lineAt(endLine).text.length;
-            edit.replace(defDetails.uri, new vscode.Range(startLine, 0, endLine, endCol), newDecorator);
+            if (!liveDecorator || !liveDecorator.isStringLiteral || !liveDecorator.patternSpan || !liveDecorator.literalSpan) {
+                vscode.window.showWarningMessage(
+                    'Safe step rename aborted: the Python step decorator is no longer a static string literal.'
+                );
+                return undefined;
+            }
+
+            const encoded = encodePythonPatternForLiteral(trimmedNewName, {
+                prefix: liveDecorator.stringPrefix ?? '',
+                quoteDelimiter: liveDecorator.quoteDelimiter ?? "'",
+                isRaw: Boolean(liveDecorator.isRawString)
+            });
+            const targetRange = encoded.mode === 'inner'
+                ? spanToRange(liveDecorator.patternSpan, liveDecoratorLineOffset)
+                : spanToRange(liveDecorator.literalSpan, liveDecoratorLineOffset);
+
+            edit.replace(defDetails.uri, targetRange, encoded.text);
         }
 
         // 2. Update Feature Usages (strictly scoped to the same workspace root)
@@ -356,7 +566,9 @@ export class StepRefactoringService {
         const uniqueScenarios = new Set<string>();
         const uniqueFeatures = new Set<string>();
 
-        const oldPattern = defDetails?.rawPattern ?? targetDefNode.pattern;
+        const rawOldPattern = liveDecorator?.argumentText ?? defDetails?.rawPattern ?? targetDefNode.pattern;
+        const isRawOldPattern = liveDecorator?.isRawString ?? defDetails?.isRawString ?? targetDefNode.isRawString ?? true;
+        const oldPattern = unescapePythonStringLiteral(rawOldPattern, isRawOldPattern);
         const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as StepMatcherType;
         const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
             ? this.symbolCache.getCustomTypes()
@@ -370,6 +582,7 @@ export class StepRefactoringService {
 
             const usageUri = vscode.Uri.parse(usage.uri);
             const usageDoc = await vscode.workspace.openTextDocument(usageUri);
+            const targetUsageUri = usageDoc.uri ?? usageUri;
             const lineIdx = toZeroBasedUsageLine(usage);
             if (lineIdx < 0 || (typeof usageDoc.lineCount === 'number' && lineIdx >= usageDoc.lineCount)) {
                 continue;
@@ -386,11 +599,11 @@ export class StepRefactoringService {
                 return undefined;
             }
 
-            if (!isPythonResourceUri(usageUri)) {
+            if (!isPythonResourceUri(targetUsageUri)) {
                 const usageDialect = dialectService.getDialect(usageDoc);
                 const span = resolveDialectStepTextSpan(lineText, usageDialect, stepText, usage.keyword);
                 if (span) {
-                    edit.replace(usageUri, new vscode.Range(lineIdx, span.startCol, lineIdx, span.endCol), rewrittenStepText);
+                    edit.replace(targetUsageUri, new vscode.Range(lineIdx, span.startCol, lineIdx, span.endCol), rewrittenStepText);
                     continue;
                 }
             }
@@ -402,7 +615,7 @@ export class StepRefactoringService {
             const textStartIdx = lineText.indexOf(stepText, searchStartIdx);
 
             if (textStartIdx !== -1) {
-                edit.replace(usageUri, new vscode.Range(lineIdx, textStartIdx, lineIdx, textStartIdx + stepText.length), rewrittenStepText);
+                edit.replace(targetUsageUri, new vscode.Range(lineIdx, textStartIdx, lineIdx, textStartIdx + stepText.length), rewrittenStepText);
             }
         }
 

@@ -89,6 +89,7 @@ export interface StepDefNode extends GraphNode {
     readonly compilationError?: string;
     readonly customMatcherName?: string;
     readonly opaqueCustomTypes?: readonly string[];
+    readonly isRawString?: boolean;
     readonly isInterpolatedFString?: boolean;
     readonly pythonFile: string;
     usages: string[];
@@ -1138,6 +1139,7 @@ export class WorkspaceGraph {
                 compilationError: def.compilationError,
                 customMatcherName: def.customMatcherName,
                 opaqueCustomTypes: def.opaqueCustomTypes ? [...def.opaqueCustomTypes] : undefined,
+                isRawString: def.isRawString,
                 isInterpolatedFString: def.isInterpolatedFString,
                 pythonFile: uriStr, usages: []
             };
