@@ -160,6 +160,37 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             })
         ];
 
+        const missingCapabilities: string[] = [];
+        if (!run.capabilities.stepStatus) {
+            missingCapabilities.push('step-level status');
+        }
+        if (!run.capabilities.stepDurations) {
+            missingCapabilities.push('step durations');
+        }
+        if (!run.capabilities.executionLogs) {
+            missingCapabilities.push('execution logs');
+        }
+        if (!run.capabilities.debugging) {
+            missingCapabilities.push('debugging');
+        }
+        if (!run.capabilities.outlineExampleGranularity) {
+            missingCapabilities.push('outline row reruns');
+        }
+        if (missingCapabilities.length > 0) {
+            items.push(
+                new ExecutionSidebarItem('Capabilities', {
+                    description: 'Limited',
+                    tooltip: `${safeFramework} does not report or support: ${missingCapabilities.join(', ')}. Available results remain inspectable.`,
+                    iconPath: new vscode.ThemeIcon('info', new vscode.ThemeColor('editorInfo.foreground')),
+                    command: {
+                        command: 'gherkinPowerTools.diagnoseWorkspace',
+                        title: 'Diagnose Workspace'
+                    },
+                    contextValue: 'limitedCapabilitiesNotice'
+                })
+            );
+        }
+
         if (run.processError) {
             const firstErrLine = normalizeRunMetadataText(
                 run.processError.message ? run.processError.message.split('\n')[0] : '',

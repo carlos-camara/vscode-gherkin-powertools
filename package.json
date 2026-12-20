@@ -651,7 +651,13 @@
     "viewsWelcome": [
       {
         "view": "gherkinPowerTools.views.currentExecution",
-        "contents": "No test executions recorded in this session yet.\n\nRun any feature, scenario, or example row from the native VS Code Testing view to monitor live progress, timelines, and failures here.\n[Open Testing View](command:workbench.view.testing.focus)\n[Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)"
+        "when": "workspaceFolderCount == 0",
+        "contents": "No workspace folder is open yet.\n\nOpen a folder containing `.feature` files to discover tests in the native VS Code Testing view and monitor runs here.\n[Open Folder](command:workbench.action.files.openFolder)\n[Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)"
+      },
+      {
+        "view": "gherkinPowerTools.views.currentExecution",
+        "when": "workspaceFolderCount > 0",
+        "contents": "No test executions recorded in this session yet.\n\nRun any feature, scenario, or example row from the native VS Code Testing view to monitor live progress, step timelines, and clustered failures here without a duplicate runner.\n[Open Testing View](command:workbench.view.testing.focus)\n[Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)"
       }
     ],
     "submenus": [
@@ -661,6 +667,16 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "gherkinPowerTools.execution.inspectTestItem",
+          "when": "false"
+        },
+        {
+          "command": "gherkinPowerTools.testExplorerEditAndRun",
+          "when": "false"
+        }
+      ],
       "editor/context": [
         {
           "submenu": "gherkinPowerTools.submenu",
@@ -685,6 +701,10 @@
         {
           "command": "gherkinPowerTools.showGherkinHealth",
           "group": "2_workspace@1"
+        },
+        {
+          "command": "gherkinPowerTools.execution.openInspector",
+          "group": "2_workspace@3"
         }
       ],
       "view/title": [
@@ -847,6 +867,18 @@
             "completionEvents": [
               "onCommand:workbench.view.testing.focus",
               "onCommand:gherkinPowerTools.runFeature"
+            ]
+          },
+          {
+            "id": "executionInspector",
+            "title": "Monitor Runs in Execution Inspector",
+            "description": "Open the Execution Inspector from the Activity Bar, the Testing toolbar, a `.feature` context menu, or the Command Palette to explore live pass rates, step timelines, and clustered failures. [Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)",
+            "media": {
+              "markdown": "assets/walkthrough/15_execution_inspector.md"
+            },
+            "completionEvents": [
+              "onCommand:gherkinPowerTools.execution.openInspector",
+              "onCommand:gherkinPowerTools.execution.showOverview"
             ]
           },
           {
