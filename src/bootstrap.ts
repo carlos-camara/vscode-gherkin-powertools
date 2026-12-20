@@ -43,6 +43,8 @@ export interface DeferredBootstrapOptions {
     onEssentialFailure?: (failures: CapabilityStatus[]) => void;
     /** Invoked once when bootstrap finishes in a degraded state (optional/dependent failures). */
     onDegraded?: (summary: BootstrapHealthSummary) => void;
+    /** Invoked when a retry recovers previously failed capabilities. */
+    onRecovered?: (summary: BootstrapHealthSummary) => void;
 }
 
 export interface BootstrapComponents {
@@ -96,9 +98,14 @@ export class DeferredBootstrap implements vscode.Disposable {
     private cts?: vscode.CancellationTokenSource;
     private parentCancelSub?: vscode.Disposable;
     private subscriptions: vscode.Disposable[] = [];
+    private readonly stateEmitter = new vscode.EventEmitter<BootstrapHealthSummary>();
     private completionPromise?: Promise<void>;
     private resolveCompletion?: () => void;
+    private retryInFlight?: Promise<BootstrapHealthSummary>;
     public state: 'idle' | 'waiting' | 'running' | 'finished' | 'disposed' = 'idle';
+
+    /** Fires whenever bootstrap phase or any capability status transitions. */
+    public readonly onDidChangeState: vscode.Event<BootstrapHealthSummary> = this.stateEmitter.event;
 
     private capabilities: Map<string, CapabilityStatus> = new Map([
         ['watchers', { id: 'watchers', criticality: 'essential', state: 'pending', retryCount: 0 }],
@@ -129,6 +136,7 @@ export class DeferredBootstrap implements vscode.Disposable {
         this.state = 'waiting';
         this.cts = new vscode.CancellationTokenSource();
         const token = this.cts.token;
+        this.notifyStateChange();
 
         if (this.options.cancellationToken) {
             this.parentCancelSub = this.options.cancellationToken.onCancellationRequested(() => {
@@ -158,6 +166,157 @@ export class DeferredBootstrap implements vscode.Disposable {
         return this.completionPromise ?? Promise.resolve();
     }
 
+    /**
+     * Returns `true` only when initialization has finished and one or more
+     * capabilities failed and can be safely retried.
+     */
+    public canRetry(): boolean {
+        if (this.state !== 'finished' || this.retryInFlight) {
+            return false;
+        }
+        if (this.options.cancellationToken?.isCancellationRequested) {
+            return false;
+        }
+        for (const cap of this.capabilities.values()) {
+            if (cap.state === 'failed') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Safely retries only failed capabilities while honoring dependency order
+     * and cancellation. Returns the current summary unchanged if retry is not
+     * supported in the current state.
+     */
+    public async retryFailedCapabilities(): Promise<BootstrapHealthSummary> {
+        if (this.retryInFlight) {
+            return this.retryInFlight;
+        }
+        if (!this.canRetry()) {
+            return this.getHealthSummary();
+        }
+
+        const runRetry = async (): Promise<BootstrapHealthSummary> => {
+            if (!this.cts || this.cts.token.isCancellationRequested) {
+                safeDisposeItem(this.cts);
+                this.cts = new vscode.CancellationTokenSource();
+            }
+            const token = this.cts.token;
+            if (this.isInactive(token)) {
+                return this.getHealthSummary();
+            }
+
+            this.state = 'running';
+            this.notifyStateChange();
+
+            if (this.capabilities.get('watchers')?.state === 'failed') {
+                this.initWatchers(token);
+            }
+            if (this.capabilities.get('eventBusListeners')?.state === 'failed') {
+                this.initEventBusListeners(token);
+            }
+
+            if (this.isInactive(token)) {
+                this.cleanup();
+                return this.getHealthSummary();
+            }
+
+            const tasks: Promise<unknown>[] = [];
+
+            const symbolState = this.capabilities.get('symbolCache')?.state;
+            const graphState = this.capabilities.get('workspaceGraph')?.state;
+            const impactState = this.capabilities.get('impactCodeLens')?.state;
+
+            if (symbolState === 'failed') {
+                tasks.push(
+                    this.runWithRetry('symbolCache', () => this.components.symbolCache.ensureInitialized(token), token)
+                        .then(success => {
+                            if (success && !this.isInactive(token)) {
+                                return this.runWithRetry('workspaceGraph', () => this.components.workspaceGraph.initialize(token), token)
+                                    .then(graphSuccess => {
+                                        if (graphSuccess && !this.isInactive(token)) {
+                                            this.initImpactCodeLens(token);
+                                        } else {
+                                            this.markCancelledOrFailed('impactCodeLens', token, 'Dependency workspaceGraph failed');
+                                        }
+                                    });
+                            }
+                            this.markCancelledOrFailed('workspaceGraph', token, 'Dependency symbolCache failed');
+                            this.markCancelledOrFailed('impactCodeLens', token, 'Dependency workspaceGraph failed');
+                            return undefined;
+                        })
+                );
+            } else if (symbolState === 'ready' && graphState === 'failed') {
+                tasks.push(
+                    this.runWithRetry('workspaceGraph', () => this.components.workspaceGraph.initialize(token), token)
+                        .then(graphSuccess => {
+                            if (graphSuccess && !this.isInactive(token)) {
+                                this.initImpactCodeLens(token);
+                            } else {
+                                this.markCancelledOrFailed('impactCodeLens', token, 'Dependency workspaceGraph failed');
+                            }
+                        })
+                );
+            } else if (symbolState === 'ready' && graphState === 'ready' && impactState === 'failed') {
+                this.initImpactCodeLens(token);
+            }
+
+            if (this.capabilities.get('featureCache')?.state === 'failed') {
+                tasks.push(
+                    this.runWithRetry('featureCache', () => this.components.featureCache.ensureInitialized(token), token)
+                );
+            }
+
+            await Promise.allSettled(tasks);
+
+            if (this.isInactive(token)) {
+                this.cleanup();
+                return this.getHealthSummary();
+            }
+
+            this.state = 'finished';
+            const summary = this.getHealthSummary();
+            this.notifyStateChange();
+
+            if (summary.failedEssential.length > 0) {
+                try {
+                    this.options.onEssentialFailure?.(summary.failedEssential);
+                } catch (err: any) {
+                    logger.debug(`DeferredBootstrap: onEssentialFailure callback error: ${err?.message || String(err)}`);
+                }
+            } else if (summary.isDegraded) {
+                try {
+                    this.options.onDegraded?.(summary);
+                } catch (err: any) {
+                    logger.debug(`DeferredBootstrap: onDegraded callback error: ${err?.message || String(err)}`);
+                }
+            }
+
+            try {
+                this.options.onRecovered?.(summary);
+            } catch (err: any) {
+                logger.debug(`DeferredBootstrap: onRecovered callback error: ${err?.message || String(err)}`);
+            }
+
+            return summary;
+        };
+
+        this.retryInFlight = runRetry().finally(() => {
+            this.retryInFlight = undefined;
+        });
+        return this.retryInFlight;
+    }
+
+    private notifyStateChange(): void {
+        try {
+            this.stateEmitter.fire(this.getHealthSummary());
+        } catch (err: any) {
+            logger.debug(`DeferredBootstrap: state listener error: ${err?.message || String(err)}`);
+        }
+    }
+
     private isInactive(token: vscode.CancellationToken): boolean {
         return this.state === 'disposed' || token.isCancellationRequested;
     }
@@ -183,6 +342,7 @@ export class DeferredBootstrap implements vscode.Disposable {
             return;
         }
         this.state = 'running';
+        this.notifyStateChange();
         logger.debug('DeferredBootstrap: Starting lazy initialization of services');
 
         // Wire up synchronous/essential watchers immediately
@@ -225,6 +385,7 @@ export class DeferredBootstrap implements vscode.Disposable {
 
         this.state = 'finished';
         const summary = this.getHealthSummary();
+        this.notifyStateChange();
 
         if (summary.failedEssential.length > 0) {
             logger.error(
@@ -254,6 +415,7 @@ export class DeferredBootstrap implements vscode.Disposable {
         if (cap && (cap.state === 'pending' || cap.state === 'running')) {
             cap.state = this.isInactive(token) ? 'cancelled' : 'failed';
             cap.error = reason;
+            this.notifyStateChange();
         }
     }
 
@@ -282,17 +444,21 @@ export class DeferredBootstrap implements vscode.Disposable {
 
             if (!this.isInactive(token)) {
                 cap.state = 'ready';
+                cap.error = undefined;
             } else {
                 cap.state = 'cancelled';
             }
+            this.notifyStateChange();
         } catch (e: any) {
             if (this.isInactive(token)) {
                 cap.state = 'cancelled';
+                this.notifyStateChange();
                 return;
             }
             cap.state = 'failed';
             cap.error = e?.message || String(e);
             logger.error(`DeferredBootstrap: Watchers failed: ${cap.error}`);
+            this.notifyStateChange();
         }
     }
 
@@ -315,17 +481,21 @@ export class DeferredBootstrap implements vscode.Disposable {
             const registered = this.registerSubscription(listener, token);
             if (registered && !this.isInactive(token)) {
                 cap.state = 'ready';
+                cap.error = undefined;
             } else {
                 cap.state = 'cancelled';
             }
+            this.notifyStateChange();
         } catch (e: any) {
             if (this.isInactive(token)) {
                 cap.state = 'cancelled';
+                this.notifyStateChange();
                 return;
             }
             cap.state = 'failed';
             cap.error = e?.message || String(e);
             logger.error(`DeferredBootstrap: Event bus listeners failed: ${cap.error}`);
+            this.notifyStateChange();
         }
     }
 
@@ -340,17 +510,21 @@ export class DeferredBootstrap implements vscode.Disposable {
             this.components.impactCodeLensProvider.refresh();
             if (!this.isInactive(token)) {
                 cap.state = 'ready';
+                cap.error = undefined;
             } else {
                 cap.state = 'cancelled';
             }
+            this.notifyStateChange();
         } catch (e: any) {
             if (this.isInactive(token)) {
                 cap.state = 'cancelled';
+                this.notifyStateChange();
                 return;
             }
             cap.state = 'failed';
             cap.error = e?.message || String(e);
             logger.error(`DeferredBootstrap: Impact CodeLens failed: ${cap.error}`);
+            this.notifyStateChange();
         }
     }
 
@@ -365,21 +539,25 @@ export class DeferredBootstrap implements vscode.Disposable {
 
             cap.state = 'running';
             cap.retryCount = attempt - 1;
+            this.notifyStateChange();
 
             try {
                 await task();
 
                 if (this.isInactive(token)) {
                     cap.state = 'cancelled';
+                    this.notifyStateChange();
                     return false;
                 }
 
                 cap.state = 'ready';
                 cap.error = undefined;
+                this.notifyStateChange();
                 return true;
             } catch (e: any) {
                 if (this.isInactive(token)) {
                     cap.state = 'cancelled';
+                    this.notifyStateChange();
                     return false;
                 }
 
@@ -396,6 +574,7 @@ export class DeferredBootstrap implements vscode.Disposable {
                     } else {
                         cap.state = 'cancelled';
                     }
+                    this.notifyStateChange();
                     return false;
                 }
             }
@@ -441,6 +620,9 @@ export class DeferredBootstrap implements vscode.Disposable {
                 cap.state = 'cancelled';
             }
         }
+
+        this.notifyStateChange();
+        safeDisposeItem(this.stateEmitter);
 
         this.resolveCompletion?.();
         this.resolveCompletion = undefined;

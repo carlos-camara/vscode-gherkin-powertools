@@ -138,6 +138,26 @@ export class ExtensionLifecycle implements vscode.Disposable {
     }
 
     /**
+     * Reconciles previously degraded bootstrap components after a retry succeeds,
+     * removing recovered component IDs and restoring `active` phase when none remain.
+     */
+    public clearRecoveredComponents(recoveredIds: ReadonlyArray<string>): void {
+        if (this.disposed || this.cts.token.isCancellationRequested || recoveredIds.length === 0) {
+            return;
+        }
+        const recoveredSet = new Set(recoveredIds);
+        for (let i = this.degradedComponents.length - 1; i >= 0; i--) {
+            if (recoveredSet.has(this.degradedComponents[i].id)) {
+                this.degradedComponents.splice(i, 1);
+            }
+        }
+        if (this.degradedComponents.length === 0 && (this.phase === 'degraded' || this.phase === 'failed')) {
+            this.essentialFailure = undefined;
+            this.phase = 'active';
+        }
+    }
+
+    /**
      * Records a fatal failure in an essential capability, surfaces a visible error
      * notification, and optionally disposes all partially initialized services.
      */
