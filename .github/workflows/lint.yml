@@ -38,6 +38,9 @@ jobs:
       - name: 🔒 Production Dependency Audit
         run: npm audit --omit=dev --audit-level=high
 
+      - name: 📦 Dependency Risk & Vendored Asset Policy Audit
+        run: npm run check:deps
+
       - name: 📋 Check Configuration Sync
         run: npm run check:config
 

@@ -30,6 +30,13 @@ To protect our users from supply-chain attacks, we have redesigned our release e
 - **Decoupled Publishing**: VSIX package creation is isolated from the publishing step. The build environment does not have access to deployment credentials.
 - **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit. We also extract and validate the internal `extension/package.json` to guarantee the packaged version matches the exact source code version, preventing tampering or clobbering.
 
+### Dependency Vulnerability & Vendored Asset Auditing
+Every pull request and release runs automated dependency auditing (`npm audit --omit=dev --audit-level=high` and `npm run check:deps` via `scripts/audit-dependencies.js`) against `package-lock.json` and `security/dependency-audit-policy.json`:
+- **Runtime vs Development Classification**: The auditor traverses `package.json` runtime dependencies across `package-lock.json` to distinguish packaged runtime dependencies (`@cucumber/gherkin`, `@cucumber/messages`, `commander`, `fast-glob`, and their transitives) from development-only tooling (`@vscode/vsce`, `mocha`, `c8`, `esbuild`).
+- **Strict Critical/High Policy & Documented Exceptions**: Unmitigated `critical` or `high` advisories fail the gate. Any temporary exception must document `advisoryId`, `package`, `scope`, `reason`, `mitigation`, and an `expiresOn` date (`YYYY-MM-DD`); expired exceptions fail CI automatically, and `dev`-scoped waivers can never silence `runtime` vulnerabilities.
+- **Vendored Asset Parity**: The offline dashboard asset `assets/vendor/chart.umd.min.js` is verified automatically against the locked `chart.js` version and upstream SHA-256 digest so security patches stay synchronized.
+- **Honest Scanner Failure Reporting**: If the npm advisory endpoint or scanner is unreachable (such as offline environments), `npm run check:deps` reports `SCANNER_UNAVAILABLE` with exit code `2` rather than falsely claiming zero vulnerabilities. Structural lockfile, policy, and vendored-asset checks can be run offline explicitly with `npm run check:deps:offline`.
+
 ### Execution Security (No Shell Injection)
 When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`.
 Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
