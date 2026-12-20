@@ -30,6 +30,8 @@ export const SHARED_THEME_TOKEN_NAMES = [
     '--gpt-input-bg',
     '--gpt-input-fg',
     '--gpt-input-border',
+    '--gpt-disabled-fg',
+    '--gpt-disabled-border',
     '--gpt-status-passed',
     '--gpt-status-failed',
     '--gpt-status-errored',
@@ -96,6 +98,8 @@ export function getSharedWebviewThemeStyles(): string {
     --gpt-input-bg: color-mix(in srgb, var(--vscode-input-background, var(--vscode-editor-background)) 88%, transparent);
     --gpt-input-fg: var(--vscode-input-foreground, var(--vscode-foreground));
     --gpt-input-border: var(--vscode-input-border, var(--gpt-border-strong));
+    --gpt-disabled-fg: var(--vscode-disabledForeground, var(--vscode-descriptionForeground, var(--vscode-foreground)));
+    --gpt-disabled-border: color-mix(in srgb, var(--gpt-disabled-fg) 42%, transparent);
 
     /* Semantic statuses (aligned with VS Code Testing, Diagnostics & Charts tokens) */
     --gpt-status-passed: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #2da44e));
@@ -150,6 +154,8 @@ body.vscode-high-contrast-light {
     --gpt-border: var(--vscode-contrastBorder, currentColor);
     --gpt-border-strong: var(--vscode-contrastBorder, currentColor);
     --gpt-input-border: var(--vscode-contrastBorder, currentColor);
+    --gpt-disabled-fg: var(--vscode-disabledForeground, GrayText);
+    --gpt-disabled-border: var(--vscode-contrastBorder, GrayText);
     --gpt-focus: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder, currentColor));
     --gpt-shadow-sm: none;
     --gpt-shadow-lg: none;
@@ -180,6 +186,31 @@ summary:focus-visible,
 [tabindex]:focus-visible {
     outline: 2px solid var(--gpt-focus);
     outline-offset: 2px;
+}
+
+button:disabled,
+select:disabled,
+input:disabled,
+[aria-disabled="true"] {
+    cursor: not-allowed;
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
+    border-style: dashed;
+    opacity: 0.68;
+}
+
+body.vscode-high-contrast button:disabled,
+body.vscode-high-contrast select:disabled,
+body.vscode-high-contrast input:disabled,
+body.vscode-high-contrast [aria-disabled="true"],
+body.vscode-high-contrast-light button:disabled,
+body.vscode-high-contrast-light select:disabled,
+body.vscode-high-contrast-light input:disabled,
+body.vscode-high-contrast-light [aria-disabled="true"] {
+    opacity: 1;
+    color: var(--gpt-disabled-fg);
+    border: 1px dashed var(--gpt-disabled-border);
+    background: var(--vscode-editor-background);
 }
 
 .gpt-status-badge {
@@ -226,6 +257,8 @@ summary:focus-visible,
     :root {
         --gpt-border: CanvasText;
         --gpt-border-strong: CanvasText;
+        --gpt-disabled-fg: GrayText;
+        --gpt-disabled-border: GrayText;
         --gpt-focus: Highlight;
         --gpt-shadow-sm: none;
         --gpt-shadow-lg: none;
@@ -236,7 +269,198 @@ summary:focus-visible,
     select {
         border: 1px solid CanvasText;
     }
+    button:disabled,
+    input:disabled,
+    select:disabled,
+    [aria-disabled="true"] {
+        opacity: 1;
+        color: GrayText;
+        border: 1px dashed GrayText;
+    }
 }`;
+}
+
+export type WebviewThemeKind = 'dark' | 'light' | 'high-contrast-dark' | 'high-contrast-light';
+
+export interface RgbColor {
+    readonly r: number;
+    readonly g: number;
+    readonly b: number;
+}
+
+export interface ThemeContrastPalette {
+    readonly kind: WebviewThemeKind;
+    readonly bg: string;
+    readonly card: string;
+    readonly fg: string;
+    readonly muted: string;
+    readonly border: string;
+    readonly focus: string;
+    readonly link: string;
+    readonly disabledFg: string;
+    readonly statusPassed: string;
+    readonly statusFailed: string;
+    readonly statusErrored: string;
+    readonly statusWarning: string;
+    readonly statusInfo: string;
+}
+
+/**
+ * Representative reference palettes matching VS Code Dark+, Light+, High Contrast Dark,
+ * and High Contrast Light themes for automated WCAG contrast verification.
+ */
+export const THEME_FALLBACK_PALETTES: Readonly<Record<WebviewThemeKind, ThemeContrastPalette>> = {
+    dark: {
+        kind: 'dark',
+        bg: '#1e1e1e',
+        card: '#252526',
+        fg: '#d4d4d4',
+        muted: '#a0a0a0',
+        border: '#707070',
+        focus: '#3794ff',
+        link: '#4daafc',
+        disabledFg: '#8e8e8e',
+        statusPassed: '#4ec9b0',
+        statusFailed: '#f48771',
+        statusErrored: '#f0a254',
+        statusWarning: '#cca700',
+        statusInfo: '#75beff'
+    },
+    light: {
+        kind: 'light',
+        bg: '#ffffff',
+        card: '#f3f3f3',
+        fg: '#1f1f1f',
+        muted: '#595959',
+        border: '#767676',
+        focus: '#005fb8',
+        link: '#005fb8',
+        disabledFg: '#666666',
+        statusPassed: '#1a7f37',
+        statusFailed: '#cf222e',
+        statusErrored: '#9a4d00',
+        statusWarning: '#8a5a00',
+        statusInfo: '#0969da'
+    },
+    'high-contrast-dark': {
+        kind: 'high-contrast-dark',
+        bg: '#000000',
+        card: '#000000',
+        fg: '#ffffff',
+        muted: '#e0e0e0',
+        border: '#6fc3df',
+        focus: '#f38518',
+        link: '#6fc3df',
+        disabledFg: '#b3b3b3',
+        statusPassed: '#89d185',
+        statusFailed: '#f48771',
+        statusErrored: '#ffb454',
+        statusWarning: '#ffd33d',
+        statusInfo: '#75beff'
+    },
+    'high-contrast-light': {
+        kind: 'high-contrast-light',
+        bg: '#ffffff',
+        card: '#ffffff',
+        fg: '#000000',
+        muted: '#292929',
+        border: '#0f4a85',
+        focus: '#004f9e',
+        link: '#004f9e',
+        disabledFg: '#595959',
+        statusPassed: '#006428',
+        statusFailed: '#b50000',
+        statusErrored: '#8a3c00',
+        statusWarning: '#7a4700',
+        statusInfo: '#004f9e'
+    }
+};
+
+/**
+ * Resolves the active VS Code webview theme kind from `document.body.className`
+ * or a `data-vscode-theme-kind` attribute. Defaults safely to `'dark'` when
+ * input is missing or unrecognized.
+ */
+export function resolveThemeKindFromBodyClass(rawClassList: string | null | undefined): WebviewThemeKind {
+    if (typeof rawClassList !== 'string') {
+        return 'dark';
+    }
+    const tokens = new Set(
+        rawClassList
+            .trim()
+            .toLowerCase()
+            .split(/\s+/)
+            .filter(Boolean)
+    );
+    if (tokens.has('vscode-high-contrast-light')) {
+        return 'high-contrast-light';
+    }
+    if (tokens.has('vscode-high-contrast')) {
+        return 'high-contrast-dark';
+    }
+    if (tokens.has('vscode-light')) {
+        return 'light';
+    }
+    if (tokens.has('vscode-dark')) {
+        return 'dark';
+    }
+    return 'dark';
+}
+
+/**
+ * Parses a `#RGB` or `#RRGGBB` hex color into RGB channels (0-255).
+ * Returns `undefined` for malformed inputs without throwing.
+ */
+export function parseHexColor(raw: string | null | undefined): RgbColor | undefined {
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const trimmed = raw.trim();
+    const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+    if (!match) {
+        return undefined;
+    }
+    const hex = match[1];
+    if (hex.length === 3) {
+        return {
+            r: parseInt(hex[0] + hex[0], 16),
+            g: parseInt(hex[1] + hex[1], 16),
+            b: parseInt(hex[2] + hex[2], 16)
+        };
+    }
+    return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16)
+    };
+}
+
+/**
+ * Computes WCAG 2.1 relative luminance for an sRGB color (0 to 1).
+ */
+export function computeRelativeLuminance(rgb: RgbColor): number {
+    const channel = (v: number): number => {
+        const clamped = Math.max(0, Math.min(255, v)) / 255;
+        return clamped <= 0.03928 ? clamped / 12.92 : Math.pow((clamped + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b);
+}
+
+/**
+ * Computes the WCAG 2.1 contrast ratio (1 to 21) between two hex colors.
+ * Returns `undefined` when either color cannot be parsed.
+ */
+export function computeContrastRatio(foregroundHex: string, backgroundHex: string): number | undefined {
+    const fg = parseHexColor(foregroundHex);
+    const bg = parseHexColor(backgroundHex);
+    if (!fg || !bg) {
+        return undefined;
+    }
+    const l1 = computeRelativeLuminance(fg);
+    const l2 = computeRelativeLuminance(bg);
+    const lighter = Math.max(l1, l2);
+    const darker = Math.min(l1, l2);
+    return (lighter + 0.05) / (darker + 0.05);
 }
 
 /**

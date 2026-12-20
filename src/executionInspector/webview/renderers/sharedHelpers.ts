@@ -843,7 +843,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
                         return '<button type="button" role="option" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '">' +
-                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:5px;"></span>' +
+                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" title="' + escAttr(runStatusLabel(r.status)) + '" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
                                     '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
@@ -869,7 +869,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
             pickerHtml = '<div class="run-picker-wrap">' +
                 '<button type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" title="' + escAttr(triggerTitle) + '">' +
-                    '<span class="run-dot ' + safeCssToken(run.status) + '"></span>' +
+                    '<span class="run-dot ' + safeCssToken(run.status) + '" aria-hidden="true">' + statusSymbol(run.status) + '</span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
                     '<span class="run-picker-name">' + esc(run.name) + '</span>' +
                     '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +

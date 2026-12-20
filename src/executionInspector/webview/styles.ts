@@ -186,16 +186,24 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
     border-color: var(--ei-focus);
 }
 .run-dot {
-    width: 7.5px;
-    height: 7.5px;
+    min-width: 14px;
+    height: 14px;
     border-radius: 999px;
     flex-shrink: 0;
-    background: var(--ei-skipped);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    border: 1px solid color-mix(in srgb, var(--ei-skipped) 45%, transparent);
+    background: color-mix(in srgb, var(--ei-skipped) 16%, transparent);
+    color: var(--ei-muted);
 }
-.run-dot.passed { background: var(--ei-passed); }
-.run-dot.failed, .run-dot.errored { background: var(--ei-failed); }
-.run-dot.running, .run-dot.starting { background: var(--ei-running); animation: eiPulse 1.5s ease-in-out infinite; }
-.run-dot.cancelled { background: var(--ei-warning); }
+.run-dot.passed { background: color-mix(in srgb, var(--ei-passed) 16%, transparent); border-color: color-mix(in srgb, var(--ei-passed) 45%, transparent); color: var(--ei-passed); }
+.run-dot.failed, .run-dot.errored { background: color-mix(in srgb, var(--ei-failed) 16%, transparent); border-color: color-mix(in srgb, var(--ei-failed) 45%, transparent); color: var(--ei-failed); }
+.run-dot.running, .run-dot.starting { background: color-mix(in srgb, var(--ei-running) 16%, transparent); border-color: color-mix(in srgb, var(--ei-running) 45%, transparent); color: var(--ei-running); animation: eiPulse 1.5s ease-in-out infinite; }
+.run-dot.cancelled { background: color-mix(in srgb, var(--ei-warning) 16%, transparent); border-color: color-mix(in srgb, var(--ei-warning) 45%, transparent); color: var(--ei-warning); border-style: dashed; }
 .run-picker-num {
     font-variant-numeric: tabular-nums;
     color: var(--ei-muted);
@@ -397,7 +405,13 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 .btn.danger { background: color-mix(in srgb, var(--ei-failed) 14%, transparent); color: var(--ei-failed); border-color: color-mix(in srgb, var(--ei-failed) 32%, transparent); }
 .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--ei-failed) 22%, transparent); }
 .btn.copied { background: color-mix(in srgb, var(--ei-passed) 16%, transparent) !important; color: var(--ei-passed) !important; border-color: color-mix(in srgb, var(--ei-passed) 38%, transparent) !important; }
-.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.btn:disabled {
+    opacity: 0.62;
+    cursor: not-allowed;
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
+    border-style: dashed;
+}
 .btn.compact { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
 .btn.icon-pill { padding: 4.5px 9px; font-size: 11.5px; }
 
@@ -1151,11 +1165,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-weight: 600;
 }
 .chip:disabled {
-    opacity: 0.42;
+    opacity: 0.62;
     cursor: not-allowed;
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
+    border-style: dashed;
 }
 .chip:disabled:hover {
-    color: var(--ei-muted);
+    color: var(--gpt-disabled-fg);
     background: transparent;
 }
 .chip-dot {
@@ -1400,8 +1417,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-weight: 600;
 }
 .page-btn:disabled {
-    opacity: 0.35;
+    opacity: 0.58;
     cursor: not-allowed;
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
+    border-style: dashed;
 }
 .page-ellipsis {
     padding: 0 4px;
@@ -2471,6 +2491,39 @@ body.vscode-high-contrast-light .btn {
     box-shadow: none;
 }
 
+body.vscode-high-contrast .btn:disabled,
+body.vscode-high-contrast-light .btn:disabled,
+body.vscode-high-contrast .chip:disabled,
+body.vscode-high-contrast-light .chip:disabled,
+body.vscode-high-contrast .page-btn:disabled,
+body.vscode-high-contrast-light .page-btn:disabled {
+    opacity: 1;
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
+    border-style: dashed;
+    background: var(--vscode-editor-background);
+}
+
+body.vscode-high-contrast .map-cell.skipped,
+body.vscode-high-contrast-light .map-cell.skipped,
+body.vscode-high-contrast .map-cell.not_executed,
+body.vscode-high-contrast-light .map-cell.not_executed,
+body.vscode-high-contrast .map-cell.cancelled,
+body.vscode-high-contrast-light .map-cell.cancelled,
+body.vscode-high-contrast .meta-pill.status-cancelled,
+body.vscode-high-contrast-light .meta-pill.status-cancelled {
+    border-style: dashed;
+}
+
+body.vscode-high-contrast .map-cell.pending,
+body.vscode-high-contrast-light .map-cell.pending,
+body.vscode-high-contrast .map-cell.unknown,
+body.vscode-high-contrast-light .map-cell.unknown,
+body.vscode-high-contrast .meta-pill.status-unknown,
+body.vscode-high-contrast-light .meta-pill.status-unknown {
+    border-style: dotted;
+}
+
 @media (max-width: 420px) {
     .unified-bar {
         padding: 8px 10px;
@@ -2499,8 +2552,13 @@ body.vscode-high-contrast-light .btn {
 }
 
 @media (forced-colors: active) {
-    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger {
+    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot {
         border: 1px solid CanvasText;
+    }
+    .btn:disabled, .chip:disabled, .page-btn:disabled {
+        opacity: 1;
+        color: GrayText;
+        border: 1px dashed GrayText;
     }
 }`;
 }
