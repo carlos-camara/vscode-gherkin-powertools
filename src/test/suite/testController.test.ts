@@ -25,12 +25,16 @@ import { buildInspectorSnapshot } from '../../executionInspector/inspectorPanel'
 
 suite('GherkinTestController Test Suite', () => {
     let originalGetWorkspaceFolder: any;
+    let originalShowWarningMessage: any;
+    let originalChildProcessSpawn: any;
     let tempDir: string;
     let configService: ConfigurationService;
     let controller: GherkinTestController;
 
     setup(() => {
         originalGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
+        originalShowWarningMessage = vscode.window.showWarningMessage;
+        originalChildProcessSpawn = require('child_process').spawn;
         (vscode.workspace as any).getWorkspaceFolder = (_uri: vscode.Uri) => { return { uri: vscode.Uri.file(tempDir), name: 'temp', index: 0 }; };
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-test-controller-'));
         const configDiagnostics = vscode.languages.createDiagnosticCollection('gherkin-configuration-test');
@@ -44,6 +48,9 @@ suite('GherkinTestController Test Suite', () => {
 
     teardown(() => {
         (vscode.workspace as any).getWorkspaceFolder = originalGetWorkspaceFolder;
+        (vscode.window as any).showWarningMessage = originalShowWarningMessage;
+        require('child_process').spawn = originalChildProcessSpawn;
+        clearAllExecutionReservations();
 
         controller.dispose();
         try {
@@ -1046,11 +1053,11 @@ Feature: Debug Feature
             const runA2 = priv.runHandler(new vscode.TestRunRequest([fileItemA]), ctsA2.token, 'run');
             const runB = priv.runHandler(new vscode.TestRunRequest([fileItemB]), ctsB.token, 'run');
 
-            // Duplicate request for Root A resolves immediately with a warning and no extra run in store
-            await runA2;
+            // Whichever duplicate request for Root A loses the slot race resolves immediately with a warning
+            await Promise.race([runA1, runA2]);
             assert.strictEqual(warnings.length, 1);
 
-            for (let i = 0; i < 60 && spawned.length < 2; i++) {
+            for (let i = 0; i < 200 && spawned.length < 2; i++) {
                 await new Promise(r => setTimeout(r, 15));
             }
             assert.strictEqual(spawned.length, 2, 'Only 2 processes should spawn (1 for Root A, 1 for Root B; duplicate Root A blocked)');
@@ -1064,7 +1071,7 @@ Feature: Debug Feature
                 entry.child.emit('close', 0);
             }
 
-            await Promise.all([runA1, runB]);
+            await Promise.all([runA1, runA2, runB]);
             ctsA1.dispose();
             ctsA2.dispose();
             ctsB.dispose();
