@@ -8,6 +8,7 @@ import {
     StepExecution,
     computeRunComparisonDelta,
     createDefaultInspectorUiState,
+    formatActionableErrorMessage,
     formatExecutionSummaryMarkdown,
     isFailureStatus,
     isTerminalRunStatus,
@@ -969,7 +970,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const run = this.store.getRun(msg.runId);
                 if (!run) {
-                    vscode.window.showWarningMessage('Selected execution run is no longer in history.');
+                    vscode.window.showWarningMessage(
+                        formatActionableErrorMessage(
+                            'Selected execution run is no longer in history',
+                            'Select an available run or launch a new execution from the Testing view'
+                        )
+                    );
                     return;
                 }
                 const targets: Array<{ uri: vscode.Uri; line?: number }> = [];
@@ -1018,7 +1024,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const run = this.store.getRun(msg.runId);
                 if (!run) {
-                    vscode.window.showWarningMessage('Selected execution run is no longer in history.');
+                    vscode.window.showWarningMessage(
+                        formatActionableErrorMessage(
+                            'Selected execution run is no longer in history',
+                            'Select an available run or launch a new execution from the Testing view'
+                        )
+                    );
                     return;
                 }
                 if (typeof this.runner.rerunRun === 'function') {
@@ -1081,7 +1092,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 const run = this.store.getRun(msg.runId);
                 const scenario = run?.scenarios.find(s => s.id === msg.scenarioId);
                 if (!run || !scenario || !scenario.featureUri) {
-                    vscode.window.showWarningMessage('Target scenario source location is unavailable.');
+                    vscode.window.showWarningMessage(
+                        formatActionableErrorMessage(
+                            'Target scenario source location is unavailable',
+                            'Open the feature file directly or rerun from the native VS Code Testing view'
+                        )
+                    );
                     return;
                 }
                 if (scenario.isOutlineExample && !run.capabilities.outlineExampleGranularity) {
@@ -1184,7 +1200,13 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 );
             }
         } catch (err) {
-            vscode.window.showErrorMessage(`Could not open source location: ${err}`);
+            const detail = err instanceof Error ? err.message : String(err);
+            vscode.window.showErrorMessage(
+                formatActionableErrorMessage(
+                    `Could not open source location (${baseName}): ${detail}`,
+                    'Verify the file still exists and is readable in this workspace'
+                )
+            );
         }
     }
 

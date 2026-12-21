@@ -122,6 +122,7 @@ suite('Pure Execution Analytics Services (No VS Code Host) Test Suite', () => {
         const repoRoot = path.resolve(__dirname, '..', '..', '..');
         const pureFiles = [
             path.join(repoRoot, 'src', 'executionInspector', 'core.ts'),
+            path.join(repoRoot, 'src', 'executionInspector', 'vocabulary.ts'),
             path.join(repoRoot, 'src', 'executionInspector', 'models.ts'),
             path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'index.ts'),
             path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'statistics.ts'),

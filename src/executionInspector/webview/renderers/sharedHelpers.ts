@@ -136,13 +136,17 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     function formatBoundedCellText(val, maxChars) {
         const s = val === null || val === undefined ? '' : String(val);
         if (s.length <= maxChars) { return s; }
-        return s.slice(0, Math.max(1, maxChars - 1)) + '…';
+        const chars = Array.from(s);
+        if (chars.length <= maxChars) { return s; }
+        return chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd() + '…';
     }
 
     function formatBoundedTooltip(val) {
         const s = val === null || val === undefined ? '' : String(val);
         if (s.length <= 400) { return s; }
-        return s.slice(0, 397) + '… (' + s.length + ' chars)';
+        const chars = Array.from(s);
+        if (chars.length <= 400) { return s; }
+        return chars.slice(0, 397).join('').trimEnd() + '… (' + chars.length + ' chars)';
     }
 
     function esc(str) {
@@ -214,32 +218,74 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     }
 
     function statusSymbol(status) {
-        switch (status) {
+        const key = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        switch (key) {
             case 'passed': return '✓';
             case 'failed': return '✗';
             case 'errored': return '!';
             case 'running':
             case 'starting': return '●';
+            case 'pending': return '○';
             case 'skipped': return '–';
             case 'not_executed': return '◦';
             case 'unknown': return '◌';
             case 'cancelled': return '⊘';
             case 'undefined': return '?';
             case 'ambiguous': return '≈';
-            default: return '○';
+            default: return '◌';
         }
     }
 
     function statusLabel(status) {
-        if (!status) { return 'Unknown'; }
-        if (status === 'errored') { return 'Error'; }
-        if (status === 'not_executed') { return 'Not Executed'; }
-        return status.charAt(0).toUpperCase() + status.slice(1);
+        const key = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        switch (key) {
+            case 'all': return 'All';
+            case 'passed': return 'Passed';
+            case 'failed': return 'Failed';
+            case 'errored': return 'Error';
+            case 'running': return 'Running';
+            case 'starting': return 'Starting';
+            case 'pending': return 'Pending';
+            case 'skipped': return 'Skipped';
+            case 'not_executed': return 'Not Executed';
+            case 'unknown': return 'Unknown';
+            case 'cancelled': return 'Cancelled';
+            case 'undefined': return 'Undefined';
+            case 'ambiguous': return 'Ambiguous';
+            default: return 'Unknown';
+        }
     }
 
     function runStatusLabel(status) {
-        if (status === 'errored') { return 'Process Error'; }
-        return statusLabel(status);
+        const key = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        switch (key) {
+            case 'starting': return 'Starting';
+            case 'running': return 'Running';
+            case 'passed': return 'Passed';
+            case 'failed': return 'Failed';
+            case 'errored': return 'Process Error';
+            case 'cancelled': return 'Cancelled';
+            default: return 'Unknown';
+        }
+    }
+
+    function statusDescription(status) {
+        const key = typeof status === 'string' ? status.trim().toLowerCase() : '';
+        switch (key) {
+            case 'passed': return 'Executed and passed.';
+            case 'failed': return 'Executed and failed an assertion or step check.';
+            case 'errored': return 'Failed due to an unexpected runtime, lifecycle hook, or parser error.';
+            case 'starting': return 'Test runner is initializing.';
+            case 'running': return 'Currently executing.';
+            case 'pending': return 'Queued to execute in the active run.';
+            case 'skipped': return 'Explicitly skipped by a tag filter, lifecycle hook, or runner rule.';
+            case 'not_executed': return 'Selected for this run, but never reached before execution ended.';
+            case 'unknown': return 'Outcome could not be confirmed by the test runner or status token is unrecognized.';
+            case 'cancelled': return 'Stopped before completion after the run was cancelled.';
+            case 'undefined': return 'No matching step definition was found for this step.';
+            case 'ambiguous': return 'Multiple step definitions matched this step.';
+            default: return 'Outcome could not be confirmed by the test runner or status token is unrecognized.';
+        }
     }
 
     function isFail(status) {
@@ -247,7 +293,15 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     }
 
     function formatScenarioTitle(sc) {
-        return sc.exampleLabel ? (sc.scenarioName + ' [' + sc.exampleLabel + ']') : sc.scenarioName;
+        if (!sc || typeof sc !== 'object') { return 'Unnamed Scenario'; }
+        const cleanName = typeof sc.scenarioName === 'string'
+            ? sc.scenarioName.replace(/[\\x00-\\x1F\\x7F]+/g, ' ').replace(/\\s+/g, ' ').trim()
+            : '';
+        const baseName = cleanName || 'Unnamed Scenario';
+        const cleanExample = typeof sc.exampleLabel === 'string'
+            ? sc.exampleLabel.replace(/[\\x00-\\x1F\\x7F]+/g, ' ').replace(/\\s+/g, ' ').trim()
+            : '';
+        return cleanExample ? (baseName + ' [' + cleanExample + ']') : baseName;
     }
 
     function shortenErrPaths(line) {
@@ -862,7 +916,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
         let pickerHtml = '<span style="font-weight:600;font-size:13px;letter-spacing:-0.01em;">Execution Inspector</span>';
         if (runs.length > 0 && run) {
-            const triggerTitle = 'Run #' + run.sequenceNumber + ' · ' + run.name + ' (' + runStatusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')';
+            const safeActiveRunName = (typeof run.name === 'string' && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber);
+            const triggerTitle = formatBoundedTooltip('Run #' + run.sequenceNumber + ' · ' + safeActiveRunName + ' (' + runStatusLabel(run.status) + ' · ' + new Date(run.startTime).toLocaleTimeString() + ')');
             const menuItemsHtml = ui.runPickerOpen
                 ? '<div id="run-picker-listbox" class="run-picker-menu" role="listbox" aria-label="Execution history">' +
                     runs.map((r, idx) => {
@@ -870,12 +925,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const rFail = r.counts.failedTotal;
                         const badgeText = r.isActive ? 'Live' : (idx === 0 ? 'Latest' : 'History');
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
-                        return '<button type="button" role="option" tabindex="' + (isSel ? '0' : '-1') + '" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '">' +
+                        const safeItemRunName = (typeof r.name === 'string' && r.name.trim()) ? r.name.trim() : ('Run #' + r.sequenceNumber);
+                        return '<button type="button" role="option" tabindex="' + (isSel ? '0' : '-1') + '" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '" title="' + escAttr(formatBoundedTooltip('#' + r.sequenceNumber + ' ' + safeItemRunName + ' (' + runStatusLabel(r.status) + ')')) + '">' +
                             '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" title="' + escAttr(runStatusLabel(r.status)) + '" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
                                     '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
-                                    '<span class="run-picker-item-title">' + esc(r.name) + '</span>' +
+                                    '<span class="run-picker-item-title">' + esc(formatBoundedCellText(safeItemRunName, 64)) + '</span>' +
                                     '<span class="meta-pill ' + badgeCls + '" style="padding:0 6px;font-size:10px;margin-left:auto;">' + badgeText + '</span>' +
                                 '</span>' +
                                 '<div class="run-picker-item-sub">' +
@@ -899,7 +955,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 '<button id="run-picker-trigger" type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-controls="run-picker-listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" aria-label="' + escAttr('Select execution run: ' + triggerTitle) + '" title="' + escAttr(triggerTitle) + '">' +
                     '<span class="run-dot ' + safeCssToken(run.status) + '" aria-hidden="true">' + statusSymbol(run.status) + '</span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
-                    '<span class="run-picker-name">' + esc(run.name) + '</span>' +
+                    '<span class="run-picker-name">' + esc(formatBoundedCellText(safeActiveRunName, 64)) + '</span>' +
                     '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +
                 '</button>' +
                 menuItemsHtml +

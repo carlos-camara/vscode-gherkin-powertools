@@ -185,7 +185,7 @@ export function getOverviewViewScript(): string {
                 '</div>' +
                 '<div style="min-width:0;">' +
                     '<div class="hero-title-row">' +
-                        '<h2 class="hero-title">' + esc(run.name) + '</h2>' +
+                        '<h2 class="hero-title" title="' + escAttr(formatBoundedTooltip((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber))) + '">' + esc(formatBoundedCellText((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber), 140)) + '</h2>' +
                         '<span style="font-size:11.5px;color:var(--ei-muted);">' + esc(new Date(run.startTime).toLocaleTimeString()) + '</span>' +
                     '</div>' +
                     '<div class="hero-meta">' +
@@ -645,7 +645,7 @@ export function getOverviewViewScript(): string {
                     '</span>' +
                     '<div class="chip-group" role="group" aria-label="Filter by status">' +
                         filterChips.map(ch =>
-                            '<button type="button" class="chip' + (ui.mapFilter === ch.id ? ' active' : '') + '" data-action="map-filter" data-filter="' + ch.id + '">' +
+                            '<button type="button" class="chip' + (ui.mapFilter === ch.id ? ' active' : '') + '" data-action="map-filter" data-filter="' + ch.id + '"' + (ch.id !== 'all' ? (' title="' + escAttr(statusLabel(ch.id) + ': ' + statusDescription(ch.id)) + '"') : '') + '>' +
                                 (ch.dot ? '<span class="chip-dot ' + ch.dot + '" aria-hidden="true"></span>' : '') +
                                 '<span>' + esc(ch.label) + '</span>' +
                                 '<span style="opacity:0.75;">' + ch.count + '</span>' +
@@ -754,12 +754,12 @@ export function getOverviewViewScript(): string {
                                 '</button>' +
                                 '<div class="feature-metrics">' +
                                     '<span class="feature-counts">' +
-                                        (f.passed > 0 ? '<span class="feature-stat-pill passed">' + f.passed + ' ✓</span>' : '') +
-                                        (fFail > 0 ? '<span class="feature-stat-pill failed">' + fFail + ' ✗</span>' : '') +
-                                        (f.skipped > 0 ? '<span class="feature-stat-pill skipped">' + f.skipped + ' –</span>' : '') +
-                                        (f.notExecuted > 0 ? '<span class="feature-stat-pill skipped" title="Not executed">' + f.notExecuted + ' ○</span>' : '') +
-                                        (f.unknown > 0 ? '<span class="feature-stat-pill skipped" title="Unknown outcome">' + f.unknown + ' ?</span>' : '') +
-                                        (f.cancelled > 0 ? '<span class="feature-stat-pill skipped" title="Cancelled">' + f.cancelled + ' ⊘</span>' : '') +
+                                        (f.passed > 0 ? '<span class="feature-stat-pill passed" title="' + escAttr(statusLabel('passed') + ': ' + statusDescription('passed')) + '">' + f.passed + ' ' + statusSymbol('passed') + '</span>' : '') +
+                                        (fFail > 0 ? '<span class="feature-stat-pill failed" title="' + escAttr(statusLabel('failed') + ': ' + statusDescription('failed')) + '">' + fFail + ' ' + statusSymbol('failed') + '</span>' : '') +
+                                        (f.skipped > 0 ? '<span class="feature-stat-pill skipped" title="' + escAttr(statusLabel('skipped') + ': ' + statusDescription('skipped')) + '">' + f.skipped + ' ' + statusSymbol('skipped') + '</span>' : '') +
+                                        (f.notExecuted > 0 ? '<span class="feature-stat-pill skipped" title="' + escAttr(statusLabel('not_executed') + ': ' + statusDescription('not_executed')) + '">' + f.notExecuted + ' ' + statusSymbol('not_executed') + '</span>' : '') +
+                                        (f.unknown > 0 ? '<span class="feature-stat-pill skipped" title="' + escAttr(statusLabel('unknown') + ': ' + statusDescription('unknown')) + '">' + f.unknown + ' ' + statusSymbol('unknown') + '</span>' : '') +
+                                        (f.cancelled > 0 ? '<span class="feature-stat-pill skipped" title="' + escAttr(statusLabel('cancelled') + ': ' + statusDescription('cancelled')) + '">' + f.cancelled + ' ' + statusSymbol('cancelled') + '</span>' : '') +
                                     '</span>' +
                                     '<span class="feature-rate-wrap">' +
                                         '<span class="feature-bar">' +

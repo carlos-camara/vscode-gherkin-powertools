@@ -46,7 +46,7 @@ export function getFailuresViewScript(): string {
                     '<button class="btn primary compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>';
             } else if (c.unknown > 0 || c.notExecuted > 0 || c.cancelled > 0) {
-                iconChar = c.unknown > 0 ? '○' : '✓';
+                iconChar = c.unknown > 0 ? statusSymbol('unknown') : statusSymbol('passed');
                 iconColor = c.unknown > 0 ? 'var(--ei-muted)' : 'var(--ei-passed)';
                 const nonExecBits = [];
                 if (c.notExecuted > 0) { nonExecBits.push(c.notExecuted + ' not executed'); }
@@ -314,7 +314,9 @@ export function getFailuresViewScript(): string {
         const stepSeqHtml = selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {
-                    const note = st.status === 'skipped' ? 'Skipped' : (st.status === 'not_executed' ? 'Not executed' : (st.status === 'unknown' ? 'Unknown' : fmtMs(st.durationMs)));
+                    const note = (st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled')
+                        ? statusLabel(st.status)
+                        : fmtMs(st.durationMs);
                     return '<button type="button" class="step-seq-row ' + safeCssToken(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(selected.id) + '" data-step-id="' + escAttr(st.id) + '">' +
                         '<span>' + renderStepMarkup(st) + '</span>' +
                         '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(note) + '</span>' +
@@ -342,7 +344,7 @@ export function getFailuresViewScript(): string {
                 '<div style="min-width:0;flex:1 1 260px;">' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
                         '<span class="meta-pill status-' + safeCssToken(selected.status) + '" style="padding:1px 7px;font-size:10.5px;">' + statusSymbol(selected.status) + ' ' + esc(statusLabel(selected.status)) + '</span>' +
-                        '<span>' + esc(formatScenarioTitle(selected)) + '</span>' +
+                        '<span title="' + escAttr(formatBoundedTooltip(formatScenarioTitle(selected))) + '">' + esc(formatBoundedCellText(formatScenarioTitle(selected), 160)) + '</span>' +
                         (regressionIds.has(selected.id) ? '<span class="meta-pill delta-bad">Regression</span>' : '') +
                     '</div>' +
                     '<div style="font-size:12px;color:var(--ei-muted);margin-top:4px;">' +

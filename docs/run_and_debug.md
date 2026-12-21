@@ -269,6 +269,25 @@ All in-page interactions preserve your scroll position automatically, and the to
 - **Explicit Empty, Unsupported, Cancelled & Error States:** Both the Activity Bar sidebar and the Execution Inspector distinguish `no-run`, `no-selection`, `no-results`, `unsupported`, `cancelled`, `no-failures`, and `process-error` states.
   Each state provides verified actionable shortcuts (**Open Testing View**, **Manage Workspace Trust**, **Diagnose Workspace**, **Execution Settings**, and **View Output**).
 
+### Canonical Status Vocabulary & Symbols
+
+Sidebar views, the Execution Inspector webview, and Markdown summaries share one canonical status vocabulary (`src/executionInspector/vocabulary.ts`) so icons, symbols, and wording never drift:
+
+| Status | Symbol | Meaning |
+| --- | :---: | --- |
+| **Passed** | `✓` | Executed and passed. |
+| **Failed** | `✗` | Executed and failed an assertion or step check. |
+| **Process Error** / **Error** | `!` | Runner process, parser, or lifecycle hook failed before or outside normal steps. |
+| **Starting** / **Running** | `●` | Runner is initializing or currently executing. |
+| **Pending** | `○` | Queued to execute in the active run. |
+| **Skipped** | `–` | Explicitly skipped by a tag filter, lifecycle hook, or runner rule. |
+| **Not Executed** | `◦` | Selected for the run, but never reached before execution ended. |
+| **Unknown** | `◌` | Outcome could not be confirmed by the runner or status token is unrecognized. |
+| **Cancelled** | `⊘` | Stopped before completion after the run was cancelled. |
+| **Undefined** / **Ambiguous** | `?` / `≈` | No matching step definition or multiple matching step definitions found. |
+
+Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `Soit`) are always preserved verbatim in step labels, timelines, and Markdown summaries while VS Code UI labels stay consistent across surfaces.
+
 ### Framework Compatibility, Privacy & Known Limitations
 
 - **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
