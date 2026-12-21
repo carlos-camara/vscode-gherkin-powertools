@@ -86,25 +86,36 @@ function createVscodeShim() {
         }
     }
 
-    const shim = {
-        Uri: {
-            file: makeUri,
-            parse: (s) => {
-                if (s.startsWith('file://')) {
-                    const p = decodeURIComponent(s.replace(/^file:\/\/\//, '').replace(/^file:\/\//, ''));
-                    return makeUri(p);
-                }
-                return {
-                    scheme: s.split(':')[0] || 'file',
-                    authority: '',
-                    path: s,
-                    fsPath: s,
-                    query: '',
-                    fragment: '',
-                    toString: () => s
-                };
+    class Uri {
+        constructor(props) {
+            Object.assign(this, props);
+        }
+        toString() {
+            return this._str;
+        }
+        static file(fsPath) {
+            const raw = makeUri(fsPath);
+            return new Uri({ ...raw, _str: raw.toString() });
+        }
+        static parse(s) {
+            if (s.startsWith('file://')) {
+                const p = decodeURIComponent(s.replace(/^file:\/\/\//, '').replace(/^file:\/\//, ''));
+                return Uri.file(p);
             }
-        },
+            return new Uri({
+                scheme: s.split(':')[0] || 'file',
+                authority: '',
+                path: s,
+                fsPath: s,
+                query: '',
+                fragment: '',
+                _str: s
+            });
+        }
+    }
+
+    const shim = {
+        Uri,
         EventEmitter,
         ThemeIcon,
         ThemeColor,

@@ -91,6 +91,15 @@ class BenchUri {
 const vscodeShim = {
     EventEmitter: BenchEventEmitter,
     Uri: BenchUri,
+    window: {
+        createOutputChannel: () => ({
+            appendLine: () => {},
+            append: () => {},
+            clear: () => {},
+            show: () => {},
+            dispose: () => {}
+        })
+    },
     workspace: {
         isTrusted: true,
         workspaceFolders: [{ uri: BenchUri.file('/bench-workspace'), name: 'bench-workspace', index: 0 }],
