@@ -262,6 +262,39 @@ Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R
 | Huge logs (~75 MB total across 25 runs) | `8.28` | `8.37` | `+0.09` | `2` | `5,908.7` | `103` | `0` | `PASS` |
 | Workspace removal (purge wsA then wsB) | `8.16` | `8.28` | `+0.12` | `0` | `0.0` | `103` | `0` | `PASS` |
 
+## Large Workspace & Execution Stress Suite (`npm run test:stress`)
+
+Heavy multi-root indexing, large Scenario Outlines, high-frequency event bursts, sustained long-log streaming, and failure-path stress scenarios are intentionally separated from the fast unit test suite (`npm test`) into a dedicated deterministic runner with explicit V8 garbage collection (`--expose-gc`):
+
+```bash
+npm run test:stress
+# Machine-readable JSON report:
+node --expose-gc scripts/stress-large-workspace-execution.js --json
+```
+
+Fast bounded stress regressions (covering normal baseline, 2,500-row multi-block outlines, active-floor event bursts with dropped `postMessage` recovery, multi-megabyte log budgets, and mid-burst crash/eviction/workspace-purge paths) also run inside the regular Extension Host suite (`src/test/suite/largeWorkspaceExecutionStress.test.ts`).
+
+### Stress Hardening Fixes (`src/executionInspector/store.ts`)
+
+Running combined large-outline, burst, and long-log stress scenarios uncovered three store edge cases fixed in `release/1.8.9`:
+
+1. **Immediate Enqueue Memory Accounting:** `scenario_enqueued` now updates `approxRetainedRecords` (`+1`), `approxRetainedBytes` (`+256`), and invokes `enforceGlobalMemoryBudget(run.id)` immediately so large pre-enqueued runs cannot bypass budget eviction.
+2. **O(1) Active-Floor Budget Guard:** Tracking `approxTrimmableBytes` and `approxLateDiagnosticRecords` alongside retained bytes/records allows `enforceGlobalMemoryBudget()` to return in `O(1)` when no evictable completed runs, trimmable logs, or late diagnostics remain.
+   This prevents an `O(N²)` rescan cliff once a single active run crosses `maxTotalRetainedRecords` (`20,000`).
+3. **Finalizing Run Self-Eviction Protection:** `finalizeRun()` now passes `run.id` as `protectedRunId` to `enforceGlobalMemoryBudget(run.id)` so a large run exceeding `maxTotalRetainedRecords` still evicts older runs and trims excess logs without self-evicting its own terminal state into an empty Inspector panel.
+
+### Recorded Stress Baseline
+
+Measured on `2026-12-21` using Node `v26.14.0` on `win32 10.0.26300 (x64)` with `--expose-gc` (final post-suite stabilized heap: `23.82 MB`, RSS: `183.11 MB`):
+
+| Stress Scenario | Latency (ms) | Heap Delta (MB) | Key Correctness & Bound Invariants | Result |
+|---|---:|---:|---|:---:|
+| Large multi-root workspace (2,700 cases + 10-file edit burst) | `14,633.15` | `+15.68` | `60` features, `12` step files, `7,931` nodes, `0` leaked `.venv` files, `306.28 ms` edit burst | `PASS` |
+| Large Scenario Outline (5,000 rows × 4 Examples blocks) | `248.39` | `+20.87` | `47.79 ms` ingest, `89.23 ms` analytics, `111.37 ms` snapshot, `1` deduplicated outline entry, exact parameter insights | `PASS` |
+| Event burst + active-floor scaling (36,602 events / 30,000 records) | `105.13` | `+19.06` | `348,159 ev/s`, `36,600` coalesced, `2` host messages, dropped terminal delivery recovered, final status `failed` | `PASS` |
+| Sustained long logs (~33.5 MB across 15 runs) | `2.19` | `+1.20` | `2,794.9 KB` retained (`<= 4,096 KB` cap), `13` runs evicted, `46` truncated buffers, failure errors preserved | `PASS` |
+| Failure paths (mid-burst crash, late flood, eviction, ws purge) | `50.26` | `+1.47` | `1,000` scenarios finalized, `lateDiagnostics` capped at `50`, `2` workspace runs purged, `0` leaked listeners | `PASS` |
+
 ## Performance Troubleshooting
 
 If you experience high CPU usage or delayed IntelliSense in massive monorepos, check the following:

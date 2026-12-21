@@ -111,6 +111,8 @@ export class ExecutionResultStore implements vscode.Disposable {
     private evictedCompletedRuns = 0;
     private approxRetainedBytes = 0;
     private approxRetainedRecords = 0;
+    private approxTrimmableBytes = 0;
+    private approxLateDiagnosticRecords = 0;
 
     private selection: ExecutionSelectionState = {
         runId: undefined,
@@ -319,6 +321,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (scenario.testItemId) {
                     itemIdMap.set(scenario.testItemId, scenario);
                 }
+                this.approxRetainedRecords += 1;
+                this.approxRetainedBytes += 256;
+                this.enforceGlobalMemoryBudget(run.id);
                 this._onDidChange.fire({ kind: 'run_updated', runId: run.id });
                 return;
             }
@@ -629,7 +634,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                             Boolean(existing.outputTruncated)
                         );
                         existing.output = stepOut.value;
-                        this.approxRetainedBytes += Math.max(0, stepOut.value.length - prevLen) * 2;
+                        const addedStepOutBytes = Math.max(0, stepOut.value.length - prevLen) * 2;
+                        this.approxRetainedBytes += addedStepOutBytes;
+                        this.approxTrimmableBytes += addedStepOutBytes;
                         if (stepOut.truncated) {
                             existing.outputTruncated = true;
                             existing.outputOmittedChars = stepOut.omittedChars;
@@ -679,8 +686,10 @@ export class ExecutionResultStore implements vscode.Disposable {
                         isBackground: event.isBackground
                     };
                     scenario.steps.push(step);
+                    const addedStepOutBytes = (boundedStepOut?.value.length ?? 0) * 2;
                     this.approxRetainedRecords += 1;
-                    this.approxRetainedBytes += 128 + (boundedStepOut?.value.length ?? 0) * 2 + this.estimateErrorBytes(sanitizedError);
+                    this.approxRetainedBytes += 128 + addedStepOutBytes + this.estimateErrorBytes(sanitizedError);
+                    this.approxTrimmableBytes += addedStepOutBytes;
                 }
 
                 const stepSanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));
@@ -834,7 +843,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     Boolean(run.outputTruncated)
                 );
                 run.output = runNext.value;
-                this.approxRetainedBytes += Math.max(0, runNext.value.length - prevRunOutLen) * 2;
+                const addedRunOutBytes = Math.max(0, runNext.value.length - prevRunOutLen) * 2;
+                this.approxRetainedBytes += addedRunOutBytes;
+                this.approxTrimmableBytes += addedRunOutBytes;
                 if (runNext.truncated) {
                     run.outputTruncated = true;
                     run.outputOmittedChars = runNext.omittedChars;
@@ -842,6 +853,7 @@ export class ExecutionResultStore implements vscode.Disposable {
 
                 let scenarioOutputTruncatedNow = false;
                 let scenarioMatched = false;
+                let addedScOutBytes = 0;
                 if (event.scenarioId) {
                     const scenario = this.scenarioIndexByRun.get(run.id)?.get(event.scenarioId);
                     if (scenario) {
@@ -855,7 +867,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                             Boolean(scenario.outputTruncated)
                         );
                         scenario.output = scNext.value;
-                        this.approxRetainedBytes += Math.max(0, scNext.value.length - prevScOutLen) * 2;
+                        addedScOutBytes = Math.max(0, scNext.value.length - prevScOutLen) * 2;
+                        this.approxRetainedBytes += addedScOutBytes;
+                        this.approxTrimmableBytes += addedScOutBytes;
                         if (scNext.truncated) {
                             scenario.outputTruncated = true;
                             scenario.outputOmittedChars = scNext.omittedChars;
@@ -863,7 +877,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                         }
                     }
                 }
-                this.enforceGlobalMemoryBudget(run.id);
+                if (addedRunOutBytes > 0 || addedScOutBytes > 0) {
+                    this.enforceGlobalMemoryBudget(run.id);
+                }
                 const incrementalSafe =
                     !wasRunTruncated &&
                     !runNext.truncated &&
@@ -1263,9 +1279,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         if (removedCount > 0) {
-            const synced = this.computeAggregateMemory();
-            this.approxRetainedBytes = synced.bytes;
-            this.approxRetainedRecords = synced.records;
+            this.syncAggregateMemoryCounters();
             this._onDidChange.fire({ kind: 'history_cleared' });
         }
         return removedCount;
@@ -1345,9 +1359,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
 
         if (removedCount > 0) {
-            const synced = this.computeAggregateMemory();
-            this.approxRetainedBytes = synced.bytes;
-            this.approxRetainedRecords = synced.records;
+            this.syncAggregateMemoryCounters();
             this._onDidChange.fire({ kind: 'history_cleared', reason: 'history_cleared' });
         }
         return removedCount;
@@ -1381,6 +1393,8 @@ export class ExecutionResultStore implements vscode.Disposable {
         this.evictedCompletedRuns = 0;
         this.approxRetainedBytes = 0;
         this.approxRetainedRecords = 0;
+        this.approxTrimmableBytes = 0;
+        this.approxLateDiagnosticRecords = 0;
         this.selection = {
             runId: undefined,
             tab: 'overview',
@@ -1479,7 +1493,7 @@ export class ExecutionResultStore implements vscode.Disposable {
 
         run.status = outcome;
         this.pruneCompletedRuns();
-        this.enforceGlobalMemoryBudget();
+        this.enforceGlobalMemoryBudget(run.id);
         this._onDidChange.fire({
             kind: 'run_updated',
             runId: run.id,
@@ -1548,6 +1562,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
         run.lateDiagnostics.push(diagnostic);
         this.approxRetainedRecords += 1;
+        this.approxLateDiagnosticRecords += 1;
         this.approxRetainedBytes += 128 + diagnostic.reason.length * 2 + this.estimateErrorBytes(diagnostic.error);
     }
 
@@ -1625,6 +1640,7 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
         this.approxRetainedRecords += 1;
         this.approxRetainedBytes += 256;
+        this.enforceGlobalMemoryBudget(run.id);
         return scenario;
     }
 
@@ -1681,9 +1697,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             }
         }
         if (evictedAny) {
-            const synced = this.computeAggregateMemory();
-            this.approxRetainedBytes = synced.bytes;
-            this.approxRetainedRecords = synced.records;
+            this.syncAggregateMemoryCounters();
         }
     }
 
@@ -1700,38 +1714,81 @@ export class ExecutionResultStore implements vscode.Disposable {
         ) * 2 + 128;
     }
 
-    private estimateRunMemory(run: ExecutionRun): { bytes: number; records: number } {
-        let bytes = 512 + run.output.length * 2 + this.estimateErrorBytes(run.processError);
+    private estimateRunMemory(run: ExecutionRun): {
+        bytes: number;
+        records: number;
+        trimmableBytes: number;
+        lateDiagnosticRecords: number;
+    } {
+        const runOutputBytes = run.output.length * 2;
+        let bytes = 512 + runOutputBytes + this.estimateErrorBytes(run.processError);
+        let trimmableBytes = runOutputBytes;
         let records = 0;
 
         for (const sc of run.scenarios) {
             records++;
-            bytes += 256 + sc.output.length * 2 + this.estimateErrorBytes(sc.error);
+            const scOutputBytes = sc.output.length * 2;
+            trimmableBytes += scOutputBytes;
+            bytes += 256 + scOutputBytes + this.estimateErrorBytes(sc.error);
             for (const st of sc.steps) {
                 records++;
-                bytes += 128 + (st.output?.length ?? 0) * 2 + this.estimateErrorBytes(st.error);
+                const stOutputBytes = (st.output?.length ?? 0) * 2;
+                trimmableBytes += stOutputBytes;
+                bytes += 128 + stOutputBytes + this.estimateErrorBytes(st.error);
             }
         }
 
+        let lateDiagnosticRecords = 0;
         if (run.lateDiagnostics) {
             for (const d of run.lateDiagnostics) {
                 records++;
+                lateDiagnosticRecords++;
                 bytes += 128 + d.reason.length * 2 + this.estimateErrorBytes(d.error);
             }
         }
 
-        return { bytes, records };
+        return { bytes, records, trimmableBytes, lateDiagnosticRecords };
     }
 
-    private computeAggregateMemory(): { bytes: number; records: number } {
+    private computeAggregateMemory(): {
+        bytes: number;
+        records: number;
+        trimmableBytes: number;
+        lateDiagnosticRecords: number;
+    } {
         let bytes = 0;
         let records = 0;
+        let trimmableBytes = 0;
+        let lateDiagnosticRecords = 0;
         for (const run of this.getAllRuns()) {
             const est = this.estimateRunMemory(run);
             bytes += est.bytes;
             records += est.records;
+            trimmableBytes += est.trimmableBytes;
+            lateDiagnosticRecords += est.lateDiagnosticRecords;
         }
-        return { bytes, records };
+        return { bytes, records, trimmableBytes, lateDiagnosticRecords };
+    }
+
+    private syncAggregateMemoryCounters(): void {
+        const synced = this.computeAggregateMemory();
+        this.approxRetainedBytes = synced.bytes;
+        this.approxRetainedRecords = synced.records;
+        this.approxTrimmableBytes = synced.trimmableBytes;
+        this.approxLateDiagnosticRecords = synced.lateDiagnosticRecords;
+    }
+
+    private hasEvictableCompletedRuns(protectedRunId?: string): boolean {
+        for (const id of this.runOrder) {
+            if (id === protectedRunId) {
+                continue;
+            }
+            const run = this.runsById.get(id);
+            if (run && isTerminalRunStatus(run.status)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private trimBufferToBytes(
@@ -1852,18 +1909,29 @@ export class ExecutionResultStore implements vscode.Disposable {
      * 4. Trims late diagnostics if aggregate record counts still exceed `maxTotalRetainedRecords`.
      */
     private enforceGlobalMemoryBudget(protectedRunId?: string): void {
+        const bytesExceeded = this.approxRetainedBytes > this.maxTotalRetainedBytes;
+        const recordsExceeded = this.approxRetainedRecords > this.maxTotalRetainedRecords;
+
         // O(1) fast path: conservative incremental upper-bound counters stay below caps
-        if (
-            this.approxRetainedBytes <= this.maxTotalRetainedBytes &&
-            this.approxRetainedRecords <= this.maxTotalRetainedRecords
-        ) {
+        if (!bytesExceeded && !recordsExceeded) {
             return;
         }
 
-        let totals = this.computeAggregateMemory();
+        // O(1) active-floor guard: avoid O(N^2) rescans when no evictable completed runs,
+        // trimmable log buffers, or late diagnostics remain to be reclaimed.
+        const canEvictCompleted = this.hasEvictableCompletedRuns(protectedRunId);
+        const canTrimLogs = bytesExceeded && this.approxTrimmableBytes > 0;
+        const canDropLateDiagnostics = recordsExceeded && this.approxLateDiagnosticRecords > 0;
+        if (!canEvictCompleted && !canTrimLogs && !canDropLateDiagnostics) {
+            return;
+        }
+
+        const totals = this.computeAggregateMemory();
         if (totals.bytes <= this.maxTotalRetainedBytes && totals.records <= this.maxTotalRetainedRecords) {
             this.approxRetainedBytes = totals.bytes;
             this.approxRetainedRecords = totals.records;
+            this.approxTrimmableBytes = totals.trimmableBytes;
+            this.approxLateDiagnosticRecords = totals.lateDiagnosticRecords;
             return;
         }
 
@@ -1873,6 +1941,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 break;
             }
             const id = this.runOrder[i];
+            if (id === protectedRunId) {
+                continue; // Never self-evict a run whose terminal state is being finalized
+            }
             const run = this.runsById.get(id);
             if (!run || !isTerminalRunStatus(run.status)) {
                 continue; // Never evict active runs
@@ -1950,9 +2021,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             }
         }
 
-        const synced = this.computeAggregateMemory();
-        this.approxRetainedBytes = synced.bytes;
-        this.approxRetainedRecords = synced.records;
+        this.syncAggregateMemoryCounters();
     }
 
     private boundTextField(
