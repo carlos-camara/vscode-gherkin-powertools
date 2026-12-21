@@ -3,6 +3,7 @@ set -e
 
 COVERAGE_FILE=${COVERAGE_FILE:-"coverage/coverage-summary.json"}
 MIN_COVERAGE=${MIN_COVERAGE:-"70.0"}
+MIN_BRANCH_COVERAGE=${MIN_BRANCH_COVERAGE:-"75.0"}
 
 if [ ! -f "$COVERAGE_FILE" ]; then
     echo "Coverage file not found: $COVERAGE_FILE"
@@ -47,9 +48,13 @@ else
     echo "Skipping PR coverage comment (non-PR or fork PR context)."
 fi
 
-# Optional: Fail the build if lines coverage is below min-coverage
+# Fail the build if line or branch coverage drops below minimum thresholds
 if (( $(echo "$LINES_PCT < $MIN_COVERAGE" | bc -l) )); then
-    echo "❌ Code coverage ($LINES_PCT%) is below the minimum threshold ($MIN_COVERAGE%)."
+    echo "❌ Line coverage ($LINES_PCT%) is below the minimum threshold ($MIN_COVERAGE%)."
     exit 1
 fi
-echo "✅ Code coverage ($LINES_PCT%) meets the minimum threshold."
+if (( $(echo "$BRNCH_PCT < $MIN_BRANCH_COVERAGE" | bc -l) )); then
+    echo "❌ Branch coverage ($BRNCH_PCT%) is below the minimum threshold ($MIN_BRANCH_COVERAGE%)."
+    exit 1
+fi
+echo "✅ Code coverage (Lines: $LINES_PCT% >= $MIN_COVERAGE%, Branches: $BRNCH_PCT% >= $MIN_BRANCH_COVERAGE%) meets minimum thresholds."

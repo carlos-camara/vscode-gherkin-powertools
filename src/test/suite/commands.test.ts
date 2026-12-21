@@ -19,7 +19,15 @@ suite('Production Commands Tests', () => {
         sandbox.stub(vscode.workspace, 'isTrusted').value(true);
 
         const mockServices = {
-            configService: {} as any,
+            configService: {
+                getConfiguration: () => ({
+                    behave: {
+                        executable: 'behave',
+                        arguments: [],
+                        additionalArguments: []
+                    }
+                })
+            } as any,
             refactoringService: {} as any,
             symbolCache: {} as any,
             eventBus: {} as any
@@ -38,23 +46,43 @@ suite('Production Commands Tests', () => {
         });
 
         test('executes with active feature file', async () => {
+            const featureUri = vscode.Uri.file('/test.feature');
             sandbox.stub(vscode.window, 'activeTextEditor').value({
-                document: { languageId: 'feature', uri: vscode.Uri.file('/test.feature') }
+                document: { languageId: 'feature', uri: featureUri }
             });
-            try {
-                await callbacks['gherkinPowerTools.testExplorerEditAndRun']();
-            } catch (e) {}
-            assert.ok(true);
+            const inputStub = sandbox.stub(vscode.window, 'showInputBox').resolves(undefined);
+            const warnSpy = sandbox.stub(vscode.window, 'showWarningMessage').resolves();
+
+            await callbacks['gherkinPowerTools.testExplorerEditAndRun']();
+
+            assert.strictEqual(inputStub.calledOnce, true, 'Expected testExplorerEditAndRun to prompt for Behave arguments');
+            assert.strictEqual(warnSpy.called, false, 'Active feature file should not show missing-file warning');
         });
 
         test('executes with workspace folder when no active feature file', async () => {
             sandbox.stub(vscode.window, 'activeTextEditor').value(undefined);
             sandbox.stub(vscode.workspace, 'workspaceFolders').value([{ uri: vscode.Uri.file('/workspace') }]);
-            
-            try {
-                await callbacks['gherkinPowerTools.testExplorerEditAndRun']();
-            } catch (e) {}
-            assert.ok(true);
+            const inputStub = sandbox.stub(vscode.window, 'showInputBox').resolves(undefined);
+            const warnSpy = sandbox.stub(vscode.window, 'showWarningMessage').resolves();
+
+            await callbacks['gherkinPowerTools.testExplorerEditAndRun']();
+
+            assert.strictEqual(inputStub.calledOnce, true, 'Expected workspace fallback to prompt for Behave arguments');
+            assert.strictEqual(warnSpy.called, false, 'Workspace folder fallback should not show missing-file warning');
+        });
+
+        test('blocks execution prompt when workspace is untrusted', async () => {
+            sandbox.stub(vscode.workspace, 'isTrusted').value(false);
+            sandbox.stub(vscode.window, 'activeTextEditor').value({
+                document: { languageId: 'feature', uri: vscode.Uri.file('/test.feature') }
+            });
+            const inputStub = sandbox.stub(vscode.window, 'showInputBox').resolves('--tags=@smoke');
+            const warnSpy = sandbox.stub(vscode.window, 'showWarningMessage').resolves();
+
+            await callbacks['gherkinPowerTools.testExplorerEditAndRun']();
+
+            assert.strictEqual(inputStub.called, false, 'Untrusted workspace must never prompt for execution args');
+            assert.strictEqual(warnSpy.calledOnce, true, 'Untrusted workspace must surface trust warning');
         });
 
         test('shows warning when no feature file and no workspace folders', async () => {

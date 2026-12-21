@@ -1,3 +1,4 @@
+import * as assert from 'assert';
 import { WorkspaceGraph } from '../../graph';
 import { ImpactCodeLensProvider } from '../../impactCodeLens';
 import * as vscode from 'vscode';
@@ -129,6 +130,8 @@ suiteOrSkip('CodeLens Performance Benchmarks', function () {
         }
         
         console.log(`Total Lenses: ${lenses.length}`);
+        assert.strictEqual(lenses.length, stepCount, `Expected ${stepCount} CodeLenses for ${label}`);
+        assert.ok(Number.isFinite(discoveryTime) && discoveryTime >= 0, 'Discovery time must be a non-negative finite duration');
     };
 
     test('Benchmark: 100 defs / 500 scenarios', async () => await runBenchmark(100, 500, 'Small'));

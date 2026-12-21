@@ -256,9 +256,15 @@ suite('WorkspaceGraph Test Suite', () => {
         const originalGetAST = astRepository.getAST;
         astRepository.getAST = async () => { throw new Error('Parse error'); };
         try {
+            const beforeCount = graph.currentGeneration.getAllNodes().length;
             await (graph as any).indexFeatureFile(uri);
-            // Should not throw, should just log and exit
-            assert.ok(true);
+            const afterNodes = graph.currentGeneration.getAllNodes();
+            assert.strictEqual(afterNodes.length, beforeCount, 'AST parse error must not leave partial nodes in WorkspaceGraph');
+            assert.strictEqual(
+                afterNodes.some(n => n.uri === uri.toString()),
+                false,
+                'Failed feature URI must not be indexed with corrupt state'
+            );
         } finally {
             astRepository.getAST = originalGetAST;
             if (originalTextDocuments) {

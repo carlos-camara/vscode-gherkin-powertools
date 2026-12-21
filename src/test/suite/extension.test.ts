@@ -23,21 +23,15 @@ suite('Extension Test Suite', () => {
         // The extension is already activated by the time tests run, so we statically verify
         // that the source code no longer contains any reference to 'automaticallyOpenPeekView'
         // which was previously used to modify global user settings.
+        const fs = require('fs');
         const extensionFilePath = path.join(__dirname, '../../../src/extension.ts');
-        const fileUri = vscode.Uri.file(extensionFilePath);
-        
-        try {
-            const document = await vscode.workspace.openTextDocument(fileUri);
-            const content = document.getText();
-            assert.strictEqual(
-                content.includes('automaticallyOpenPeekView'), 
-                false, 
-                'Activation must never modify unrelated testing settings like automaticallyOpenPeekView'
-            );
-        } catch (e) {
-            // If running in a compiled-only context where src/ is not available, we pass
-            assert.ok(true);
-        }
+        assert.strictEqual(fs.existsSync(extensionFilePath), true, 'Expected src/extension.ts to exist in workspace');
+        const content = fs.readFileSync(extensionFilePath, 'utf8');
+        assert.strictEqual(
+            content.includes('automaticallyOpenPeekView'),
+            false,
+            'Activation must never modify unrelated testing settings like automaticallyOpenPeekView'
+        );
     });
 
     test('gherkinPowerTools.refactor.extractStep command', async () => {
