@@ -9,6 +9,7 @@ import {
     toSarifArtifactUri,
     validateSarif210Document
 } from '../../cli/sarif';
+import { toSafeReportArtifactPath } from '../../cli/security';
 import type { AntiPattern } from '../../antiPatternEngine';
 
 suite('CLI Commands, Exit Codes & SARIF 2.1.0 Validation Suite (SEC-010)', () => {
@@ -462,6 +463,27 @@ suite('CLI Commands, Exit Codes & SARIF 2.1.0 Validation Suite (SEC-010)', () =>
         const encoded = toSarifArtifactUri(specialFile, wsRoot);
         assert.strictEqual(encoded, 'features/100%25%20pass%20%231/caf%C3%A9%3F.feature');
         assert.strictEqual(decodeURIComponent(encoded), 'features/100% pass #1/café?.feature');
+
+        // macOS canonicalized lowercase URIs inside mixed-case temp roots (/T/cTDFHe vs /t/ctdfhe)
+        const macRoot = '/private/var/folders/td/609dj/T/gherkin-cli-sarif-ok-cTDFHe';
+        const macLowerTarget = '/private/var/folders/td/609dj/t/gherkin-cli-sarif-ok-ctdfhe/features/checkout.feature';
+        const macUnicodeTarget = '/private/var/folders/td/609dj/t/gherkin-cli-sarif-ok-ctdfhe/features/módulo café 日本語/acceso usuario.feature';
+        const macSiblingTarget = '/private/var/folders/td/609dj/t/gherkin-cli-sarif-ok-ctdfhe-other/features/checkout.feature';
+        assert.strictEqual(toSafeReportArtifactPath(macLowerTarget, macRoot, true), 'features/checkout.feature');
+        assert.strictEqual(
+            toSafeReportArtifactPath(macUnicodeTarget, macRoot, true),
+            'features/módulo café 日本語/acceso usuario.feature'
+        );
+        assert.strictEqual(
+            toSafeReportArtifactPath(macSiblingTarget, macRoot, true),
+            macSiblingTarget,
+            'Prefix-like sibling directory outside root must not be stripped'
+        );
+        assert.strictEqual(
+            toSafeReportArtifactPath(macLowerTarget, macRoot, false),
+            macLowerTarget,
+            'Case-sensitive platforms must not fold mismatched root casing'
+        );
 
         // Formatter produces valid SARIF even when given NaN line and special characters in URI
         const trickyPatterns: AntiPattern[] = [

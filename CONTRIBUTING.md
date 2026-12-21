@@ -110,6 +110,7 @@ npm run check:config
 npm run check:security
 npm run check:workflows
 npm run check:test-quality
+npm run check:release-gate
 ```
 
 ### Coverage & Test Quality Matrix
@@ -222,9 +223,28 @@ To ensure high-quality, secure releases, we use an explicit two-step release arc
    - By default, **Dry Run** is checked. You can run this first to safely validate the build, tests, and signatures without publishing.
    - To officially publish, **uncheck "Dry Run"** and run the workflow.
 
-3. **What happens automatically**:
-   - The unprivileged `build-and-validate` job compiles the extension, runs tests, creates the `.vsix`, extracts your changelog notes, and generates cryptographic provenance.
-   - The privileged `publish` job verifies the provenance and creates the Git Tag, GitHub Release, and uploads the verified asset.
+3. **What happens automatically (Mandatory Release Quality Gate)**:
+   - **`build-and-validate` (unprivileged, no cache)**:
+     Compiles and bundles the extension (`setup-build` with `use-cache: 'false'`) and runs `typecheck`, `lint`, `check:config`, `check:test-quality`, `check:release-gate`, `check:workflows`, `check:security`, `npm audit --omit=dev --audit-level=high`, `check:deps`, `test:analytics`, `test`, and `test:e2e`.
+     It then builds and smoke-tests the standalone CLI (including SARIF output), packages and audits the `.vsix` (`vsce package`, `verify:vsix`), generates cryptographic provenance and changelog notes (`scripts/verify-release-candidate.js`), and uploads `*.vsix`, `provenance.json`, `checksums.txt`, and `release_notes.md` with `if-no-files-found: error`.
+   - **`release-quality-gate` (unprivileged, `if: always()`)**:
+     Independently runs `scripts/release-quality-gate.js --mode gate` without `npm ci` to verify every required upstream job succeeded (blocking `failure`, `cancelled`, `skipped`, or missing status).
+     It also verifies that `release.yml` contains zero failure-ignoring bypasses (`continue-on-error: true`, `|| true`, `; true`, `set +e`) and that every required release candidate artifact (`*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`) is present, non-empty, version-matched, and SHA-256 verified.
+   - **`publish` (privileged, gated on `needs: [build-and-validate, release-quality-gate]`)**:
+     Cannot run unless both `build-and-validate` and `release-quality-gate` succeed.
+     Re-verifies artifact provenance (`scripts/verify-publish-artifact.js`), enforces `refs/heads/main` for live publishes (`dry_run=false`), and creates the Git Tag, GitHub Release, and VSIX asset upload.
 
-4. **Enhance Release Notes (Optional)**:
+4. **Branch Protection & Ruleset Alignment (`main`)**:
+   - The `Core Integrity Governance` ruleset on `main` enforces pull request review, code owner approval, review thread resolution, and non-fast-forward / deletion protection.
+   - When configuring required status checks in the repository ruleset for `main`, require the core PR checks from `lint.yml` (`Lint & Check Config`, `Security & Dependency Audit`, `Workflow Supply-Chain Audit`) and `test.yml` (`Unit & Integration Tests (ubuntu-latest)`, `Stable VS Code Compatibility`) so failing quality gates block merges before a release can be cut.
+   - Run `npm run check:release-gate` locally (also enforced automatically in `lint.yml` and `release.yml`) whenever modifying release scripts or `.github/workflows/release.yml`.
+
+5. **Mandatory Manual Release Checks (Pre-Publish Sign-Off)**:
+   Automated gates cannot observe interactive host UX or external Marketplace state. Before running `Create Release` with `dry_run=false`, a maintainer must explicitly verify:
+   - **Interactive Debugging Smoke Check**: Launch at least one Behave scenario with a Python breakpoint via VS Code Debug (`ms-python.python`) in a real workspace and confirm the debugger stops, resumes, and reconciles status in the Execution Inspector.
+   - **Clean-Room VSIX Install & Upgrade Check**: Install the candidate `.vsix` from the dry-run artifact in an isolated VS Code profile (both clean install and upgrade from the previous published version) and confirm settings migration, activation, and zero unexpected console errors.
+   - **Marketplace & Release Notes Visual Review**: Confirm `README.md`, `CHANGELOG.md`, screenshots/icons, and generated `release_notes.md` render cleanly with accurate version numbers and no broken links.
+   - **Explicit Dry-Run Verification**: Run the **Create Release** workflow with `dry_run=true` first and inspect the passing `release-quality-gate` summary and candidate SHA-256 checksum before triggering the live publish.
+
+6. **Enhance Release Notes (Optional)**:
    - Go to the [GitHub Releases page](https://github.com/carlos-camara/vscode-gherkin-powertools/releases) and edit the generated release to add any visual demos, screenshots, or additional narrative using `.github/RELEASE_TEMPLATE.md`.

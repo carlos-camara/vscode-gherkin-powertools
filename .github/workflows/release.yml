@@ -37,6 +37,14 @@ jobs:
         with:
           use-cache: 'false'
 
+      - name: 🧹 Run Typecheck, Lint & Quality Policy Gates
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run check:config
+          npm run check:test-quality
+          npm run check:release-gate
+
       - name: 🔐 Run Supply-Chain & Security Policy Gates
         run: |
           npm run check:workflows
@@ -46,8 +54,15 @@ jobs:
 
       - name: 🧪 Run Tests
         run: |
+          npm run test:analytics
           xvfb-run -a npm run test
           xvfb-run -a npm run test:e2e
+
+      - name: 🖥️ Build & Smoke-Test Standalone CLI
+        run: |
+          npm run build:cli
+          node dist-cli/cli.js --version
+          node dist-cli/cli.js analyze --format sarif --fail-on none > /dev/null
 
       - name: 📦 Package VSIX
         run: |
@@ -71,13 +86,53 @@ jobs:
           path: |
             *.vsix
             provenance.json
+            checksums.txt
             release_notes.md
           if-no-files-found: error
           retention-days: 1
 
+  release-quality-gate:
+    name: 🚦 Mandatory Release Quality Gate
+    needs:
+      - build-and-validate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # Strictly unprivileged gate verifier
+
+    steps:
+      - name: 🔍 Checkout Release Gate Scripts Only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/release-quality-gate.js
+            package.json
+            .github/workflows/release.yml
+          sparse-checkout-cone-mode: false
+
+      - name: 📥 Download Release Candidate Artifacts
+        if: ${{ needs.build-and-validate.result == 'success' }}
+        # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-candidate
+          path: .
+
+      - name: 🚦 Evaluate Mandatory Release Quality Gate
+        run: |
+          node scripts/release-quality-gate.js \
+            --mode gate \
+            --workflow .github/workflows/release.yml \
+            --artifact-dir . \
+            --job "build-and-validate=${{ needs.build-and-validate.result }}"
+
   publish:
     name: 🚀 Publish Release
-    needs: build-and-validate
+    needs:
+      - build-and-validate
+      - release-quality-gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # environment: production

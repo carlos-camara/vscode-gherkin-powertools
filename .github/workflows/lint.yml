@@ -53,6 +53,12 @@ jobs:
       - name: 🔐 Enforce Workflow Action Pinning
         run: npm run check:workflows
 
+      - name: 🚦 Verify Mandatory Release Quality Gate Policy
+        run: npm run check:release-gate
+
+      - name: 🧪 Audit Test Quality Policy
+        run: npm run check:test-quality
+
       - name: 📦 Validate Marketplace Metadata
         run: npx vsce ls
 
