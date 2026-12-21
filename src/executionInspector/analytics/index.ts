@@ -463,3 +463,4 @@ export function computeRunAnalytics(
 export * from './statistics';
 export * from './grouping';
 export * from './comparison';
+export * from './parameterInsights';

@@ -885,6 +885,20 @@ export function getOutputAndEventsScript(): string {
                 render({ onlySlot: 'main' });
                 break;
             }
+            case 'outline-param-filter-value': {
+                const rawVal = target.getAttribute('data-param-value') || '';
+                const curNorm = (ui.outlineSearch || '').trim().toLowerCase();
+                const nextNorm = rawVal.trim().toLowerCase();
+                ui.outlineSearch = (curNorm && curNorm === nextNorm) ? '' : rawVal;
+                ui.outlinePage = 1;
+                render({ onlySlot: 'main' });
+                break;
+            }
+            case 'toggle-outline-insights-expand': {
+                ui.outlineInsightExpanded = !ui.outlineInsightExpanded;
+                render({ onlySlot: 'main' });
+                break;
+            }
             case 'failure-page': {
                 const p = parseInt(target.getAttribute('data-page') || '1', 10);
                 if (Number.isFinite(p) && p >= 1) {
@@ -1071,6 +1085,10 @@ export function getOutputAndEventsScript(): string {
         } else if (action === 'outline-status-filter') {
             ui.outlineStatusFilter = target.value || 'all';
             ui.outlinePage = 1;
+            render({ onlySlot: 'main' });
+        } else if (action === 'outline-param-select') {
+            ui.outlineInsightParam = target.value || '';
+            ui.outlineInsightExpanded = false;
             render({ onlySlot: 'main' });
         } else if (action === 'outline-page-size') {
             const sz = parseInt(target.value || '50', 10);

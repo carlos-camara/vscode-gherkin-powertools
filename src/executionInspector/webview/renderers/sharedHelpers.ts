@@ -59,6 +59,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         timelineSort: initialUi.timelineSort || 'order',
         outlineSearch: initialUi.outlineSearch || '',
         outlineStatusFilter: initialUi.outlineStatusFilter || 'all',
+        outlineInsightParam: '',
+        outlineInsightExpanded: false,
         outlinePage: 1,
         outlinePageSize: 50,
         outlineLastKey: null,
@@ -608,6 +610,295 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return entries;
     }
 
+    function isSyntheticOutlineBlock(block) {
+        const cols = Array.isArray(block && block.columns) ? block.columns : [];
+        const rows = Array.isArray(block && block.rows) ? block.rows : [];
+        return cols.length === 1 && cols[0] === 'Example' && rows.length > 0 && rows.every(r => Boolean(r && r.hasMissingMetadata));
+    }
+
+    function readOutlineEntryParamValue(entry, paramName, syntheticBlocks, blockColIdxMap) {
+        if (!entry || !entry.row || (syntheticBlocks ? syntheticBlocks.has(entry.block) : isSyntheticOutlineBlock(entry.block))) {
+            return { state: 'missing', value: '' };
+        }
+        const row = entry.row;
+        let colIdx = -1;
+        if (blockColIdxMap && blockColIdxMap.has(entry.block)) {
+            colIdx = blockColIdxMap.get(entry.block);
+        } else {
+            const cols = Array.isArray(row.columns) && row.columns.length > 0
+                ? row.columns
+                : (Array.isArray(entry.block && entry.block.columns) ? entry.block.columns : []);
+            for (let i = 0; i < cols.length; i++) {
+                if (typeof cols[i] === 'string' && cols[i].trim() === paramName) {
+                    colIdx = i;
+                    break;
+                }
+            }
+        }
+        if (colIdx < 0) {
+            return { state: 'missing', value: '' };
+        }
+        if (Array.isArray(row.missingColumnIndices) && row.missingColumnIndices.includes(colIdx)) {
+            return { state: 'missing', value: '' };
+        }
+        const vals = Array.isArray(row.values) ? row.values : [];
+        if (colIdx >= vals.length || vals[colIdx] === undefined || vals[colIdx] === null) {
+            return { state: 'missing', value: '' };
+        }
+        const s = String(vals[colIdx]);
+        if (s.trim().length === 0) {
+            return { state: 'empty', value: '' };
+        }
+        return { state: 'present', value: s };
+    }
+
+    function computeClientOutlineParameterInsights(view, filteredEntries) {
+        const blocks = Array.isArray(view && view.blocks) ? view.blocks : [];
+        const paramSeen = new Set();
+        const availableParameters = [];
+        const syntheticBlocks = new Set();
+        let unfilteredTotalRows = 0;
+        for (let b = 0; b < blocks.length; b++) {
+            const blk = blocks[b];
+            if (!blk) { continue; }
+            const blkRows = Array.isArray(blk.rows) ? blk.rows : [];
+            unfilteredTotalRows += blkRows.length;
+            if (isSyntheticOutlineBlock(blk)) {
+                syntheticBlocks.add(blk);
+                continue;
+            }
+            const cols = Array.isArray(blk.columns) ? blk.columns : [];
+            for (let c = 0; c < cols.length; c++) {
+                const name = typeof cols[c] === 'string' ? cols[c].trim() : '';
+                if (name && !paramSeen.has(name)) {
+                    paramSeen.add(name);
+                    availableParameters.push(name);
+                }
+            }
+        }
+
+        const totalRows = filteredEntries.length;
+        const isFiltered = totalRows !== unfilteredTotalRows;
+        if (availableParameters.length === 0) {
+            return {
+                availableParameters,
+                selectedParameter: '',
+                totalRows,
+                unfilteredTotalRows,
+                isFiltered,
+                coveredRowCount: 0,
+                missingRowCount: totalRows,
+                emptyValueRowCount: 0,
+                hasSmallSample: totalRows < 3,
+                buckets: []
+            };
+        }
+
+        const buildBlockColIdxMap = (paramName) => {
+            const m = new Map();
+            for (let b = 0; b < blocks.length; b++) {
+                const blk = blocks[b];
+                if (!blk || syntheticBlocks.has(blk)) { continue; }
+                const cols = Array.isArray(blk.columns) ? blk.columns : [];
+                let idx = -1;
+                for (let c = 0; c < cols.length; c++) {
+                    if (typeof cols[c] === 'string' && cols[c].trim() === paramName) {
+                        idx = c;
+                        break;
+                    }
+                }
+                m.set(blk, idx);
+            }
+            return m;
+        };
+
+        let selectedParam = (ui.outlineInsightParam && paramSeen.has(ui.outlineInsightParam))
+            ? ui.outlineInsightParam
+            : '';
+        if (!selectedParam) {
+            selectedParam = availableParameters[0];
+            if (availableParameters.length > 1 && totalRows > 0) {
+                for (let p = 0; p < availableParameters.length; p++) {
+                    const candidate = availableParameters[p];
+                    const candColMap = buildBlockColIdxMap(candidate);
+                    const distinct = new Set();
+                    for (let i = 0; i < totalRows; i++) {
+                        const r = readOutlineEntryParamValue(filteredEntries[i], candidate, syntheticBlocks, candColMap);
+                        if (r.state === 'present') {
+                            distinct.add(r.value);
+                            if (distinct.size > 1) {
+                                selectedParam = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (distinct.size > 1) { break; }
+                }
+            }
+        }
+
+        const selectedColMap = buildBlockColIdxMap(selectedParam);
+        const bucketMap = new Map();
+        let coveredRowCount = 0;
+        let missingRowCount = 0;
+        let emptyValueRowCount = 0;
+
+        for (let i = 0; i < totalRows; i++) {
+            const entry = filteredEntries[i];
+            const read = readOutlineEntryParamValue(entry, selectedParam, syntheticBlocks, selectedColMap);
+            if (read.state !== 'present') {
+                missingRowCount++;
+                if (read.state === 'empty') { emptyValueRowCount++; }
+                continue;
+            }
+            coveredRowCount++;
+            let bucket = bucketMap.get(read.value);
+            if (!bucket) {
+                bucket = {
+                    value: read.value,
+                    total: 0,
+                    passed: 0,
+                    failedTotal: 0,
+                    skipped: 0,
+                    notExecuted: 0,
+                    unknown: 0,
+                    cancelled: 0,
+                    other: 0
+                };
+                bucketMap.set(read.value, bucket);
+            }
+            bucket.total++;
+            const st = entry.row && entry.row.status;
+            if (st === 'passed') { bucket.passed++; }
+            else if (isFail(st)) { bucket.failedTotal++; }
+            else if (st === 'skipped') { bucket.skipped++; }
+            else if (st === 'not_executed') { bucket.notExecuted++; }
+            else if (st === 'unknown') { bucket.unknown++; }
+            else if (st === 'cancelled') { bucket.cancelled++; }
+            else { bucket.other++; }
+        }
+
+        const buckets = Array.from(bucketMap.values())
+            .map(b => {
+                const executed = b.passed + b.failedTotal;
+                const passRatePercent = executed > 0 ? Math.round((b.passed / executed) * 1000) / 10 : null;
+                return Object.assign(b, {
+                    executed,
+                    passRatePercent,
+                    isSmallSample: b.total < 3,
+                    hasDuplicateValues: b.total > 1
+                });
+            })
+            .sort((a, b) => (b.failedTotal - a.failedTotal) || (b.total - a.total) || a.value.localeCompare(b.value));
+
+        const hasSmallSample = totalRows < 3 || buckets.some(b => b.isSmallSample);
+        return {
+            availableParameters,
+            selectedParameter: selectedParam,
+            totalRows,
+            unfilteredTotalRows,
+            isFiltered,
+            coveredRowCount,
+            missingRowCount,
+            emptyValueRowCount,
+            hasSmallSample,
+            buckets
+        };
+    }
+
+    function renderOutlineParameterInsights(view, filteredEntries) {
+        const insights = computeClientOutlineParameterInsights(view, filteredEntries);
+        if (insights.unfilteredTotalRows === 0) { return ''; }
+
+        if (insights.availableParameters.length === 0) {
+            return '<div class="outline-param-insights" role="region" aria-label="Scenario Outline parameter breakdown">' +
+                '<div class="outline-param-header">' +
+                    '<span class="outline-param-title">Parameter Breakdown</span>' +
+                    '<span class="meta-pill">n = ' + insights.totalRows + '</span>' +
+                    '<span class="meta-pill delta-warn">' + insights.missingRowCount + ' missing metadata</span>' +
+                '</div>' +
+                '<div class="outline-param-notice">Structured parameter metadata was not recorded for these Examples rows.</div>' +
+            '</div>';
+        }
+
+        const maxVisible = ui.outlineInsightExpanded ? 50 : 12;
+        const visibleBuckets = insights.buckets.slice(0, maxVisible);
+        const hiddenCount = Math.max(0, insights.buckets.length - visibleBuckets.length);
+        const activeSearchNorm = (ui.outlineSearch || '').trim().toLowerCase();
+
+        const paramSelectHtml = '<select class="run-select outline-param-select" data-action="outline-param-select" aria-label="Group Examples rows by parameter">' +
+            insights.availableParameters.map(p =>
+                '<option value="' + escAttr(p) + '"' + (p === insights.selectedParameter ? ' selected' : '') + '>' + esc(formatBoundedCellText(p, 48)) + '</option>'
+            ).join('') +
+        '</select>';
+
+        const samplePill = insights.isFiltered
+            ? '<span class="meta-pill" title="Sample size across currently filtered rows">n = ' + insights.totalRows + ' of ' + insights.unfilteredTotalRows + '</span>'
+            : '<span class="meta-pill" title="Sample size across all rows in this Scenario Outline">n = ' + insights.totalRows + '</span>';
+
+        const missingPill = insights.missingRowCount > 0
+            ? '<span class="meta-pill delta-warn" title="' + escAttr(insights.missingRowCount + ' row(s) missing a value for ' + insights.selectedParameter + (insights.emptyValueRowCount > 0 ? ' (' + insights.emptyValueRowCount + ' blank)' : '')) + '">' + insights.missingRowCount + ' missing</span>'
+            : '';
+
+        const smallSamplePill = (insights.totalRows > 0 && insights.hasSmallSample)
+            ? '<span class="meta-pill" title="One or more parameter values appear in fewer than 3 rows; treat counts as descriptive only">Small sample (n &lt; 3)</span>'
+            : '';
+
+        const noticeText = insights.totalRows === 0
+            ? 'No Examples rows match the active filter.'
+            : ('Observed outcome counts by ' + insights.selectedParameter + ' across the current row selection (descriptive only, not causal). Click a value to filter rows.');
+
+        const chipsHtml = visibleBuckets.length > 0
+            ? '<div class="outline-param-grid" role="group" aria-label="' + escAttr('Observed counts by ' + insights.selectedParameter) + '">' +
+                visibleBuckets.map(b => {
+                    const isActive = Boolean(activeSearchNorm && activeSearchNorm === b.value.trim().toLowerCase());
+                    const countBits = [];
+                    if (b.passed > 0) { countBits.push('<span class="param-stat passed">' + b.passed + ' ' + statusSymbol('passed') + '</span>'); }
+                    if (b.failedTotal > 0) { countBits.push('<span class="param-stat failed">' + b.failedTotal + ' ' + statusSymbol('failed') + '</span>'); }
+                    if (b.skipped > 0) { countBits.push('<span class="param-stat skipped">' + b.skipped + ' ' + statusSymbol('skipped') + '</span>'); }
+                    if (b.notExecuted > 0) { countBits.push('<span class="param-stat skipped">' + b.notExecuted + ' ' + statusSymbol('not_executed') + '</span>'); }
+                    if (b.unknown > 0) { countBits.push('<span class="param-stat skipped">' + b.unknown + ' ' + statusSymbol('unknown') + '</span>'); }
+                    if (b.cancelled > 0) { countBits.push('<span class="param-stat skipped">' + b.cancelled + ' ' + statusSymbol('cancelled') + '</span>'); }
+                    if (b.other > 0) { countBits.push('<span class="param-stat skipped">' + b.other + ' other</span>'); }
+                    const rateStr = b.passRatePercent !== null ? (' · ' + b.passRatePercent + '% pass') : '';
+                    const chipTitle = formatBoundedTooltip(
+                        insights.selectedParameter + ' = ' + b.value +
+                        ' (n=' + b.total + ': ' + b.passed + ' passed, ' + b.failedTotal + ' failed' +
+                        (b.skipped > 0 ? ', ' + b.skipped + ' skipped' : '') +
+                        (b.notExecuted > 0 ? ', ' + b.notExecuted + ' not executed' : '') +
+                        (b.unknown > 0 ? ', ' + b.unknown + ' unknown' : '') +
+                        (b.cancelled > 0 ? ', ' + b.cancelled + ' cancelled' : '') +
+                        rateStr + (b.isSmallSample ? '; small sample' : '') + ')'
+                    );
+                    return '<button type="button" class="outline-param-chip' + (b.failedTotal > 0 ? ' has-failures' : '') + (isActive ? ' active' : '') + '" ' +
+                        'data-action="outline-param-filter-value" data-param-value="' + escAttr(b.value) + '" ' +
+                        'aria-pressed="' + (isActive ? 'true' : 'false') + '" title="' + escAttr(chipTitle) + '">' +
+                        '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +
+                        '<span class="outline-param-n">n=' + b.total + '</span>' +
+                        '<span class="outline-param-counts">' + countBits.join('') + '</span>' +
+                    '</button>';
+                }).join('') +
+                (hiddenCount > 0 && !ui.outlineInsightExpanded
+                    ? '<button type="button" class="outline-param-chip outline-param-more" data-action="toggle-outline-insights-expand">+' + hiddenCount + ' more values</button>'
+                    : (ui.outlineInsightExpanded && insights.buckets.length > 12
+                        ? '<button type="button" class="outline-param-chip outline-param-more" data-action="toggle-outline-insights-expand">' + (hiddenCount > 0 ? ('Show less (+' + hiddenCount + ' omitted)') : 'Show less') + '</button>'
+                        : '')) +
+              '</div>'
+            : '';
+
+        return '<div class="outline-param-insights" role="region" aria-label="Scenario Outline parameter breakdown">' +
+            '<div class="outline-param-header">' +
+                '<span class="outline-param-title">Parameter Breakdown</span>' +
+                paramSelectHtml +
+                samplePill +
+                missingPill +
+                smallSamplePill +
+            '</div>' +
+            '<div class="outline-param-notice">' + esc(noticeText) + '</div>' +
+            chipsHtml +
+        '</div>';
+    }
+
     function renderOutlineResultsCard(run, selected) {
         const activeOutline = getActiveOutlineView(run, selected);
         if (!activeOutline) { return ''; }
@@ -618,6 +909,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             ui.outlineLastKey = outlineKey;
             ui.outlinePage = 1;
             ui.outlineLastAutoSelectionId = null;
+            ui.outlineInsightParam = '';
+            ui.outlineInsightExpanded = false;
         }
 
         const filteredEntries = getFilteredOutlineEntries(view, outlineKey);
@@ -788,6 +1081,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             sizeOptions: [25, 50, 100, 200]
         });
 
+        const parameterInsightsHtml = renderOutlineParameterInsights(view, filteredEntries);
+
         return '<section class="section-card outline-results-card" aria-label="Scenario Outline Results">' +
             '<div class="section-header" style="margin-bottom:8px;">' +
                 '<h3 class="section-title">Scenario Outline Results <span style="font-weight:400;color:var(--ei-muted);">(' + view.totalRows + ' row' + (view.totalRows === 1 ? '' : 's') + ' · ' + view.blocks.length + ' Examples block' + (view.blocks.length === 1 ? '' : 's') + ')</span></h3>' +
@@ -796,6 +1091,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row (or use ↑/↓/PageUp/PageDown/Home/End)</span>') +
             '</div>' +
             controlsHtml +
+            parameterInsightsHtml +
             hiddenSelectionBanner +
             blocksHtml +
             outlinePaginationHtml +
