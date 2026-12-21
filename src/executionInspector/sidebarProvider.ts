@@ -181,7 +181,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
                 }),
                 new ExecutionSidebarItem('Diagnose Workspace', {
                     description: 'Check runner & environment',
-                    tooltip: 'Run workspace diagnostics to inspect Behave interpreter and configuration issues.',
+                    tooltip: `Run workspace diagnostics to inspect ${safeFramework} runner and configuration issues.`,
                     iconPath: new vscode.ThemeIcon('tools'),
                     command: {
                         command: 'gherkinPowerTools.diagnoseWorkspace',

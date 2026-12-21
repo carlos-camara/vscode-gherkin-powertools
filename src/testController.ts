@@ -1958,7 +1958,7 @@ export class GherkinTestController {
                             // Use Cyan (\x1b[36m) to make the "Running" text stand out in the console without looking like an error
                             const headerText = `\r\n\x1b[36m▶ Running: ${item.label}\x1b[0m\r\n`;
                             run.appendOutput(headerText, undefined, item);
-                            if (store && runId) {
+                            if (store && runId && adapter.capabilities.executionLogs) {
                                 store.applyEvent({ type: 'output_appended', runId, text: headerText });
                             }
 

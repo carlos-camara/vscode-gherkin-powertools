@@ -116,7 +116,7 @@ export function getTimelineViewScript(): string {
         '</div>';
 
         if (!selected) {
-            return selectorBar + '<div class="section-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">' +
+            return unsupportedStepsBanner + selectorBar + '<div class="section-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">' +
                 '<p style="color:var(--ei-muted);margin:0;">' + (hasTimelineFilter ? 'No scenarios match the current Timeline filter.' : 'Select a scenario to inspect its step timeline.') + '</p>' +
                 (hasTimelineFilter ? '<button class="btn compact" type="button" data-action="reset-timeline-filters">Clear Filter</button>' : '') +
             '</div>';
@@ -252,7 +252,7 @@ export function getTimelineViewScript(): string {
                 '</div>' +
             '</section>';
 
-            return selectorBar + summaryHtml + emptyCard;
+            return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + emptyCard;
         }
 
         const measuredSteps = steps.filter(s => typeof s.durationMs === 'number' && Number.isFinite(s.durationMs));
