@@ -739,6 +739,8 @@ export type NormalizedExecutionEvent =
           type: 'scenario_started';
           runId: string;
           scenarioId: string;
+          /** Parent Scenario Outline TestItem ID when this scenario represents an Examples row. */
+          outlineScenarioId?: string;
           testItemId?: string;
           featureId?: string;
           featureName?: string;
