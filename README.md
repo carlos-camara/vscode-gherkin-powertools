@@ -106,11 +106,11 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
   Also includes collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, an ANSI-safe output drawer, Markdown summary export, and one-click **Rerun / Rerun Failed / Debug** powered by the single native `TestController`.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector walkthrough showing Overview, Timeline, Scenario Outline Examples, Failures, and Light theme" width="680" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector walkthrough showing Light-theme Overview, Timeline with Scenario Outline Examples, Failures, and Dark-theme parity" width="740" />
 </div>
 
 <p align="center">
-  <em>Gherkin Execution Inspector across Overview (Dark and Light), Timeline with Scenario Outline Parameter Breakdown, and Failure Analysis.</em>
+  <em>Gherkin Execution Inspector in VS Code Light and Dark themes across Overview, Timeline with Scenario Outline Parameter Breakdown, and Failure Analysis.</em>
 </p>
 
 ---

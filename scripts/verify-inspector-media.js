@@ -275,6 +275,8 @@ function parseGifMetadata(buffer) {
 
     let offset = 13 + globalColorTableSize;
     let frameCount = 0;
+    const frameDelaysCs = [];
+    let pendingDelayCs = 0;
     const comments = [];
     let sawTrailer = false;
 
@@ -298,7 +300,9 @@ function parseGifMetadata(buffer) {
                 subBlocks.push(buffer.subarray(offset, offset + subLen));
                 offset += subLen;
             }
-            if (label === 0xfe && subBlocks.length > 0) {
+            if (label === 0xf9 && subBlocks.length > 0 && subBlocks[0].length >= 4) {
+                pendingDelayCs = subBlocks[0].readUInt16LE(1);
+            } else if (label === 0xfe && subBlocks.length > 0) {
                 comments.push(Buffer.concat(subBlocks).toString('utf8'));
             }
         } else if (introducer === 0x2c) {
@@ -320,6 +324,8 @@ function parseGifMetadata(buffer) {
                 }
                 offset += subLen;
             }
+            frameDelaysCs.push(pendingDelayCs);
+            pendingDelayCs = 0;
             frameCount++;
         } else {
             throw new Error(`Invalid GIF: unexpected block introducer 0x${introducer.toString(16)}`);
@@ -335,6 +341,7 @@ function parseGifMetadata(buffer) {
         width,
         height,
         frameCount,
+        frameDelaysCs,
         comments
     };
 }

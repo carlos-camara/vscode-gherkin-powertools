@@ -886,7 +886,8 @@ function downscaleRgb(src, dstWidth) {
 
 /**
  * Builds a deterministic 256-color median-cut palette from an RGB frame and maps pixels
- * via a 5-bit/channel lookup table for crisp UI text and fast encoding.
+ * via a 6-bit/channel lookup table (64 levels per channel) so crisp 1:1 UI typography,
+ * anti-aliased edges, and light-theme borders remain sharp without color banding.
  */
 function quantizeFrameTo256(rgb) {
     const hist = new Map();
@@ -895,10 +896,10 @@ function quantizeFrameTo256(rgb) {
         const r = rgb[i * 3];
         const g = rgb[i * 3 + 1];
         const b = rgb[i * 3 + 2];
-        const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        const key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
         let entry = hist.get(key);
         if (!entry) {
-            entry = { rSum: 0, gSum: 0, bSum: 0, count: 0, r: 0, g: 0, b: 0 };
+            entry = { rSum: 0, gSum: 0, bSum: 0, count: 0 };
             hist.set(key, entry);
         }
         entry.rSum += r;
@@ -915,7 +916,7 @@ function quantizeFrameTo256(rgb) {
 
     while (buckets.length < 256) {
         let bestIdx = -1;
-        let bestRange = -1;
+        let bestScore = -1;
         let bestChan = 'r';
         for (let i = 0; i < buckets.length; i++) {
             const box = buckets[i];
@@ -933,13 +934,13 @@ function quantizeFrameTo256(rgb) {
             const gSpan = maxG - minG;
             const bSpan = maxB - minB;
             const span = Math.max(rSpan, gSpan, bSpan);
-            if (span > bestRange) {
-                bestRange = span;
+            if (span > bestScore) {
+                bestScore = span;
                 bestIdx = i;
                 bestChan = rSpan >= gSpan && rSpan >= bSpan ? 'r' : (gSpan >= bSpan ? 'g' : 'b');
             }
         }
-        if (bestIdx < 0 || bestRange === 0) break;
+        if (bestIdx < 0 || bestScore === 0) break;
         const box = buckets.splice(bestIdx, 1)[0];
         box.sort((a, b) => a[bestChan] - b[bestChan]);
         const mid = Math.max(1, box.length >> 1);
@@ -965,13 +966,13 @@ function quantizeFrameTo256(rgb) {
         palColors.push([r, g, b]);
     }
 
-    const lut = new Int16Array(32768).fill(-1);
+    const lut = new Int16Array(262144).fill(-1);
     const indices = new Uint8Array(pixelCount);
     for (let i = 0; i < pixelCount; i++) {
         const r = rgb[i * 3];
         const g = rgb[i * 3 + 1];
         const b = rgb[i * 3 + 2];
-        const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        const key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
         let idx = lut[key];
         if (idx < 0) {
             let bestDist = Infinity;
@@ -1070,9 +1071,10 @@ function lzwEncodeGif(indices, minCodeSize = 8) {
 }
 
 /**
- * Encodes an array of uniform RGB frames into a looping GIF89a with local 256-color palettes.
+ * Encodes an array of uniform RGB frames (with per-frame delay in centiseconds)
+ * into a crisp, 1:1 native-resolution looping GIF89a with local 256-color palettes.
  */
-function buildOptimizedDemoGif(frames, outputGifPath, delayCentiseconds = 180) {
+function buildOptimizedDemoGif(frames, outputGifPath, defaultDelayCs = 220) {
     const { width, height } = frames[0];
     const parts = [];
 
@@ -1095,13 +1097,14 @@ function buildOptimizedDemoGif(frames, outputGifPath, delayCentiseconds = 180) {
 
     for (const frame of frames) {
         const { palette, indices } = quantizeFrameTo256(frame.rgb);
-        // Graphic Control Extension (frame delay)
+        const delayCs = typeof frame.delayCs === 'number' ? frame.delayCs : defaultDelayCs;
+        // Graphic Control Extension (per-frame delay)
         const gce = Buffer.alloc(8);
         gce[0] = 0x21;
         gce[1] = 0xf9;
         gce[2] = 0x04;
         gce[3] = 0x04; // disposal: do not dispose
-        gce.writeUInt16LE(delayCentiseconds, 4);
+        gce.writeUInt16LE(delayCs, 4);
         gce[6] = 0x00;
         gce[7] = 0x00;
         parts.push(gce);
@@ -1137,16 +1140,9 @@ function main() {
     const assetsDir = path.join(REPO_ROOT, 'assets');
 
     try {
+        // Light-first screenshot suite (clear readability on GitHub/docs light pages)
+        // while keeping Overview Dark to prove authentic dark-theme contrast and parity.
         const shots = [
-            {
-                name: 'overview-dark',
-                outFile: 'execution-inspector-overview-dark.png',
-                tab: 'overview',
-                theme: 'dark',
-                width: 1200,
-                height: 820,
-                selectedScenarioId: outlineScenarioId
-            },
             {
                 name: 'overview-light',
                 outFile: 'execution-inspector-overview-light.png',
@@ -1157,10 +1153,19 @@ function main() {
                 selectedScenarioId: outlineScenarioId
             },
             {
+                name: 'overview-dark',
+                outFile: 'execution-inspector-overview-dark.png',
+                tab: 'overview',
+                theme: 'dark',
+                width: 1200,
+                height: 820,
+                selectedScenarioId: outlineScenarioId
+            },
+            {
                 name: 'timeline-examples',
                 outFile: 'execution-inspector-timeline-examples.png',
                 tab: 'timeline',
-                theme: 'dark',
+                theme: 'light',
                 width: 1200,
                 height: 1040,
                 selectedScenarioId: outlineScenarioId
@@ -1169,7 +1174,7 @@ function main() {
                 name: 'failures',
                 outFile: 'execution-inspector-failures.png',
                 tab: 'failures',
-                theme: 'dark',
+                theme: 'light',
                 width: 1200,
                 height: 780,
                 selectedScenarioId: failureScenarioId
@@ -1178,14 +1183,14 @@ function main() {
                 name: 'narrow',
                 outFile: 'execution-inspector-narrow.png',
                 tab: 'overview',
-                theme: 'dark',
+                theme: 'light',
                 width: 540,
                 height: 820,
                 selectedScenarioId: outlineScenarioId
             }
         ];
 
-        const gifDecodedByName = {};
+        const htmlPathByName = {};
         for (const shot of shots) {
             const { html } = buildCandidateShowcaseHtml({
                 mods,
@@ -1198,47 +1203,48 @@ function main() {
             const rawPng = path.join(tempDir, `${shot.name}-raw.png`);
             const finalPng = path.join(assetsDir, shot.outFile);
             fs.writeFileSync(htmlPath, html, 'utf8');
+            htmlPathByName[shot.name] = htmlPath;
             capturePngWithChromium(chromePath, htmlPath, rawPng, shot.width, shot.height);
-            const decoded = optimizePngLossless(rawPng, finalPng);
+            optimizePngLossless(rawPng, finalPng);
             console.log(`Captured ${shot.outFile} (${shot.width}x${shot.height}, ${(fs.statSync(finalPng).size / 1024).toFixed(1)} KB)`);
-
-            if (shot.name !== 'narrow') {
-                if (shot.width === 1200 && shot.height === 820) {
-                    gifDecodedByName[shot.name] = downscaleRgb(decoded, 960);
-                } else {
-                    const gifRaw = path.join(tempDir, `gif-${shot.name}.png`);
-                    capturePngWithChromium(chromePath, htmlPath, gifRaw, 1200, 820);
-                    gifDecodedByName[shot.name] = downscaleRgb(decodePngToRgb(fs.readFileSync(gifRaw)), 960);
-                }
-            }
         }
 
-        // Add a 5th GIF frame showing Timeline with Parameter Breakdown filtered on "gold"
+        // Capture native 1:1 1120x780 frames (zero blurry downscaling) for a razor-sharp Light-first demo GIF:
+        // ~86% Light theme (Overview, Timeline/Examples, Filtered Parameter Breakdown, Failures) + brief Dark showcase.
+        const gifWidth = 1120;
+        const gifHeight = 780;
+
         const { html: filteredHtml } = buildCandidateShowcaseHtml({
             mods,
             store,
             tab: 'timeline',
-            theme: 'dark',
+            theme: 'light',
             selectedScenarioId: outlineScenarioId,
             uiOverrides: { outlineSearch: 'gold' }
         });
         const filteredHtmlPath = path.join(tempDir, 'gif-timeline-filtered.html');
-        const filteredFramePng = path.join(tempDir, 'gif-timeline-filtered.png');
         fs.writeFileSync(filteredHtmlPath, filteredHtml, 'utf8');
-        capturePngWithChromium(chromePath, filteredHtmlPath, filteredFramePng, 1200, 820);
-        const filteredDecoded = downscaleRgb(decodePngToRgb(fs.readFileSync(filteredFramePng)), 960);
+        htmlPathByName['timeline-filtered'] = filteredHtmlPath;
 
-        // Order GIF frames naturally: Overview Dark -> Timeline & Examples -> Filtered Outline -> Failures -> Overview Light
-        const orderedGifFrames = [
-            gifDecodedByName['overview-dark'],
-            gifDecodedByName['timeline-examples'],
-            filteredDecoded,
-            gifDecodedByName['failures'],
-            gifDecodedByName['overview-light']
+        const gifPlan = [
+            { key: 'overview-light', delayCs: 240 },
+            { key: 'timeline-examples', delayCs: 260 },
+            { key: 'timeline-filtered', delayCs: 220 },
+            { key: 'failures', delayCs: 240 },
+            { key: 'overview-dark', delayCs: 150 }
         ];
+
+        const orderedGifFrames = [];
+        for (const step of gifPlan) {
+            const framePng = path.join(tempDir, `gif-${step.key}.png`);
+            capturePngWithChromium(chromePath, htmlPathByName[step.key], framePng, gifWidth, gifHeight);
+            const decoded = decodePngToRgb(fs.readFileSync(framePng));
+            orderedGifFrames.push({ ...decoded, delayCs: step.delayCs });
+        }
+
         const demoGifPath = path.join(assetsDir, 'execution-inspector-demo.gif');
-        buildOptimizedDemoGif(orderedGifFrames, demoGifPath, 180);
-        console.log(`Generated execution-inspector-demo.gif (${(fs.statSync(demoGifPath).size / 1024).toFixed(1)} KB)`);
+        buildOptimizedDemoGif(orderedGifFrames, demoGifPath);
+        console.log(`Generated execution-inspector-demo.gif (${gifWidth}x${gifHeight}, ${(fs.statSync(demoGifPath).size / 1024).toFixed(1)} KB)`);
     } finally {
         store.dispose();
         fs.rmSync(tempDir, { recursive: true, force: true });

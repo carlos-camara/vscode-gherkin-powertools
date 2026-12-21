@@ -76,11 +76,20 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite (TST-015)', (
         assert.ok(result.assets['narrow'], 'Expected narrow PNG metadata');
         assert.ok(result.assets['demo-gif'], 'Expected demo-gif GIF metadata');
 
-        // Animated GIF has multiple frames (Overview Dark, Timeline/Examples, Filtered Outline, Failures, Overview Light)
+        // Animated GIF has native crisp resolution (>= 1000px) and Light-first pacing (4 Light frames + 1 brief Dark frame)
         assert.strictEqual(result.assets['demo-gif'].header, 'GIF89a');
+        assert.ok(result.assets['demo-gif'].width >= 1000, `Expected crisp GIF width >= 1000px, got ${result.assets['demo-gif'].width}`);
         assert.ok(
             result.assets['demo-gif'].frameCount >= 5,
             `Expected >= 5 animation frames in demo GIF, got ${result.assets['demo-gif'].frameCount}`
+        );
+        const delays: number[] = result.assets['demo-gif'].frameDelaysCs || [];
+        assert.strictEqual(delays.length, 5);
+        const lightDurationCs = delays.slice(0, 4).reduce((sum, d) => sum + d, 0);
+        const darkDurationCs = delays[4];
+        assert.ok(
+            lightDurationCs > darkDurationCs * 4,
+            `Expected Light-first GIF pacing (light=${lightDurationCs}cs, dark=${darkDurationCs}cs)`
         );
 
         // PNG screenshots carry zero ancillary text metadata chunks

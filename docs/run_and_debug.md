@@ -217,18 +217,18 @@ stack-trace links, and Test Explorer navigation.
 Gherkin Execution Inspector complements the native VS Code **Testing** view and the **Gherkin Health Dashboard** with a dedicated real-time execution analytics workspace directly inside Visual Studio Code. It never launches duplicate test processes: every run and debug session started from the native Test Explorer streams normalized events into a single shared in-memory `ExecutionResultStore`.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector animated demonstration across Overview, Timeline, Examples, Failures, and Light theme" width="700" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector animated demonstration in Light and Dark themes across Overview, Timeline, Examples, and Failures" width="760" />
 </div>
 
-### Candidate UI Gallery (Dark, Light, Examples, Failures & Split Editor)
+### Candidate UI Gallery (Light, Dark, Examples, Failures & Split Editor)
 
 | View | Preview |
 | --- | --- |
-| **Overview (Dark Theme)** | ![Execution Inspector Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-dark.png) |
 | **Overview (Light Theme)** | ![Execution Inspector Overview in VS Code Light theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-light.png) |
 | **Timeline, Scenario Outline Examples & Parameter Breakdown** | ![Execution Inspector Timeline with Scenario Outline Results and Parameter Breakdown](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-timeline-examples.png) |
 | **Failure Analysis & Clustered Stack Traces** | ![Execution Inspector Failure Analysis and Step Trail](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-failures.png) |
 | **Narrow Split Editor Layout (`540px`)** | ![Execution Inspector responsive narrow split-editor layout](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-narrow.png) |
+| **Overview (Dark Theme)** | ![Execution Inspector Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-dark.png) |
 
 ```mermaid
 flowchart LR
