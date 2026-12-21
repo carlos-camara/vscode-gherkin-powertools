@@ -55,6 +55,16 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
+## Show Indexing Status
+- **Identifier**: `gherkinPowerTools.showIndexingStatus`
+- **Where it appears**: Command Palette, Command Center, and status bar item (while indexing or when a background service is degraded).
+- **Required context**: None.
+- **Input**: None.
+- **Result**: Opens a QuickPick showing truthful background indexing readiness (number of ready, active, and failed capabilities without fabricated percentages), offers **Retry Failed Services** only when retryable failures exist, and links to **Diagnose Workspace** and extension output logs.
+- **Default shortcut**: None.
+
+---
+
 ## Diagnose Workspace
 - **Identifier**: `gherkinPowerTools.diagnoseWorkspace`
 - **Where it appears**: Command Palette, Editor Context Menu (Gherkin PowerTools submenu).
@@ -230,7 +240,7 @@ These commands control the dedicated **Gherkin Execution** Activity Bar sidebar 
 
 ### Open Execution Inspector
 - **Identifier**: `gherkinPowerTools.execution.openInspector`
-- **Where it appears**: Command Palette, Command Center, Gherkin Execution sidebar toolbar, native Testing sidebar toolbar.
+- **Where it appears**: Command Palette, Command Center, `.feature` Editor Context Menu (`Gherkin PowerTools` submenu), Gherkin Execution sidebar toolbar, native Testing sidebar toolbar.
 - **Result**: Opens or reveals the shared **Gherkin Execution Inspector** editor tab without starting a test execution.
 
 ### Inspect Latest Execution
@@ -240,7 +250,7 @@ These commands control the dedicated **Gherkin Execution** Activity Bar sidebar 
 
 ### Inspect Test Execution
 - **Identifier**: `gherkinPowerTools.execution.inspectTestItem`
-- **Where it appears**: Native Testing view item context menu (`test/item/context`) and Command Palette.
+- **Where it appears**: Native Testing view item context menu (`test/item/context`; hidden from Command Palette).
 - **Result**: Opens the shared Execution Inspector directly on the selected scenario or Scenario Outline example row (opening Failures if failed, or Timeline otherwise).
 
 ### Show Execution Overview / Timeline / Failures / Output

@@ -11,10 +11,10 @@ This guide addresses common problems organized by observable symptoms.
 **Resolution:** Run **Gherkin PowerTools: Replay Onboarding** from the Command Palette to reset the state and manually trigger the detection process.
 
 ## Background Initialization Failures
-**Symptom:** Features like Go to Definition or IntelliSense are intermittently unavailable right after opening a large workspace, and the extension output logs indicate capability initialization errors.
-**Likely Causes:** I/O errors or heavy load caused the Symbol Cache or Workspace Graph to fail their initial startup.
-**Diagnostic Steps:** Check the extension Output Panel. Look for logs showing a capability state as `failed`.
-**Resolution:** The extension handles this automatically. The internal `DeferredBootstrap` supervisor detects initialization rejections and automatically schedules exponential backoff retries. Simply wait a few moments; the capability will typically recover on the next retry, and dependent capabilities (like the Workspace Graph) will safely re-initialize once the baseline caches are ready.
+**Symptom:** Features like Go to Definition or IntelliSense are intermittently unavailable right after opening a large workspace, or the status bar displays a degraded indexing notice.
+**Likely Causes:** I/O errors or heavy load caused a background service (such as the Symbol Cache or Workspace Graph) to fail during deferred startup.
+**Diagnostic Steps:** Run **Gherkin PowerTools: Show Indexing Status** (or click the indexing status bar item) to inspect exact ready, active, and failed service counts, and check the extension Output Channel for details.
+**Resolution:** The internal `DeferredBootstrap` supervisor retries transient startup failures automatically. If a service remains in a failed state, open **Gherkin PowerTools: Show Indexing Status** and select **Retry Failed Services** (available only when retryable failures exist) to recover only the failed services without restarting healthy components.
 
 ## Formatting does not run or `.feature` file is not detected
 **Symptom:** You press <kbd>Shift+Alt+F</kbd> and nothing happens, or the extension doesn't seem to activate.
@@ -135,21 +135,37 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 1. Click the "Restricted Mode" banner in the bottom status bar and select "Trust Workspace & Install" to enable test execution.
 2. Ensure you have explicitly opened the root folder containing the `.feature` file via **File > Open Folder...**. The extension strictly prevents execution on external files to protect your root disk from arbitrary runs.
 
-## Run fails (Behave executable is not found)
-**Symptom:** You click "Play" in the Test Explorer, but the test immediately fails with a "Command not found" or "behave is not recognized" error in the output.
-**Likely Causes:** `behave` is not installed, or your virtual environment is not active in the shell that VS Code spawns.
+## Run fails (Python or Behave executable is missing)
+**Symptom:** You click "Play" in the Test Explorer, and the run fails immediately with `ENOENT`, "Command not found", "behave is not recognized", `No module named 'behave'`, or a missing bundled formatter error.
+**Likely Causes:**
+1. Python or `behave` is not installed on the machine (note that Gherkin editing, formatting, linting, folding, and the Health Dashboard still work without Python).
+2. Python is installed, but `behave` is missing from the active virtual environment (`No module named 'behave'`).
+3. Your virtual environment is not activated in the default shell that VS Code spawns, or a damaged install is missing `assets/vscode_behave_formatter.py`.
+**Diagnostic Steps:** Run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`) to inspect the resolved interpreter, Python extension status, and configured Behave command.
 **Resolution:**
-If using a virtual environment manager like Poetry or Pipenv, update your configuration in `.gherkin-powertoolsrc.json` or `.vscode/settings.json`:
+1. Install Behave in your project environment (`pip install behave`, `poetry add --group dev behave`, or `uv add --dev behave`).
+2. If using Poetry, Pipenv, or `uv`, configure `.gherkin-powertoolsrc.json` or `.vscode/settings.json`:
 ```json
 "gherkinPowerTools.behave.execution": {
     "executable": "poetry",
     "arguments": ["run", "behave"]
 }
 ```
-If you need to point to a specific local Python virtual environment via an absolute path, configure the machine-specific override in your global User Settings to prevent committing absolute paths to your repository:
+3. To point to a machine-specific virtual environment via an absolute path without committing local paths to your repository, set `gherkinPowerTools.behave.localExecutable` in User Settings:
 ```json
 "gherkinPowerTools.behave.localExecutable": "/absolute/path/to/.venv/bin/behave"
 ```
+4. If diagnostics report a missing bundled `assets/vscode_behave_formatter.py`, reinstall the Gherkin PowerTools extension.
+
+## Scenario Outline shows partial results (Not Executed vs Skipped rows)
+**Symptom:** In the Execution Inspector **Timeline > Scenario Outline Results** table, only some `Examples:` rows show `Passed` or `Failed` with durations while other rows show `Not Executed` (`◦`) or `Skipped` (`–`), or a banner warns that source lines changed after the run.
+**Likely Causes:**
+1. You executed a single `Examples:` row, a single `Examples:` block, or a tag-filtered subset (such as `--tags=@smoke`), or canceled the run mid-way.
+2. You edited the `.feature` file after the run completed.
+**Resolution:**
+- This behavior is intentional so partial runs never fabricate results for unselected rows. **Skipped** (`–`) means Behave explicitly skipped the row (for example via a tag filter or hook), whereas **Not Executed** (`◦`) means the row was not reached before the run ended.
+- **Parameter Breakdown** counts reconcile strictly against the recorded rows matching your active table filters and disclose sample sizes (`n`), small samples (`n < 3`), and missing values explicitly.
+- After editing a `.feature` file, historical snapshots preserve the exact row values from when the run executed; run the outline again to refresh results against the edited table.
 
 ## Debugging does not stop at breakpoints
 **Symptom:** You click the "Debug" icon, the test runs, but it ignores your red breakpoints.
