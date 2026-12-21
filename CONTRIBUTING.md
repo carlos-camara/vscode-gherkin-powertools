@@ -109,7 +109,24 @@ npm run lint
 npm run check:config
 npm run check:security
 npm run check:workflows
+npm run check:test-quality
 ```
+
+### Coverage & Test Quality Matrix
+
+CI runs `npm run coverage` on Linux (`c8` filtered to production `src/**/*.ts` via `scripts/filter-lcov.js`) and enforces both line coverage (`MIN_COVERAGE`, default `70%`) and branch coverage (`MIN_BRANCH_COVERAGE`, default `75%`) in `.github/scripts/report-coverage.sh`.
+Baseline v1.8.9 coverage stands at `92.52%` lines, `94.86%` functions, and `88.61%` branches across `1,000+` Extension Host tests plus cross-OS E2E suites.
+
+| Critical Behavior Area | Primary Test Suites | Audited Gap Status |
+| --- | --- | --- |
+| **Activation, Commands & Context Keys** | `architecture.test.ts`, `activationPerformance.test.ts`, `commands.test.ts`, `extension.test.ts`, `testCoverageQualityAudit.test.ts` | Closed: replaced vacuous `try/catch` + `assert.ok(true)` in `commands.test.ts`, added untrusted guard test, and added full branch coverage for `src/activation/contextService.ts`. |
+| **Formatter, Linter & Quick Fixes** | `formatterIdempotence.test.ts`, `formatterSemanticPreservation.test.ts`, `lintRulesAudit.test.ts`, `staleLintDiagnostics.test.ts`, `quickFixAndFixAllValidation.test.ts`, `linter.test.ts` | Closed: replaced discarded-diagnostic `assert.ok(true)` in `linter.test.ts` with explicit diagnostic checks. |
+| **Navigation, Hover, Completion & Refactoring** | `navigationProvidersValidation.test.ts`, `intellisenseRankingAccuracy.test.ts`, `multilingualStepRename.test.ts`, `pythonStepRenameRangePrecision.test.ts`, `integrationHover.test.ts` | Closed: replaced 0-assertion, 4s sleep in `integrationHover.test.ts` with polling, `try/finally` cleanup, and real assertions. |
+| **Workspace Graph, Config & Anti-Patterns** | `graph.test.ts`, `configSync.test.ts`, `configValidationMessages.test.ts`, `multiRootWorkspaceIsolation.test.ts`, `antiPatternDiagnostics.test.ts` | Closed: replaced vacuous assertions in `graph.test.ts` and `antiPatternDiagnostics.test.ts` and removed 2s blind sleep in `configSync.test.ts`. |
+| **Native Testing & Execution Inspector** | `testController.test.ts`, `executionContracts.test.ts`, `executionAnalyticsPure.test.ts`, `executionEmptyErrorStates.test.ts`, `outlineParameterInsights.test.ts`, `terminologyIconsAudit.test.ts` | Verified: pure zero-`vscode` analytics suites plus full Extension Host and webview integration checks. |
+| **Security, Trust, CSP, CLI & Packaging** | `workspaceTrustEnforcement.test.ts`, `webviewCspAudit.test.ts`, `unsafeHtmlRenderingPrevention.test.ts`, `processExecutionSecurity.test.ts`, `cliSecurityValidation.test.ts`, `vsixPackageAudit.test.ts` | Verified: negative paths, boundary validation, and supply-chain gates covered across unit and subprocess tests. |
+
+Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
 
 ### CLI Build & Conformance Tests
 To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):

@@ -230,11 +230,13 @@ Some stray text without docstrings
         const doc = createMockDocument(text, 'file:///stray-text.feature');
         await linter.lint(doc);
 
-        // As long as it parses and does not throw, the linter shouldn't crash.
-        // It might not generate a diagnostic if checkDescription ignores it or handles it silently.
-        vscode.languages.getDiagnostics(doc.uri);
-        // It's a semantic warning if the linter implements it, but at least we cover the checkDescription branch
-        assert.ok(true);
+        const diagnostics = vscode.languages.getDiagnostics(doc.uri);
+        assert.ok(Array.isArray(diagnostics), 'Linter must produce a diagnostics array for Feature narrative text');
+        assert.strictEqual(
+            diagnostics.some(d => d.code === 'syntax-error'),
+            false,
+            'Valid Feature description prose must not produce a syntax-error diagnostic'
+        );
     });
 
     test('Misspelled block keyword in description generates specific missing colon diagnostic', async () => {

@@ -72,11 +72,15 @@ suite('Configuration Synchronization and Cache Invalidation', () => {
         const folder = vscode.workspace.workspaceFolders ? vscode.workspace.workspaceFolders[0] : undefined;
         eventBus.publish({ type: 'stepDiscoveryConfigChanged', folder });
         
-        // Wait for asynchronous processing (give it some time to process the event)
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        // Poll deterministically until asynchronous re-indexing picks up the updated glob
+        const deadline = Date.now() + 3000;
+        defs = await cache.getAllStepDefinitions();
+        while (defs.length < 1 && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 40));
+            defs = await cache.getAllStepDefinitions();
+        }
 
         // After configuration changes, cache should reflect the new glob and index common.py
-        defs = await cache.getAllStepDefinitions();
         assert.strictEqual(defs.length, 1, 'Bug Reproducer: Cache failed to update after stepGlobs changed via project config');
     });
 });
