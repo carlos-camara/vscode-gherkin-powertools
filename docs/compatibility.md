@@ -76,8 +76,16 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 
 ## Standalone CLI Requirements
 
-- **Node.js Engine:** The `@carlos-camara/gherkin-pt` CLI executable requires **Node.js >= 18.0.0**.
+- **Node.js Engine:** The `@carlos-camara/gherkin-pt` CLI executable requires **Node.js >= 18.0.0** (bundled with `esbuild` `target: 'node18'`).
 - **Supported OS:** Windows, macOS, and Linux. No native dependencies are required.
+
+## Minimum Supported VS Code Compatibility (`^1.93.0`)
+
+- **Declared Minimum & API Surface:** `package.json` declares `"engines": { "vscode": "^1.93.0" }`, compiles against `"@types/vscode": "~1.93.0"`, and uses zero proposed APIs (`enabledApiProposals` is absent).
+  Every `vscode.*` API called across `src/` is a stable API available in VS Code `1.93.0` and newer.
+- **Bundled Runtime Target:** `esbuild.js` compiles `dist/extension.js` with `target: 'node20'` (matching the Node.js 20 Extension Host runtime shipped in VS Code `1.93.0`) and bundles all third-party runtime dependencies with zero unbundled `node_modules` `require()` calls.
+- **Continuous Minimum-Version Verification:** Both `.vscode-test.js` test profiles (`unitTests` and `e2eTests`) pin `version: '1.93.0'` across Ubuntu, macOS, and Windows in CI.
+  `src/test/suite/minVscodeCompatibility.test.ts` validates manifest alignment, bundle syntax parsing on the live VS Code `1.93.0` runtime, clean activation and command registration, native Testing and Execution Inspector runs, and safe failure-path recovery.
 
 ## Workspace Constraints
 
