@@ -245,7 +245,9 @@ Click the **Gherkin Execution** pulse icon in the VS Code Activity Bar to open t
 
 ### Shared Execution Inspector Editor
 
-Open the shared **Gherkin Execution Inspector** from the **Gherkin Execution** Activity Bar, the native **Testing** toolbar, a `.feature` editor right-click menu (**Gherkin PowerTools -> Open Execution Inspector**), the **Command Center**, the **Python Behave** walkthrough, or the **Command Palette** (`Gherkin PowerTools: Open Execution Inspector`).
+Open the shared **Gherkin Execution Inspector** from the **Gherkin Execution** Activity Bar, the native **Testing** toolbar, a `.feature` editor right-click menu (**Gherkin PowerTools -> Open Execution Inspector**), or the **Command Center**.
+You can also launch it from the dedicated **Gherkin PowerTools: Execution Inspector** walkthrough (`Welcome: Open Walkthrough...`), the **Python Behave** walkthrough, or the **Command Palette** (`Gherkin PowerTools: Open Execution Inspector`).
+Opening the walkthrough never executes tests automatically or forces the Execution Inspector panel open; every action runs only when you explicitly invoke it.
 Context-only and internal commands stay hidden from the Command Palette so palette search surfaces only directly runnable actions without duplicate icons or controllers.
 All in-page interactions preserve your scroll position automatically, and the toolbar's **Testing / Execution** button toggles smoothly between the native Testing sidebar and the Gherkin Execution sidebar.
 
