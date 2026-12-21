@@ -81,12 +81,12 @@ suite('CLI Integration Tests', () => {
         assert.ok(output.includes('format'));
     });
 
-    test('unknown command should exit with code 1', () => {
+    test('unknown command should exit with code 2', () => {
         try {
             cp.execFileSync(nodeExecutable, [cliPath, 'invalid_command'], { ...execOptions, stdio: 'pipe' });
-            assert.fail('Should have exited with code 1');
+            assert.fail('Should have exited with code 2');
         } catch (err: any) {
-            assert.strictEqual(err.status, 1);
+            assert.strictEqual(err.status, 2);
             assert.ok(err.stderr.includes('error: unknown command'));
         }
     });

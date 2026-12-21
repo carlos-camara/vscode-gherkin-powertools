@@ -112,13 +112,20 @@ npx @carlos-camara/gherkin-pt stats --json --output reports/bdd_metrics.json
 - **Upfront Batch Validation:** `format [files...]` validates every file argument before modifying any file on disk.
 - **Report Escaping & Secret Redaction:** Markdown table cells escape backslashes, pipes, backticks, and raw HTML tags (`<`, `>`). All CLI output formats (`text`, `json`, `sarif`, `markdown`) and error messages strip ANSI escape sequences/control characters and redact common credentials, API tokens, private keys, credentialed URLs, and local user home paths.
 
+## SARIF 2.1.0 & Output Guarantees
+
+- **SARIF 2.1.0 Schema Compliance:** `analyze --format sarif` emits a valid SARIF 2.1.0 document (`version: "2.1.0"`, `$schema: https://json.schemastore.org/sarif-2.1.0.json`) with unique `tool.driver.rules[]` and deterministic `ruleIndex` binding for every result.
+- **Exact Source Locations & RFC 3986 URIs:** Every finding reports an exact 1-based positive integer `region.startLine` and an RFC 3986 percent-encoded relative `artifactLocation.uri` (safe for spaces and Unicode directories across Windows, macOS, and Linux).
+- **Clean Machine-Readable Stdout:** Informational logs and configuration warnings (`invalid_json`, `schema_error`) are written strictly to `stderr`, keeping `stdout` pure JSON/SARIF for piping into GitHub Code Scanning or jq.
+- **Empty Workspace & Invalid Config Resilience:** An empty workspace with zero `.feature` files exits with code `0` and emits valid empty SARIF (`rules: []`, `results: []`) or zeroed stats JSON without creating any files. Malformed or schema-invalid `.gherkin-powertoolsrc.json` files emit a warning on `stderr`, fall back safely to built-in defaults, and are never modified.
+
 ## Exit Codes
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Success (no findings meeting `--fail-on`, or all files already formatted under `format --check`). |
+| `0` | Success (`--help`, `--version`, no findings meeting `--fail-on`, empty workspace, or all files already formatted under `format --check`). |
 | `1` | Quality gate failure (findings met/exceeded `--fail-on`, `format --check` detected unformatted files) or runtime I/O/permission error (`ENOENT`, `EACCES`/`EPERM`). |
-| `2` | Invalid CLI usage or security validation failure (invalid `--format`/`--fail-on`, conflicting flags, path traversal, symlink target, non-`.feature` file, or existing `--output` without `--force`). |
+| `2` | Invalid CLI usage or security validation failure (unknown command or option, missing option argument, invalid `--format`/`--fail-on`, conflicting flags, path traversal, symlink target, non-`.feature` file, or existing `--output` without `--force`). |
 
 ---
 

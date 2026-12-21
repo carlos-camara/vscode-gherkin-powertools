@@ -71,8 +71,175 @@ function toSarifLevel(severity: string): 'error' | 'warning' | 'note' {
     return 'note';
 }
 
+/**
+ * Normalizes a 1-based AntiPattern line number into a valid SARIF 2.1.0 positive integer (`>= 1`).
+ */
+export function toPositiveSarifLine(line?: number): number {
+    if (typeof line !== 'number' || !Number.isFinite(line)) {
+        return 1;
+    }
+    return Math.max(1, Math.floor(line));
+}
+
+/**
+ * Converts a workspace path or file URI into a valid RFC 3986 URI reference for SARIF 2.1.0
+ * `artifactLocation.uri` (POSIX forward slashes with each segment percent-encoded for spaces
+ * and Unicode characters, never leaking raw local home directories).
+ */
+export function toSarifArtifactUri(rawUri: string, workspaceRoot: string): string {
+    const safePath = toSafeReportArtifactPath(rawUri, workspaceRoot);
+    return safePath
+        .split('/')
+        .map(segment => encodeURIComponent(segment))
+        .join('/');
+}
+
 function toRelativeArtifactUri(rawUri: string, workspaceRoot: string): string {
     return toSafeReportArtifactPath(rawUri, workspaceRoot);
+}
+
+export interface SarifValidationResult {
+    readonly valid: boolean;
+    readonly errors: readonly string[];
+}
+
+const VALID_SARIF_LEVELS = new Set(['error', 'warning', 'note', 'none']);
+const RFC3986_URI_REF_PATTERN = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
+const INVALID_PERCENT_ESCAPE_PATTERN = /%(?![0-9A-Fa-f]{2})/;
+
+/**
+ * Validates that an unknown JSON value conforms to the core SARIF 2.1.0 contract required by
+ * GitHub Code Scanning and enterprise CI consumers (schema metadata, tool driver, rule catalog,
+ * `ruleId`/`ruleIndex` referential integrity, valid levels, RFC 3986 artifact URIs, and
+ * positive integer `startLine >= 1`).
+ */
+export function validateSarif210Document(doc: unknown): SarifValidationResult {
+    const errors: string[] = [];
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        return { valid: false, errors: ['SARIF document must be a JSON object.'] };
+    }
+
+    const root = doc as Record<string, unknown>;
+    if (root.version !== '2.1.0') {
+        errors.push(`Expected SARIF version "2.1.0", received ${JSON.stringify(root.version)}.`);
+    }
+    if (typeof root.$schema !== 'string' || !root.$schema.includes('sarif-2.1.0')) {
+        errors.push(`Expected SARIF 2.1.0 $schema URI, received ${JSON.stringify(root.$schema)}.`);
+    }
+    if (!Array.isArray(root.runs) || root.runs.length === 0) {
+        errors.push('SARIF document must contain a non-empty "runs" array.');
+        return { valid: false, errors };
+    }
+
+    root.runs.forEach((rawRun, runIdx) => {
+        if (!rawRun || typeof rawRun !== 'object' || Array.isArray(rawRun)) {
+            errors.push(`runs[${runIdx}] must be an object.`);
+            return;
+        }
+        const run = rawRun as Record<string, unknown>;
+        const tool = run.tool as Record<string, unknown> | undefined;
+        const driver = tool?.driver as Record<string, unknown> | undefined;
+        if (!driver || typeof driver !== 'object') {
+            errors.push(`runs[${runIdx}].tool.driver must be an object.`);
+            return;
+        }
+        if (typeof driver.name !== 'string' || driver.name.trim().length === 0) {
+            errors.push(`runs[${runIdx}].tool.driver.name must be a non-empty string.`);
+        }
+        if (typeof driver.version !== 'string' || driver.version.trim().length === 0) {
+            errors.push(`runs[${runIdx}].tool.driver.version must be a non-empty string.`);
+        }
+        if (!Array.isArray(driver.rules)) {
+            errors.push(`runs[${runIdx}].tool.driver.rules must be an array.`);
+            return;
+        }
+
+        const ruleIdsByIndex: string[] = [];
+        const seenRuleIds = new Set<string>();
+        driver.rules.forEach((rawRule, ruleIdx) => {
+            if (!rawRule || typeof rawRule !== 'object' || Array.isArray(rawRule)) {
+                errors.push(`runs[${runIdx}].tool.driver.rules[${ruleIdx}] must be an object.`);
+                return;
+            }
+            const rule = rawRule as Record<string, unknown>;
+            if (typeof rule.id !== 'string' || rule.id.trim().length === 0) {
+                errors.push(`runs[${runIdx}].tool.driver.rules[${ruleIdx}].id must be a non-empty string.`);
+            } else {
+                if (seenRuleIds.has(rule.id)) {
+                    errors.push(`Duplicate SARIF rule id "${rule.id}" in runs[${runIdx}].tool.driver.rules.`);
+                }
+                seenRuleIds.add(rule.id);
+                ruleIdsByIndex[ruleIdx] = rule.id;
+            }
+            const shortDesc = rule.shortDescription as Record<string, unknown> | undefined;
+            if (!shortDesc || typeof shortDesc.text !== 'string' || shortDesc.text.trim().length === 0) {
+                errors.push(`runs[${runIdx}].tool.driver.rules[${ruleIdx}].shortDescription.text must be a non-empty string.`);
+            }
+            const defaultCfg = rule.defaultConfiguration as Record<string, unknown> | undefined;
+            if (defaultCfg && (typeof defaultCfg.level !== 'string' || !VALID_SARIF_LEVELS.has(defaultCfg.level))) {
+                errors.push(`Invalid defaultConfiguration.level on rule[${ruleIdx}]: ${JSON.stringify(defaultCfg.level)}.`);
+            }
+        });
+
+        if (!Array.isArray(run.results)) {
+            errors.push(`runs[${runIdx}].results must be an array.`);
+            return;
+        }
+
+        run.results.forEach((rawResult, resIdx) => {
+            if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) {
+                errors.push(`runs[${runIdx}].results[${resIdx}] must be an object.`);
+                return;
+            }
+            const result = rawResult as Record<string, unknown>;
+            if (typeof result.ruleId !== 'string' || !seenRuleIds.has(result.ruleId)) {
+                errors.push(`runs[${runIdx}].results[${resIdx}].ruleId (${JSON.stringify(result.ruleId)}) does not match any driver rule.`);
+            }
+            if (typeof result.ruleIndex !== 'number' || !Number.isInteger(result.ruleIndex) || result.ruleIndex < 0 || result.ruleIndex >= ruleIdsByIndex.length) {
+                errors.push(`runs[${runIdx}].results[${resIdx}].ruleIndex (${JSON.stringify(result.ruleIndex)}) is out of range.`);
+            } else if (ruleIdsByIndex[result.ruleIndex] !== result.ruleId) {
+                errors.push(`runs[${runIdx}].results[${resIdx}].ruleIndex (${result.ruleIndex}) does not match ruleId "${String(result.ruleId)}".`);
+            }
+            if (typeof result.level !== 'string' || !VALID_SARIF_LEVELS.has(result.level)) {
+                errors.push(`runs[${runIdx}].results[${resIdx}].level (${JSON.stringify(result.level)}) is not a valid SARIF level.`);
+            }
+            const message = result.message as Record<string, unknown> | undefined;
+            if (!message || typeof message.text !== 'string' || message.text.trim().length === 0) {
+                errors.push(`runs[${runIdx}].results[${resIdx}].message.text must be a non-empty string.`);
+            }
+            if (result.locations !== undefined) {
+                if (!Array.isArray(result.locations)) {
+                    errors.push(`runs[${runIdx}].results[${resIdx}].locations must be an array when present.`);
+                } else {
+                    result.locations.forEach((rawLoc, locIdx) => {
+                        const loc = rawLoc as Record<string, unknown> | undefined;
+                        const phys = loc?.physicalLocation as Record<string, unknown> | undefined;
+                        const artifact = phys?.artifactLocation as Record<string, unknown> | undefined;
+                        const uri = artifact?.uri;
+                        if (typeof uri !== 'string' || uri.length === 0) {
+                            errors.push(`runs[${runIdx}].results[${resIdx}].locations[${locIdx}] must have a non-empty artifactLocation.uri.`);
+                        } else {
+                            if (uri.includes('\\') || /^[A-Za-z]:/.test(uri)) {
+                                errors.push(`runs[${runIdx}].results[${resIdx}].locations[${locIdx}] artifactLocation.uri must not contain backslashes or drive letters: "${uri}".`);
+                            }
+                            if (!RFC3986_URI_REF_PATTERN.test(uri) || INVALID_PERCENT_ESCAPE_PATTERN.test(uri)) {
+                                errors.push(`runs[${runIdx}].results[${resIdx}].locations[${locIdx}] artifactLocation.uri is not a valid RFC 3986 URI reference: "${uri}".`);
+                            }
+                        }
+                        const region = phys?.region as Record<string, unknown> | undefined;
+                        if (region !== undefined) {
+                            const startLine = region.startLine;
+                            if (typeof startLine !== 'number' || !Number.isInteger(startLine) || startLine < 1) {
+                                errors.push(`runs[${runIdx}].results[${resIdx}].locations[${locIdx}].region.startLine must be an integer >= 1, received ${JSON.stringify(startLine)}.`);
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    return { valid: errors.length === 0, errors };
 }
 
 /**
@@ -85,6 +252,7 @@ export function formatAntiPatternsAsSarif(
     workspaceRoot: string
 ): object {
     const ruleMap = new Map<string, any>();
+    const ruleIndexMap = new Map<string, number>();
     const results: any[] = [];
 
     for (const ap of antiPatterns) {
@@ -96,6 +264,7 @@ export function formatAntiPatternsAsSarif(
         const safeFix = sanitizeCliText(ap.suggestedFix, true);
 
         if (!ruleMap.has(safeId)) {
+            ruleIndexMap.set(safeId, ruleMap.size);
             ruleMap.set(safeId, {
                 id: safeId,
                 name: safeTitle,
@@ -114,14 +283,16 @@ export function formatAntiPatternsAsSarif(
             });
         }
 
+        const ruleIndex = ruleIndexMap.get(safeId)!;
         const level = toSarifLevel(ap.severity);
 
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems) {
-                const startLine = Math.max(1, (item.line ?? 0) + 1);
+                const startLine = toPositiveSarifLine(item.line);
                 const safeDetail = sanitizeCliText(item.description || item.label);
                 results.push({
                     ruleId: safeId,
+                    ruleIndex,
                     level,
                     message: {
                         text: `${safeTitle}: ${safeDetail}`
@@ -130,7 +301,7 @@ export function formatAntiPatternsAsSarif(
                         {
                             physicalLocation: {
                                 artifactLocation: {
-                                    uri: toRelativeArtifactUri(item.uri, workspaceRoot)
+                                    uri: toSarifArtifactUri(item.uri, workspaceRoot)
                                 },
                                 region: {
                                     startLine
@@ -144,6 +315,7 @@ export function formatAntiPatternsAsSarif(
             for (const fileUri of ap.affectedFiles) {
                 results.push({
                     ruleId: safeId,
+                    ruleIndex,
                     level,
                     message: {
                         text: `${safeTitle}: ${safeExplanation}`
@@ -152,7 +324,7 @@ export function formatAntiPatternsAsSarif(
                         {
                             physicalLocation: {
                                 artifactLocation: {
-                                    uri: toRelativeArtifactUri(fileUri, workspaceRoot)
+                                    uri: toSarifArtifactUri(fileUri, workspaceRoot)
                                 },
                                 region: {
                                     startLine: 1
@@ -165,6 +337,7 @@ export function formatAntiPatternsAsSarif(
         } else {
             results.push({
                 ruleId: safeId,
+                ruleIndex,
                 level,
                 message: {
                     text: `${safeTitle}: ${safeExplanation}`
@@ -242,7 +415,7 @@ export function formatAntiPatternsAsMarkdown(
         const category = escapeMarkdownTableCell(ap.category);
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems.slice(0, 20)) {
-                const loc = escapeMarkdownTableCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${(item.line ?? 0) + 1}`);
+                const loc = escapeMarkdownTableCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${toPositiveSarifLine(item.line)}`);
                 const detail = escapeMarkdownTableCell(item.description || item.label || ap.explanation);
                 lines.push(`| \`${sev}\` | \`${ruleId}\` | ${category} | ${detail} | \`${loc}\` |`);
             }
