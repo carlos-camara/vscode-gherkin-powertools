@@ -58,6 +58,7 @@ import { registerProductionCommands } from './activation/commands';
 import { ExtensionLifecycle, LifecycleSnapshot } from './activation/lifecycle';
 import { FileLifecycleCoordinator } from './fileLifecycle';
 import { requireWorkspaceTrust } from './utils/workspaceTrust';
+import { clearCaseSensitivityCache } from './utils/resourceIdentity';
 
 export interface ActivateOptions {
     /** Optional async hook executed before configuration initialization (used by lifecycle tests). */
@@ -234,9 +235,12 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         // Defer optional ExecutionInspectorController instantiation until the user opens
         // the Execution sidebar or invokes an Execution Inspector command.
         let executionInspector: ExecutionInspectorController | undefined;
-        const getOrCreateExecutionInspector = (): ExecutionInspectorController => {
+        const getOrCreateExecutionInspector = (): ExecutionInspectorController | undefined => {
+            if (lifecycle.isCancelledOrDisposed) {
+                return undefined;
+            }
             if (!executionInspector) {
-                executionInspector = new ExecutionInspectorController(
+                const candidate = new ExecutionInspectorController(
                     executionStore,
                     symbolCache,
                     testController,
@@ -244,8 +248,11 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     executionSidebar,
                     context.workspaceState
                 );
+                if (!lifecycle.register(candidate)) {
+                    return undefined;
+                }
+                executionInspector = candidate;
                 activeInspectorInstantiated = true;
-                lifecycle.register(executionInspector);
             }
             return executionInspector;
         };
@@ -253,8 +260,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         if (!lifecycle.register(
             executionSidebar.onDidChangeVisibility((visible) => {
                 if (visible && !lifecycle.isCancelledOrDisposed && !executionInspector) {
-                    const inspector = getOrCreateExecutionInspector();
-                    inspector.open({ tab: executionStore.getSelection().tab || 'overview' });
+                    getOrCreateExecutionInspector()?.open({ tab: executionStore.getSelection().tab || 'overview' });
                 }
             })
         )) {
@@ -388,18 +394,18 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 return indexingFeedback.showStatusQuickPick();
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.openInspector', (arg?: { runId?: string; tab?: 'overview' | 'timeline' | 'failures'; scenarioId?: string; showOutput?: boolean }) => {
-                getOrCreateExecutionInspector().open(arg);
+                getOrCreateExecutionInspector()?.open(arg);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.inspectLatest', () => {
                 const latest = executionStore.getLatestRun();
-                getOrCreateExecutionInspector().open({ runId: latest?.id, tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector()?.open({ runId: latest?.id, tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.inspectTestItem', (testItem?: vscode.TestItem) => {
                 if (testItem && typeof testItem.id === 'string') {
                     const match = executionStore.findScenarioByTestItemId(testItem.id);
                     if (match) {
                         const targetTab = isFailureStatus(match.scenario.status) ? 'failures' : 'timeline';
-                        getOrCreateExecutionInspector().open({
+                        getOrCreateExecutionInspector()?.open({
                             runId: match.run.id,
                             scenarioId: match.scenario.id,
                             tab: targetTab,
@@ -408,19 +414,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                         return;
                     }
                 }
-                getOrCreateExecutionInspector().open({ tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector()?.open({ tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showOverview', () => {
-                getOrCreateExecutionInspector().open({ tab: 'overview', showOutput: false });
+                getOrCreateExecutionInspector()?.open({ tab: 'overview', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showTimeline', () => {
-                getOrCreateExecutionInspector().open({ tab: 'timeline', showOutput: false });
+                getOrCreateExecutionInspector()?.open({ tab: 'timeline', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showFailures', () => {
-                getOrCreateExecutionInspector().open({ tab: 'failures', showOutput: false });
+                getOrCreateExecutionInspector()?.open({ tab: 'failures', showOutput: false });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.showOutput', () => {
-                getOrCreateExecutionInspector().open({ showOutput: true });
+                getOrCreateExecutionInspector()?.open({ showOutput: true });
             }),
             vscode.commands.registerCommand('gherkinPowerTools.execution.clearHistory', () => {
                 const removed = executionStore.clearCompletedHistory();
@@ -787,8 +793,16 @@ export function deactivate() {
         ['disposeCompletionDiagnosticsChannel', () => disposeCompletionDiagnosticsChannel()],
         ['metricsLogger', () => metricsLogger.dispose()],
         ['disposeAllActiveExecutions', () => disposeAllActiveExecutions()],
-        ['discoveryService', () => discoveryService.dispose()],
-        ['featureDiscoveryService', () => featureDiscoveryService.dispose()]
+        ['clearBehaveProjectConfigCache', () => clearBehaveProjectConfigCache()],
+        ['clearCaseSensitivityCache', () => clearCaseSensitivityCache()],
+        ['discoveryService', () => {
+            discoveryService.configService = undefined;
+            discoveryService.dispose();
+        }],
+        ['featureDiscoveryService', () => {
+            featureDiscoveryService.configService = undefined;
+            featureDiscoveryService.dispose();
+        }]
     ];
     for (const [label, fn] of teardownSteps) {
         try {

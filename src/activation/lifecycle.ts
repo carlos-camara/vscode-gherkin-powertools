@@ -18,6 +18,7 @@ export interface LifecycleSnapshot {
     isCancelled: boolean;
     isDegraded: boolean;
     degradedComponents: DegradedComponentRecord[];
+    ownedDisposableCount: number;
     essentialFailure?: string;
 }
 
@@ -201,6 +202,7 @@ export class ExtensionLifecycle implements vscode.Disposable {
             isCancelled: this.cts.token.isCancellationRequested,
             isDegraded: this.phase === 'degraded' || this.degradedComponents.length > 0,
             degradedComponents: this.degradedComponents.map(entry => ({ ...entry })),
+            ownedDisposableCount: this.ownedDisposables.length,
             essentialFailure: this.essentialFailure
         };
     }

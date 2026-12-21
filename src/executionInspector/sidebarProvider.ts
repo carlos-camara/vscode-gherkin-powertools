@@ -655,6 +655,7 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private visibilityTimer: ReturnType<typeof setTimeout> | undefined;
     private lastVisible = false;
+    private disposed = false;
 
     constructor(private readonly store: ExecutionResultStore, private readonly throttleMs: number = 120) {
         this.currentProvider = new CurrentExecutionTreeProvider(store);
@@ -676,12 +677,18 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
 
         this.lastVisible = this.isVisible();
         const handleVisibilityChange = () => {
+            if (this.disposed) {
+                return;
+            }
             if (this.visibilityTimer) {
                 clearTimeout(this.visibilityTimer);
             }
             // Wait one short tick so all 3 child TreeViews settle when switching Activity Bar containers
             this.visibilityTimer = setTimeout(() => {
                 this.visibilityTimer = undefined;
+                if (this.disposed) {
+                    return;
+                }
                 const next = this.isVisible();
                 if (next !== this.lastVisible) {
                     this.lastVisible = next;
@@ -728,6 +735,9 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     }
 
     public refreshImmediate(): void {
+        if (this.disposed) {
+            return;
+        }
         if (this.refreshTimer) {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
@@ -739,16 +749,21 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
     }
 
     private scheduleRefresh(): void {
-        if (this.refreshTimer) {
+        if (this.disposed || this.refreshTimer) {
             return;
         }
         this.refreshTimer = setTimeout(() => {
             this.refreshTimer = undefined;
-            this.refreshImmediate();
+            if (!this.disposed) {
+                this.refreshImmediate();
+            }
         }, this.throttleMs);
     }
 
     private updateBadge(): void {
+        if (this.disposed) {
+            return;
+        }
         const run = this.store.getSelectedRun();
         if (!run) {
             this.currentView.badge = undefined;
@@ -771,7 +786,25 @@ export class GherkinExecutionSidebar implements vscode.Disposable {
         }
     }
 
+    public getLifecycleResourceCounts(): Readonly<{
+        disposed: boolean;
+        hasRefreshTimer: boolean;
+        hasVisibilityTimer: boolean;
+        activeDisposables: number;
+    }> {
+        return Object.freeze({
+            disposed: this.disposed,
+            hasRefreshTimer: this.refreshTimer !== undefined,
+            hasVisibilityTimer: this.visibilityTimer !== undefined,
+            activeDisposables: this.disposables.length
+        });
+    }
+
     public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
         if (this.refreshTimer) {
             clearTimeout(this.refreshTimer);
             this.refreshTimer = undefined;
