@@ -206,12 +206,21 @@ suite('Packaged VSIX & Bundled Resources Validation Suite (SEC-008)', () => {
 
         const pythonBin = findPythonExecutable();
         if (pythonBin) {
+            const pyCheckScript = [
+                'import importlib.util, py_compile, sys, types',
+                'if importlib.util.find_spec("behave") is None:',
+                '    b = types.ModuleType("behave")',
+                '    bf = types.ModuleType("behave.formatter")',
+                '    bfb = types.ModuleType("behave.formatter.base")',
+                '    bfb.Formatter = type("Formatter", (), {})',
+                '    sys.modules.update({"behave": b, "behave.formatter": bf, "behave.formatter.base": bfb})',
+                'import vscode_behave_formatter',
+                'py_compile.compile(vscode_behave_formatter.__file__, doraise=True)',
+                'print(hasattr(vscode_behave_formatter, "VSCodeFormatter"))'
+            ].join('\n');
             const pyCheck = cp.spawnSync(
                 pythonBin,
-                [
-                    '-c',
-                    'import py_compile, sys, vscode_behave_formatter; py_compile.compile(vscode_behave_formatter.__file__, doraise=True); print(hasattr(vscode_behave_formatter, "VSCodeFormatter"))'
-                ],
+                ['-c', pyCheckScript],
                 {
                     cwd: baseWithSpaces,
                     encoding: 'utf8',
