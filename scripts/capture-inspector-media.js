@@ -81,6 +81,12 @@ function loadCandidateModules() {
         const vscodeShim = {
             EventEmitter: MediaEventEmitter,
             Uri: MediaUri,
+            Diagnostic: class MediaDiagnostic {},
+            Range: class MediaRange {},
+            Position: class MediaPosition {},
+            Location: class MediaLocation {},
+            CodeActionKind: { QuickFix: 'quickfix', SourceFixAll: 'source.fixAll' },
+            DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
             workspace: {
                 isTrusted: true,
                 workspaceFolders: [{ uri: MediaUri.parse('file:///workspace/checkout-demo'), name: 'checkout-demo' }],
@@ -110,7 +116,8 @@ function loadCandidateModules() {
         ...require(path.join(OUT_ROOT, 'executionInspector', 'store.js')),
         ...require(path.join(OUT_ROOT, 'executionInspector', 'behaveAdapter.js')),
         ...require(path.join(OUT_ROOT, 'executionInspector', 'webview', 'viewModels.js')),
-        ...require(path.join(OUT_ROOT, 'executionInspector', 'webview', 'htmlTemplate.js'))
+        ...require(path.join(OUT_ROOT, 'executionInspector', 'webview', 'htmlTemplate.js')),
+        ...require(path.join(OUT_ROOT, 'statistics.js'))
     };
 }
 
@@ -1127,6 +1134,194 @@ function buildOptimizedDemoGif(frames, outputGifPath, defaultDelayCs = 220) {
     fs.writeFileSync(outputGifPath, Buffer.concat(parts));
 }
 
+/**
+ * Builds a realistic, 100% synthetic ProjectHealthMetrics + AntiPattern[] + VersionedSnapshot[]
+ * showcase for the v1.8.9 Gherkin Health Dashboard webview (`/workspace/checkout-demo/...`).
+ */
+function buildSyntheticDashboardShowcaseHtml(options) {
+    const mods = options.mods || loadCandidateModules();
+    const { getDashboardHtml } = mods;
+    const theme = options.theme || 'light';
+    const scrollY = options.scrollY || 0;
+    const ws = 'file:///workspace/checkout-demo';
+
+    const metrics = {
+        totalFiles: 14,
+        totalFeatures: 14,
+        totalScenarios: 68,
+        totalBackgrounds: 7,
+        totalSteps: 284,
+        totalTags: 112,
+        averageScenarioLength: 4.2,
+        averageBackgroundLength: 2.1,
+        largestFeatures: [
+            { uri: `${ws}/features/checkout_pricing.feature`, name: 'Checkout Pricing', size: 14, line: 1 },
+            { uri: `${ws}/features/payment_gateway.feature`, name: 'Payment Gateway', size: 11, line: 1 },
+            { uri: `${ws}/features/account_security.feature`, name: 'Account Security', size: 9, line: 1 },
+            { uri: `${ws}/features/order_fulfillment.feature`, name: 'Order Fulfillment', size: 8, line: 1 }
+        ],
+        largestScenarios: [
+            { uri: `${ws}/features/payment_gateway.feature`, line: 14, name: 'Reconcile multi-currency settlement batch', size: 9 },
+            { uri: `${ws}/features/checkout_pricing.feature`, line: 15, name: 'Apply loyalty discount by customer tier', size: 7 },
+            { uri: `${ws}/features/order_fulfillment.feature`, line: 28, name: 'Split backordered shipment across warehouses', size: 7 }
+        ],
+        undefinedSteps: [
+            {
+                id: 'undef-1',
+                uri: `${ws}/features/checkout_pricing.feature`,
+                line: 42,
+                keyword: 'Then',
+                text: 'an invoice PDF summary should be archived'
+            }
+        ],
+        tagFrequencies: [
+            { name: '@regression', count: 38, files: [`${ws}/features/checkout_pricing.feature`, `${ws}/features/payment_gateway.feature`] },
+            { name: '@smoke', count: 24, files: [`${ws}/features/checkout_pricing.feature`, `${ws}/features/account_security.feature`] },
+            { name: '@pricing', count: 18, files: [`${ws}/features/checkout_pricing.feature`] },
+            { name: '@payments', count: 16, files: [`${ws}/features/payment_gateway.feature`] },
+            { name: '@security', count: 12, files: [`${ws}/features/account_security.feature`] },
+            { name: '@shipping', count: 4, files: [`${ws}/features/order_fulfillment.feature`] }
+        ],
+        stepAnalysis: {
+            totalStepDefs: 52,
+            unusedSteps: [
+                {
+                    stepDef: {
+                        id: 'unused-1',
+                        uri: `${ws}/features/steps/legacy_promo_steps.py`,
+                        line: 18,
+                        keyword: 'Given',
+                        pattern: 'a legacy coupon code "{code}" is active',
+                        matcherType: 'parse',
+                        usages: []
+                    }
+                }
+            ],
+            duplicatedSteps: [],
+            ambiguousSteps: []
+        },
+        parseErrors: [],
+        scores: {
+            complexity: 16,
+            maintainability: 92,
+            health: 90,
+            maintainabilityPenalties: { unused: 3, duplicate: 0, undefined: 5 },
+            complexityPenalties: {
+                scenarioLength: 4,
+                largestScenario: 3,
+                backgroundLength: 2,
+                largestFeature: 3
+            }
+        }
+    };
+
+    const recommendations = [
+        {
+            id: 'undefined-steps',
+            title: 'Undefined Gherkin Steps Detected',
+            category: 'Correctness',
+            explanation: '1 Gherkin step has no matching Python Behave implementation yet.',
+            rationale: 'Undefined steps fail at runtime when Behave executes the scenario.',
+            severity: 'warning',
+            affectedFiles: [`${ws}/features/checkout_pricing.feature`],
+            affectedItems: [
+                {
+                    label: 'Then an invoice PDF summary should be archived',
+                    uri: `${ws}/features/checkout_pricing.feature`,
+                    line: 42,
+                    description: 'checkout_pricing.feature:42'
+                }
+            ],
+            suggestedFix: 'Generate a Python step stub via Quick Fix (Ctrl+.) or batch-create missing steps.'
+        },
+        {
+            id: 'unused-step-definitions',
+            title: 'Unused Python Step Definitions',
+            category: 'Maintainability',
+            explanation: '1 Python step definition is not referenced by any workspace .feature file.',
+            rationale: 'Dead step definitions increase maintenance overhead and confuse IntelliSense.',
+            severity: 'info',
+            affectedFiles: [`${ws}/features/steps/legacy_promo_steps.py`],
+            affectedItems: [
+                {
+                    label: '@given("a legacy coupon code \\"{code}\\" is active")',
+                    uri: `${ws}/features/steps/legacy_promo_steps.py`,
+                    line: 18,
+                    description: 'legacy_promo_steps.py:18'
+                }
+            ],
+            suggestedFix: 'Remove obsolete step definitions or wire them into an active scenario.'
+        }
+    ];
+
+    const snapshots = [
+        { timestamp: '2026-11-10T10:00:00.000Z', health: 74, maintainability: 76, complexity: 34, techDebtTotal: 14, metricsAlgorithmVersion: '1.1.0' },
+        { timestamp: '2026-11-22T10:00:00.000Z', health: 79, maintainability: 81, complexity: 29, techDebtTotal: 10, metricsAlgorithmVersion: '1.1.0' },
+        { timestamp: '2026-12-01T10:00:00.000Z', health: 83, maintainability: 85, complexity: 24, techDebtTotal: 7, metricsAlgorithmVersion: '1.1.0' },
+        { timestamp: '2026-12-09T10:00:00.000Z', health: 86, maintainability: 89, complexity: 20, techDebtTotal: 4, metricsAlgorithmVersion: '1.1.0' },
+        { timestamp: '2026-12-18T10:00:00.000Z', health: 90, maintainability: 92, complexity: 16, techDebtTotal: 2, metricsAlgorithmVersion: '1.1.0' }
+    ];
+
+    const nonce = 'dashboardShowcaseNonce1234567890';
+    const chartJsPath = path.join(REPO_ROOT, 'assets', 'vendor', 'chart.umd.min.js');
+    const chartJsSource = fs.readFileSync(chartJsPath, 'utf8');
+
+    let html = getDashboardHtml(metrics, recommendations, '1.8.9', snapshots, 1, {
+        nonce,
+        cspSource: 'self',
+        workspaceSignature: 'ws-checkout-demo'
+    });
+
+    const themeCss = theme === 'light' ? VSCODE_LIGHT_THEME_CSS : VSCODE_DARK_THEME_CSS;
+    const bodyClass = theme === 'light' ? 'vscode-light' : 'vscode-dark';
+
+    // Inject Chart.js inline under the strict nonce + VS Code theme variables + instant capture rendering
+    // Use function replacers so minified '$' sequences inside Chart.js are never interpreted as String.replace tokens.
+    const scrollCss = scrollY > 0 ? `body { transform: translateY(-${scrollY}px) !important; }` : '';
+    const staticCaptureCss = `
+* { animation: none !important; transition: none !important; }
+body, p, div, section, details, h2 { opacity: 1 !important; }
+${scrollCss}
+`;
+    html = html.replace(
+        `<style nonce="${nonce}">`,
+        () => `<style nonce="${nonce}">\n${themeCss}\n${staticCaptureCss}\n</style>\n<style nonce="${nonce}">`
+    );
+    html = html.replace('<body>', () => `<body class="${bodyClass}">`);
+    html = html.replace(
+        `<script nonce="${nonce}">`,
+        () => `<script nonce="${nonce}">\nwindow.acquireVsCodeApi = function() { return { postMessage: function() {}, getState: function() { return undefined; }, setState: function() {} }; };\n</script>\n<script nonce="${nonce}">\n${chartJsSource}\nif (typeof Chart !== 'undefined') { Chart.defaults.animation = false; }\n</script>\n<script nonce="${nonce}">`
+    );
+
+    return html;
+}
+
+function captureDashboardGif(chromePath, mods, tempDir, assetsDir) {
+    const gifWidth = 1120;
+    const gifHeight = 780;
+    const dashboardPlan = [
+        { name: 'dash-light-top', theme: 'light', scrollY: 0, delayCs: 240 },
+        { name: 'dash-light-charts', theme: 'light', scrollY: 460, delayCs: 260 },
+        { name: 'dash-light-recs', theme: 'light', scrollY: 980, delayCs: 240 },
+        { name: 'dash-dark-top', theme: 'dark', scrollY: 0, delayCs: 150 }
+    ];
+
+    const frames = [];
+    for (const step of dashboardPlan) {
+        const html = buildSyntheticDashboardShowcaseHtml({ mods, theme: step.theme, scrollY: step.scrollY });
+        const htmlPath = path.join(tempDir, `${step.name}.html`);
+        const pngPath = path.join(tempDir, `${step.name}.png`);
+        fs.writeFileSync(htmlPath, html, 'utf8');
+        capturePngWithChromium(chromePath, htmlPath, pngPath, gifWidth, gifHeight);
+        const decoded = decodePngToRgb(fs.readFileSync(pngPath));
+        frames.push({ ...decoded, delayCs: step.delayCs });
+    }
+
+    const outGif = path.join(assetsDir, 'dashboard.gif');
+    buildOptimizedDemoGif(frames, outGif);
+    console.log(`Generated dashboard.gif (${gifWidth}x${gifHeight}, ${(fs.statSync(outGif).size / 1024).toFixed(1)} KB)`);
+}
+
 function main() {
     const chromePath = findPlaywrightBinary({ dirPrefix: 'chromium-', subPath: ['chrome-win64', 'chrome.exe'] });
 
@@ -1245,6 +1440,8 @@ function main() {
         const demoGifPath = path.join(assetsDir, 'execution-inspector-demo.gif');
         buildOptimizedDemoGif(orderedGifFrames, demoGifPath);
         console.log(`Generated execution-inspector-demo.gif (${gifWidth}x${gifHeight}, ${(fs.statSync(demoGifPath).size / 1024).toFixed(1)} KB)`);
+
+        captureDashboardGif(chromePath, mods, tempDir, assetsDir);
     } finally {
         store.dispose();
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1258,5 +1455,6 @@ if (require.main === module) {
 module.exports = {
     loadCandidateModules,
     buildSyntheticShowcaseStore,
-    buildCandidateShowcaseHtml
+    buildCandidateShowcaseHtml,
+    buildSyntheticDashboardShowcaseHtml
 };

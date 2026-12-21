@@ -81,6 +81,17 @@ const EXPECTED_INSPECTOR_MEDIA = [
         maxHeight: 1000,
         minFrames: 4,
         maxBytes: 1200 * 1024
+    },
+    {
+        relativePath: 'assets/dashboard.gif',
+        kind: 'gif',
+        role: 'dashboard-gif',
+        minWidth: 800,
+        maxWidth: 1400,
+        minHeight: 450,
+        maxHeight: 1000,
+        minFrames: 4,
+        maxBytes: 1200 * 1024
     }
 ];
 

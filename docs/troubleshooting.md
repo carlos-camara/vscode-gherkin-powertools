@@ -81,7 +81,7 @@ Virtual environments (`.venv`, `env`, `node_modules`, etc.) are automatically ex
 ## Rule Configuration (like `maxSteps`) is ignored
 **Symptom:** You configured a rule like `oversized-scenario` to use a custom threshold (e.g. `maxSteps: 20`), but the engine still uses the default threshold.
 **Likely Causes:** A `.gherkin-powertoolsrc.json` file at the workspace root is overriding your VS Code settings, or the threshold value is invalid (thresholds such as `maxSteps` and `maxTags` must be positive integers `>= 1`).
-**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`—both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
+**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`â€”both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
 ```json
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
@@ -158,12 +158,12 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 4. If diagnostics report a missing bundled `assets/vscode_behave_formatter.py`, reinstall the Gherkin PowerTools extension.
 
 ## Scenario Outline shows partial results (Not Executed vs Skipped rows)
-**Symptom:** In the Execution Inspector **Timeline > Scenario Outline Results** table, only some `Examples:` rows show `Passed` or `Failed` with durations while other rows show `Not Executed` (`◦`) or `Skipped` (`–`), or a banner warns that source lines changed after the run.
+**Symptom:** In the Execution Inspector **Timeline > Scenario Outline Results** table, only some `Examples:` rows show `Passed` or `Failed` with durations while other rows show `Not Executed` (`â—¦`) or `Skipped` (`â€“`), or a banner warns that source lines changed after the run.
 **Likely Causes:**
 1. You executed a single `Examples:` row, a single `Examples:` block, or a tag-filtered subset (such as `--tags=@smoke`), or canceled the run mid-way.
 2. You edited the `.feature` file after the run completed.
 **Resolution:**
-- This behavior is intentional so partial runs never fabricate results for unselected rows. **Skipped** (`–`) means Behave explicitly skipped the row (for example via a tag filter or hook), whereas **Not Executed** (`◦`) means the row was not reached before the run ended.
+- This behavior is intentional so partial runs never fabricate results for unselected rows. **Skipped** (`â€“`) means Behave explicitly skipped the row (for example via a tag filter or hook), whereas **Not Executed** (`â—¦`) means the row was not reached before the run ended.
 - **Parameter Breakdown** counts reconcile strictly against the recorded rows matching your active table filters and disclose sample sizes (`n`), small samples (`n < 3`), and missing values explicitly.
 - After editing a `.feature` file, historical snapshots preserve the exact row values from when the run executed; run the outline again to refresh results against the edited table.
 
@@ -212,7 +212,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 2. Enable `gherkinPowerTools.diagnostics.metricsEnabled` and run the **Show Developer Metrics** command to identify if specific files have high parsing durations, poor cache hit ratios, or if **Cache Evictions** are rapidly exhausting the 50MB memory budget.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing AST Parser and Cache performance metrics" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing AST Parser and Cache performance metrics" width="680" />
 </div>
 
 ## Rename Step does not find all usages
@@ -224,7 +224,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 2. Run **Gherkin PowerTools: Diagnose Workspace** and check the **Bootstrap Capabilities** section. If the `Workspace Graph` shows a `failed` state, review the error message provided.
 
     <div align="center">
-      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
+      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="680" />
     </div>
 
 3. Check the "Discovered Steps" section.

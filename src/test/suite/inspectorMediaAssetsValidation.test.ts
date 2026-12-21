@@ -67,14 +67,15 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite (TST-015)', (
         assert.deepStrictEqual(result.errors, [], `Media validation errors: ${result.errors.join('; ')}`);
         assert.strictEqual(result.ok, true);
 
-        // Verify all 6 declared assets are present with expected formats
-        assert.strictEqual(EXPECTED_INSPECTOR_MEDIA.length, 6);
+        // Verify all 7 declared assets are present with expected formats
+        assert.strictEqual(EXPECTED_INSPECTOR_MEDIA.length, 7);
         assert.ok(result.assets['overview-dark'], 'Expected overview-dark PNG metadata');
         assert.ok(result.assets['overview-light'], 'Expected overview-light PNG metadata');
         assert.ok(result.assets['timeline-examples'], 'Expected timeline-examples PNG metadata');
         assert.ok(result.assets['failures'], 'Expected failures PNG metadata');
         assert.ok(result.assets['narrow'], 'Expected narrow PNG metadata');
         assert.ok(result.assets['demo-gif'], 'Expected demo-gif GIF metadata');
+        assert.ok(result.assets['dashboard-gif'], 'Expected dashboard-gif GIF metadata');
 
         // Animated GIF has native crisp resolution (>= 1000px) and Light-first pacing (4 Light frames + 1 brief Dark frame)
         assert.strictEqual(result.assets['demo-gif'].header, 'GIF89a');
@@ -104,8 +105,11 @@ suite('Execution Inspector Screenshots & Demo GIF Validation Suite (TST-015)', (
         // Docs reference the real screenshots and demo GIF cleanly
         const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
         const runAndDebug = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'run_and_debug.md'), 'utf8');
+        const gherkinHealth = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'gherkin_health.md'), 'utf8');
         assert.ok(readme.includes('execution-inspector-demo.gif'), 'README must embed execution-inspector-demo.gif');
-        for (const spec of EXPECTED_INSPECTOR_MEDIA) {
+        assert.ok(readme.includes('dashboard.gif'), 'README must embed dashboard.gif');
+        assert.ok(gherkinHealth.includes('dashboard.gif'), 'docs/gherkin_health.md must embed dashboard.gif');
+        for (const spec of EXPECTED_INSPECTOR_MEDIA.filter((s: { role: string }) => s.role !== 'dashboard-gif')) {
             const basename = path.basename(spec.relativePath);
             assert.ok(
                 runAndDebug.includes(basename),

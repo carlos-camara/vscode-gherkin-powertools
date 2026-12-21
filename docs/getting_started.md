@@ -14,7 +14,7 @@ The fastest way to install is via the VS Code Marketplace:
 4. Click **Install**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install.gif" alt="Installation from the VS Code Marketplace" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install.gif" alt="Installation from the VS Code Marketplace" width="680" />
 </div>
 
 ---
@@ -44,7 +44,7 @@ Try out both live table alignment and the AST-powered document formatter:
 > If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="680" />
 </div>
 
 ---
@@ -55,8 +55,8 @@ Write an invalid keyword, or leave out a colon `:` after `Scenario`. The real-ti
 Place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/linter.gif" alt="Linter - flags structural errors as you type" width="600" height="340" />
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/linter.gif" alt="Linter - flags structural errors as you type" width="680" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="680" />
 </div>
 
 ---
@@ -77,16 +77,16 @@ Gherkin PowerTools strictly adheres to VS Code's **Workspace Trust** model to ke
 
 | Capability | Status in Restricted Mode | Rationale |
 |---|---|---|
-| **Syntax Highlighting** | ✅ Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
-| **Semantic Folding & Native Editing** | ✅ Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
-| **Document Formatting** | ✅ Available | Completely safe, relies on static AST rules without executing workspace code. |
-| **Gherkin Linter & Diagnostics** | ✅ Available | Safe static parsing to detect structural typos and missing colons. |
-| **Behave Step Discovery** | ✅ Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
-| **Create Step Definition** | ❌ Disabled | Generating Python code is restricted. Quick Fixes will show as disabled. |
-| **Batch Create Definitions** | ❌ Disabled | Creating bulk Python definitions requires trust. |
-| **Rename Step** | ❌ Disabled | Renaming steps mutates Python code. |
-| **Extract Step** | ❌ Disabled | Refactoring into Python definitions requires trust. |
-| **Run & Debug Behave** | ❌ Disabled | Executing test commands requires trust. |
+| **Syntax Highlighting** | âœ… Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
+| **Semantic Folding & Native Editing** | âœ… Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
+| **Document Formatting** | âœ… Available | Completely safe, relies on static AST rules without executing workspace code. |
+| **Gherkin Linter & Diagnostics** | âœ… Available | Safe static parsing to detect structural typos and missing colons. |
+| **Behave Step Discovery** | âœ… Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
+| **Create Step Definition** | âŒ Disabled | Generating Python code is restricted. Quick Fixes will show as disabled. |
+| **Batch Create Definitions** | âŒ Disabled | Creating bulk Python definitions requires trust. |
+| **Rename Step** | âŒ Disabled | Renaming steps mutates Python code. |
+| **Extract Step** | âŒ Disabled | Refactoring into Python definitions requires trust. |
+| **Run & Debug Behave** | âŒ Disabled | Executing test commands requires trust. |
 
 Disabled actions will display a clean, native VS Code tooltip or a notification containing a "Manage Workspace Trust" button, ensuring you are never left guessing why a capability is unavailable.
 
@@ -98,19 +98,19 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="680" />
 </div>
 
 To generate your first Python step, write an undefined step in your `.feature` file, press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS), and select **Create empty step definition**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="680" />
 </div>
 
 You can also view the exact **Blast Radius** of your step definitions via interactive CodeLenses that appear directly above your Python functions, showing exactly how many scenarios will be impacted by a change.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
 </div>
 
 ### First Run: What to Expect
@@ -136,7 +136,7 @@ This opens an interactive quick-pick menu that groups all the extension's capabi
 Additionally, if you right-click directly on a valid Gherkin step, a dynamic **Rename Step** option will appear within the **Gherkin PowerTools** submenu, allowing you to instantly rename the step across your entire workspace.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/command-center.gif" alt="Command Center" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/command-center.gif" alt="Command Center" width="680" />
 </div>
 
 ---
@@ -146,7 +146,7 @@ Additionally, if you right-click directly on a valid Gherkin step, a dynamic **R
 Gherkin PowerTools includes a powerful CLI (`@carlos-camara/gherkin-pt`) that brings the Workspace Intelligence Engine directly to your terminal or CI/CD pipelines.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="680" />
 </div>
 
 Run diagnostics, extract metrics, and enforce formatting headless:

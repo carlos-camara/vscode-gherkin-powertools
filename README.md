@@ -23,13 +23,13 @@
 </div>
 
 <div align="center">
-  <strong><a href="https://carlos-camara.github.io/vscode-gherkin-powertools/">Read Documentation</a> • <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/issues">Report Issue</a> • <a href="https://github.com/carlos-camara/vscode-gherkin-powertools">GitHub Repository</a></strong>
+  <strong><a href="https://carlos-camara.github.io/vscode-gherkin-powertools/">Read Documentation</a> â€¢ <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/issues">Report Issue</a> â€¢ <a href="https://github.com/carlos-camara/vscode-gherkin-powertools">GitHub Repository</a></strong>
 </div>
 
 <br/>
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Run and Debug a Behave scenario from Test Explorer" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Run and Debug a Behave scenario from Test Explorer" width="680" />
 </div>
 
 <p align="center">
@@ -38,7 +38,7 @@
 
 ---
 
-## ⚡ Quick Start
+## âš¡ Quick Start
 
 1. **Install** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools).
 2. **Open** any `.feature` file to rapidly activate formatting and linting.
@@ -68,16 +68,16 @@ A premium testing environment that eliminates the friction between plain-text `.
 
 ---
 
-## 🌟 Feature Highlights
+## ðŸŒŸ Feature Highlights
 
-> **[See all features in the Full Documentation →](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
+> **[See all features in the Full Documentation â†’](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
 
 ### 1. Missing Python Step Generation & Cross-Keyword Quick Fixes
-Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a valid Python stub—complete with extracted regex parameters—from any undefined Gherkin step, or switch a mismatched keyword (e.g., `Then` → `Given` when already defined under `@given`) in one keypress.
+Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a valid Python stubâ€”complete with extracted regex parametersâ€”from any undefined Gherkin step, or switch a mismatched keyword (e.g., `Then` â†’ `Given` when already defined under `@given`) in one keypress.
 - **Workspace-Aware:** Intelligently infers the optimal destination based on your `stepGlobs` configuration, resolving ambiguity safely via QuickPick.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Generate a Python step stub from undefined Gherkin" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Generate a Python step stub from undefined Gherkin" width="680" />
 </div>
 
 ### 2. Gherkin Health Dashboard & Anti-pattern Engine
@@ -86,14 +86,14 @@ Powered by the new **BDD Anti-pattern Detection Engine**, you can now visually i
 - **Batch Fix Workflow:** Run the `Fix All Safe Auto-Fixable Problems` command to automatically correct semantics-preserving errors across a whole document.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Interactive BDD source analytics and project health dashboard" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Interactive BDD source analytics and project health dashboard" width="680" />
 </div>
 
 ### 3. Real-Time Impact Analysis
 A Blast Radius CodeLens appears above every Python step definition. View exactly how many scenarios will be impacted before refactoring, or instantly see if a step is involved in multiple colliding matchers (`Impact: Ambiguous`). Click the CodeLens to jump directly to the affected scenarios.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
 </div>
 
 ### 4. Gherkin Execution Inspector (*Execution Intelligence*)
@@ -115,15 +115,15 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 
 ---
 
-## 🛠 Supported Frameworks & Capabilities
+## ðŸ›  Supported Frameworks & Capabilities
 
 Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Python Behave execution and navigation** so you always know what works out of the box without Python:
 
 | Framework / Environment | Formatting, Grammar, Linting, Folding & Dashboard | Step Navigation, IntelliSense, Refactoring & Test Execution |
 | --- | --- | --- |
-| **Python Behave** (`behave`) | ✅ Full support | ✅ Full support (Test Explorer Run/Debug, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`) |
-| **Other Gherkin Frameworks** (Cucumber, SpecFlow, Reqnroll, Playwright-BDD, etc.) | ✅ Full editor, AST formatting, linting, folding, Health Dashboard & standalone CLI | ❌ Not executed by built-in runner (editor & static analysis only; execution model is adapter-ready for future runners) |
-| **No Python / Restricted Mode** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, debugging & code-mutating refactors blocked safely with clear guidance |
+| **Python Behave** (`behave`) | âœ… Full support | âœ… Full support (Test Explorer Run/Debug, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`) |
+| **Other Gherkin Frameworks** (Cucumber, SpecFlow, Reqnroll, Playwright-BDD, etc.) | âœ… Full editor, AST formatting, linting, folding, Health Dashboard & standalone CLI | âŒ Not executed by built-in runner (editor & static analysis only; execution model is adapter-ready for future runners) |
+| **No Python / Restricted Mode** | âœ… Full safe static editing, formatting, linting, folding & Outline | âŒ Execution, debugging & code-mutating refactors blocked safely with clear guidance |
 
 ### Universal Gherkin Features (Works Without Python)
 - **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (enabled by default for `.feature` files), and automatically format embedded JSON DocStrings.
@@ -140,15 +140,15 @@ Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Pytho
 - **Native `behave.ini` / `pyproject.toml` Auto-Discovery:** Automatically reads Behave's native configuration files (`behave.ini`, `.behaverc`, `setup.cfg`, `pyproject.toml`) to enrich step discovery with zero extra configuration.
 - **Find All References:** Natively find all usages of a step across `.feature` files and jump between a Gherkin step and its Python `@step` decorator (<kbd>Shift+F12</kbd> or Context Menu).
 - **Step Refactoring:** Safely extract steps or natively rename them across your entire workspace (<kbd>F2</kbd> or Context Menu), featuring progressive disclosure that triggers VS Code's Refactor Preview pane for high-impact renames.
-- **Test Explorer Integration:** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `○ skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
+- **Test Explorer Integration:** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`âœ“ 14ms`, `âœ“ 1.85s ðŸ¢`, `â—‹ skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
   Features an automated **Focus Mode** that illuminates the active scenario in the editor and lets you re-run failed scenarios directly from their exception trace nodes.
 - **BDD Anti-pattern Detection Engine:** Instant technical debt diagnostics for unused, ambiguous, or duplicated step definitions. Features Object-based Configuration to dynamically scale heuristic severities (e.g. adjust max sizes per rule).
-  [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html).
+  [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) â€¢ [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html).
   *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
 
 ---
 
-## ⚙️ Essential Configuration
+## âš™ï¸ Essential Configuration
 
 Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsrc.json` to your project root.
 
@@ -159,8 +159,8 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | `gherkinPowerTools.behave.stepGlobs` | `["**/steps/**/*.py", ...]` | Paths to Python step definitions. |
 | `gherkinPowerTools.behave.execution` | `{"executable": "behave", "arguments": []}` | Secure Test Explorer execution command (e.g., `{"executable": "poetry", "arguments": ["run", "behave"]}`). |
 | `gherkinPowerTools.behave.localExecutable` | *None* | Machine-specific override for the Behave executable absolute path. |
-| `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
-| `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`🐢`). |
+| `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`âœ“ 14ms`, `âœ“ 1.85s ðŸ¢`) at the end of executed steps. |
+| `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`ðŸ¢`). |
 | `gherkinPowerTools.execution.autoOpenInspector` | `false` | Automatically open the Gherkin Execution Inspector tab when a test run starts. |
 | `gherkinPowerTools.inlayHints.enabled` | `true` | Display inline Python parameter name inlay hints next to matched step arguments. |
 | `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `\|` / `Enter` table alignment. |
@@ -169,7 +169,7 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 
 ---
 
-## ⚠️ Known Limitations & Troubleshooting
+## âš ï¸ Known Limitations & Troubleshooting
 
 - **VS Code & Host Requirements:** Requires VS Code `1.93.0+` (validated against both `1.93.0` and current stable).
   Virtual workspaces (such as `github.dev`) support editing, formatting, linting, and static navigation, while Behave test execution and debugging require Desktop, WSL, SSH, Dev Containers, or Codespaces ([Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html)).
@@ -178,20 +178,20 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 - **Quick Troubleshooting:**
   - **Missing Python or `behave`:** Static editing, formatting, linting, and the Health Dashboard still work without Python. To run tests, install `behave` in your project environment or set `gherkinPowerTools.behave.execution` / `gherkinPowerTools.behave.localExecutable`, then run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`).
   - **Indexing or Degraded Startup:** Run **Gherkin PowerTools: Show Indexing Status** to inspect background service readiness and retry failed services cleanly.
-  - **Partial Scenario Outline Runs:** Running a single `Examples:` row or a tag-filtered subset preserves executed rows with measured durations and marks unreached rows as **Not Executed** (`◦`) distinct from **Skipped** (`–`).
+  - **Partial Scenario Outline Runs:** Running a single `Examples:` row or a tag-filtered subset preserves executed rows with measured durations and marks unreached rows as **Not Executed** (`â—¦`) distinct from **Skipped** (`â€“`).
   - See the full **[Troubleshooting Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting.html)** and **[Run & Debug Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html)**.
 
 ---
 ## Support & Contributions
 
-- 📖 **[Read the Full Documentation](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
-- 💬 **[Join GitHub Discussions](https://github.com/carlos-camara/vscode-gherkin-powertools/discussions)**
-- 🐛 **[Report an Issue](https://github.com/carlos-camara/vscode-gherkin-powertools/issues)**
+- ðŸ“– **[Read the Full Documentation](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
+- ðŸ’¬ **[Join GitHub Discussions](https://github.com/carlos-camara/vscode-gherkin-powertools/discussions)**
+- ðŸ› **[Report an Issue](https://github.com/carlos-camara/vscode-gherkin-powertools/issues)**
 
 Contributions are welcome! Please read the [Contributing Guide](https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/CONTRIBUTING.md).
 
 ---
 <div align="center">
   <br>
-  <strong>Enjoying Gherkin PowerTools?</strong> <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools&ssr=false#review-details">Leave a rating on the Marketplace!</a> ⭐⭐⭐⭐⭐
+  <strong>Enjoying Gherkin PowerTools?</strong> <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools&ssr=false#review-details">Leave a rating on the Marketplace!</a> â­â­â­â­â­
 </div>

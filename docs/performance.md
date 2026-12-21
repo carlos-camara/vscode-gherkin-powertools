@@ -69,7 +69,7 @@ To monitor the performance of the `AstRepository`, you can enable parser metrics
 - **Parser Failures:** Track documents that failed to parse due to malformed Gherkin.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing Developer Metrics" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing Developer Metrics" width="680" />
 </div>
 
 These metrics are collected independently of any provider (formatter, linter) and impose zero performance penalty when the setting is left disabled (the default).
@@ -100,19 +100,19 @@ node scripts/benchmark-execution-datasets.js --json
 | 1,000 cases (standard + comparison) | 10,002 | 5.41 | 1,849,175 | 24.56 | 28.56 | 3,363.5 | 9.04 | No |
 | 5,000 cases (enterprise scale) | 50,002 | 20.86 | 2,397,074 | 67.10 | 93.59 | 15,734.8 | 35.61 | No |
 | Large Outline (1,000 outline rows) | 10,002 | 2.83 | 3,529,661 | 16.29 | 20.64 | 4,127.1 | 9.12 | No |
-| Long Logs (500 cases × 2KB logs) | 4,502 | 2.54 | 1,773,977 | 6.98 | 9.42 | 2,751.6 | 3.87 | Yes |
+| Long Logs (500 cases Ã— 2KB logs) | 4,502 | 2.54 | 1,773,977 | 6.98 | 9.42 | 2,751.6 | 3.87 | Yes |
 | High Failures (1,000 cases, 50% fail) | 10,002 | 4.19 | 2,388,651 | 17.05 | 24.52 | 3,814.2 | 6.75 | No |
-| Burst Events (2,000 cases × 5 steps) | 30,002 | 12.83 | 2,338,936 | 35.83 | 47.31 | 8,885.5 | 24.93 | No |
+| Burst Events (2,000 cases Ã— 5 steps) | 30,002 | 12.83 | 2,338,936 | 35.83 | 47.31 | 8,885.5 | 24.93 | No |
 
 ### Optimization Impact & Justified Thresholds
 Benchmarking the 1,000-row outline and 5,000-case workloads uncovered two quadratic bottlenecks in Scenario Outline projection:
-1. `buildAllScenarioOutlineResults` previously scanned all leaf scenarios once per outline group (`O(N × G)`). Replacing it with single-pass `buildDeduplicatedScenarioOutlineResults` (`O(N)`) cut 1,000-row outline analytics from `99.16 ms` to `16.29 ms` (**6.1× faster**).
-2. `InspectorRunDetail` previously serialized the entire outline table under every row's `scenarioId` key (`O(R²)` in JSON). Storing deduplicated `outlineResultsByKey` plus compact `outlineKeyByScenarioId` pointers reduced 1,000-row outline snapshot JSON from `17.89 MB` to `4.13 MB` (**-76.9%**) and 5,000-case snapshot JSON from `38.86 MB` to `15.73 MB` (**-59.5%**).
+1. `buildAllScenarioOutlineResults` previously scanned all leaf scenarios once per outline group (`O(N Ã— G)`). Replacing it with single-pass `buildDeduplicatedScenarioOutlineResults` (`O(N)`) cut 1,000-row outline analytics from `99.16 ms` to `16.29 ms` (**6.1Ã— faster**).
+2. `InspectorRunDetail` previously serialized the entire outline table under every row's `scenarioId` key (`O(RÂ²)` in JSON). Storing deduplicated `outlineResultsByKey` plus compact `outlineKeyByScenarioId` pointers reduced 1,000-row outline snapshot JSON from `17.89 MB` to `4.13 MB` (**-76.9%**) and 5,000-case snapshot JSON from `38.86 MB` to `15.73 MB` (**-59.5%**).
 
 Thresholds enforced by `scripts/benchmark-execution-datasets.js` keep Extension Host snapshots responsive while tolerating slower CI runners:
 - **100 cases:** ingest `<= 250 ms`, analytics `<= 50 ms`, snapshot `<= 100 ms`, HTML `<= 100 ms` (interactive single-feature feedback).
 - **1,000 cases:** ingest `<= 1,000 ms`, analytics `<= 250 ms`, snapshot `<= 400 ms`, HTML `<= 400 ms` (below VS Code's 500 ms responsiveness warning).
-- **5,000 cases:** ingest `<= 4,000 ms`, analytics `<= 1,200 ms`, snapshot `<= 2,000 ms`, HTML `<= 2,000 ms` (linear scaling guard against accidental `O(N²)` regressions).
+- **5,000 cases:** ingest `<= 4,000 ms`, analytics `<= 1,200 ms`, snapshot `<= 2,000 ms`, HTML `<= 2,000 ms` (linear scaling guard against accidental `O(NÂ²)` regressions).
 
 ## Webview Snapshot & Rendering Update Optimization
 
@@ -121,7 +121,7 @@ Thresholds enforced by `scripts/benchmark-execution-datasets.js` keep Extension 
 - **Burst Coalescing & Immediate Terminal Flushes:** Rapid `ExecutionResultStore` updates within `throttleMs` coalesce into a single trailing flush, while terminal run transitions (`run_finished`, `run_cancelled`, `run_errored`) bypass throttling and flush the authoritative final snapshot immediately.
 - **Hidden-Panel Gating & Resync on Reveal/Reopen:** When `panel.visible === false`, the controller marks state dirty and skips snapshot construction and `postMessage` completely. When `onDidChangeViewState` restores visibility or the panel is reopened (`ready`), it immediately resyncs a full consistent snapshot.
 - **Versioned Incremental Host Patches (`protocolVersion: 1`):**
-  - `selection_patch` updates tab, scenario, step, output drawer toggle, or sidebar visibility within the same run without rebuilding analytics or re-serializing all scenarios (>10× smaller payloads on medium/large runs).
+  - `selection_patch` updates tab, scenario, step, output drawer toggle, or sidebar visibility within the same run without rebuilding analytics or re-serializing all scenarios (>10Ã— smaller payloads on medium/large runs).
   - `output_patch` coalesces safe streaming `output_appended` chunks into a single append delta when buffers are not truncated or memory-trimmed.
   - Monotonic `version` numbers prevent stale out-of-order patches from overwriting newer client state.
 - **Dropped-Update Recovery:** If `panel.webview.postMessage(...)` resolves to `false`, rejects, or throws synchronously, the controller marks the panel desynced and automatically escalates the recovery retry (and next visibility/event sync) to an authoritative full `snapshot`.
@@ -156,16 +156,16 @@ Recorded on `2026-12-13` using Node `v26.14.0` (V8 `14.6.202.34-node.58`) on an 
 |---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
 | 100 cases | 100 | 5 / 5 | 2,012.95 | 60.24 | 1.37 | 308.65 | 286 | 5.07 | 34.67 |
 | 1,000 cases | 1,000 | 25 / 17 | 8,174.16 | 62.06 | 5.20 | 305.80 | 3,343 | 8.26 | 13.35 |
-| 5,000 cases | 5,000 | 100 / 36 | — | 568.13 | 21.93 | 312.23 | 17,412 | 40.93 | 21.02 |
-| 10,000 cases | 10,000 | 200 / 50 | — | 2,012.43 | 41.13 | 304.62 | 34,776 | 69.69 | 37.26 |
+| 5,000 cases | 5,000 | 100 / 36 | â€” | 568.13 | 21.93 | 312.23 | 17,412 | 40.93 | 21.02 |
+| 10,000 cases | 10,000 | 200 / 50 | â€” | 2,012.43 | 41.13 | 304.62 | 34,776 | 69.69 | 37.26 |
 | Excluded folders (800 noise) | 200 | 10 / 5 | 3,510.29 (40 leaked) | 39.44 (0 leaked) | 1.94 | 313.35 | 521 | -0.27 | 9.87 |
 | Rapid changes (25 edits) | 200 | 10 / 5 | 3,458.46 (stale AST) | 13.05 | 1.59 | 314.29 | 521 | -19.40 | 0.00 |
 
 ### Bottlenecks Fixed & Regression Budgets
 Benchmarking `v1.8.8` (`main`) uncovered three major indexing bottlenecks fixed in `release/1.8.9`:
-1. `SymbolCache.ensureInitialized()` and `FeatureCache.ensureInitialized()` previously awaited the 300 ms interactive typing debounce sequentially per file (`O(F × 300 ms)`) and rebuilt global step indexes on every file (`O(F²)`).
-   Batching cold-start reads (`CONCURRENCY = 12`) with a single `rebuildIndexes()` pass cut 100-case cold indexing **33.4×** (`2,012.95 ms → 60.24 ms`) and 1,000-case cold indexing **131.7×** (`8,174.16 ms → 62.06 ms`).
-2. `WorkspaceGraph.initialize()` previously committed one `GraphTransaction` per file (cloning `Map<string, GraphNode>` `O(F × V)` times). Building the initial generation in one batched transaction with periodic `setImmediate` yields keeps `10,000` cases (`34,776` nodes) at `2,012 ms` cold start and `37.26 ms` max event-loop lag.
+1. `SymbolCache.ensureInitialized()` and `FeatureCache.ensureInitialized()` previously awaited the 300 ms interactive typing debounce sequentially per file (`O(F Ã— 300 ms)`) and rebuilt global step indexes on every file (`O(FÂ²)`).
+   Batching cold-start reads (`CONCURRENCY = 12`) with a single `rebuildIndexes()` pass cut 100-case cold indexing **33.4Ã—** (`2,012.95 ms â†’ 60.24 ms`) and 1,000-case cold indexing **131.7Ã—** (`8,174.16 ms â†’ 62.06 ms`).
+2. `WorkspaceGraph.initialize()` previously committed one `GraphTransaction` per file (cloning `Map<string, GraphNode>` `O(F Ã— V)` times). Building the initial generation in one batched transaction with periodic `setImmediate` yields keeps `10,000` cases (`34,776` nodes) at `2,012 ms` cold start and `37.26 ms` max event-loop lag.
 3. `BehaveFileDiscoveryService.getIgnoreGlobs()` omitted `**/.git/**` from its default ignore list (leaking `.git/hooks/steps/*.py` files); adding `**/.git/**` brings excluded-folder leakage to `0`.
 
 Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: incremental times include the 300 ms interactive typing debounce):
@@ -232,10 +232,10 @@ Measured on `2026-12-14` using Node `v26.14.0` on `win32 x64` (`12th Gen Intel(R
 |---|---:|---:|---:|---:|
 | Production bundle (`dist/extension.js`) | `497.63 KB` | `1,063.18 KB` | `1,066.46 KB` | `+568.83 KB` (Execution Inspector + analytics/security) |
 | Cold module `require()` (median of 3) | `23.38 ms` | `34.53 ms` | `33.81 ms` | `+10.43 ms` (expected from bundle growth) |
-| Cold `activate()` — No-Gherkin | `29.11 ms` (`2` scans) | `29.42 ms` (`6` scans) | `29.51 ms` (`2` scans) | Parity (`-66.7%` scans vs pre-fix) |
-| Warm `activate()` — No-Gherkin | `3.10 ms` (`2` scans) | `1.82 ms` (`6` scans) | `1.73 ms` (`2` scans) | `-44.2%` latency, exact scan parity |
-| Activation + Bootstrap — Normal (25F / 10S) | `1.85 ms` (`3` scans) | `1.60 ms` (`7` scans) | `2.02 ms` (`4` scans) | `-42.9%` scans vs pre-fix (`0` webviews) |
-| Activation + Bootstrap — Large (200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
+| Cold `activate()` â€” No-Gherkin | `29.11 ms` (`2` scans) | `29.42 ms` (`6` scans) | `29.51 ms` (`2` scans) | Parity (`-66.7%` scans vs pre-fix) |
+| Warm `activate()` â€” No-Gherkin | `3.10 ms` (`2` scans) | `1.82 ms` (`6` scans) | `1.73 ms` (`2` scans) | `-44.2%` latency, exact scan parity |
+| Activation + Bootstrap â€” Normal (25F / 10S) | `1.85 ms` (`3` scans) | `1.60 ms` (`7` scans) | `2.02 ms` (`4` scans) | `-42.9%` scans vs pre-fix (`0` webviews) |
+| Activation + Bootstrap â€” Large (200F / 50S) | `2.69 ms` (`3` scans) | `2.44 ms` (`7` scans) | `1.91 ms` (`4` scans) | `-29.0%` latency, `-42.9%` scans vs pre-fix |
 | `ExecutionInspectorController` eager? | N/A | `true` | `false` (`0` webviews) | Deferred until user opens Inspector/sidebar |
 
 ## Memory Recovery After Repeated Executions
@@ -280,7 +280,7 @@ Running combined large-outline, burst, and long-log stress scenarios uncovered t
 
 1. **Immediate Enqueue Memory Accounting:** `scenario_enqueued` now updates `approxRetainedRecords` (`+1`), `approxRetainedBytes` (`+256`), and invokes `enforceGlobalMemoryBudget(run.id)` immediately so large pre-enqueued runs cannot bypass budget eviction.
 2. **O(1) Active-Floor Budget Guard:** Tracking `approxTrimmableBytes` and `approxLateDiagnosticRecords` alongside retained bytes/records allows `enforceGlobalMemoryBudget()` to return in `O(1)` when no evictable completed runs, trimmable logs, or late diagnostics remain.
-   This prevents an `O(N²)` rescan cliff once a single active run crosses `maxTotalRetainedRecords` (`20,000`).
+   This prevents an `O(NÂ²)` rescan cliff once a single active run crosses `maxTotalRetainedRecords` (`20,000`).
 3. **Finalizing Run Self-Eviction Protection:** `finalizeRun()` now passes `run.id` as `protectedRunId` to `enforceGlobalMemoryBudget(run.id)` so a large run exceeding `maxTotalRetainedRecords` still evicts older runs and trims excess logs without self-evicting its own terminal state into an empty Inspector panel.
 
 ### Recorded Stress Baseline
@@ -290,7 +290,7 @@ Measured on `2026-12-21` using Node `v26.14.0` on `win32 10.0.26300 (x64)` with 
 | Stress Scenario | Latency (ms) | Heap Delta (MB) | Key Correctness & Bound Invariants | Result |
 |---|---:|---:|---|:---:|
 | Large multi-root workspace (2,700 cases + 10-file edit burst) | `14,633.15` | `+15.68` | `60` features, `12` step files, `7,931` nodes, `0` leaked `.venv` files, `306.28 ms` edit burst | `PASS` |
-| Large Scenario Outline (5,000 rows × 4 Examples blocks) | `248.39` | `+20.87` | `47.79 ms` ingest, `89.23 ms` analytics, `111.37 ms` snapshot, `1` deduplicated outline entry, exact parameter insights | `PASS` |
+| Large Scenario Outline (5,000 rows Ã— 4 Examples blocks) | `248.39` | `+20.87` | `47.79 ms` ingest, `89.23 ms` analytics, `111.37 ms` snapshot, `1` deduplicated outline entry, exact parameter insights | `PASS` |
 | Event burst + active-floor scaling (36,602 events / 30,000 records) | `105.13` | `+19.06` | `348,159 ev/s`, `36,600` coalesced, `2` host messages, dropped terminal delivery recovered, final status `failed` | `PASS` |
 | Sustained long logs (~33.5 MB across 15 runs) | `2.19` | `+1.20` | `2,794.9 KB` retained (`<= 4,096 KB` cap), `13` runs evicted, `46` truncated buffers, failure errors preserved | `PASS` |
 | Failure paths (mid-burst crash, late flood, eviction, ws purge) | `50.26` | `+1.47` | `1,000` scenarios finalized, `lateDiagnostics` capped at `50`, `2` workspace runs purged, `0` leaked listeners | `PASS` |
