@@ -340,20 +340,20 @@ suite('End-to-End Release Acceptance Test Suite (DEV-011)', function () {
             } else {
                 // Deterministic fallback if a minimal CI host lacks python/behave
                 const syntheticRawEvents = [
-                    { event: 'feature_start', data: { name: 'Release Acceptance Checkout', filename: featurePath } },
-                    { event: 'scenario_start', data: { name: 'Successful order', line: 5, filename: featurePath } },
-                    { event: 'step_end', data: { keyword: 'Given', name: 'a cart with total 42', status: 'passed', duration: 0.002, line: 6 } },
-                    { event: 'scenario_end', data: { name: 'Successful order', status: 'passed', duration: 0.002 } },
-                    { event: 'scenario_start', data: { name: 'Failing total mismatch', line: 10, filename: featurePath } },
-                    { event: 'step_end', data: { keyword: 'Then', name: 'the order total should be 42', status: 'failed', duration: 0.003, line: 12, error_message: 'AssertionError: expected total 42, got 99' } },
-                    { event: 'scenario_end', data: { name: 'Failing total mismatch', status: 'failed', duration: 0.003 } },
-                    { event: 'scenario_start', data: { name: 'Deferred workflow', line: 15, filename: featurePath } },
-                    { event: 'scenario_end', data: { name: 'Deferred workflow', status: 'skipped', duration: 0, skip_reason: 'Deferred to next sprint' } },
-                    { event: 'scenario_start', data: { name: 'Parameterized totals -- @1.1 ', line: 26, filename: featurePath } },
-                    { event: 'scenario_end', data: { name: 'Parameterized totals -- @1.1 ', status: 'passed', duration: 0.001 } },
-                    { event: 'scenario_start', data: { name: 'Parameterized totals -- @1.2 ', line: 27, filename: featurePath } },
-                    { event: 'step_end', data: { keyword: 'Then', name: 'the order total should be 25', status: 'failed', duration: 0.001, line: 22, error_message: 'AssertionError: expected total 25, got 20' } },
-                    { event: 'scenario_end', data: { name: 'Parameterized totals -- @1.2 ', status: 'failed', duration: 0.001 } }
+                    { event: 'feature', data: { name: 'Release Acceptance Checkout', filename: featurePath } },
+                    { event: 'scenario', data: { name: 'Successful order', line: 5, filename: featurePath } },
+                    { event: 'step', data: { keyword: 'Given', name: 'a cart with total 42', status: 'passed', duration: 0.002, line: 6 } },
+                    { event: 'scenario_result', data: { name: 'Successful order', status: 'passed', duration: 0.002 } },
+                    { event: 'scenario', data: { name: 'Failing total mismatch', line: 10, filename: featurePath } },
+                    { event: 'step', data: { keyword: 'Then', name: 'the order total should be 42', status: 'failed', duration: 0.003, line: 12, error_message: 'AssertionError: expected total 42, got 99' } },
+                    { event: 'scenario_result', data: { name: 'Failing total mismatch', status: 'failed', duration: 0.003, error_message: 'AssertionError: expected total 42, got 99' } },
+                    { event: 'scenario', data: { name: 'Deferred workflow', line: 15, filename: featurePath } },
+                    { event: 'scenario_result', data: { name: 'Deferred workflow', status: 'skipped', duration: 0, skip_reason: 'Deferred to next sprint' } },
+                    { event: 'scenario', data: { name: 'Parameterized totals -- @1.1 ', line: 26, filename: featurePath } },
+                    { event: 'scenario_result', data: { name: 'Parameterized totals -- @1.1 ', status: 'passed', duration: 0.001 } },
+                    { event: 'scenario', data: { name: 'Parameterized totals -- @1.2 ', line: 27, filename: featurePath } },
+                    { event: 'step', data: { keyword: 'Then', name: 'the order total should be 25', status: 'failed', duration: 0.001, line: 22, error_message: 'AssertionError: expected total 25, got 20' } },
+                    { event: 'scenario_result', data: { name: 'Parameterized totals -- @1.2 ', status: 'failed', duration: 0.001, error_message: 'AssertionError: expected total 25, got 20' } }
                 ];
                 for (const rawEvent of syntheticRawEvents) {
                     for (const normEvt of normalizer.normalize(rawEvent, resolveScenario)) {
@@ -403,7 +403,7 @@ suite('End-to-End Release Acceptance Test Suite (DEV-011)', function () {
                     if (typeof eventsFile === 'string') {
                         fs.appendFileSync(
                             eventsFile,
-                            JSON.stringify({ event: 'scenario_start', data: { name: 'Successful order', line: 5 } }) + '\n',
+                            JSON.stringify({ event: 'scenario', data: { name: 'Successful order', line: 5 } }) + '\n',
                             'utf8'
                         );
                     }
@@ -440,7 +440,7 @@ suite('End-to-End Release Acceptance Test Suite (DEV-011)', function () {
                 debugCalls[0].config.args.includes('vscode_behave_formatter:VSCodeFormatter'),
                 'Debug config must inject bundled vscode_behave_formatter'
             );
-            assert.ok(debugEventsReceived.some(e => e.event === 'scenario_start'), 'Debug NDJSON bridge must deliver formatter events');
+            assert.ok(debugEventsReceived.some(e => e.event === 'scenario'), 'Debug NDJSON bridge must deliver formatter events');
             assert.strictEqual(getExecutionResourceCounts().activeExecutions, 0, 'Debug completion must release execution slot');
 
             // 6. Health Dashboard (strictly isolated static quality metrics)
