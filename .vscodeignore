@@ -55,6 +55,7 @@ assets/*.webp
 assets/*.mp4
 assets/*.gif
 assets/*.webm
+assets/execution-inspector-*.png
 .github/**
 mkdocs.yml
 site/**

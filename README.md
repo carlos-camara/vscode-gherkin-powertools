@@ -105,6 +105,14 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 - **Failure Inspector & Execution Output:** Automatic root-cause failure clustering (`By Cause | Scenarios`), cleaned runner-free error callouts with direct `ParserError` file/line jumps, and highlighted step trails.
   Also includes collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, an ANSI-safe output drawer, Markdown summary export, and one-click **Rerun / Rerun Failed / Debug** powered by the single native `TestController`.
 
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector walkthrough showing Overview, Timeline, Scenario Outline Examples, Failures, and Light theme" width="680" />
+</div>
+
+<p align="center">
+  <em>Gherkin Execution Inspector across Overview (Dark and Light), Timeline with Scenario Outline Parameter Breakdown, and Failure Analysis.</em>
+</p>
+
 ---
 
 ## 🛠 Supported Frameworks & Capabilities
