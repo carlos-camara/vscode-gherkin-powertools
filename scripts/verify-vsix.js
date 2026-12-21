@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { execSync } = require('child_process');
+const { readZipEntries } = require('./verify-reproducible-build');
 
 const CONFIG = {
     maxCompressedSizeBytes: 5 * 1024 * 1024,   // 5 MB
@@ -228,18 +229,19 @@ function findExistingCaseInsensitive(extractedDir, relPath) {
 }
 
 function extractZip(zipPath, targetDir) {
-    if (process.platform === 'win32') {
-        try {
-            execSync(`powershell -NoProfile -NonInteractive -Command "Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${targetDir.replace(/'/g, "''")}' -Force"`, { stdio: 'pipe' });
-        } catch (e) {
-            execSync(`tar -xf "${zipPath}" -C "${targetDir}"`, { stdio: 'pipe' });
+    const resolvedTargetDir = path.resolve(targetDir);
+    const entries = readZipEntries(zipPath);
+    for (const entry of entries) {
+        const safeRel = entry.name.replace(/\\/g, '/');
+        if (safeRel.startsWith('/') || safeRel.split('/').includes('..')) {
+            throw new Error(`Unsafe ZIP entry path (path traversal): ${entry.name}`);
         }
-    } else {
-        try {
-            execSync(`unzip -o -q "${zipPath}" -d "${targetDir}"`, { stdio: 'pipe' });
-        } catch (e) {
-            execSync(`tar -xf "${zipPath}" -C "${targetDir}"`, { stdio: 'pipe' });
+        const outPath = path.resolve(resolvedTargetDir, ...safeRel.split('/'));
+        if (!outPath.startsWith(resolvedTargetDir + path.sep) && outPath !== resolvedTargetDir) {
+            throw new Error(`Unsafe ZIP entry resolves outside target directory: ${entry.name}`);
         }
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, entry.payload);
     }
 }
 
