@@ -540,11 +540,40 @@ export function writeFileAtomically(
     }
 }
 
+function tryRelativeWithinRoot(
+    rootPath: string,
+    targetPath: string,
+    caseInsensitive: boolean
+): string | undefined {
+    const normRoot = path.posix.normalize(rootPath.replace(/\\/g, '/')).replace(/\/+$/, '');
+    const normTarget = path.posix.normalize(targetPath.replace(/\\/g, '/')).replace(/\/+$/, '');
+    if (normRoot.startsWith('/') !== normTarget.startsWith('/')) {
+        return undefined;
+    }
+    const rootSegs = normRoot.split('/').filter(Boolean);
+    const targetSegs = normTarget.split('/').filter(Boolean);
+    if (rootSegs.length === 0 || targetSegs.length <= rootSegs.length) {
+        return undefined;
+    }
+    for (let i = 0; i < rootSegs.length; i++) {
+        const a = caseInsensitive ? rootSegs[i].toLowerCase() : rootSegs[i];
+        const b = caseInsensitive ? targetSegs[i].toLowerCase() : targetSegs[i];
+        if (a !== b) {
+            return undefined;
+        }
+    }
+    return targetSegs.slice(rootSegs.length).join('/');
+}
+
 /**
  * Converts a file URI or absolute path into a safe relative path (within `workspaceRoot`)
  * or a redacted display path so reports never expose raw local home directories.
  */
-export function toSafeReportArtifactPath(rawUri: string, workspaceRoot: string): string {
+export function toSafeReportArtifactPath(
+    rawUri: string,
+    workspaceRoot: string,
+    caseInsensitive: boolean = process.platform === 'win32' || process.platform === 'darwin'
+): string {
     let fsPath = rawUri;
     if (rawUri.startsWith('file://')) {
         try {
@@ -557,18 +586,23 @@ export function toSafeReportArtifactPath(rawUri: string, workspaceRoot: string):
             }
         }
     }
-    if (path.isAbsolute(fsPath)) {
-        const rel = path.relative(workspaceRoot, fsPath);
-        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-            return sanitizeCliText(rel.replace(/\\/g, '/'));
+    const isPosixOrNativeAbsolute = path.isAbsolute(fsPath) || fsPath.startsWith('/');
+    if (isPosixOrNativeAbsolute) {
+        const directRel = tryRelativeWithinRoot(workspaceRoot, fsPath, caseInsensitive);
+        if (directRel) {
+            return sanitizeCliText(directRel);
         }
         // Handle OS-level symlink aliases such as macOS /var -> /private/var or /tmp -> /private/tmp
         try {
             const realRoot = fs.realpathSync(workspaceRoot);
+            const relFromRealRoot = tryRelativeWithinRoot(realRoot, fsPath, caseInsensitive);
+            if (relFromRealRoot) {
+                return sanitizeCliText(relFromRealRoot);
+            }
             const realTarget = fs.realpathSync(fsPath);
-            const realRel = path.relative(realRoot, realTarget);
-            if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
-                return sanitizeCliText(realRel.replace(/\\/g, '/'));
+            const realRel = tryRelativeWithinRoot(realRoot, realTarget, caseInsensitive);
+            if (realRel) {
+                return sanitizeCliText(realRel);
             }
         } catch {
             // Fall through when either path does not exist on disk
