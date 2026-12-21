@@ -1175,16 +1175,44 @@ export const LEGAL_STEP_TRANSITIONS: Readonly<Record<ExecutionStatus, readonly E
     ambiguous: []
 };
 
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set<ExecutionRunStatus>([
+    'passed',
+    'failed',
+    'cancelled',
+    'errored'
+]);
+
+const TERMINAL_EXECUTION_STATUSES: ReadonlySet<string> = new Set<ExecutionStatus>([
+    'passed',
+    'failed',
+    'errored',
+    'skipped',
+    'not_executed',
+    'unknown',
+    'cancelled',
+    'undefined',
+    'ambiguous'
+]);
+
 export function canTransitionRunStatus(from: ExecutionRunStatus, to: ExecutionRunStatus): boolean {
-    return LEGAL_RUN_TRANSITIONS[from].includes(to);
+    const allowed = Object.prototype.hasOwnProperty.call(LEGAL_RUN_TRANSITIONS, from)
+        ? LEGAL_RUN_TRANSITIONS[from]
+        : undefined;
+    return Boolean(allowed && allowed.includes(to));
 }
 
 export function canTransitionScenarioStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
-    return LEGAL_SCENARIO_TRANSITIONS[from].includes(to);
+    const allowed = Object.prototype.hasOwnProperty.call(LEGAL_SCENARIO_TRANSITIONS, from)
+        ? LEGAL_SCENARIO_TRANSITIONS[from]
+        : undefined;
+    return Boolean(allowed && allowed.includes(to));
 }
 
 export function canTransitionStepStatus(from: ExecutionStatus, to: ExecutionStatus): boolean {
-    return LEGAL_STEP_TRANSITIONS[from].includes(to);
+    const allowed = Object.prototype.hasOwnProperty.call(LEGAL_STEP_TRANSITIONS, from)
+        ? LEGAL_STEP_TRANSITIONS[from]
+        : undefined;
+    return Boolean(allowed && allowed.includes(to));
 }
 
 export function normalizeStatus(rawStatus: string | undefined | null): ExecutionStatus {
@@ -1238,15 +1266,15 @@ export function isFailureStatus(status: ExecutionStatus): boolean {
 }
 
 export function isTerminalScenarioStatus(status: ExecutionStatus): boolean {
-    return status !== 'pending' && status !== 'running';
+    return typeof status === 'string' && TERMINAL_EXECUTION_STATUSES.has(status);
 }
 
 export function isTerminalStepStatus(status: ExecutionStatus): boolean {
-    return status !== 'pending' && status !== 'running';
+    return typeof status === 'string' && TERMINAL_EXECUTION_STATUSES.has(status);
 }
 
 export function isTerminalRunStatus(status: ExecutionRunStatus): boolean {
-    return status !== 'starting' && status !== 'running';
+    return typeof status === 'string' && TERMINAL_RUN_STATUSES.has(status);
 }
 
 export function normalizeCanonicalComparisonUri(raw: string | undefined): string {

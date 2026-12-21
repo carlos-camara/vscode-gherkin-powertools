@@ -289,6 +289,12 @@ Sidebar views, the Execution Inspector webview, and Markdown summaries share one
 
 Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `Soit`) are always preserved verbatim in step labels, timelines, and Markdown summaries while VS Code UI labels stay consistent across surfaces.
 
+### Execution State Machine & Finalization Invariants
+
+`ExecutionResultStore` and `GherkinTestController` enforce strict terminal state transitions across runs, scenarios, and steps (`src/executionInspector/core.ts` and `src/executionInspector/store.ts`):
+- **First Authoritative Terminal Outcome Wins:** Once a run, scenario, or step reaches a terminal state (`passed`, `failed`, `errored`, `cancelled`, `skipped`, `not_executed`, `unknown`, `undefined`, or `ambiguous`), duplicate or conflicting late events (such as a non-zero exit after user cancellation) are recorded under **Late Diagnostics** without overwriting the authoritative outcome.
+- **Zero Stranded Active States:** Terminal run transitions finalize every remaining `pending` or `running` scenario and step deterministically, normalize missing `run_errored` error payloads to a non-empty `processError`, and never allow a `run_finished` event with `status: 'passed'` to override recorded failing scenarios.
+
 ### Framework Compatibility, Privacy & Known Limitations
 
 - **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.

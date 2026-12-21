@@ -903,12 +903,28 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run) {
                     return;
                 }
+                const hasFailingScenario = run.scenarios.some(s => isFailureStatus(s.status));
                 let derivedStatus: ExecutionRunStatus;
                 if (event.status && isTerminalRunStatus(event.status)) {
-                    derivedStatus = event.status;
+                    if (event.status === 'passed' && (run.processError || hasFailingScenario)) {
+                        derivedStatus = run.processError ? 'errored' : 'failed';
+                        if (!isTerminalRunStatus(run.status)) {
+                            this.recordLateDiagnostic(run, {
+                                timestamp: event.timestamp,
+                                eventType: 'run_finished',
+                                scope: 'run',
+                                targetId: run.id,
+                                currentStatus: run.status,
+                                attemptedStatus: 'passed',
+                                reason: `Upgraded inconsistent run_finished ('passed') to '${derivedStatus}' to preserve recorded failure outcomes.`
+                            });
+                        }
+                    } else {
+                        derivedStatus = event.status;
+                    }
                 } else if (run.processError) {
                     derivedStatus = 'errored';
-                } else if (run.scenarios.some(s => isFailureStatus(s.status))) {
+                } else if (hasFailingScenario) {
                     derivedStatus = 'failed';
                 } else {
                     derivedStatus = 'passed';
@@ -1408,8 +1424,16 @@ export class ExecutionResultStore implements vscode.Disposable {
         run.endTime = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : undefined;
         run.durationMs = runWallClockMs;
         run.wallClockTimingSource = runWallClockMs !== undefined ? 'observed' : 'unavailable';
-        if (outcome === 'errored' && error) {
-            run.processError = error;
+        if (outcome === 'errored') {
+            const normalizedProcessError: ExecutionError =
+                error && typeof error.message === 'string' && error.message.trim().length > 0
+                    ? error
+                    : {
+                          ...(error ?? {}),
+                          message: 'Execution process failed without diagnostic output.',
+                          isHookOrProcessError: true
+                      };
+            run.processError = normalizedProcessError;
         }
 
         const safeChildEnd = typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : undefined;
