@@ -89,6 +89,10 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 - **Current Stable VS Code Validation (`npm run test:stable`):** `.vscode-test.js` also defines a `stableCompatTests` profile targeting `version: 'stable'`, wired into `.github/workflows/test.yml` (`stable-compat`).
   It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, and native `GherkinTestController` suites (`79` tests) against the latest stable VS Code release.
   Verified on `2026-12-21` against **VS Code `1.151.1`** (`Node 24.22.3`, `Electron 43.8.13`, `win32/x64`): `79 passing`.
+- **Installation & Upgrade Compatibility (`v1.8.8` -> `v1.8.9`):** Zero supported `v1.8.8` settings or commands are removed (`package.json` preserves all 25 settings, all 24 commands, and all 4 project config aliases: `.gherkin-powertoolsrc.json`, `.gherkin-powertoolsrc`, `.gherkin.json`, `.gherkin`).
+  `migrateLegacyExecutionSettings()` migrates deprecated `behave.command` across Global, Workspace, and multi-root `WorkspaceFolder` scopes without overwriting an existing `behave.execution` setting or deleting `behave.command` if a write fails, and defers workspace/folder migrations in Restricted Mode.
+  `MetricsHistory` migrates legacy `v0` snapshot arrays, preserves `v1` history, and archives corrupted state safely; Execution Inspector view state degrades cleanly when absent or version-mismatched.
+  Verified on `2026-12-21` via isolated-profile VSIX install (`v1.8.8` -> candidate `v1.8.9` -> uninstall -> reinstall -> clean install) on VS Code `1.93.0` plus `src/test/suite/installUpgradeValidation.test.ts`.
 
 ## Workspace Constraints
 
