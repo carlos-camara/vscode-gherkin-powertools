@@ -621,6 +621,12 @@
         "title": "Refresh Execution Views",
         "category": "Gherkin PowerTools",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "gherkinPowerTools.execution.openSampleFeature",
+        "title": "Open Execution Inspector Sample Feature",
+        "category": "Gherkin PowerTools",
+        "icon": "$(file-code)"
       }
     ],
     "viewsContainers": {
@@ -912,6 +918,63 @@
             },
             "completionEvents": [
               "onCommand:gherkinPowerTools.showGherkinHealth"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "gherkinPowerTools.walkthrough.executionInspector",
+        "title": "Gherkin PowerTools: Execution Inspector",
+        "description": "Preview a sample feature, run scenarios from native VS Code Testing, and explore live timelines, Scenario Outline results, and clustered failures without automatic runs or forced panels.",
+        "steps": [
+          {
+            "id": "previewSampleFeature",
+            "title": "Preview a Sample Feature & Project Layout",
+            "description": "Open a read-only sample `.feature` with a Scenario and `Scenario Outline` `Examples:` table without writing workspace files, starting a run, or forcing the Inspector open. [Open Sample Feature](command:gherkinPowerTools.execution.openSampleFeature)",
+            "media": {
+              "markdown": "assets/walkthrough/16_inspector_sample.md"
+            },
+            "completionEvents": [
+              "onCommand:gherkinPowerTools.execution.openSampleFeature"
+            ]
+          },
+          {
+            "id": "runFromNativeTesting",
+            "title": "Run Scenarios from Native Testing",
+            "description": "Open the native VS Code Testing sidebar to run or debug a feature, scenario, or example row on demand, or check your environment first. [Open Testing View](command:workbench.view.testing.focus)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)\n[Configure Runner](command:workbench.action.openSettings?%22gherkinPowerTools.behave.execution%22)",
+            "media": {
+              "markdown": "assets/walkthrough/17_inspector_run.md"
+            },
+            "completionEvents": [
+              "onCommand:workbench.view.testing.focus",
+              "onCommand:gherkinPowerTools.runFeature",
+              "onCommand:gherkinPowerTools.runScenario"
+            ]
+          },
+          {
+            "id": "exploreOverviewAndTimeline",
+            "title": "Explore Overview, Timeline & Outline Results",
+            "description": "Open the Execution Inspector explicitly whenever you want live pass rates, step duration waterfalls, Scenario Outline row tables, and descriptive parameter counts. [Open Execution Inspector](command:gherkinPowerTools.execution.openInspector)\n[Show Execution Timeline](command:gherkinPowerTools.execution.showTimeline)",
+            "media": {
+              "markdown": "assets/walkthrough/18_inspector_views.md"
+            },
+            "completionEvents": [
+              "onCommand:gherkinPowerTools.execution.openInspector",
+              "onCommand:gherkinPowerTools.execution.showTimeline",
+              "onCommand:gherkinPowerTools.execution.showOverview"
+            ]
+          },
+          {
+            "id": "triageFailuresAndLimits",
+            "title": "Triage Failures, Output & Capability Limits",
+            "description": "Inspect root-cause failure clusters, view bounded run output, and see how missing runners, Restricted Mode, or partial adapters are surfaced safely. [Show Execution Failures](command:gherkinPowerTools.execution.showFailures)\n[Show Execution Output](command:gherkinPowerTools.execution.showOutput)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)",
+            "media": {
+              "markdown": "assets/walkthrough/19_inspector_failures.md"
+            },
+            "completionEvents": [
+              "onCommand:gherkinPowerTools.execution.showFailures",
+              "onCommand:gherkinPowerTools.execution.showOutput",
+              "onCommand:gherkinPowerTools.diagnoseWorkspace"
             ]
           }
         ]

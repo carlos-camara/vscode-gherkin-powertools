@@ -267,3 +267,8 @@ These commands control the dedicated **Gherkin Execution** Activity Bar sidebar 
 - **Identifier**: `gherkinPowerTools.execution.refreshSidebar`
 - **Where it appears**: Command Palette, Current Execution & Recent Executions view toolbars.
 - **Result**: Immediately refreshes all Gherkin Execution sidebar views.
+
+### Open Execution Inspector Sample Feature
+- **Identifier**: `gherkinPowerTools.execution.openSampleFeature`
+- **Where it appears**: Execution Inspector Walkthrough and Command Palette.
+- **Result**: Opens a read-only untitled sample `.feature` file with a Scenario and a `Scenario Outline` `Examples:` table beside the active editor without writing files to disk, starting test execution, or opening the Execution Inspector panel.
