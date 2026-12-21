@@ -804,6 +804,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, nextRun);
                 this.activeRunIdForUi = nextRun?.id;
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
+                this.persistCurrentViewState();
                 this.pushUpdateImmediate();
                 return;
             }
@@ -854,6 +855,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     : undefined;
                 this.store.selectScenario(msg.scenarioId, msg.tab, validStepId);
                 this.uiState.selectedStepId = this.store.getSelection().stepId;
+                if (msg.tab !== undefined) {
+                    this.persistCurrentViewState();
+                }
                 return;
             }
 
