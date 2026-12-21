@@ -371,7 +371,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 vscode.window.showInformationMessage("Feature recommendations reset.");
             }),
             vscode.commands.registerCommand('gherkinPowerTools.internal.recordCompletion', (ids: string | string[]) => { rankingService.recordCompletion(ids); }),
-            vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => { showProjectHealthDashboard(context, workspaceGraph, symbolCache, configService); }),
+            vscode.commands.registerCommand('gherkinPowerTools.showGherkinHealth', () => showProjectHealthDashboard(context, workspaceGraph, symbolCache, configService)),
             vscode.commands.registerCommand('gherkinPowerTools.analytics.exportHistory', async () => {
                 const history = new MetricsHistory(context);
                 const data = history.exportHistory();

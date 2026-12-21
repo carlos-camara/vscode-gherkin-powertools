@@ -156,6 +156,7 @@ This helps you understand the "blast radius" of executing a specific tag before 
 ## Performance
 
 - The dashboard relies on the internal `WorkspaceGraph` and `SymbolCache`, which parse all `.feature` and Python step files upon workspace load.
-- Thanks to the graph architecture, dashboard generation is `O(1)` after initial indexing and loads instantaneously, even on enterprise repositories.
+- Feature sizing and tag-file aggregation run in linear `O(F + S)` time over the graph generation, and overlapping refreshes use a monotonic request guard so stale or failed background calculations never overwrite newer dashboard state.
 - Excluded folders (like `node_modules` or `.venv`) are appropriately ignored during the initial index to maintain performance.
-- To guarantee UI responsiveness in massive workspaces, the Webview employs strict DOM node limits. Rendering of affected items in technical debt lists is capped (e.g., maximum 30 files, 50 items per file). When limits are hit, the dashboard safely displays a "Show more" interactive button or an ellipsis, protecting the VS Code Extension Host from memory exhaustion.
+- To guarantee UI responsiveness in massive workspaces, the Webview enforces strict DOM and inline-payload bounds: anti-pattern lists cap rendered groups at 30 files and 50 items per file (with interactive "Show more" expansion), tag leaderboards cap inline data to the top 200 tags, and raw `ProjectHealthMetrics` / `AntiPattern[]` blobs are not serialized into inline scripts.
+- Static quality analytics remain strictly isolated from runtime test execution state (`ExecutionResultStore` and the Execution Inspector): refreshing the dashboard never mutates active runs, and runtime pass/fail outcomes never alter static health scores.

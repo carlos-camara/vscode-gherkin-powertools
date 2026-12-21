@@ -39,6 +39,7 @@ export { escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript } from './web
 let currentPanel: vscode.WebviewPanel | undefined;
 let currentPanelMessageDisposable: vscode.Disposable | undefined;
 let currentPanelDisposed = true;
+let currentDashboardRenderRequestId = 0;
 
 /**
  * Returns whether the Project Health Dashboard panel is currently open and active.
@@ -53,6 +54,7 @@ export function isProjectHealthDashboardOpen(): boolean {
  */
 export function disposeProjectHealthDashboard(): void {
     const panel = currentPanel;
+    currentDashboardRenderRequestId++;
     currentPanelDisposed = true;
     currentPanel = undefined;
     currentPanelMessageDisposable?.dispose();
@@ -331,6 +333,7 @@ export async function showProjectHealthDashboard(
         currentPanel = createdPanel;
         createdPanel.onDidDispose(() => {
             if (currentPanel === createdPanel) {
+                currentDashboardRenderRequestId++;
                 currentPanelDisposed = true;
                 currentPanel = undefined;
             }
@@ -340,7 +343,9 @@ export async function showProjectHealthDashboard(
     }
 
     const panel = currentPanel;
+    const requestId = ++currentDashboardRenderRequestId;
     const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
+    const isCurrentRequest = () => isPanelActive() && requestId === currentDashboardRenderRequestId;
 
     panel.webview.html = getLoadingHtml();
 
@@ -385,11 +390,11 @@ export async function showProjectHealthDashboard(
             return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount };
         });
 
-        if (!isPanelActive()) {
+        if (!isCurrentRequest()) {
             return;
         }
 
-        const version = context.extension.packageJSON?.version || '1.8.7';
+        const version = context.extension?.packageJSON?.version || '1.8.9';
         const chartJsSrc = vendorDir && typeof panel.webview.asWebviewUri === 'function'
             ? panel.webview.asWebviewUri(vscode.Uri.joinPath(vendorDir, 'chart.umd.min.js')).toString()
             : undefined;
@@ -401,11 +406,11 @@ export async function showProjectHealthDashboard(
             await handleHealthDashboardMessage(message, {
                 metrics,
                 symbolCache,
-                isPanelActive
+                isPanelActive: isCurrentRequest
             });
         });
     } catch (error) {
-        if (!isPanelActive()) {
+        if (!isCurrentRequest()) {
             return;
         }
         panel.webview.html = getDashboardErrorHtml(error);
@@ -434,10 +439,16 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
         .slice(0, 10)
         .map(s => ({ uri: s.uri, line: s.line, name: s.name, size: s.steps.length }));
 
-    const featureSizes = features.map(f => {
-        const fSteps = steps.filter(s => s.uri === f.uri);
-        return { uri: f.uri, name: f.name, size: fSteps.length, line: f.line };
-    });
+    const stepCountByUri = new Map<string, number>();
+    for (const step of steps) {
+        stepCountByUri.set(step.uri, (stepCountByUri.get(step.uri) ?? 0) + 1);
+    }
+    const featureSizes = features.map(f => ({
+        uri: f.uri,
+        name: f.name,
+        size: stepCountByUri.get(f.uri) ?? 0,
+        line: f.line
+    }));
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
     const undefinedSteps = steps.filter(
@@ -448,10 +459,24 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
             s.resolutionStatus !== 'unsupported'
     );
 
+    const scenarioUriById = new Map<string, string>();
+    for (const sc of scenarios) {
+        if (sc.id && sc.uri) {
+            scenarioUriById.set(sc.id, sc.uri);
+        }
+    }
     const tagFrequencies = tags.map(t => ({
         name: t.name,
         count: t.targets.length,
         files: Array.from(new Set(t.targets.map(id => {
+            const directUri = scenarioUriById.get(id);
+            if (directUri) {
+                return directUri;
+            }
+            if (id.includes('://')) {
+                const lastColon = id.lastIndexOf(':');
+                return lastColon > id.indexOf('://') + 2 ? id.slice(0, lastColon) : id;
+            }
             const parts = id.split(':');
             return parts.length >= 2 ? parts[1] : '';
         }).filter(p => p !== '')))
@@ -1541,7 +1566,7 @@ export function getDashboardHtml(
 
         function filterFeatures(uri) { applyFilters(); }
 
-        const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies)};
+        const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies.slice(0, 200))};
 
         function renderTopTags(fileFilter) {
             const container = document.getElementById('tags-leaderboard-container');
@@ -1861,8 +1886,8 @@ export function getDashboardHtml(
     </div>
     ` : ''}
 
-    ${recommendations.length > 0 ? `
     </div> <!-- end hide-on-search -->
+    ${recommendations.length > 0 ? `
     <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns</h2>
     <p style="color: var(--vscode-descriptionForeground); margin-bottom: 16px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
 
@@ -2154,17 +2179,15 @@ export function getDashboardHtml(
 
 
 
-    </div>
     </div> <!-- end second hide-on-search -->
     </main>
 
     <script nonce="${nonce}">
         const snapshots = ${safeJsonForInlineScript(snapshots)};
-        const recs = ${safeJsonForInlineScript(recommendations)};
-        const metrics = ${safeJsonForInlineScript(metrics)};
+        const recommendationCount = ${recommendations.length};
 
         const header = document.getElementById('antipatterns-header');
-        if (header) header.textContent = \`Actionable Anti-patterns (\${recs.length})\`;
+        if (header) header.textContent = \`Actionable Anti-patterns (\${recommendationCount})\`;
 
         function readToken(name, fallback) {
             try {
