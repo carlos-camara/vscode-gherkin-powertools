@@ -550,9 +550,15 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
     function getOutlineSiblings(run, sc) {
         if (!run || !sc || !sc.isOutlineExample) { return []; }
+        const keyMap = run.outlineKeyByScenarioId;
+        const targetKey = keyMap && keyMap[sc.id];
+        if (targetKey) {
+            return run.scenarios.filter(other => other.isOutlineExample && keyMap[other.id] === targetKey);
+        }
         return run.scenarios.filter(other =>
             other.isOutlineExample &&
             other.featureId === sc.featureId &&
+            (other.ruleName || '') === (sc.ruleName || '') &&
             other.scenarioName === sc.scenarioName
         );
     }
@@ -571,7 +577,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const view = (outlineKey && run.outlineResultsByKey && run.outlineResultsByKey[outlineKey])
             || (run.outlineResultsByScenarioId && run.outlineResultsByScenarioId[selected.id]);
         if (!view || !view.blocks || view.blocks.length === 0) { return null; }
-        return { key: outlineKey || (view.featureId + '::' + view.scenarioName), view };
+        const fallbackKey = view.outlineScenarioId || ((view.featureUri || '') + '::' + (view.outlineName || ''));
+        return { key: outlineKey || fallbackKey, view };
     }
 
     function getFilteredOutlineEntries(view, outlineKey) {

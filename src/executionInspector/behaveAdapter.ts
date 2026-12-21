@@ -174,6 +174,7 @@ export class BehaveEventNormalizer {
                 type: 'scenario_started',
                 runId: this.runId,
                 scenarioId,
+                outlineScenarioId: resolved?.scenarioId,
                 testItemId: resolved?.testItemId,
                 featureId: resolved?.featureId || featureUri || 'unknown-feature',
                 featureName: (resolved?.featureName || this.currentFeatureName || '').trim() || 'Unknown Feature',

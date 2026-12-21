@@ -348,7 +348,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     featureName: (event.featureName || '').trim() || 'Unknown Feature',
                     featureUri: event.featureUri,
                     ruleName: event.ruleName,
-                    scenarioId: event.scenarioId,
+                    scenarioId: event.outlineScenarioId ?? event.scenarioId,
                     scenarioName: (event.scenarioName || '').trim() || 'Unknown Scenario',
                     exampleId: event.exampleId,
                     exampleGroup: event.exampleGroup,
@@ -363,6 +363,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     tags: event.tags,
                     line: event.line
                 });
+                if (
+                    event.outlineScenarioId &&
+                    event.outlineScenarioId !== scenario.id &&
+                    (!scenario.scenarioId || scenario.scenarioId === scenario.id)
+                ) {
+                    scenario.scenarioId = event.outlineScenarioId;
+                }
                 if (event.tags && event.tags.length > 0 && (!scenario.tags || scenario.tags.length === 0)) {
                     scenario.tags = [...event.tags];
                 }
