@@ -39,5 +39,32 @@ module.exports = defineConfig([
         }
       }
     }
+  },
+  {
+    label: 'stableCompatTests',
+    files: [
+      'out/test/suite/stableVscodeCompatibility.test.js',
+      'out/test/suite/minVscodeCompatibility.test.js',
+      'out/test/suite/themeValidationAudit.test.js',
+      'out/test/suite/executionInspectorWebviewIntegration.test.js',
+      'out/test/suite/executionStateMachineRegression.test.js',
+      'out/test/suite/scenarioOutlineResultsRegression.test.js',
+      'out/test/suite/crossPlatformRegression.test.js',
+      'out/test/suite/workspaceTrustEnforcement.test.js',
+      'out/test/suite/testController.test.js'
+    ],
+    version: 'stable',
+    workspaceFolder: './',
+    mocha: {
+      ui: 'tdd',
+      timeout: 20000,
+      reporter: 'mocha-multi-reporters',
+      reporterOptions: {
+        reporterEnabled: 'spec, mocha-junit-reporter',
+        mochaJunitReporterReporterOptions: {
+          mochaFile: path.join(__dirname, 'test-results', 'stable-compat-test-results.xml')
+        }
+      }
+    }
   }
 ]);

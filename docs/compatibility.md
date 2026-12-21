@@ -86,6 +86,9 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 - **Bundled Runtime Target:** `esbuild.js` compiles `dist/extension.js` with `target: 'node20'` (matching the Node.js 20 Extension Host runtime shipped in VS Code `1.93.0`) and bundles all third-party runtime dependencies with zero unbundled `node_modules` `require()` calls.
 - **Continuous Minimum-Version Verification:** Both `.vscode-test.js` test profiles (`unitTests` and `e2eTests`) pin `version: '1.93.0'` across Ubuntu, macOS, and Windows in CI.
   `src/test/suite/minVscodeCompatibility.test.ts` validates manifest alignment, bundle syntax parsing on the live VS Code `1.93.0` runtime, clean activation and command registration, native Testing and Execution Inspector runs, and safe failure-path recovery.
+- **Current Stable VS Code Validation (`npm run test:stable`):** `.vscode-test.js` also defines a `stableCompatTests` profile targeting `version: 'stable'`, wired into `.github/workflows/test.yml` (`stable-compat`).
+  It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, and native `GherkinTestController` suites (`79` tests) against the latest stable VS Code release.
+  Verified on `2026-12-21` against **VS Code `1.151.1`** (`Node 24.22.3`, `Electron 43.8.13`, `win32/x64`): `79 passing`.
 
 ## Workspace Constraints
 

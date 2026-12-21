@@ -112,3 +112,35 @@ jobs:
           check_name: "Unit Test Results (${{ matrix.os }})"
           comment_mode: off
           check_run: true
+
+  stable-compat:
+    name: Run Current Stable VS Code Compat (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: 🔍 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Setup and Build
+        uses: ./.github/actions/setup-build
+
+      - name: 🧪 Run Critical Compatibility Suite on Current Stable VS Code
+        run: xvfb-run -a npm run test:stable
+
+      - name: 📝 Publish Stable Compatibility Results
+        if: >
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        # v2
+        uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f
+        with:
+          files: "test-results/stable-compat-test-results.xml"
+          check_name: "Current Stable VS Code Compat (ubuntu-latest)"
+          comment_mode: off
+          check_run: true
