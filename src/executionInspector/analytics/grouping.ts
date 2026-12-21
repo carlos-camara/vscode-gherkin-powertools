@@ -618,16 +618,26 @@ function buildScenarioOutlineResultsFromRows(
             const orderedRows = b.entries
                 .sort((a, c) => a.sortOrder - c.sortOrder || a.encounterOrder - c.encounterOrder)
                 .map((entry, idx) => {
+                    const missingColumnIndices: number[] = [];
                     const normalizedValues = b.columns.length > 0
-                        ? b.columns.map((_, colIdx) => (
-                              colIdx < entry.row.values.length ? entry.row.values[colIdx] : 'Unknown'
-                          ))
+                        ? b.columns.map((_, colIdx) => {
+                              if (entry.row.hasMissingMetadata && entry.row.columns.length === 1 && entry.row.columns[0] === 'Example' && entry.row.values[0] === 'Unknown') {
+                                  missingColumnIndices.push(colIdx);
+                                  return 'Unknown';
+                              }
+                              if (colIdx < entry.row.values.length) {
+                                  return entry.row.values[colIdx];
+                              }
+                              missingColumnIndices.push(colIdx);
+                              return 'Unknown';
+                          })
                         : entry.row.values;
                     return {
                         ...entry.row,
                         rowIndex: typeof entry.row.rowIndex === 'number' ? entry.row.rowIndex : idx,
                         columns: [...b.columns],
-                        values: normalizedValues
+                        values: normalizedValues,
+                        ...(missingColumnIndices.length > 0 ? { missingColumnIndices } : {})
                     };
                 });
 

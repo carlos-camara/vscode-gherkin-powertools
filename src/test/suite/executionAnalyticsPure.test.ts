@@ -127,7 +127,8 @@ suite('Pure Execution Analytics Services (No VS Code Host) Test Suite', () => {
             path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'index.ts'),
             path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'statistics.ts'),
             path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'grouping.ts'),
-            path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'comparison.ts')
+            path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'comparison.ts'),
+            path.join(repoRoot, 'src', 'executionInspector', 'analytics', 'parameterInsights.ts')
         ];
         for (const filePath of pureFiles) {
             const source = fs.readFileSync(filePath, 'utf8');

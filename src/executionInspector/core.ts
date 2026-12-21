@@ -527,6 +527,82 @@ export interface ScenarioOutlineRowResult {
     sourceFreshness?: ScenarioSourceFreshness;
     isStaleNavigation: boolean;
     hasMissingMetadata: boolean;
+    /** Optional 0-based column indices in `columns` whose values were missing from row metadata. */
+    missingColumnIndices?: number[];
+}
+
+export const OUTLINE_SMALL_SAMPLE_THRESHOLD = 3;
+
+export interface OutlineRowFilterOptions {
+    /** Case-insensitive search query matching the existing outline search box semantics. */
+    search?: string;
+    /** Status filter matching the existing outline status dropdown (`'all'`, `'passed'`, `'failed'`, etc.). */
+    statusFilter?: string;
+}
+
+export interface OutlineParameterValueBucket {
+    /** Exact raw parameter value observed in the Examples table. */
+    value: string;
+    /** Total matching rows carrying this parameter value (sample size `n`). */
+    total: number;
+    /** Definitively executed rows (`passed + failedTotal`). */
+    executed: number;
+    passed: number;
+    failed: number;
+    errored: number;
+    failedTotal: number;
+    skipped: number;
+    notExecuted: number;
+    unknown: number;
+    cancelled: number;
+    running: number;
+    pending: number;
+    /** Percentage of executed rows that passed (`undefined` when `executed === 0`). */
+    passRatePercent?: number;
+    /** Percentage of executed rows that failed (`undefined` when `executed === 0`). */
+    failRatePercent?: number;
+    /** True when `total < OUTLINE_SMALL_SAMPLE_THRESHOLD` (`n < 3`). */
+    isSmallSample: boolean;
+    /** True when multiple rows share this exact parameter value (`total > 1`). */
+    hasDuplicateValues: boolean;
+    /** Scenario IDs of rows contributing to this bucket for exact reconciliation. */
+    scenarioIds: string[];
+}
+
+export interface OutlineParameterInsights {
+    /** Structured parameter column names available across the Scenario Outline. */
+    availableParameters: string[];
+    /** Selected parameter name currently being summarized. */
+    selectedParameter?: string;
+    /** True when `selectedParameter` exists in at least one structured column list. */
+    parameterFound: boolean;
+    /** Total rows in the currently evaluated (filtered or full) slice. */
+    totalRows: number;
+    /** Total rows across the entire Scenario Outline before active row filters. */
+    unfilteredTotalRows: number;
+    /** True when active row filters narrowed the evaluated slice. */
+    isFiltered: boolean;
+    /** Number of rows in the evaluated slice that have a non-empty value for `selectedParameter`. */
+    coveredRowCount: number;
+    /** Number of rows in the evaluated slice missing `selectedParameter` (missing column, missing metadata, or blank cell). */
+    missingRowCount: number;
+    /** Subset of `missingRowCount` whose cells were explicitly empty or whitespace-only. */
+    emptyValueRowCount: number;
+    /** Total distinct non-empty parameter values observed in the evaluated slice. */
+    distinctValueCount: number;
+    /** True when `totalRows < OUTLINE_SMALL_SAMPLE_THRESHOLD` or any bucket has `total < OUTLINE_SMALL_SAMPLE_THRESHOLD`. */
+    hasSmallSample: boolean;
+    /** Descriptive counts grouped by parameter value, sorted deterministically. */
+    buckets: OutlineParameterValueBucket[];
+    /** Truthful, strictly non-causal descriptive note stating scope and sample limitations. */
+    descriptiveNotice: string;
+}
+
+export interface OutlineParameterInsightsOptions {
+    /** Explicit parameter column name to group by; defaults to the first informative structured column. */
+    parameterName?: string;
+    /** Existing row filters (`outlineSearch` / `outlineStatusFilter`) to reuse for reconciliation. */
+    filter?: OutlineRowFilterOptions;
 }
 
 export interface ScenarioOutlineExamplesBlockResult {

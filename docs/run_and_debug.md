@@ -260,6 +260,7 @@ All in-page interactions preserve your scroll position automatically, and the to
 - **Timeline Tab:**
   - Automatically defaults to the slowest executed scenario that has recorded steps, with searchable selector, `Sort` (`Order`, `Slowest`, `Failures first`, `Name`), one-click **Slowest** jump, `1 / N` counter, and Prev/Next navigation.
   - **Outline Examples** sibling strip (capped at 10 pills with `+N more` / `Show less` toggle, always keeping the active example visible) for instant switching between Scenario Outline rows.
+  - **Scenario Outline Parameter Breakdown:** Descriptive outcome counts grouped by any structured `Examples:` parameter column, displaying explicit sample sizes (`n`), small-sample indicators (`n < 3`), and missing/blank parameter counts without causal claims. Clicking any parameter value reuses the existing table search filter so counts always reconcile with the visible rows.
   - **Step Execution Timeline:** Horizontal duration bars with quarter gridlines (using recorded timestamps or sequential duration view), `<1ms` instant step markers, keyword highlighting, slowest-step badge, `Step N of M` position badge, `↑`/`↓` keyboard navigation, enriched skipped/pending explanations, info popover, and **Step Inspector** source actions.
 - **Failures Tab:**
   - Automatic **Root-Cause Failure Clustering** (`N×` groups) + **Regressions** filter, **Process Error** badges for runner-level failures, cleaned runner-free error callouts with direct `ParserError` file/line jumps, shared root-cause banners, and `↑`/`↓` keyboard navigation.

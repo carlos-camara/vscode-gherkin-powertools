@@ -2016,6 +2016,98 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     gap: 4px;
     white-space: nowrap;
 }
+.outline-param-insights {
+    margin: 0 0 10px 0;
+    padding: 8px 10px;
+    border: 1px solid var(--ei-hairline);
+    border-radius: 8px;
+    background: var(--ei-surface-2);
+    min-width: 0;
+}
+.outline-param-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.outline-param-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ei-fg);
+}
+.outline-param-select {
+    min-width: 104px;
+    max-width: 200px;
+}
+.outline-param-notice {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--ei-muted);
+    line-height: 1.4;
+}
+.outline-param-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+.outline-param-chip {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border: 1px solid var(--ei-hairline);
+    border-radius: 999px;
+    background: var(--ei-bg);
+    color: var(--ei-fg);
+    font-size: 11.5px;
+    cursor: pointer;
+    max-width: 100%;
+    transition: background 110ms var(--ei-ease), border-color 110ms var(--ei-ease);
+}
+.outline-param-chip:hover {
+    background: var(--ei-hover);
+}
+.outline-param-chip:focus-visible {
+    outline: 2px solid var(--ei-focus);
+    outline-offset: 2px;
+}
+.outline-param-chip.has-failures {
+    border-color: color-mix(in srgb, var(--ei-failed) 45%, var(--ei-hairline));
+}
+.outline-param-chip.active {
+    border-color: var(--ei-focus);
+    background: color-mix(in srgb, var(--ei-focus) 14%, var(--ei-bg));
+}
+.outline-param-val {
+    font-family: var(--ei-mono);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.outline-param-n {
+    font-size: 10.5px;
+    color: var(--ei-muted);
+    font-variant-numeric: tabular-nums;
+}
+.outline-param-counts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-variant-numeric: tabular-nums;
+}
+.param-stat.passed { color: var(--ei-passed); }
+.param-stat.failed { color: var(--ei-failed); font-weight: 600; }
+.param-stat.skipped { color: var(--ei-muted); }
+.outline-param-more {
+    color: var(--ei-muted);
+    border-style: dashed;
+}
+@media (forced-colors: active) {
+    .outline-param-chip.active {
+        border: 2px solid Highlight;
+    }
+}
 
 .kw { font-weight: 600; color: var(--ei-purple); margin-right: 4px; }
 
