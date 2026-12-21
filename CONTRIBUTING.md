@@ -111,6 +111,7 @@ npm run check:security
 npm run check:workflows
 npm run check:test-quality
 npm run check:release-gate
+npm run check:reproducible-build
 ```
 
 ### Coverage & Test Quality Matrix
@@ -179,6 +180,26 @@ To verify that the built VSIX package contains only expected files, doesn't leak
 ```bash
 npm run verify:vsix
 ```
+
+### Clean & Reproducible Builds
+
+Release builds run from a clean checkout using locked dependencies (`npm ci`) with npm caching disabled (`use-cache: 'false'` in `.github/workflows/release.yml`) so ambient caches and undeclared local packages cannot influence packaged output.
+To validate lockfile integrity, record exact toolchain versions (`node`, `npm`, `python`, `esbuild`, `typescript`, `vsce`), and verify zero undeclared external bundle `require()` dependencies locally:
+
+```bash
+npm run check:reproducible-build
+```
+
+To execute two consecutive clean production VSIX builds in an isolated fresh environment with clean temporary npm caches and compare every archived entry byte-for-byte:
+
+```bash
+npm run verify:reproducible-build
+```
+
+**Nondeterministic VSIX Metadata Explained**: Two clean builds from the same commit produce 100% byte-identical decompressed file payloads across all 33 archived entries, verified by a deterministic canonical `contentDigest` recorded alongside toolchain versions in `provenance.json`.
+The outer `.vsix` container SHA-256 can still differ across runs or operating systems because `@vscode/vsce` (`yazl`) stamps wall-clock DOS `mtime` timestamps into ZIP headers for freshly generated files (`extension/dist/extension.js`, `[Content_Types].xml`, `extension.vsixmanifest`) and writes non-deterministic async entry order.
+Cross-OS builds also differ in ZIP `versionMadeBy`, file-mode attributes, and Git checkout line endings (`CRLF` vs `LF`) when `core.autocrlf` differs across platforms.
+Comparing both `contentDigest` and per-entry SHA-256 digests isolates real functional drift from benign ZIP container metadata.
 
 To create a local `.vsix` file for distribution or local testing:
 

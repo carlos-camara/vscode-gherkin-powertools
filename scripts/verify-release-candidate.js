@@ -2,6 +2,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
+const {
+    collectToolchainVersions,
+    computeCanonicalContentDigest,
+    readZipEntries,
+    readZipEntryText
+} = require('./verify-reproducible-build');
 
 const workspaceRoot = path.join(__dirname, '..');
 const packageJsonPath = path.join(workspaceRoot, 'package.json');
@@ -22,10 +28,11 @@ if (!fs.existsSync(vsixPath)) {
     process.exit(1);
 }
 
-// 3. Verify VSIX Manifest Version
+// 3. Verify VSIX Manifest Version (pure Node.js ZIP reader, cross-platform without external unzip binary)
+let vsixEntries = [];
 try {
-    // A VSIX is a zip archive. Extract extension/package.json to stdout.
-    const vsixManifestStr = execSync(`unzip -p "${vsixPath}" extension/package.json`, { encoding: 'utf8' });
+    vsixEntries = readZipEntries(vsixPath);
+    const vsixManifestStr = readZipEntryText(vsixPath, 'extension/package.json');
     const vsixManifest = JSON.parse(vsixManifestStr);
     if (vsixManifest.version !== version) {
         console.error(`❌ VSIX Manifest version mismatch! Expected ${version}, found ${vsixManifest.version}.`);
@@ -110,14 +117,18 @@ const checksumContent = `${sha256}  ${vsixFilename}\n`;
 fs.writeFileSync(path.join(workspaceRoot, 'checksums.txt'), checksumContent);
 console.log(`✅ checksums.txt written successfully.`);
 
-// 9. Write Provenance Data
+// 9. Write Provenance Data (including canonical payload digest & toolchain versions)
+const contentDigest = computeCanonicalContentDigest(vsixEntries);
+const toolchain = collectToolchainVersions(workspaceRoot);
 const provenance = {
     version: version,
     tag: tag,
     vsixName: vsixFilename,
     sha256: sha256,
-    commit: commitSha
+    contentDigest: contentDigest,
+    commit: commitSha,
+    toolchain: toolchain
 };
 
 fs.writeFileSync(path.join(workspaceRoot, 'provenance.json'), JSON.stringify(provenance, null, 2));
-console.log(`✅ provenance.json written successfully.`);
+console.log(`✅ provenance.json written successfully (contentDigest=${contentDigest}).`);

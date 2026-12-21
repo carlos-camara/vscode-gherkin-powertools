@@ -44,6 +44,7 @@ jobs:
           npm run check:config
           npm run check:test-quality
           npm run check:release-gate
+          npm run check:reproducible-build
 
       - name: 🔐 Run Supply-Chain & Security Policy Gates
         run: |
