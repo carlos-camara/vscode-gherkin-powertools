@@ -146,10 +146,11 @@ Explicit resource ownership and idempotent teardown are enforced across every lo
 To provide a zero-configuration setup experience, Gherkin PowerTools includes a dedicated `FirstRunExperience` module.
 
 ### How Onboarding Works
-1. **Non-Blocking Check:** During `extension.activate()`, `showOnboardingNotificationIfNeeded` and `FirstRunExperience.checkAndRun` run asynchronously without blocking critical provider registration.
+1. **Non-Blocking Deferred Trigger:** After `DeferredBootstrap.whenFinished()` settles, `src/extension.ts` invokes `runDeferredOnboarding(context, configService, lifecycle.token)` (`src/onboarding.ts`).
+   It chains `showOnboardingNotificationIfNeeded` and `FirstRunExperience.checkAndRun` cooperatively against `lifecycle.token` without blocking provider registration or scanning `**/*.py` in workspaces without `.feature` files.
 2. **State Tracking:** The extension queries `context.globalState` to determine if the user has previously completed or dismissed the onboarding.
-3. **Workspace Discovery:** If it's a first run, the `BehaveDetector` lightly scans the workspace. If it finds `.feature` files and indications of a Behave project, it triggers a welcome notification. If no Behave indicators are found, the extension remains completely silent to avoid annoying non-Behave users.
-4. **Actionable Outcomes:** The notification routes users immediately to the Walkthrough or the Gherkin Health Dashboard, driving immediate time-to-value.
+3. **Workspace Discovery:** If it is a first run in a Gherkin workspace, `BehaveDetector` reuses discovered Python paths to detect Behave indicators and surfaces a welcome notification. If no Behave indicators are found, the extension remains silent to avoid distracting non-Behave users.
+4. **Actionable Outcomes:** The notification routes users directly to the Walkthrough or the Gherkin Health Dashboard.
 
 ## AST Repository
 
@@ -524,11 +525,48 @@ flowchart TD
    The global budget caps aggregate memory (`maxTotalRetainedBytes` 8 MB) and retained records (`maxTotalRetainedRecords` 20,000).
    Under budget pressure, `enforceGlobalMemoryBudget` reclaims memory in deterministic priority order: oldest completed runs are evicted first (updating selection safely), followed by verbose passing logs before failing logs and active runs—never evicting active runs or losing active status/error accuracy.
    Oversized messages and trimmed logs are visibly truncated (`outputTruncated`, `outputOmittedChars`, `error.truncated`), and `getMemoryBudgetSnapshot()` projects live budget/eviction telemetry into `InspectorSnapshot` without persisting logs to disk or transmitting data off-machine.
-4. **Modular Webview & Strict Security (`src/executionInspector/inspectorPanel.ts`, `src/executionInspector/webview/`, `src/webview/`):** `inspectorPanel.ts` acts as a thin backwards-compatible facade over dedicated modules (`types.ts`, `messageValidation.ts`, `viewModels.ts`, `styles.ts`, `htmlTemplate.ts`, `controller.ts`, `renderers/*`) with zero external UI frameworks.
+4. **Modular Webview & Strict Security (`src/executionInspector/inspectorPanel.ts`, `src/executionInspector/webview/`, `src/webview/`):** `inspectorPanel.ts` acts as a thin backwards-compatible facade over dedicated modules (`types.ts`, `messageValidation.ts`, `emptyErrorStates.ts`, `viewModels.ts`, `styles.ts`, `htmlTemplate.ts`, `controller.ts`, `renderers/*`) with zero external UI frameworks.
+   Shared theme, accessibility, messaging, security, and state-persistence primitives live in `src/webview/{accessibility,healthDashboardMessaging,messagingPrimitives,security,statePersistence,themeTokens}.ts`.
    Renderer scripts are split by concern (`sharedHelpers.ts`, `overviewView.ts`, `timelineView.ts`, `failuresView.ts`, `outputAndEvents.ts`).
    Enforces a nonce-locked `script-src` CSP (`buildInspectorCsp`), zero inline event handlers (`data-action` delegation checked by `scripts/lint-ts.js` across `src/executionInspector/webview/`), HTML escaping for untrusted output, allowlisted URI schemes (`isAllowedOpenFileUri`), Workspace Trust checks, and versioned typed messaging contracts (`WEBVIEW_PROTOCOL_VERSION = 1`).
    Shared runtime validation primitives (`src/webview/messagingPrimitives.ts`) and discriminated-union validators (`validateInspectorMessage`, `validateInspectorHostMessage`, `validateHealthDashboardMessage` in `src/webview/healthDashboardMessaging.ts`) guard every webview boundary.
    Both the Execution Inspector and Project Health Dashboard enforce command/type allowlists, exact allowed keys, payload byte caps, control-char-free bounded IDs, and disposed-panel guards.
-5. **Pure Execution Analytics Services (`src/executionInspector/core.ts`, `src/executionInspector/analytics/`):** Domain primitives (`core.ts`) and deterministic analytics services (`analytics/{statistics,grouping,comparison,index}.ts`) have zero VS Code dependencies and run directly in pure Node (`npm run test:analytics`).
+5. **Pure Execution Analytics Services (`src/executionInspector/core.ts`, `src/executionInspector/analytics/`):** Domain primitives (`core.ts`), canonical status vocabulary (`vocabulary.ts`), and deterministic analytics services (`analytics/{statistics,grouping,comparison,parameterInsights,index}.ts`) have zero VS Code dependencies and run directly in pure Node (`npm run test:analytics`).
    `models.ts` acts as a thin backwards-compatible barrel re-exporting `./core` and `./analytics` with one canonical implementation (`computeRunAnalytics`, `computeRunDurationMs`, `resolveBaselineRun`, `getComparableRuns`, `findPreviousCompletedRun`, `formatExecutionSummaryMarkdown`).
    `ExecutionResultStore`, `GherkinExecutionSidebar`, `buildInspectorSnapshot`, and `exportMarkdown` all share the exact same baseline resolution and pure calculations without mutating inputs.
+
+## Subsystem Ownership, Identity & Disposal Reference
+
+The table below maps actual `v1.8.9` runtime ownership, identity rules, and teardown boundaries in code:
+
+| Subsystem / Module | Ownership | Identity & Isolation | Teardown / Disposal |
+| --- | --- | --- | --- |
+| **Activation & Lifecycle** (`src/extension.ts`, `src/activation/lifecycle.ts`) | `ExtensionLifecycle` owns generation token, degraded state, and registered disposables. | Monotonic `generation`; late `register()` after cancel/dispose disposes immediately. | `deactivate()` disposes `ExtensionLifecycle` LIFO plus module-level panels/channels. |
+| **Deferred Startup** (`src/bootstrap.ts`, `src/indexingFeedback.ts`) | `DeferredBootstrap` runs essential/optional/dependent startup with safe failed-only retry. | Capability IDs (`watchers`, `symbolCache`, `workspaceGraph`, `featureCache`, `impactCodeLens`). | Linked to `lifecycle.token`; `IndexingFeedbackController` clears timers and status bar. |
+| **Event Bus & Files** (`src/eventBus.ts`, `src/fileLifecycle.ts`) | `TypedWorkspaceEventBus` fans out events; `FileLifecycleCoordinator` handles root removal. | Canonical URI via `ResourceIdentity.getCanonicalUriString()` (`src/utils/resourceIdentity.ts`). | `ExtensionLifecycle` disposes Event Bus, watchers, and folder listeners. |
+| **Semantic Index & Graph** (`src/ast.ts`, `src/cache.ts`, `src/graph.ts`) | `AstRepository` (50 MB LRU), `SymbolCache`, `FeatureCache`, transactional `WorkspaceGraph`. | Canonical file URI + `StepDefinitionIdentity`; mutations via `graph.executeTransaction()`. | Cleared per removed workspace root and disposed on deactivation. |
+| **Execution & Adapters** (`src/testController.ts`, `src/execution.ts`, `src/executionInspector/adapter.ts`) | Single `GherkinTestController` resolves `ExecutionAdapter` via `ExecutionAdapterRegistry`. | `(workspaceRoot, canonicalUri, line)` slot lock, unique `runId`, volatile session args. | `GherkinTestController.dispose()` cancels runs; `disposeAllActiveExecutions()` cleans processes. |
+| **Store & Webviews** (`src/executionInspector/store.ts`, `sidebarProvider.ts`, `src/statistics.ts`) | `ExecutionResultStore` keeps active + 5 completed runs (8 MB / 20k records); lazy Inspector. | Multi-root `workspaceId` isolation, scoped state persistence, `protocolVersion = 1` validation. | `store.dispose()`, `ExecutionInspectorController.dispose()`, `disposeProjectHealthDashboard()`. |
+
+### End-to-End Event Flow & Teardown Boundary
+
+```mermaid
+flowchart TB
+    subgraph Editing["Static Editing & Indexing Pipeline"]
+        Files["Workspace .feature & .py Files"] --> Watchers["Discovery Watchers"]
+        Watchers --> Bus["TypedWorkspaceEventBus"]
+        Bus --> Caches["AstRepository / SymbolCache / FeatureCache"]
+        Caches --> Graph["Transactional WorkspaceGraph"]
+        Graph --> Providers["Formatter, Linter, Hover, Def, Completion, CodeLens, Dashboard"]
+    end
+    subgraph Execution["Framework-Independent Execution Pipeline"]
+        TestUI["Native Testing View / Editor Commands"] --> Controller["GherkinTestController"]
+        Controller --> Registry["ExecutionAdapterRegistry"]
+        Registry --> Adapter["ExecutionAdapter (Behave or Custom)"]
+        Adapter -->|"NormalizedExecutionEvent"| Store["ExecutionResultStore (Bounded In-Memory)"]
+        Store --> Sidebar["GherkinExecutionSidebar (Lazy)"]
+        Store --> Webview["ExecutionInspectorController (Lazy Webview)"]
+    end
+    Lifecycle["ExtensionLifecycle (Generation Token + LIFO Disposal)"] -.->|"Owns & Disposes"| Editing
+    Lifecycle -.->|"Owns & Disposes"| Execution
+```

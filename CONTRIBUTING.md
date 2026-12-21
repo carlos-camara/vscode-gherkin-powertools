@@ -11,7 +11,7 @@ The extension is written in **TypeScript** and uses the native **VS Code Extensi
 Here is a breakdown of the core modules located in the `src/` directory:
 
 - **`extension.ts`**: The entry point and minimal composition root. Bundled via Esbuild for fast activation. Delegates capability registration to specialized submodules in `src/activation/`.
-- **`src/activation/`**: Contains modular activation logic for `commands.ts`, `migration.ts`, `contextService.ts`, and `walkthrough.ts`.
+- **`src/activation/`**: Contains modular activation logic for `lifecycle.ts` (`ExtensionLifecycle`), `commands.ts`, `migration.ts`, `contextService.ts`, and `walkthrough.ts`.
 - **`eventBus.ts`**: The centralized publish/subscribe Workspace Event Bus. It handles file watchers and decouples feature modules from VS Code workspace events.
 - **`formatter.ts`**: The core AST-based formatter. It handles indentation, table alignment, auto-casing, and tag wrapping based on `@cucumber/gherkin` parses.
 - **`highlighter.ts`**: Implements custom semantic syntax highlighting via VS Code's `createTextEditorDecorationType` API.
@@ -36,7 +36,9 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`diagnostics.ts`**: Diagnostic engine (`Gherkin PowerTools: Diagnose Workspace`) collecting system metrics, discovery stats, and redacting paths for safe troubleshooting.
 - **`ast.ts`**, **`graph.ts`**, **`bootstrap.ts`**: Centralized memoized AST repository, transactional `WorkspaceGraph`, and cancellable `DeferredBootstrap` lifecycle.
 - **`configuration.ts`**, **`defaults.ts`**, **`rules.ts`**, **`suppressions.ts`**: Unified configuration resolution, rule metadata registry, and `.gherkin-pt-suppressions.json` ledger.
-- **`refactoring.ts`**, **`impactAnalysis.ts`**, **`commandCenter.ts`**, **`onboarding.ts`**, **`contextualDiscovery.ts`**, **`history.ts`**, **`src/cli/`**: Refactoring engine, blast-radius analysis, Command Center, first-run onboarding, contextual discovery, branch-isolated metrics history, and standalone CLI entrypoints.
+- **`refactoring.ts`**, **`impactAnalysis.ts`**, **`commandCenter.ts`**, **`onboarding.ts`**, **`contextualDiscovery.ts`**, **`history.ts`**, **`fileLifecycle.ts`**, **`indexingFeedback.ts`**: Refactoring, impact analysis, Command Center, deferred onboarding, contextual discovery, branch-isolated history, root-removal cleanup, and startup indexing feedback.
+- **`src/executionInspector/`**: Framework-independent `ExecutionAdapter` and `ExecutionAdapterRegistry` (`adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`), normalized models and pure zero-`vscode` analytics (`core.ts`, `vocabulary.ts`, `fingerprint.ts`, `analytics/`), bounded `ExecutionResultStore` (`store.ts`), sidebar (`sidebarProvider.ts`), and webview (`webview/`).
+- **`src/webview/`**, **`src/utils/`**, **`src/cli/`**: Shared webview CSP/XSS/theme/a11y/messaging/state-persistence primitives (`src/webview/`), cross-platform URI canonicalization, ReDoS-safe regexes, non-blocking fs probes, and Workspace Trust guards (`src/utils/`), and the standalone CLI + SARIF 2.1.0 reporter (`src/cli/`).
 
 ### Architecture Rules
 
@@ -63,6 +65,16 @@ When adding a new Language Service provider (e.g. `HoverProvider`, `CodeLensProv
 1. **Never perform synchronous disk I/O**: Language providers are called hundreds of times per second. Query the `WorkspaceGraph` or `SymbolCache` synchronously, as they represent the in-memory state.
 2. **Always route through `ResourceIdentity.getCanonicalUriString()`**: VS Code URI representations vary by platform (`file:///Users/C...` vs `file:///users/C...`). When you extract a URI from a `vscode.TextDocument` or `vscode.Uri` provided by the extension host to look up a node in the graph,
    you **MUST** convert it using the `ResourceIdentity` canonifier before executing `.get(...)` or `.has(...)` on internal Maps. Failing to do so will result in providers breaking silently on macOS and Windows (case-insensitive filesystems).
+
+### Contributors Deep-Dive: Implementing a Custom `ExecutionAdapter`
+
+To integrate another Gherkin test runner without introducing a second VS Code `TestController` or leaking framework assumptions into the Execution Inspector, implement `ExecutionAdapter` (`src/executionInspector/adapter.ts`):
+
+1. **Declare Truthful `ExecutionCapabilities`**: Set each flag (`scenarioStatus`, `stepStatus`, `stepDurations`, `stepTimestamps`, `hookDurations`, `structuredAssertionDiff`, `executionLogs`, `stepOutput`, `sourceNavigation`, `debugging`, `outlineExampleGranularity`) to match what your runner actually emits. Never fabricate timings or unsupported actions.
+2. **Emit `NormalizedExecutionEvent`s via `runTarget(context)`**: Use `context.resolveScenario(line, name)` to map runner reports back to executable leaf descriptors, call `context.onEvent(...)` with normalized events, forward terminal output to `context.onOutput(...)`, honor `context.token` cancellation, and return an `ExecutionTargetResult` (`exitCode`, `executionEventsEmitted`).
+3. **Omit `debugTarget` When Unsupported**: Only implement `debugTarget(context)` when `capabilities.debugging === true`. `GherkinTestController` and the webview boundary automatically block debug actions when `debugging` is `false`.
+4. **Register via `ExecutionAdapterRegistry` with Disposal**: Register your adapter with `registry.register(adapter)` (implementing `supportsWorkspace?(uri, folder)` for mixed multi-root workspaces) and push the returned idempotent `vscode.Disposable` onto `ExtensionLifecycle` / `context.subscriptions`.
+5. **Verify Contract Compliance**: Add or extend contract tests in `src/test/suite/frameworkIndependentExecutionContracts.test.ts` and `src/test/suite/architectureContributorDocsValidation.test.ts`, and verify zero `vscode` imports in pure analytics via `npm run test:analytics`.
 
 ---
 
