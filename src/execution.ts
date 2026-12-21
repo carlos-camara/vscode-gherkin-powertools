@@ -1335,6 +1335,40 @@ export function parseArgsStringToVector(argsString: string): string[] {
     return args;
 }
 
+export interface BundledFormatterResolution {
+    readonly available: boolean;
+    readonly assetsDir: string;
+    readonly formatterPath: string;
+    readonly errorMessage?: string;
+}
+
+/**
+ * Verifies that the bundled `assets/vscode_behave_formatter.py` helper exists and is readable
+ * using non-blocking filesystem access. Supports extension install directories containing spaces.
+ */
+export async function resolveBundledBehaveFormatter(
+    assetsDir: string = path.join(__dirname, '..', 'assets')
+): Promise<BundledFormatterResolution> {
+    const resolvedAssetsDir = path.resolve(assetsDir);
+    const formatterPath = path.join(resolvedAssetsDir, 'vscode_behave_formatter.py');
+    try {
+        await fs.promises.access(formatterPath, fs.constants.R_OK);
+        return {
+            available: true,
+            assetsDir: resolvedAssetsDir,
+            formatterPath
+        };
+    } catch {
+        return {
+            available: false,
+            assetsDir: resolvedAssetsDir,
+            formatterPath,
+            errorMessage:
+                'Bundled Behave formatter asset ("assets/vscode_behave_formatter.py") is missing or unreadable. Reinstall the Gherkin PowerTools extension.'
+        };
+    }
+}
+
 export async function debugBehave(
     uri: vscode.Uri,
     line: number | undefined,
@@ -1403,31 +1437,36 @@ export async function debugBehave(
         let eventsFilePath: string | undefined;
 
         if (onEvent) {
-            const assetsPath = path.join(__dirname, '..', 'assets');
-            eventsFilePath = path.join(
-                os.tmpdir(),
-                `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
-            );
-            try {
-                await fs.promises.writeFile(eventsFilePath, '', { mode: 0o600 });
-                if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
-                    debugArgs.push('-f', 'pretty');
+            const bundledFormatter = await resolveBundledBehaveFormatter();
+            if (!bundledFormatter.available) {
+                logger.warn(bundledFormatter.errorMessage || 'Bundled Behave formatter missing; skipping live debug event stream.');
+            } else {
+                const assetsPath = bundledFormatter.assetsDir;
+                eventsFilePath = path.join(
+                    os.tmpdir(),
+                    `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
+                );
+                try {
+                    await fs.promises.writeFile(eventsFilePath, '', { mode: 0o600 });
+                    if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
+                        debugArgs.push('-f', 'pretty');
+                    }
+                    if (
+                        line !== undefined &&
+                        !debugArgs.includes('--no-skipped') &&
+                        !debugArgs.includes('--show-skipped') &&
+                        !debugArgs.includes('-k')
+                    ) {
+                        debugArgs.push('--no-skipped');
+                    }
+                    debugArgs.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
+                    debugEnv.PYTHONPATH = process.env.PYTHONPATH
+                        ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
+                        : assetsPath;
+                    debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsFilePath;
+                } catch {
+                    eventsFilePath = undefined;
                 }
-                if (
-                    line !== undefined &&
-                    !debugArgs.includes('--no-skipped') &&
-                    !debugArgs.includes('--show-skipped') &&
-                    !debugArgs.includes('-k')
-                ) {
-                    debugArgs.push('--no-skipped');
-                }
-                debugArgs.push('-f', 'vscode_behave_formatter:VSCodeFormatter');
-                debugEnv.PYTHONPATH = process.env.PYTHONPATH
-                    ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
-                    : assetsPath;
-                debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsFilePath;
-            } catch {
-                eventsFilePath = undefined;
             }
         }
         debugArgs.push(pathArg);
@@ -1753,8 +1792,19 @@ export async function runBehaveForTestRun(
 
         const cwd = workspaceFolder.uri.fsPath;
 
-        // Inject custom formatter for real-time updates
-        const assetsPath = path.join(__dirname, '..', 'assets');
+        // Inject custom formatter for real-time updates after verifying bundled asset exists
+        const bundledFormatter = await resolveBundledBehaveFormatter();
+        if (!bundledFormatter.available) {
+            const message = bundledFormatter.errorMessage || 'Bundled Behave formatter asset is missing.';
+            onDiagnostic?.({
+                kind: 'formatter_import_failure',
+                message,
+                rawDetail: bundledFormatter.formatterPath
+            });
+            onOutput(`[Gherkin PowerTools] ${message}\r\n`);
+            return null;
+        }
+        const assetsPath = bundledFormatter.assetsDir;
         const pathArg = details.args.pop();
 
         // Ensure pretty formatter is still used for stdout if no formatter is specified

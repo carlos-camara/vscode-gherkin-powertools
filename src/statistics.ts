@@ -1,4 +1,6 @@
+import * as fs from 'fs';
 import * as vscode from 'vscode';
+import { logger } from './logger';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
@@ -309,6 +311,41 @@ export function resolveDashboardRules(
     return merged;
 }
 
+/**
+ * Resolves the webview URI for the bundled `assets/vendor/chart.umd.min.js` script,
+ * verifying readability on local `file:` installs so a missing asset degrades cleanly
+ * instead of rendering a broken `<script src>` tag.
+ */
+export async function resolveBundledChartJsUri(
+    extensionUri: vscode.Uri | undefined,
+    webview: Pick<vscode.Webview, 'asWebviewUri'> | undefined
+): Promise<string | undefined> {
+    if (!extensionUri || !webview || typeof webview.asWebviewUri !== 'function') {
+        return undefined;
+    }
+    const chartUri = vscode.Uri.joinPath(extensionUri, 'assets', 'vendor', 'chart.umd.min.js');
+    if (chartUri.scheme === 'file') {
+        let extensionRootExists = false;
+        try {
+            await fs.promises.access(extensionUri.fsPath, fs.constants.R_OK);
+            extensionRootExists = true;
+        } catch {
+            extensionRootExists = false;
+        }
+        if (extensionRootExists) {
+            try {
+                await fs.promises.access(chartUri.fsPath, fs.constants.R_OK);
+            } catch {
+                logger.warn(
+                    `Bundled Chart.js asset is missing or unreadable at "${chartUri.fsPath}". Rendering Health Dashboard without chart script.`
+                );
+                return undefined;
+            }
+        }
+    }
+    return webview.asWebviewUri(chartUri).toString();
+}
+
 export async function showProjectHealthDashboard(
     context: vscode.ExtensionContext,
     graph: WorkspaceGraph,
@@ -395,9 +432,7 @@ export async function showProjectHealthDashboard(
         }
 
         const version = context.extension?.packageJSON?.version || '1.8.9';
-        const chartJsSrc = vendorDir && typeof panel.webview.asWebviewUri === 'function'
-            ? panel.webview.asWebviewUri(vscode.Uri.joinPath(vendorDir, 'chart.umd.min.js')).toString()
-            : undefined;
+        const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
         const cspSource = panel.webview.cspSource || '';
         panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource });
 

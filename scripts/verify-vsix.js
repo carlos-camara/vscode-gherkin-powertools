@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { execSync } = require('child_process');
+const { readZipEntries } = require('./verify-reproducible-build');
 
 const CONFIG = {
     maxCompressedSizeBytes: 5 * 1024 * 1024,   // 5 MB
@@ -118,6 +119,40 @@ function getManifestWalkthroughFiles(pkg) {
     return Array.from(files).sort();
 }
 
+function getDeclaredManifestResourceFiles(pkg) {
+    const files = new Set();
+    const addPath = (raw) => {
+        if (typeof raw === 'string' && raw.trim()) {
+            files.add(`extension/${raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')}`);
+        }
+    };
+    addPath(pkg?.main);
+    addPath(pkg?.icon);
+    for (const lang of pkg?.contributes?.languages || []) {
+        addPath(lang?.configuration);
+    }
+    for (const grammar of pkg?.contributes?.grammars || []) {
+        addPath(grammar?.path);
+    }
+    for (const snippet of pkg?.contributes?.snippets || []) {
+        addPath(snippet?.path);
+    }
+    for (const containers of Object.values(pkg?.contributes?.viewsContainers || {})) {
+        if (Array.isArray(containers)) {
+            for (const container of containers) {
+                addPath(container?.icon);
+            }
+        }
+    }
+    for (const validation of pkg?.contributes?.jsonValidation || []) {
+        addPath(validation?.url);
+    }
+    for (const wtFile of getManifestWalkthroughFiles(pkg)) {
+        files.add(wtFile);
+    }
+    return Array.from(files).sort();
+}
+
 function getAllFiles(dirPath, arrayOfFiles = []) {
     const files = fs.readdirSync(dirPath);
     files.forEach((file) => {
@@ -194,18 +229,19 @@ function findExistingCaseInsensitive(extractedDir, relPath) {
 }
 
 function extractZip(zipPath, targetDir) {
-    if (process.platform === 'win32') {
-        try {
-            execSync(`powershell -NoProfile -NonInteractive -Command "Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${targetDir.replace(/'/g, "''")}' -Force"`, { stdio: 'pipe' });
-        } catch (e) {
-            execSync(`tar -xf "${zipPath}" -C "${targetDir}"`, { stdio: 'pipe' });
+    const resolvedTargetDir = path.resolve(targetDir);
+    const entries = readZipEntries(zipPath);
+    for (const entry of entries) {
+        const safeRel = entry.name.replace(/\\/g, '/');
+        if (safeRel.startsWith('/') || safeRel.split('/').includes('..')) {
+            throw new Error(`Unsafe ZIP entry path (path traversal): ${entry.name}`);
         }
-    } else {
-        try {
-            execSync(`unzip -o -q "${zipPath}" -d "${targetDir}"`, { stdio: 'pipe' });
-        } catch (e) {
-            execSync(`tar -xf "${zipPath}" -C "${targetDir}"`, { stdio: 'pipe' });
+        const outPath = path.resolve(resolvedTargetDir, ...safeRel.split('/'));
+        if (!outPath.startsWith(resolvedTargetDir + path.sep) && outPath !== resolvedTargetDir) {
+            throw new Error(`Unsafe ZIP entry resolves outside target directory: ${entry.name}`);
         }
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, entry.payload);
     }
 }
 
@@ -261,6 +297,18 @@ function auditExtractedDirectory(extractedDir, options = {}) {
                 validation.requiredAssetsCheck.push({ file: wtFile, exists });
                 if (!exists) {
                     addViolation('Missing Walkthrough Asset', wtFile, 'Walkthrough media file declared in package.json contributes.walkthroughs is missing from VSIX');
+                }
+            });
+
+            const declaredResources = getDeclaredManifestResourceFiles(pkg);
+            const wtLower = new Set(manifestWalkthroughFiles.map(f => f.toLowerCase()));
+            declaredResources.forEach((resFile) => {
+                if (wtLower.has(resFile.toLowerCase())) {
+                    return;
+                }
+                const exists = Boolean(findExistingCaseInsensitive(extractedDir, resFile));
+                if (!exists) {
+                    addViolation('Missing Manifest Resource', resFile, 'Resource path declared in package.json is missing from VSIX');
                 }
             });
         } catch (err) {
@@ -526,6 +574,7 @@ module.exports = {
     scanContentForSecrets,
     isHiddenArchivePath,
     getManifestWalkthroughFiles,
+    getDeclaredManifestResourceFiles,
     CONFIG,
     formatBytes
 };
