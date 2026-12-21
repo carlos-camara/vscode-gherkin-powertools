@@ -278,8 +278,11 @@ To ensure high availability of critical services (like file watchers), the initi
 - **Bounded Cancellable Retries**: I/O-bound caches utilize `runWithRetry` with a cancellable backoff timer (`cancellableDelay`), recovering from transient read errors (up to 3 attempts) while immediately clearing timer handles on deactivation.
 - **Cooperative Cancellation & No Late Registrations**: `ExtensionLifecycle` links its cooperative `CancellationToken` to `activate()`, `DeferredBootstrap`, `SymbolCache`, `FeatureCache`, `WorkspaceGraph`, and watcher callbacks.
   Any disposable passed to `register()` after cancellation or disposal is immediately disposed instead of being pushed to `context.subscriptions`.
-- **Degraded Tracking & Visible Essential Failures**: `DeferredBootstrap.getHealthSummary()` and `ExtensionLifecycle.getSnapshot()` track `healthy`, `degraded`, `failed`, `cancelled`, and `disposed` phases.
+- **Degraded Tracking & Visible Essential Failures**: `DeferredBootstrap.getHealthSummary()` and `ExtensionLifecycle.getSnapshot()` track `healthy`, `degraded`, `failed`, `cancelled`, and `disposed` phases plus `ownedDisposableCount`.
   Optional and dependent failures record degraded state without crashing core features, whereas essential failures surface a visible error notification and dispose partially initialized services in LIFO order.
+- **Post-Disposal Guards & Leak Verification**: `deactivate()` clears singleton caches (`clearBehaveProjectConfigCache()`, `clearCaseSensitivityCache()`), detaches stale `configService` references from discovery singletons, and disposes active execution reservations (`disposeAllActiveExecutions()`).
+  `getOrCreateExecutionInspector()` refuses late instantiation once `ExtensionLifecycle` is cancelled or disposed, and `GherkinExecutionSidebar` guards all timers and refreshes with a strict `disposed` flag (`getLifecycleResourceCounts()`).
+  Dedicated lifecycle regression tests (`src/test/suite/extensionLifecycleResourceLeaks.test.ts` and `src/test/suite/memoryRecovery.test.ts`) verify repeated activation/deactivation cycles, mid-indexing and mid-run deactivation, repeated panel open/close cycles, and failure-path cleanup with zero leaked resources or late updates.
 
 ## Workspace Relationship Graph
 
