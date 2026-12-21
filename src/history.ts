@@ -120,8 +120,13 @@ export class MetricsHistory {
                 return this.migrateFromV0(raw, folderUri);
             }
 
-            // If it has a schemaVersion, we can handle it
-            if (raw.schemaVersion === 1) {
+            // If it has a valid schemaVersion 1 structure, use it safely
+            if (
+                raw.schemaVersion === 1 &&
+                raw.branches &&
+                typeof raw.branches === 'object' &&
+                !Array.isArray(raw.branches)
+            ) {
                 return raw as HistorySchemaV1;
             }
 
@@ -146,14 +151,16 @@ export class MetricsHistory {
         const schema = this.createEmptySchema(folderUri);
         const branch = this.getCurrentBranch(folderUri);
 
-        schema.branches[branch] = oldSnapshots.map(s => ({
-            timestamp: s.timestamp,
-            health: s.health,
-            maintainability: s.maintainability,
-            complexity: s.complexity,
-            techDebtTotal: s.techDebtTotal || 0,
-            metricsAlgorithmVersion: '1.0.0' // Explicitly mark old ones
-        }));
+        schema.branches[branch] = oldSnapshots
+            .filter(s => s && typeof s === 'object' && !Array.isArray(s))
+            .map(s => ({
+                timestamp: typeof s.timestamp === 'string' ? s.timestamp : new Date().toISOString(),
+                health: typeof s.health === 'number' && Number.isFinite(s.health) ? s.health : 0,
+                maintainability: typeof s.maintainability === 'number' && Number.isFinite(s.maintainability) ? s.maintainability : 0,
+                complexity: typeof s.complexity === 'number' && Number.isFinite(s.complexity) ? s.complexity : 0,
+                techDebtTotal: typeof s.techDebtTotal === 'number' && Number.isFinite(s.techDebtTotal) ? s.techDebtTotal : 0,
+                metricsAlgorithmVersion: '1.0.0' // Explicitly mark old ones
+            }));
 
         return schema;
     }
