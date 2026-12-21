@@ -51,7 +51,7 @@
 A premium testing environment that eliminates the friction between plain-text `.feature` files and your Python backend logic:
 
 - **Visual Testing Integration:** Run, debug, and trace Python Behave scenarios visually directly from the VS Code sidebar.
-- **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation with O(1) in-memory indexing.
+- **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation with fast in-memory indexing.
 - **Impact-Aware Safe Refactoring:** Natively rename steps across your entire workspace (<kbd>F2</kbd>) and receive automatic alerts when the blast radius is large before committing the change.
 - **Catch Errors Before CI:** Dialect-aware real-time AST linting catches malformed syntax as you type.
 
@@ -100,22 +100,30 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
 *Don't just run your tests. Understand them.* Click the dedicated **Gherkin Execution** icon in the VS Code Activity Bar to monitor live runs and recent session history alongside a shared **Gherkin Execution Inspector** editor tab:
 - **Overview & Interactive Execution Map:** Live pass-rate gauge, active "Now Running" strip, in-session comparison deltas, and hover/focus metric insights (`P50`/`P95` latencies, wall-clock overhead, top bottleneck).
   Includes an adaptive **List / Grid / Features** execution map with sorting, pagination, and `@tag` filters (scaling smoothly to 1,000+ test cases), per-feature breakdown, and **Performance & Bottlenecks** charts with one-click jumps to Python step code and `.feature` scenarios.
-- **Step Execution Timeline:** Smart default to the slowest executed scenario, `Sort` and `Slowest` quick-jump controls, horizontal duration bars with `<1ms` instant markers and slowest-step highlighting, capped **Outline Examples** switcher (`+N more`), enriched skipped/pending states, and one-click navigation to Gherkin steps and Python step implementations.
+- **Step Execution Timeline & Scenario Outline Results:** Smart default to the slowest executed scenario, `Sort` and `Slowest` quick-jump controls, horizontal duration bars with `<1ms` instant markers, and slowest-step highlighting.
+  Includes paginated multi-block **Scenario Outline Results** tables (preserving exact row values and partial selections) with non-causal **Parameter Breakdown** counts, capped **Outline Examples** switcher (`+N more`), enriched skipped/not-executed states, and one-click source jumps.
 - **Failure Inspector & Execution Output:** Automatic root-cause failure clustering (`By Cause | Scenarios`), cleaned runner-free error callouts with direct `ParserError` file/line jumps, and highlighted step trails.
   Also includes collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, an ANSI-safe output drawer, Markdown summary export, and one-click **Rerun / Rerun Failed / Debug** powered by the single native `TestController`.
 
 ---
 
-## 🛠 Capabilities
+## 🛠 Supported Frameworks & Capabilities
 
-Gherkin PowerTools acts in two tiers depending on your project:
+Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Python Behave execution and navigation** so you always know what works out of the box without Python:
 
-### Generic BDD Frameworks (Cucumber, SpecFlow, Playwright)
+| Framework / Environment | Formatting, Grammar, Linting, Folding & Dashboard | Step Navigation, IntelliSense, Refactoring & Test Execution |
+| --- | --- | --- |
+| **Python Behave** (`behave`) | ✅ Full support | ✅ Full support (Test Explorer Run/Debug, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`) |
+| **Other Gherkin Frameworks** (Cucumber, SpecFlow, Reqnroll, Playwright-BDD, etc.) | ✅ Full editor, AST formatting, linting, folding, Health Dashboard & standalone CLI | ❌ Not executed by built-in runner (editor & static analysis only; execution model is adapter-ready for future runners) |
+| **No Python / Restricted Mode** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, debugging & code-mutating refactors blocked safely with clear guidance |
+
+### Universal Gherkin Features (Works Without Python)
 - **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (enabled by default for `.feature` files), and automatically format embedded JSON DocStrings.
 - **Native Editor Experience, TextMate Grammar & Semantic Folding:** Built-in theme-adaptive TextMate syntax highlighting (comments, strings, `<placeholders>`, numbers, tables, `@tags`, and embedded JSON/XML DocStrings), `#` line comments (<kbd>Ctrl+/</kbd>), auto-closing/surrounding pairs, smart auto-indentation, AST-backed folding across 70+ dialects, and workspace `@tag` autocomplete on `@`.
 - **Structural Linting:** Catch malformed scenarios, missing/unused `Scenario Outline` `Examples:` columns (with 1-click Quick Fixes to add missing or remove unused columns), and syntax typos across 70+ spoken languages in real-time, completely ignoring invalid text inside Gherkin DocStrings (`"""`).
 - **Document Outline:** Navigate complex `.feature` structures from the VS Code sidebar.
-- **Gherkin Health Dashboard:** Interactive modern webview to analyze oversized features, tag usage, and architectural anti-patterns with built-in DOM node limits for massive workspaces.
+- **Gherkin Health Dashboard:** Interactive offline webview (vendored Chart.js, strict nonce CSP) to analyze oversized features, tag usage, and architectural anti-patterns with built-in DOM bounds for large workspaces.
+- **Standalone CLI (`@carlos-camara/gherkin-pt`):** Enforce formatting, run the Anti-pattern Engine with `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` parity, export **SARIF 2.1.0** for GitHub Code Scanning or **Markdown** for `$GITHUB_STEP_SUMMARY`, and gate CI builds with `--fail-on`.
 
 ### Exclusive to Python Behave
 - **Context-Aware IntelliSense & Parameter Inlay Hints:** Autocomplete powered by a transactional snapshot model, deterministic Step Definition Identity, recent-usage ranking, tag affinity, and clean ambiguity grouping.
@@ -127,7 +135,6 @@ Gherkin PowerTools acts in two tiers depending on your project:
 - **Test Explorer Integration:** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `○ skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
   Features an automated **Focus Mode** that illuminates the active scenario in the editor and lets you re-run failed scenarios directly from their exception trace nodes.
 - **BDD Anti-pattern Detection Engine:** Instant technical debt diagnostics for unused, ambiguous, or duplicated step definitions. Features Object-based Configuration to dynamically scale heuristic severities (e.g. adjust max sizes per rule).
-- **Standalone CLI (`@carlos-camara/gherkin-pt`):** Enforce formatting, run the Anti-pattern Engine with full `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` parity, export **SARIF 2.1.0** for GitHub Code Scanning or **Markdown** for `$GITHUB_STEP_SUMMARY`, and gate CI builds with `--fail-on`.
   [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html).
   *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
 
@@ -151,6 +158,20 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | `[feature] editor.formatOnType` | `true` | Enabled out of the box via language-scoped defaults for live `\|` / `Enter` table alignment. |
 
 *Visit the **[Configuration Reference](https://carlos-camara.github.io/vscode-gherkin-powertools/configuration.html)** for all available settings.*
+
+---
+
+## ⚠️ Known Limitations & Troubleshooting
+
+- **VS Code & Host Requirements:** Requires VS Code `1.93.0+` (validated against both `1.93.0` and current stable).
+  Virtual workspaces (such as `github.dev`) support editing, formatting, linting, and static navigation, while Behave test execution and debugging require Desktop, WSL, SSH, Dev Containers, or Codespaces ([Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html)).
+- **Execution History & Behave Formatter Scope:** Execution Inspector retains active runs plus the latest 5 completed runs in memory for the current session (bounded logs are never written to disk). Default Behave execution does not emit lifecycle hook durations (`before_scenario`, `after_step`) or step-scoped stdout capture; unavailable metrics are explicitly omitted rather than fabricated.
+- **Debugging Requires Python Extension:** Interactive breakpoint debugging requires the official Microsoft Python extension (`ms-python.python`) in a trusted workspace folder.
+- **Quick Troubleshooting:**
+  - **Missing Python or `behave`:** Static editing, formatting, linting, and the Health Dashboard still work without Python. To run tests, install `behave` in your project environment or set `gherkinPowerTools.behave.execution` / `gherkinPowerTools.behave.localExecutable`, then run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`).
+  - **Indexing or Degraded Startup:** Run **Gherkin PowerTools: Show Indexing Status** to inspect background service readiness and retry failed services cleanly.
+  - **Partial Scenario Outline Runs:** Running a single `Examples:` row or a tag-filtered subset preserves executed rows with measured durations and marks unreached rows as **Not Executed** (`◦`) distinct from **Skipped** (`–`).
+  - See the full **[Troubleshooting Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting.html)** and **[Run & Debug Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html)**.
 
 ---
 ## Support & Contributions
