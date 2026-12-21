@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -73,7 +73,8 @@ jobs:
 
       - name: 📝 Publish Unit Test Results (Linux)
         if: >
-          always() &&
+          !cancelled() &&
+          (success() || failure()) &&
           runner.os == 'Linux' &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
@@ -87,7 +88,8 @@ jobs:
 
       - name: 📝 Publish Unit Test Results (Windows)
         if: >
-          always() &&
+          !cancelled() &&
+          (success() || failure()) &&
           runner.os == 'Windows' &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
@@ -101,7 +103,8 @@ jobs:
 
       - name: 📝 Publish Unit Test Results (macOS)
         if: >
-          always() &&
+          !cancelled() &&
+          (success() || failure()) &&
           runner.os == 'macOS' &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
@@ -134,7 +137,8 @@ jobs:
 
       - name: 📝 Publish Stable Compatibility Results
         if: >
-          always() &&
+          !cancelled() &&
+          (success() || failure()) &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
         # v2

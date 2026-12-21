@@ -22,6 +22,7 @@ const REQUIRED_RELEASE_CHECKS = [
     { id: 'test-quality', label: 'Test quality audit', pattern: /\bnpm run check:test-quality\b/ },
     { id: 'release-gate-policy', label: 'Release quality gate policy', pattern: /\bnpm run check:release-gate\b/ },
     { id: 'reproducible-build-policy', label: 'Clean & reproducible build policy', pattern: /\bnpm run check:reproducible-build\b/ },
+    { id: 'ci-reliability-policy', label: 'GitHub Actions reliability policy', pattern: /\bnpm run check:ci-reliability\b/ },
     { id: 'workflow-policy', label: 'Workflow supply-chain policy', pattern: /\bnpm run check:workflows\b/ },
     { id: 'security-version', label: 'Security policy version check', pattern: /\bnpm run check:security\b/ },
     { id: 'npm-audit', label: 'Production dependency audit', pattern: /\bnpm audit\b[^\n]*--omit=dev/ },
