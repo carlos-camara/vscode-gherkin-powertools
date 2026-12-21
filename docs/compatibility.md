@@ -82,8 +82,11 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 ## Workspace Constraints
 
 - **Multi-Root Workspaces:** Supported. Configuration settings in `.vscode/settings.json` apply to their specific workspace folders.
-- **Paths with Spaces / Unicode Paths:** Supported. The extension uses native URI parsing to properly encode/decode file paths for regex matching and command execution.
-- **Case-Insensitive File Systems:** Supported. The extension uses strict case-insensitive URI normalization (added in v1.8.2) to prevent duplicate index entries or cache misses natively on macOS and Windows.
+- **Paths with Spaces / Unicode Paths:** Supported. The extension uses native URI parsing and segment-level UTF-8 percent-encoding normalization (`src/utils/uriCanonicalizer.ts`) so raw paths, unencoded Unicode URIs, and percent-encoded URIs canonicalize identically across platforms while preserving case sensitivity rules.
+- **Case-Insensitive & Case-Sensitive File Systems:** Supported. `ResourceIdentity` (`src/utils/uriCanonicalizer.ts`) enforces strict case sensitivity on Linux (`linux`) and all remote/virtual schemes (`vscode-remote://`, `vscode-vfs://`).
+  On Windows (`win32`), it applies case-insensitive drive and Unicode folding (`C:\`, `file:///C:/`, `file:///c%3a/`, and UNC hosts), and on macOS (`darwin`) it probes volume-level APFS case sensitivity.
+- **Cross-Platform CI Matrix & Regression Suite:** Every pull request runs the full Extension Host unit/integration suite (`.github/workflows/test.yml`, plus standalone CLI smoke tests) and E2E UI tests (`.github/workflows/e2e.yml`) across `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+  Dedicated regression suites (`crossPlatformRegression.test.ts`, `resourceIdentity.test.ts`, `processExecutionSecurity.test.ts`, and `remoteWorkspaceCompatibility.test.ts`) verify Windows drives and UNC hosts, macOS APFS volume case semantics, Linux case variants, `cp.spawn` argv quoting round-trips, CRLF/LF/BOM formatting, and failure recovery.
 - **Monorepos:** Supported. Configure `gherkinPowerTools.behave.stepGlobs` to point to all sub-directories where steps reside.
 - **Large Workspaces:** Supported. The AST parser and file system watchers are deferred and operate in the background. Ensure `gherkinPowerTools.behave.ignoreGlobs` correctly ignores virtual environments to prevent parsing timeouts.
 - **Massive Documents:** Supported but limited. While typical `.feature` files parse instantly (`<20ms`), auto-generated files exceeding `1MB` or `10,000 scenarios` will cause brief Extension Host UI blocking during parsing. Limit manual editing of generated files over 2MB.
