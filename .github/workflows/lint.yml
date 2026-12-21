@@ -56,6 +56,9 @@ jobs:
       - name: 🚦 Verify Mandatory Release Quality Gate Policy
         run: npm run check:release-gate
 
+      - name: 🔁 Verify Clean & Reproducible Build Policy
+        run: npm run check:reproducible-build
+
       - name: 🧪 Audit Test Quality Policy
         run: npm run check:test-quality
 
