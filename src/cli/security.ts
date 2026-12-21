@@ -562,6 +562,17 @@ export function toSafeReportArtifactPath(rawUri: string, workspaceRoot: string):
         if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
             return sanitizeCliText(rel.replace(/\\/g, '/'));
         }
+        // Handle OS-level symlink aliases such as macOS /var -> /private/var or /tmp -> /private/tmp
+        try {
+            const realRoot = fs.realpathSync(workspaceRoot);
+            const realTarget = fs.realpathSync(fsPath);
+            const realRel = path.relative(realRoot, realTarget);
+            if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+                return sanitizeCliText(realRel.replace(/\\/g, '/'));
+            }
+        } catch {
+            // Fall through when either path does not exist on disk
+        }
     }
     return sanitizeCliText(fsPath.replace(/\\/g, '/'));
 }
