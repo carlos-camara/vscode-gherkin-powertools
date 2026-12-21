@@ -379,10 +379,10 @@ export function classifySidebarAnalysisState(
             isUnsupportedTrust: !isWorkspaceTrusted,
             isNonCleanZeroFailures: true,
             failuresIconKind: 'error',
-            failuresDescription: 'Process error',
+            failuresDescription: 'Process Error',
             failuresTooltip: normalizeRunMetadataText(
-                run.processError?.message ? `Process error: ${run.processError.message.split('\n')[0]}` : '',
-                'The test runner failed with a process error.'
+                run.processError?.message ? `Process Error: ${run.processError.message.split('\n')[0]}` : '',
+                'The test runner failed with a process error. Inspect Execution Output or run Diagnose Workspace.'
             )
         };
     }

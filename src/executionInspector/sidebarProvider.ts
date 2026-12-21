@@ -1,12 +1,19 @@
 import * as vscode from 'vscode';
 import {
     ExecutionRun,
-    ExecutionRunStatus,
+    ExecutionStatusSpec,
     computeExecutionAvailability,
     computeExecutionCounts,
     computeRunDurationMs,
+    formatBoundedDisplayLabel,
     formatDurationMs,
     formatExecutionFingerprintSummary,
+    getExecutionStatusSpec,
+    getRunStatusDescription,
+    getRunStatusLabel,
+    getRunStatusSpec,
+    getRunStatusSymbol,
+    getStatusDescription,
     isTerminalRunStatus
 } from './models';
 import { ExecutionResultStore } from './store';
@@ -48,51 +55,14 @@ export class ExecutionSidebarItem extends vscode.TreeItem {
     }
 }
 
-function getRunStatusIcon(status: ExecutionRunStatus): vscode.ThemeIcon {
-    switch (status) {
-        case 'starting':
-        case 'running':
-            return new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('testing.iconQueued'));
-        case 'passed':
-            return new vscode.ThemeIcon('pass-filled', new vscode.ThemeColor('testing.iconPassed'));
-        case 'failed':
-        case 'errored':
-            return new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'));
-        case 'cancelled':
-            return new vscode.ThemeIcon('circle-slash', new vscode.ThemeColor('testing.iconSkipped'));
-    }
+function toThemeIcon(spec: ExecutionStatusSpec): vscode.ThemeIcon {
+    return spec.themeColor
+        ? new vscode.ThemeIcon(spec.codicon, new vscode.ThemeColor(spec.themeColor))
+        : new vscode.ThemeIcon(spec.codicon);
 }
 
-function getRunStatusSymbol(status: ExecutionRunStatus): string {
-    switch (status) {
-        case 'starting':
-        case 'running':
-            return '●';
-        case 'passed':
-            return '✓';
-        case 'failed':
-        case 'errored':
-            return '✗';
-        case 'cancelled':
-            return '⊘';
-    }
-}
-
-function formatRunStatusLabel(status: ExecutionRunStatus): string {
-    switch (status) {
-        case 'starting':
-            return 'Starting';
-        case 'running':
-            return 'Running';
-        case 'passed':
-            return 'Passed';
-        case 'failed':
-            return 'Failed';
-        case 'errored':
-            return 'Process Error';
-        case 'cancelled':
-            return 'Cancelled';
-    }
+function getRunStatusIcon(status: unknown): vscode.ThemeIcon {
+    return toThemeIcon(getRunStatusSpec(status));
 }
 
 /**
@@ -139,14 +109,16 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         const availability = computeExecutionAvailability(run);
         const failedTotal = counts.failedTotal;
         const elapsedMs = computeRunDurationMs(run);
-        const safeRunName = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
-        const safeFramework = normalizeRunMetadataText(run.framework, 'Unknown');
-        const safeMode = normalizeRunMetadataText(run.mode, 'run');
+        const safeRunNameFull = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
+        const safeRunName = formatBoundedDisplayLabel(safeRunNameFull, 72, `Run #${run.sequenceNumber}`);
+        const safeFramework = formatBoundedDisplayLabel(run.framework, 48, 'Unknown');
+        const safeMode = formatBoundedDisplayLabel(run.mode, 24, 'run');
+        const runStatusLabelText = getRunStatusLabel(run.status);
 
         const items: ExecutionSidebarItem[] = [
             new ExecutionSidebarItem(safeRunName, {
-                description: formatRunStatusLabel(run.status),
-                tooltip: `${safeRunName} — Run #${run.sequenceNumber} (${safeFramework}, ${safeMode})`,
+                description: runStatusLabelText,
+                tooltip: `${formatBoundedDisplayLabel(safeRunNameFull, 240, safeRunName)} (Run #${run.sequenceNumber}, ${safeFramework}, ${safeMode}): ${getRunStatusDescription(run.status)}`,
                 iconPath: getRunStatusIcon(run.status),
                 command: {
                     command: 'gherkinPowerTools.execution.openInspector',
@@ -198,9 +170,9 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             );
             items.push(
                 new ExecutionSidebarItem('Process Error', {
-                    description: firstErrLine,
-                    tooltip: firstErrLine,
-                    iconPath: new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed')),
+                    description: formatBoundedDisplayLabel(firstErrLine, 96, 'Execution process failed without diagnostic output.'),
+                    tooltip: `${formatBoundedDisplayLabel(firstErrLine, 300, 'Execution process failed without diagnostic output.')} Open Failures or Execution Output to inspect details.`,
+                    iconPath: toThemeIcon(getRunStatusSpec('errored')),
                     command: {
                         command: 'gherkinPowerTools.execution.showFailures',
                         title: 'Show Process Error Details'
@@ -221,12 +193,16 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
         }
 
         if (run.workspaceName) {
-            items.push(
-                new ExecutionSidebarItem('Workspace', {
-                    description: run.workspaceName,
-                    iconPath: new vscode.ThemeIcon('folder')
-                })
-            );
+            const safeWorkspaceFull = normalizeRunMetadataText(run.workspaceName, '');
+            if (safeWorkspaceFull) {
+                items.push(
+                    new ExecutionSidebarItem('Workspace', {
+                        description: formatBoundedDisplayLabel(safeWorkspaceFull, 48, safeWorkspaceFull),
+                        tooltip: formatBoundedDisplayLabel(safeWorkspaceFull, 200, safeWorkspaceFull),
+                        iconPath: new vscode.ThemeIcon('folder')
+                    })
+                );
+            }
         }
 
         const scopeTooltip = counts.total === 0
@@ -256,7 +232,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             }),
             new ExecutionSidebarItem('Passed', {
                 description: String(counts.passed),
-                iconPath: new vscode.ThemeIcon('pass', new vscode.ThemeColor('testing.iconPassed'))
+                tooltip: `${counts.passed} passed: ${getStatusDescription('passed')}`,
+                iconPath: toThemeIcon(getExecutionStatusSpec('passed'))
             })
         );
 
@@ -264,8 +241,11 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Failed', {
                     description: String(failedTotal),
+                    tooltip: failedTotal > 0
+                        ? `${failedTotal} failed or errored: ${getStatusDescription('failed')} Click to inspect failures.`
+                        : '0 failed scenarios in this run.',
                     iconPath: failedTotal > 0
-                        ? new vscode.ThemeIcon('error', new vscode.ThemeColor('testing.iconFailed'))
+                        ? toThemeIcon(getExecutionStatusSpec('failed'))
                         : new vscode.ThemeIcon('error'),
                     command: failedTotal > 0
                         ? { command: 'gherkinPowerTools.execution.showFailures', title: 'Show Execution Failures' }
@@ -278,7 +258,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Running', {
                     description: String(counts.running),
-                    iconPath: new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('testing.iconQueued'))
+                    tooltip: `${counts.running} running: ${getStatusDescription('running')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('running'))
                 })
             );
         }
@@ -287,7 +268,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Pending', {
                     description: String(counts.pending),
-                    iconPath: new vscode.ThemeIcon('clock')
+                    tooltip: `${counts.pending} pending: ${getStatusDescription('pending')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('pending'))
                 })
             );
         }
@@ -296,7 +278,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Skipped', {
                     description: String(counts.skipped),
-                    iconPath: new vscode.ThemeIcon('debug-step-over', new vscode.ThemeColor('testing.iconSkipped'))
+                    tooltip: `${counts.skipped} skipped: ${getStatusDescription('skipped')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('skipped'))
                 })
             );
         }
@@ -305,7 +288,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Not Executed', {
                     description: String(counts.notExecuted),
-                    iconPath: new vscode.ThemeIcon('circle-outline')
+                    tooltip: `${counts.notExecuted} not executed: ${getStatusDescription('not_executed')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('not_executed'))
                 })
             );
         }
@@ -314,7 +298,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Unknown', {
                     description: String(counts.unknown),
-                    iconPath: new vscode.ThemeIcon('question', new vscode.ThemeColor('testing.iconQueued'))
+                    tooltip: `${counts.unknown} unknown: ${getStatusDescription('unknown')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('unknown'))
                 })
             );
         }
@@ -323,7 +308,8 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
             items.push(
                 new ExecutionSidebarItem('Cancelled', {
                     description: String(counts.cancelled),
-                    iconPath: new vscode.ThemeIcon('circle-slash')
+                    tooltip: `${counts.cancelled} cancelled: ${getStatusDescription('cancelled')}`,
+                    iconPath: toThemeIcon(getExecutionStatusSpec('cancelled'))
                 })
             );
         }
@@ -584,30 +570,32 @@ export class RecentExecutionsTreeProvider implements vscode.TreeDataProvider<Exe
             ? formatDurationMs(run.durationMs)
             : 'running…';
         const symbol = getRunStatusSymbol(run.status);
-        const label = `${symbol} Run #${run.sequenceNumber} — ${durationText}`;
+        const label = `${symbol} Run #${run.sequenceNumber} · ${durationText}`;
 
-        const safeRunName = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
-        const safeFramework = normalizeRunMetadataText(run.framework, 'Unknown');
-        const safeMode = normalizeRunMetadataText(run.mode, 'run');
+        const safeRunNameFull = normalizeRunMetadataText(run.name, `Run #${run.sequenceNumber}`);
+        const safeRunName = formatBoundedDisplayLabel(safeRunNameFull, 64, `Run #${run.sequenceNumber}`);
+        const safeFramework = formatBoundedDisplayLabel(run.framework, 48, 'Unknown');
+        const safeMode = formatBoundedDisplayLabel(run.mode, 24, 'run');
+        const safeWorkspace = run.workspaceName ? formatBoundedDisplayLabel(run.workspaceName, 36, '') : '';
 
         const descParts: string[] = [];
         if (isSelected) {
             descParts.push('Inspecting');
         }
         descParts.push(safeRunName);
-        if (run.workspaceName) {
-            descParts.push(run.workspaceName);
+        if (safeWorkspace) {
+            descParts.push(safeWorkspace);
         }
 
         const startedAt = new Date(run.startTime).toLocaleTimeString();
         const tooltip = new vscode.MarkdownString();
         tooltip.supportHtml = false;
         tooltip.isTrusted = false;
-        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${escapeMarkdownText(safeRunName)}**\n\n`);
-        tooltip.appendMarkdown(`- **Status:** ${escapeMarkdownText(formatRunStatusLabel(run.status))}\n`);
+        tooltip.appendMarkdown(`**Run #${run.sequenceNumber}: ${escapeMarkdownText(formatBoundedDisplayLabel(safeRunNameFull, 200, safeRunName))}**\n\n`);
+        tooltip.appendMarkdown(`- **Status:** ${escapeMarkdownText(getRunStatusLabel(run.status))}\n`);
         tooltip.appendMarkdown(`- **Framework:** ${escapeMarkdownText(safeFramework)} (${escapeMarkdownText(safeMode)})\n`);
-        if (run.workspaceName) {
-            tooltip.appendMarkdown(`- **Workspace:** ${escapeMarkdownText(run.workspaceName)}\n`);
+        if (safeWorkspace) {
+            tooltip.appendMarkdown(`- **Workspace:** ${escapeMarkdownText(formatBoundedDisplayLabel(run.workspaceName, 120, safeWorkspace))}\n`);
         }
         tooltip.appendMarkdown(`- **Started:** ${startedAt}\n`);
         tooltip.appendMarkdown(`- **Duration:** ${durationText}\n`);

@@ -860,7 +860,7 @@
           {
             "id": "execution",
             "title": "Execute Behave Tests",
-            "description": "Run and Edit your features directly from the Test Explorer. [Open Test Explorer](command:workbench.view.testing.focus)",
+            "description": "Run and Debug your features directly from the Test Explorer. [Open Test Explorer](command:workbench.view.testing.focus)",
             "media": {
               "markdown": "assets/walkthrough/8_execution.md"
             },

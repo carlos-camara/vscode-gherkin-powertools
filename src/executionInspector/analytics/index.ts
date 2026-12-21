@@ -40,6 +40,11 @@ import {
     getComparableRuns,
     resolveBaselineRun
 } from './comparison';
+import {
+    formatBoundedDisplayLabel,
+    getRunStatusLabel,
+    getRunStatusSymbol
+} from '../vocabulary';
 
 /**
  * Evaluates feature availability across declared framework capabilities and
@@ -231,8 +236,11 @@ export function formatExecutionSummaryMarkdown(
     const perf = computePerformanceSummary(run, 5);
     const clusters = computeFailureClusters(run);
     const availability = computeExecutionAvailability(run);
-    const runName = (run.name || '').trim() || 'Unnamed Execution';
-    const frameworkName = (run.framework || '').trim() || 'Unknown';
+    const runName = formatBoundedDisplayLabel(run.name, 140, 'Unnamed Execution');
+    const frameworkName = formatBoundedDisplayLabel(run.framework, 64, 'Unknown');
+    const safeMode = formatBoundedDisplayLabel(run.mode, 24, 'run');
+    const safeWorkspace = run.workspaceName ? formatBoundedDisplayLabel(run.workspaceName, 80, '') : '';
+    const statusText = `${getRunStatusSymbol(run.status)} ${getRunStatusLabel(run.status)}`;
     const passRate = counts.passRatePercent !== undefined
         ? `${counts.passRatePercent.toFixed(1)}%`
         : (counts.total === 0 ? '— (no test cases selected)' : '— (0 executed)');
@@ -270,9 +278,9 @@ export function formatExecutionSummaryMarkdown(
     countParts.push(scopeParts.join(' · '));
 
     const lines: string[] = [
-        `## Gherkin Execution Summary — Run #${run.sequenceNumber} (${runName})`,
+        `## Gherkin Execution Summary: Run #${run.sequenceNumber} (${runName})`,
         '',
-        `- **Status:** ${run.status.toUpperCase()} | **Framework:** ${frameworkName}${run.fingerprint?.frameworkVersion ? ` ${run.fingerprint.frameworkVersion}` : ''} (${run.mode})${run.workspaceName ? ` | **Workspace:** ${run.workspaceName}` : ''}`,
+        `- **Status:** ${statusText} | **Framework:** ${frameworkName}${run.fingerprint?.frameworkVersion ? ` ${run.fingerprint.frameworkVersion}` : ''} (${safeMode})${safeWorkspace ? ` | **Workspace:** ${safeWorkspace}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
@@ -357,7 +365,9 @@ export function formatExecutionSummaryMarkdown(
     if (perf.slowestSteps.length > 0) {
         lines.push('', '### Slowest Steps');
         for (const st of perf.slowestSteps.slice(0, 5)) {
-            lines.push(`- **${formatDurationMs(st.durationMs)}** — \`${st.stepText}\` *(${st.scenarioName})*`);
+            const safeStep = formatBoundedDisplayLabel(st.stepText, 140, 'Unnamed Step');
+            const safeScenario = formatBoundedDisplayLabel(st.scenarioName, 120, 'Unnamed Scenario');
+            lines.push(`- **${formatDurationMs(st.durationMs)}** (\`${safeStep}\` in *${safeScenario}*)`);
         }
     }
 
