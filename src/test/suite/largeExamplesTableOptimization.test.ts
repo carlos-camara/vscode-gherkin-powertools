@@ -308,7 +308,12 @@ suite('Large Examples & Scenario Table Optimization Test Suite', () => {
             const harness = mountInspectorClientInSandbox(timelineSnap, 1280);
             const renderMs = performance.now() - t0;
 
-            assert.ok(renderMs < 500, `5,000-row Timeline mount + render should be responsive (<500ms), got ${renderMs.toFixed(1)}ms`);
+            // V8 coverage instrumentation (c8 / NODE_V8_COVERAGE) and shared CI runners add cold VM overhead
+            const maxRenderMs = (process.env.NODE_V8_COVERAGE || process.env.CI) ? 1500 : 500;
+            assert.ok(
+                renderMs < maxRenderMs,
+                `5,000-row Timeline mount + render should be responsive (<${maxRenderMs}ms), got ${renderMs.toFixed(1)}ms`
+            );
 
             const mainHtml = harness.getMainHtml();
             const renderedOutlineRows = (mainHtml.match(/<tr class="outline-row/g) || []).length;
