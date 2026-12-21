@@ -77,16 +77,16 @@ Gherkin PowerTools strictly adheres to VS Code's **Workspace Trust** model to ke
 
 | Capability | Status in Restricted Mode | Rationale |
 |---|---|---|
-| **Syntax Highlighting** | âœ… Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
-| **Semantic Folding & Native Editing** | âœ… Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
-| **Document Formatting** | âœ… Available | Completely safe, relies on static AST rules without executing workspace code. |
-| **Gherkin Linter & Diagnostics** | âœ… Available | Safe static parsing to detect structural typos and missing colons. |
-| **Behave Step Discovery** | âœ… Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
-| **Create Step Definition** | âŒ Disabled | Generating Python code is restricted. Quick Fixes will show as disabled. |
-| **Batch Create Definitions** | âŒ Disabled | Creating bulk Python definitions requires trust. |
-| **Rename Step** | âŒ Disabled | Renaming steps mutates Python code. |
-| **Extract Step** | âŒ Disabled | Refactoring into Python definitions requires trust. |
-| **Run & Debug Behave** | âŒ Disabled | Executing test commands requires trust. |
+| **Syntax Highlighting** | ✅ Available | Completely safe, relies on the built-in TextMate grammar and static editor decorations without executing workspace code. |
+| **Semantic Folding & Native Editing** | ✅ Available | Safe static AST folding and `language-configuration.json` rules (`#` comments, auto-closing pairs, auto-indent). |
+| **Document Formatting** | ✅ Available | Completely safe, relies on static AST rules without executing workspace code. |
+| **Gherkin Linter & Diagnostics** | ✅ Available | Safe static parsing to detect structural typos and missing colons. |
+| **Behave Step Discovery** | ✅ Available | Safe static Python AST parsing (does not `import` or execute your Python files). |
+| **Create Step Definition** | ❌ Disabled | Generating Python code is restricted. Quick Fixes will show as disabled. |
+| **Batch Create Definitions** | ❌ Disabled | Creating bulk Python definitions requires trust. |
+| **Rename Step** | ❌ Disabled | Renaming steps mutates Python code. |
+| **Extract Step** | ❌ Disabled | Refactoring into Python definitions requires trust. |
+| **Run & Debug Behave** | ❌ Disabled | Executing test commands requires trust. |
 
 Disabled actions will display a clean, native VS Code tooltip or a notification containing a "Manage Workspace Trust" button, ensuring you are never left guessing why a capability is unavailable.
 

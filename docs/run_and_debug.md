@@ -40,7 +40,7 @@ You can run your tests at any level of granularity:
 
 Version 1.7.8 introduced the ability to run or debug specific data rows within a `Scenario Outline`. You will see "Run" and "Debug" icons directly in the editor's gutter for each row under the `Examples:` table. This allows you to isolate and test specific datasets without running the entire matrix.
 
-- **Exact Selection & Exclusions:** Test Explorer filters and exclusions (`request.exclude`) run only the non-excluded scenarios or example rowsâ€”never silently broadening to a parent feature or outline.
+- **Exact Selection & Exclusions:** Test Explorer filters and exclusions (`request.exclude`) run only the non-excluded scenarios or example rows—never silently broadening to a parent feature or outline.
 - **Single-Target Debugging:** Debugging supports a single feature, scenario, or example row at a time; multi-select or grouped `Examples:` table debug requests explain why they are unavailable rather than expanding to the full outline.
 - **Deleted & Stale Targets:** Reruns from Test Explorer, editor commands, or Execution Inspector history re-validate source files on disk and explain cleanly if a file was deleted or a scenario line moved instead of running the wrong scope.
 
@@ -89,10 +89,10 @@ sequenceDiagram
 
 ### Inline Step Duration Badges (Live Performance Lens)
 As each step completes during a Test Explorer **Run**, Gherkin PowerTools displays a subtle inline duration badge at the end of the executed step line in your `.feature` editor:
-- Passed step: `âœ“ 14ms`
-- Slow step (exceeding `gherkinPowerTools.execution.slowStepThresholdMs`, default `1000` ms): `âœ“ 1.85s ðŸ¢`
-- Failed step: `âœ— 310ms`
-- Skipped step: `â—‹ skipped`
+- Passed step: `✓ 14ms`
+- Slow step (exceeding `gherkinPowerTools.execution.slowStepThresholdMs`, default `1000` ms): `✓ 1.85s 🐢`
+- Failed step: `✗ 310ms`
+- Skipped step: `○ skipped`
 
 Badges automatically clear when you start a new run or edit the `.feature` file, and can be toggled with `gherkinPowerTools.execution.showStepDurations`.
 
@@ -212,7 +212,7 @@ stack-trace links, and Test Explorer navigation.
 
 ## Gherkin Execution Inspector
 
-> *Execution Intelligence â€” Don't just run your tests. Understand them.*
+> *Execution Intelligence — Don't just run your tests. Understand them.*
 
 Gherkin Execution Inspector complements the native VS Code **Testing** view and the **Gherkin Health Dashboard** with a dedicated real-time execution analytics workspace directly inside Visual Studio Code. It never launches duplicate test processes: every run and debug session started from the native Test Explorer streams normalized events into a single shared in-memory `ExecutionResultStore`.
 
@@ -235,7 +235,7 @@ flowchart LR
     TE["Native VS Code Testing View\n(GherkinTestController)"] -->|"Behave Run / Debug"| AD["BehaveEventNormalizer\n(assets/vscode_behave_formatter.py)"]
     AD -->|"NormalizedExecutionEvent"| ST["ExecutionResultStore\n(Active + latest 5 runs)"]
     ST --> SB["Gherkin Execution Sidebar\n(3 Native TreeViews)"]
-    ST --> WV["Gherkin Execution Inspector\n(Overview Â· Timeline Â· Failures)"]
+    ST --> WV["Gherkin Execution Inspector\n(Overview · Timeline · Failures)"]
     SC["SymbolCache"] -.->|"Fallback step lookup"| WV
     WV -.->|"Rerun / Debug"| TE
 ```
@@ -270,7 +270,7 @@ All in-page interactions preserve your scroll position automatically, and the to
     Includes **Wall-Clock** overhead, **Latency** (`P50` / `P95`), **Top Bottleneck**, hover/focus popovers, **Rerun / Rerun Failed**, and **Copy Summary** (Markdown).
   - **Execution Map:** Adaptive **List | Grid | Features** views (readable scenario cards for compact sets and dense squircle cells for suites of 1,000+ cases) with pagination and per-view page-size selectors (`20/40/80/160`, `100/200/500`, `5/10/20`).
     Supports quick sort (`Order`, `Slowest`, `Failures first`, `Name`), status chips, instant search (`/`), hover popovers, slowest-scenario amber marker, and toggleable `@tag` filters.
-  - **Failed Scenarios:** Collapsible, paginated summary with a **`By Cause | Scenarios`** toggle, amber vs red distinction for parse/runner errors vs assertion failures, semantic step-count badges (`passed âœ“`, `failed âœ—`, `skipped`), cleaned exception headlines, and inline **Source**, **Rerun**, and **Debug** actions.
+  - **Failed Scenarios:** Collapsible, paginated summary with a **`By Cause | Scenarios`** toggle, amber vs red distinction for parse/runner errors vs assertion failures, semantic step-count badges (`passed ✓`, `failed ✗`, `skipped`), cleaned exception headlines, and inline **Source**, **Rerun**, and **Debug** actions.
   - **Feature Breakdown:** Collapsible, paginated per-feature health rows with sort options (`Default`, `Failures first`, `Slowest`, `Pass rate`, `Name`), pass-rate bars, durations, toggleable map filtering, and one-click `.feature` source navigation.
   - **Performance & Bottlenecks:** Collapsible three-way switcher (**Total Cost**, **Scenarios**, **Steps**) with ranked color-coded horizontal bars, info popover legend, Python step-implementation **`</>`** source jumps in **Total Cost** and **Steps**, and `.feature` scenario source jumps in **Scenarios**.
 - **Timeline Tab:**
@@ -279,9 +279,9 @@ All in-page interactions preserve your scroll position automatically, and the to
   - **Scenario Outline Results & Historical Snapshot Fidelity:** Every `Examples:` row preserves its exact source line, block index, row index, and unescaped cell values (including duplicate rows, escaped pipes `\|`, backslashes `\\`, newlines `\n`, Unicode, and blank cells) across AST discovery, `BehaveEventNormalizer`, `ExecutionResultStore`, analytics, and webview rendering.
     Editing or deleting a `.feature` file after a run leaves historical row values intact, flags stale or deleted source freshness explicitly, clamps shifted line navigation safely, and refuses to broaden reruns.
   - **Scenario Outline Parameter Breakdown:** Descriptive outcome counts grouped by any structured `Examples:` parameter column, displaying explicit sample sizes (`n`), small-sample indicators (`n < 3`), and missing/blank parameter counts without causal claims. Clicking any parameter value reuses the existing table search filter so counts always reconcile with the visible rows.
-  - **Step Execution Timeline:** Horizontal duration bars with quarter gridlines (using recorded timestamps or sequential duration view), `<1ms` instant step markers, keyword highlighting, slowest-step badge, `Step N of M` position badge, `â†‘`/`â†“` keyboard navigation, enriched skipped/pending explanations, info popover, and **Step Inspector** source actions.
+  - **Step Execution Timeline:** Horizontal duration bars with quarter gridlines (using recorded timestamps or sequential duration view), `<1ms` instant step markers, keyword highlighting, slowest-step badge, `Step N of M` position badge, `↑`/`↓` keyboard navigation, enriched skipped/pending explanations, info popover, and **Step Inspector** source actions.
 - **Failures Tab:**
-  - Automatic **Root-Cause Failure Clustering** (`NÃ—` groups) + **Regressions** filter, **Process Error** badges for runner-level failures, cleaned runner-free error callouts with direct `ParserError` file/line jumps, shared root-cause banners, and `â†‘`/`â†“` keyboard navigation.
+  - Automatic **Root-Cause Failure Clustering** (`N×` groups) + **Regressions** filter, **Process Error** badges for runner-level failures, cleaned runner-free error callouts with direct `ParserError` file/line jumps, shared root-cause banners, and `↑`/`↓` keyboard navigation.
   - Interactive **Step Trail**, **Expected vs Actual** diffs when reported, collapsible **Stack Trace** with clickable frames and inline **Copy Stack**, deduplicated source navigation buttons, and **Rerun / Debug** via `GherkinTestController`.
 - **Execution Output Drawer:** Collapsible, searchable, ANSI-stripped output viewer supporting **Complete Run** and always-interactive **Selected Scenario** scopes (clearly explaining when no scenario-scoped output was emitted).
   Includes a collapsible **Late Diagnostics** log whenever late or out-of-order events arrive after a terminal transition, plus a **VS Code Output** shortcut to VS Code's native Test Results panel.
@@ -294,16 +294,16 @@ Sidebar views, the Execution Inspector webview, and Markdown summaries share one
 
 | Status | Symbol | Meaning |
 | --- | :---: | --- |
-| **Passed** | `âœ“` | Executed and passed. |
-| **Failed** | `âœ—` | Executed and failed an assertion or step check. |
+| **Passed** | `✓` | Executed and passed. |
+| **Failed** | `✗` | Executed and failed an assertion or step check. |
 | **Process Error** / **Error** | `!` | Runner process, parser, or lifecycle hook failed before or outside normal steps. |
-| **Starting** / **Running** | `â—` | Runner is initializing or currently executing. |
-| **Pending** | `â—‹` | Queued to execute in the active run. |
-| **Skipped** | `â€“` | Explicitly skipped by a tag filter, lifecycle hook, or runner rule. |
-| **Not Executed** | `â—¦` | Selected for the run, but never reached before execution ended. |
-| **Unknown** | `â—Œ` | Outcome could not be confirmed by the runner or status token is unrecognized. |
-| **Cancelled** | `âŠ˜` | Stopped before completion after the run was cancelled. |
-| **Undefined** / **Ambiguous** | `?` / `â‰ˆ` | No matching step definition or multiple matching step definitions found. |
+| **Starting** / **Running** | `●` | Runner is initializing or currently executing. |
+| **Pending** | `○` | Queued to execute in the active run. |
+| **Skipped** | `–` | Explicitly skipped by a tag filter, lifecycle hook, or runner rule. |
+| **Not Executed** | `◦` | Selected for the run, but never reached before execution ended. |
+| **Unknown** | `◌` | Outcome could not be confirmed by the runner or status token is unrecognized. |
+| **Cancelled** | `⊘` | Stopped before completion after the run was cancelled. |
+| **Undefined** / **Ambiguous** | `?` / `≈` | No matching step definition or multiple matching step definitions found. |
 
 Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `Soit`) are always preserved verbatim in step labels, timelines, and Markdown summaries while VS Code UI labels stay consistent across surfaces.
 
@@ -315,7 +315,7 @@ Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `So
 
 ### Framework Compatibility, Privacy & Known Limitations
 
-- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` modelsâ€”ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
+- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
 - **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables. Output buffers are size-bounded in memory and never persisted to disk.
 - **Known Limitations (v1.8.9):**
   - Execution history is retained in memory for the current VS Code session (latest 5 completed runs plus any active runs).

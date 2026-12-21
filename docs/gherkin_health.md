@@ -114,7 +114,7 @@ To help you monitor your project's quality over time, the Gherkin Health Dashboa
 
 Each time you generate the dashboard, a lightweight snapshot is recorded. The dashboard features:
 - **Evolution Charts**: A line chart visualizing how your Overall Health, Maintainability, and Complexity change over time.
-- **Delta Indicators**: Quick visual cues (e.g., `+5% â†‘` / `-5% â†“`) showing improvements or regressions compared to the previous dashboard run.
+- **Delta Indicators**: Quick visual cues (e.g., `+5% ↑` / `-5% ↓`) showing improvements or regressions compared to the previous dashboard run.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="680" />
@@ -143,7 +143,7 @@ You can manage your historical data using the Command Palette:
 
 In addition to the global dashboard, the extension provides inline analytics for tags via Hover.
 
-Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calculate how many Scenarios and `Scenario Outline` Example rows that tag affects across your entire workspace â€” and inspect matching `environment.py` `@fixture` and `before_tag`/`after_tag` hooks (with docstrings and `F12` Go to Definition links).
+Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calculate how many Scenarios and `Scenario Outline` Example rows that tag affects across your entire workspace — and inspect matching `environment.py` `@fixture` and `before_tag`/`after_tag` hooks (with docstrings and `F12` Go to Definition links).
 
 This helps you understand the "blast radius" of executing a specific tag before you push code to CI.
 
