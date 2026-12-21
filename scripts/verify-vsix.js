@@ -118,6 +118,40 @@ function getManifestWalkthroughFiles(pkg) {
     return Array.from(files).sort();
 }
 
+function getDeclaredManifestResourceFiles(pkg) {
+    const files = new Set();
+    const addPath = (raw) => {
+        if (typeof raw === 'string' && raw.trim()) {
+            files.add(`extension/${raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')}`);
+        }
+    };
+    addPath(pkg?.main);
+    addPath(pkg?.icon);
+    for (const lang of pkg?.contributes?.languages || []) {
+        addPath(lang?.configuration);
+    }
+    for (const grammar of pkg?.contributes?.grammars || []) {
+        addPath(grammar?.path);
+    }
+    for (const snippet of pkg?.contributes?.snippets || []) {
+        addPath(snippet?.path);
+    }
+    for (const containers of Object.values(pkg?.contributes?.viewsContainers || {})) {
+        if (Array.isArray(containers)) {
+            for (const container of containers) {
+                addPath(container?.icon);
+            }
+        }
+    }
+    for (const validation of pkg?.contributes?.jsonValidation || []) {
+        addPath(validation?.url);
+    }
+    for (const wtFile of getManifestWalkthroughFiles(pkg)) {
+        files.add(wtFile);
+    }
+    return Array.from(files).sort();
+}
+
 function getAllFiles(dirPath, arrayOfFiles = []) {
     const files = fs.readdirSync(dirPath);
     files.forEach((file) => {
@@ -261,6 +295,18 @@ function auditExtractedDirectory(extractedDir, options = {}) {
                 validation.requiredAssetsCheck.push({ file: wtFile, exists });
                 if (!exists) {
                     addViolation('Missing Walkthrough Asset', wtFile, 'Walkthrough media file declared in package.json contributes.walkthroughs is missing from VSIX');
+                }
+            });
+
+            const declaredResources = getDeclaredManifestResourceFiles(pkg);
+            const wtLower = new Set(manifestWalkthroughFiles.map(f => f.toLowerCase()));
+            declaredResources.forEach((resFile) => {
+                if (wtLower.has(resFile.toLowerCase())) {
+                    return;
+                }
+                const exists = Boolean(findExistingCaseInsensitive(extractedDir, resFile));
+                if (!exists) {
+                    addViolation('Missing Manifest Resource', resFile, 'Resource path declared in package.json is missing from VSIX');
                 }
             });
         } catch (err) {
@@ -526,6 +572,7 @@ module.exports = {
     scanContentForSecrets,
     isHiddenArchivePath,
     getManifestWalkthroughFiles,
+    getDeclaredManifestResourceFiles,
     CONFIG,
     formatBytes
 };

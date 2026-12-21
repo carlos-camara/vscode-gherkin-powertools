@@ -175,11 +175,23 @@ Coverage reporting and other QA gates are handled by these rigorously pinned act
 
 ## 📦 Packaging
 
-To verify that the built VSIX package contains only expected files, doesn't leak secrets, and doesn't exceed maximum size limitations:
+To verify that the built VSIX package contains only expected files, includes every resource declared in `package.json`, doesn't leak secrets, and doesn't exceed maximum size limitations:
 
 ```bash
 npm run verify:vsix
 ```
+
+### Validating Bundled Resources & Clean-Profile Installation
+
+To confirm the packaged `.vsix` runs independently of the source tree (including icons, JSON schemas, TextMate grammar, offline `assets/vendor/chart.umd.min.js`, walkthrough media, and `assets/vscode_behave_formatter.py`), install it into a clean isolated VS Code profile (for example under a directory containing spaces):
+
+```bash
+npx vsce package --out /tmp/gherkin-powertools.vsix
+code --user-data-dir "/tmp/clean profile/user data" --extensions-dir "/tmp/clean profile/my extensions" --install-extension /tmp/gherkin-powertools.vsix --force
+code --user-data-dir "/tmp/clean profile/user data" --extensions-dir "/tmp/clean profile/my extensions" --list-extensions --show-versions
+```
+
+Automated coverage for packaged VSIX archives, missing-asset fallbacks (`resolveBundledBehaveFormatter`, `resolveBundledChartJsUri`), paths with spaces, and isolated profile installation lives in `src/test/suite/packagedResourcesValidation.test.ts`.
 
 ### Clean & Reproducible Builds
 
