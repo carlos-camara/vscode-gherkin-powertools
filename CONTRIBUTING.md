@@ -112,6 +112,7 @@ npm run check:workflows
 npm run check:test-quality
 npm run check:release-gate
 npm run check:reproducible-build
+npm run check:ci-reliability
 ```
 
 ### Coverage & Test Quality Matrix
@@ -170,6 +171,14 @@ This guarantees that the exact execution logic cannot be silently altered by an 
 - If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally—the same check is also enforced automatically in CI via `.github/workflows/lint.yml`—to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.
+
+### CI Reliability Guarantees
+
+Run `npm run check:ci-reliability` (`node scripts/audit-ci-reliability.js`, enforced automatically in `lint.yml` and `release.yml`) whenever editing `.github/workflows/*.yml`.
+All workflows enforce:
+- **Isolated PR Concurrency & Safe Deployments**: PR workflows scope concurrency by `${{ github.event.pull_request.number || github.ref }}` so concurrent PRs never cancel each other, multi-trigger workflows cancel only stale PR runs (`github.event_name == 'pull_request'`) while preserving `main` push runs, and deployment workflows (`release.yml`, `pages.yml`) set `cancel-in-progress: false`.
+- **Truthful Canceled-Job & Matrix Status**: Multi-OS matrices set `strategy.fail-fast: false`, every job defines `timeout-minutes`, required failures never use `continue-on-error: true` or shell failure swallowing, and test result publishers guard with `!cancelled() && (success() || failure())` so canceled jobs never post misleading check runs.
+- **Fresh Caches & Traceable Release Artifacts**: The E2E `.vscode-test` cache key hashes both `package-lock.json` and `.vscode-test.js` with zero fallback `restore-keys` so cache misses download cleanly without stale binaries, and `release.yml` binds its candidate artifact to `release-candidate-${{ github.sha }}` with explicit `--expected-commit` verification.
 
 ---
 

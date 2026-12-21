@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -58,6 +58,9 @@ jobs:
 
       - name: 🔁 Verify Clean & Reproducible Build Policy
         run: npm run check:reproducible-build
+
+      - name: 🧭 Audit GitHub Actions Reliability Policy
+        run: npm run check:ci-reliability
 
       - name: 🧪 Audit Test Quality Policy
         run: npm run check:test-quality
