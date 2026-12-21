@@ -187,6 +187,34 @@ function encodeRawFsPathSegment(segment: string): string {
         .replace(/[!']/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+const SEGMENT_NEEDS_DECODE_OR_ENCODE = /[%\s]|[^\x00-\x7F]/;
+
+/**
+ * Normalizes a single URI path segment so raw Unicode literals, percent-encoded
+ * UTF-8 sequences, and case-folded Unicode characters (such as `Café` vs `CAFÉ`
+ * on Windows or case-insensitive macOS) produce one canonical representation
+ * while falling back safely on malformed percent-escape sequences (`%ZZ`).
+ */
+function normalizeUriPathSegment(segment: string, caseSensitive: boolean): string {
+    if (!segment) {
+        return segment;
+    }
+    if (!SEGMENT_NEEDS_DECODE_OR_ENCODE.test(segment)) {
+        return caseSensitive ? segment : segment.toLowerCase();
+    }
+    try {
+        const decoded = decodeURIComponent(segment);
+        const cased = caseSensitive ? decoded : decoded.toLowerCase();
+        return encodeRawFsPathSegment(cased);
+    } catch {
+        return caseSensitive ? uppercasePercentEscapes(segment) : lowercasePreservingPercentEscapes(segment);
+    }
+}
+
+function splitNonEmptyPathSegments(uriPath: string): string[] {
+    return uriPath.split('/').filter(seg => seg.length > 0);
+}
+
 /**
  * Parses a raw URI string or raw local filesystem path into structured RFC 3986
  * components without throwing on malformed input.
@@ -389,6 +417,10 @@ function normalizeUriPath(
         if (p.length > 1 && p.endsWith('/')) {
             p = p.slice(0, -1);
         }
+        p = p
+            .split('/')
+            .map(seg => normalizeUriPathSegment(seg, caseSensitive))
+            .join('/');
     }
 
     if (drivePrefix) {
@@ -399,7 +431,7 @@ function normalizeUriPath(
         }
     }
 
-    return caseSensitive ? p : lowercasePreservingPercentEscapes(p);
+    return p;
 }
 
 /**
@@ -511,17 +543,22 @@ export function getRelativePathWithinRoot(
         return undefined;
     }
 
-    // Re-normalize candidate path preserving its original case for clean relative display
+    // Re-normalize candidate path preserving its original case for clean relative display.
+    // Slice by path segment count rather than character offset so Unicode case folding
+    // that changes UTF-8 byte length (e.g. `İ` -> `i\u0307`) never corrupts relative paths.
     const platform = options.platform ?? process.platform;
     const origNormPath = normalizeUriPath(cOrig.path, cOrig.scheme, true, platform);
-    const rootLen = rCanon.path.endsWith('/') ? rCanon.path.length : rCanon.path.length + 1;
     if (cCanon.path === rCanon.path) {
         return '';
     }
-    const rawRel = origNormPath.slice(rootLen);
-    try {
-        return decodeURIComponent(rawRel);
-    } catch {
-        return rawRel;
-    }
+    const rootSegments = splitNonEmptyPathSegments(rCanon.path);
+    const origSegments = splitNonEmptyPathSegments(origNormPath);
+    const relSegments = origSegments.slice(rootSegments.length).map(seg => {
+        try {
+            return decodeURIComponent(seg);
+        } catch {
+            return seg;
+        }
+    });
+    return relSegments.join('/');
 }
