@@ -19,7 +19,8 @@ import {
     applySuppressionsToAntiPatterns,
     formatAntiPatternsAsMarkdown,
     formatAntiPatternsAsSarif,
-    shouldFailForSeverity
+    shouldFailForSeverity,
+    toPositiveSarifLine
 } from './sarif';
 import {
     CliValidationError,
@@ -49,7 +50,11 @@ const program = new Command();
 program
     .name('gherkin-pt')
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
-    .version(CLI_VERSION);
+    .version(CLI_VERSION)
+    .configureOutput({
+        writeErr: (str: string) => process.stderr.write(sanitizeCliText(str, true))
+    })
+    .exitOverride();
 
 function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
     const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
@@ -203,7 +208,7 @@ program.command('analyze')
                     lines.push(`  Fix:  ${r.suggestedFix}`);
                     if (r.affectedItems && r.affectedItems.length > 0) {
                         lines.push(`  Where:`);
-                        r.affectedItems.forEach(i => lines.push(`   - ${i.label} (${i.uri}:${(i.line || 0) + 1})`));
+                        r.affectedItems.forEach(i => lines.push(`   - ${i.label} (${i.uri}:${toPositiveSarifLine(i.line)})`));
                     } else if (r.affectedFiles && r.affectedFiles.length > 0) {
                         lines.push(`  Where:`);
                         r.affectedFiles.forEach(f => lines.push(`   - ${f}`));
@@ -344,4 +349,19 @@ program.command('format')
         }
     });
 
-program.parse(process.argv);
+try {
+    program.parse(process.argv);
+} catch (err: unknown) {
+    const cmdErr = err as { code?: string; exitCode?: number };
+    if (
+        cmdErr?.exitCode === 0 ||
+        cmdErr?.code === 'commander.helpDisplayed' ||
+        cmdErr?.code === 'commander.version'
+    ) {
+        process.exit(0);
+    }
+    if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
+        process.exit(2);
+    }
+    handleCliError('CLI execution failed', err);
+}

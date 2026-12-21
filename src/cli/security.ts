@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as url from 'url';
 import type { AntiPattern } from '../antiPatternEngine';
 
 export type CliFailLevel = 'error' | 'warning' | 'info' | 'hint' | 'none';
@@ -547,9 +548,13 @@ export function toSafeReportArtifactPath(rawUri: string, workspaceRoot: string):
     let fsPath = rawUri;
     if (rawUri.startsWith('file://')) {
         try {
-            fsPath = decodeURIComponent(rawUri.replace(/^file:\/\/\/?/, process.platform === 'win32' ? '' : '/'));
+            fsPath = url.fileURLToPath(rawUri);
         } catch {
-            fsPath = rawUri.replace(/^file:\/\//, '');
+            try {
+                fsPath = decodeURIComponent(rawUri.replace(/^file:\/\/\/?/, process.platform === 'win32' ? '' : '/'));
+            } catch {
+                fsPath = rawUri.replace(/^file:\/\//, '');
+            }
         }
     }
     if (path.isAbsolute(fsPath)) {

@@ -1,19 +1,38 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import * as url from 'url';
 import glob from 'fast-glob';
 import { DEFAULT_CONFIG } from '../defaults';
 
 // --- Types ---
 export class Uri {
-    constructor(public scheme: string, public authority: string, public path: string, public query: string, public fragment: string) {}
+    private readonly _fsPath: string;
+
+    constructor(
+        public scheme: string,
+        public authority: string,
+        public path: string,
+        public query: string,
+        public fragment: string,
+        fsPath?: string
+    ) {
+        this._fsPath = fsPath ?? path;
+    }
 
     static file(filePath: string): Uri {
-        return new Uri('file', '', path.resolve(filePath), '', '');
+        const resolved = path.resolve(filePath);
+        const posixPath = resolved.replace(/\\/g, '/');
+        const uriPath = posixPath.startsWith('/') ? posixPath : `/${posixPath}`;
+        return new Uri('file', '', uriPath, '', '', resolved);
     }
 
     static parse(uriString: string): Uri {
         if (uriString.startsWith('file://')) {
-            return Uri.file(uriString.substring(7));
+            try {
+                return Uri.file(url.fileURLToPath(uriString));
+            } catch {
+                return Uri.file(uriString.substring(7));
+            }
         }
         return Uri.file(uriString);
     }
@@ -27,20 +46,30 @@ export class Uri {
     }
 
     get fsPath(): string {
-        return this.path;
+        return this._fsPath;
     }
 
     toString(): string {
-        return `file://${this.path}`;
+        if (this.scheme === 'file') {
+            try {
+                return url.pathToFileURL(this._fsPath).href;
+            } catch {
+                return `file://${this.path}`;
+            }
+        }
+        return `${this.scheme}://${this.authority}${this.path}`;
     }
 
     with(change: { scheme?: string, authority?: string, path?: string, query?: string, fragment?: string }): Uri {
+        const nextScheme = change.scheme ?? this.scheme;
+        const nextPath = change.path ?? this.path;
         return new Uri(
-            change.scheme ?? this.scheme,
+            nextScheme,
             change.authority ?? this.authority,
-            change.path ?? this.path,
+            nextPath,
             change.query ?? this.query,
-            change.fragment ?? this.fragment
+            change.fragment ?? this.fragment,
+            nextScheme === 'file' && change.path === undefined ? this._fsPath : nextPath
         );
     }
 }

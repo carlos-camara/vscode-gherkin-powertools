@@ -71,7 +71,7 @@ class OversizedFeatureRule implements AntiPatternRule<OversizedFeatureParams> {
                     label: `${f.name || 'Unnamed'} (${f.size} steps)`,
                     description: `This feature contains ${f.size} steps, exceeding the threshold of ${limit}.`,
                     uri: f.uri,
-                    line: f.line ?? 0,
+                    line: f.line ?? 1,
                     scopeType: 'feature',
                     scopeValue: f.name || 'Unnamed'
                 })),
@@ -472,7 +472,7 @@ class SyntaxErrorsRule implements AntiPatternRule {
                     affectedItems: fileErrors.errors.map((e: any) => ({
                         label: e.message || 'Syntax Error',
                         uri: fileErrors.uri,
-                        line: e.line ? e.line - 1 : 0
+                        line: typeof e.line === 'number' && Number.isFinite(e.line) && e.line > 0 ? Math.floor(e.line) : 1
                     })),
                     suggestedFix: 'Fix the Gherkin syntax errors highlighted in the file to allow proper parsing and validation.'
                 });
