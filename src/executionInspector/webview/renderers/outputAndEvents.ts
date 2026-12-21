@@ -1431,8 +1431,21 @@ export function getOutputAndEventsScript(): string {
             const prevRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             snapshot = msg.payload;
             const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
-            if (prevRunId !== nextRunId && snapshot.selection) {
-                ui.selectedStepId = snapshot.selection.stepId || null;
+            if (prevRunId !== nextRunId) {
+                const syncedUi = snapshot && snapshot.uiState ? snapshot.uiState : null;
+                ui.selectedStepId = (snapshot.selection && snapshot.selection.stepId)
+                    || (syncedUi && syncedUi.selectedStepId)
+                    || null;
+                ui.failureClusterId = (syncedUi && typeof syncedUi.failureClusterId === 'string')
+                    ? syncedUi.failureClusterId
+                    : 'all';
+                ui.outputSearch = (syncedUi && typeof syncedUi.outputSearch === 'string')
+                    ? syncedUi.outputSearch
+                    : '';
+                ui.failurePage = 1;
+                ui.outlinePage = 1;
+                ui.outlineLastAutoSelectionId = null;
+                ui.failureLastAutoSelectionId = null;
             } else if (snapshot.selection && snapshot.selection.stepId && !ui.selectedStepId) {
                 ui.selectedStepId = snapshot.selection.stepId;
             }
