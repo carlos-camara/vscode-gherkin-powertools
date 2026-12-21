@@ -635,7 +635,7 @@ export function registerExecutionListeners(context?: vscode.ExtensionContext): v
             for (const removed of e.removed) {
                 cancelExecutionsUnderRoot(removed.uri);
                 clearWorkspaceSessionArgs(removed.uri);
-                localVenvProbeCache.invalidate(removed.uri.fsPath);
+                localVenvProbeCache.invalidate(ResourceIdentity.getCanonicalUriString(removed.uri));
             }
         })
     ];
