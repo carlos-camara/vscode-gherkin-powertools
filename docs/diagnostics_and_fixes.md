@@ -112,8 +112,7 @@ If a heuristic anti-pattern finding is deliberate or unavoidable (e.g., a massiv
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in a structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 
-!!! tip "Multi-root and Cross-Platform Support"
-    The suppression engine is fully multi-root workspace aware. Suppressions are stored locally relative to each workspace folder.
-    The engine automatically canonicalizes paths, safely ignoring casing differences on macOS and Windows, ensuring that your suppressions reliably silence diagnostics regardless of how your operating system passes paths to VS Code.
+> **Tip (Multi-root and Cross-Platform Support):** The suppression engine is fully multi-root workspace aware and stores suppressions locally relative to each workspace folder.
+> The engine automatically canonicalizes paths, safely ignoring casing differences on macOS and Windows so suppressions reliably silence diagnostics across operating systems.
 
 The diagnostic is immediately removed from the editor across both the Real-Time Linter and the Anti-Pattern Engine. Note that core parsing errors like `syntax-error` cannot be disabled or suppressed.

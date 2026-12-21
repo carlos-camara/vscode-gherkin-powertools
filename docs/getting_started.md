@@ -40,9 +40,8 @@ Try out both live table alignment and the AST-powered document formatter:
 - Or open the Command Palette and type **Format Document**.
 - Or right-click in the editor and select **Gherkin PowerTools > Format Gherkin Document**.
 
-!!! note
-    The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
-    If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
+> **Note:** The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
+> If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="600" height="340" />
@@ -93,9 +92,8 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 
 ---
 
-!!! warning "Workspace Folder Required"
-    To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
-    Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
+> **Warning (Workspace Folder Required):** To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+> Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 
@@ -115,10 +113,11 @@ You can also view the exact **Blast Radius** of your step definitions via intera
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
 </div>
 
-!!! note "First Run: What to Expect"
-    - **No folder opened:** The **Gherkin Execution** sidebar shows an **Open Folder** welcome view; single loose `.feature` files still get formatting, highlighting, folding, and linting.
-    - **Fresh workspace before your first run:** Opening the **Gherkin Execution** sidebar or **Open Execution Inspector** displays an explicit **No Execution Yet** empty state with **Open Testing View** and **Diagnose Workspace** actions rather than a blank panel.
-    - **Without Python or Behave installed:** Formatting, linting, syntax highlighting, semantic folding, Outline, Gherkin Health Dashboard, and the standalone CLI all work immediately with zero Python requirement.
+### First Run: What to Expect
+
+- **No folder opened:** The **Gherkin Execution** sidebar shows an **Open Folder** welcome view; single loose `.feature` files still get formatting, highlighting, folding, and linting.
+- **Fresh workspace before your first run:** Opening the **Gherkin Execution** sidebar or **Open Execution Inspector** displays an explicit **No Execution Yet** empty state with **Open Testing View** and **Diagnose Workspace** actions rather than a blank panel.
+- **Without Python or Behave installed:** Formatting, linting, syntax highlighting, semantic folding, Outline, Gherkin Health Dashboard, and the standalone CLI all work immediately with zero Python requirement.
 
 To run your tests, simply open the **Testing** panel in the VS Code sidebar. The extension automatically detects your Scenarios and lets you run, debug, and visually track them in real-time.
 To monitor live progress, interactive execution maps, step timelines, and clustered failures, click the **Gherkin Execution** icon in the Activity Bar ([Gherkin Execution Inspector](run_and_debug.md#gherkin-execution-inspector)).
