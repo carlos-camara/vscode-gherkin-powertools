@@ -238,13 +238,15 @@ flowchart LR
 
 Click the **Gherkin Execution** pulse icon in the VS Code Activity Bar to open three native collapsible views (automatically opening the shared inspector on **Overview** when an execution is available, unless dismissed for the current run):
 
-1. **Current Execution:** Live run status, framework, workspace, progress (`completed / totalSelected`), passed/failed/running/pending/skipped/not-executed/unknown/cancelled counts, elapsed or final duration, and a **Late Diagnostics** indicator when post-terminal events are recorded. When no run has executed yet, an onboarding welcome view links directly to the native Testing view.
+1. **Current Execution:** Live run status, framework, workspace, progress (`completed / totalSelected`), passed/failed/running/pending/skipped/not-executed/unknown/cancelled counts, elapsed or final duration, a **Capabilities: Limited** notice for partial/unsupported frameworks, and a **Late Diagnostics** indicator when post-terminal events are recorded.
+   When no run has executed yet, contextual welcome views guide both empty windows (**Open Folder**) and fresh workspaces (**Open Testing View**, **Open Execution Inspector**, and **Diagnose Workspace**).
 2. **Execution Analysis:** Direct synchronized navigation to **Overview**, **Execution Timeline**, **Failures (N)** (with live failure count), and **Execution Output**, with the active section clearly highlighted.
 3. **Recent Executions:** Bounded in-memory history of active and recent completed runs (retaining up to 5 completed runs by default), marking the currently inspected run with `Inspecting`. Selecting any run inspects its captured state without interrupting active executions.
 
 ### Shared Execution Inspector Editor
 
-Selecting any sidebar analysis entry or running **Gherkin PowerTools: Open Execution Inspector** opens a single reusable **Gherkin Execution Inspector** editor tab that you can dock beside `.feature` or `.py` files, close without cancelling tests, and reopen without losing retained state.
+Open the shared **Gherkin Execution Inspector** from the **Gherkin Execution** Activity Bar, the native **Testing** toolbar, a `.feature` editor right-click menu (**Gherkin PowerTools -> Open Execution Inspector**), the **Command Center**, the **Python Behave** walkthrough, or the **Command Palette** (`Gherkin PowerTools: Open Execution Inspector`).
+Context-only and internal commands stay hidden from the Command Palette so palette search surfaces only directly runnable actions without duplicate icons or controllers.
 All in-page interactions preserve your scroll position automatically, and the toolbar's **Testing / Execution** button toggles smoothly between the native Testing sidebar and the Gherkin Execution sidebar.
 
 - **Overview Tab:**
