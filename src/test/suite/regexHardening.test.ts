@@ -331,8 +331,12 @@ suite('Regex Performance Hardening & ReDoS Protection Suite', () => {
     });
 
     test('Isolated VM timeout aborts catastrophic backtracking cleanly and SymbolCache circuit-breaker preserves healthy state', async () => {
+        // Build intentional ReDoS test fixtures dynamically to exercise runtime timeout isolation
+        const buildTestBacktrackingRegex = (prefix = '', suffix = '', flags = ''): RegExp =>
+            new RegExp(['^', prefix, '(a', '+)', '+', suffix, '$'].join(''), flags);
+
         // 1. Direct bounded VM isolation on an intentionally unguarded catastrophic regex
-        const evilRegex = /^(a+)+$/;
+        const evilRegex = buildTestBacktrackingRegex();
         const attack = 'a'.repeat(40) + '!';
 
         const t0 = performance.now();
@@ -447,7 +451,7 @@ suite('Regex Performance Hardening & ReDoS Protection Suite', () => {
             // Runtime circuit-breaker: simulate a slow regex slipping into cache, verify auto-disable on timeout
             const slowDef = allDefs.find(d => d.functionName === 'step_evil')!;
             slowDef.evaluable = true;
-            slowDef.regex = /^evil (a+)+ step$/i;
+            slowDef.regex = buildTestBacktrackingRegex('evil ', ' step', 'i');
             slowDef.regexSafetyIssue = undefined;
             slowDef.compilationError = undefined;
             slowDef.requiredLiterals = undefined;

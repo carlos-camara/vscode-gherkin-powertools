@@ -152,24 +152,42 @@ export function formatPythonStringLiteral(value: string, isRaw: boolean = false)
         // Raw string syntax cannot represent this value safely; fall back to an escaped literal.
     }
 
-    const escapeControlAndSlashes = (input: string): string =>
-        input
-            .replace(/\\/g, '\\\\')
-            .replace(/\n/g, '\\n')
-            .replace(/\r/g, '\\r')
-            .replace(/\t/g, '\\t')
-            .replace(/[\x00-\x1F\x7F-\x9F]/g, char => '\\x' + ('00' + char.charCodeAt(0).toString(16)).slice(-2))
-            .replace(/\u2028/g, '\\u2028')
-            .replace(/\u2029/g, '\\u2029');
+    const escapePythonStringBody = (input: string, quoteChar: "'" | '"'): string =>
+        input.replace(/[\\'"\n\r\t\x00-\x1F\x7F-\x9F\u2028\u2029]/g, char => {
+            if (char === '\\') {
+                return '\\\\';
+            }
+            if (char === quoteChar) {
+                return `\\${quoteChar}`;
+            }
+            if (char === "'" || char === '"') {
+                return char;
+            }
+            if (char === '\n') {
+                return '\\n';
+            }
+            if (char === '\r') {
+                return '\\r';
+            }
+            if (char === '\t') {
+                return '\\t';
+            }
+            if (char === '\u2028') {
+                return '\\u2028';
+            }
+            if (char === '\u2029') {
+                return '\\u2029';
+            }
+            return '\\x' + ('00' + char.charCodeAt(0).toString(16)).slice(-2);
+        });
 
     if (!value.includes("'")) {
-        return `'${escapeControlAndSlashes(value)}'`;
+        return `'${escapePythonStringBody(value, "'")}'`;
     }
     if (!value.includes('"')) {
-        return `"${escapeControlAndSlashes(value)}"`;
+        return `"${escapePythonStringBody(value, '"')}"`;
     }
-    const escaped = escapeControlAndSlashes(value).replace(/'/g, "\\'");
-    return `'${escaped}'`;
+    return `'${escapePythonStringBody(value, "'")}'`;
 }
 
 export interface EncodedPythonPatternEdit {

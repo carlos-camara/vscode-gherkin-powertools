@@ -183,7 +183,6 @@ function lowercasePreservingPercentEscapes(value: string): string {
 
 function encodeRawFsPathSegment(segment: string): string {
     return encodeURIComponent(segment)
-        .replace(/%20/g, '%20')
         .replace(/[!']/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 

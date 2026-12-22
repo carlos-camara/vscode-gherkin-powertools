@@ -38,44 +38,161 @@ const XSS_PAYLOADS = [
     '</script><script>alert(4)</script>'
 ];
 
-function assertNoActiveHtmlInjection(html: string, contextLabel: string): void {
-    // Strip our own nonce-locked <script nonce="...">...</script> and <style nonce="...">...</style> blocks when checking full HTML documents
-    const withoutOwnBlocks = html
-        .replace(/<script\s+nonce="[A-Za-z0-9+/=_-]+">[\s\S]*?<\/script>/gi, '')
-        .replace(/<style\s+nonce="[A-Za-z0-9+/=_-]+">[\s\S]*?<\/style>/gi, '');
+function isAsciiAlpha(ch: string): boolean {
+    const code = ch.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
 
-    // Parse every actual HTML start tag (ignoring escaped &lt;...&gt; text) and inspect its tag name and attributes
-    const tagRegex = /<([A-Za-z][A-Za-z0-9-]*)((?:\s+[^<>'"=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*\/?>/g;
-    let match: RegExpExecArray | null;
-    while ((match = tagRegex.exec(withoutOwnBlocks)) !== null) {
-        const tagName = match[1].toLowerCase();
-        const rawAttrs = match[2] || '';
+function isTagNameChar(ch: string): boolean {
+    const code = ch.charCodeAt(0);
+    return isAsciiAlpha(ch) || (code >= 48 && code <= 57) || ch === '-';
+}
+
+function isWhitespaceChar(ch: string): boolean {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function parseTagAttributesLinear(rawAttrs: string): Array<{ name: string; value: string }> {
+    const attrs: Array<{ name: string; value: string }> = [];
+    let i = 0;
+    const len = rawAttrs.length;
+
+    while (i < len) {
+        while (i < len && (isWhitespaceChar(rawAttrs[i]) || rawAttrs[i] === '/')) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        const nameStart = i;
+        while (i < len && !isWhitespaceChar(rawAttrs[i]) && rawAttrs[i] !== '=' && rawAttrs[i] !== '/' && rawAttrs[i] !== '>') {
+            i++;
+        }
+        const attrName = rawAttrs.slice(nameStart, i).toLowerCase();
+        while (i < len && isWhitespaceChar(rawAttrs[i])) {
+            i++;
+        }
+        let attrVal = '';
+        if (i < len && rawAttrs[i] === '=') {
+            i++;
+            while (i < len && isWhitespaceChar(rawAttrs[i])) {
+                i++;
+            }
+            if (i < len && (rawAttrs[i] === '"' || rawAttrs[i] === "'")) {
+                const quote = rawAttrs[i++];
+                const valStart = i;
+                while (i < len && rawAttrs[i] !== quote) {
+                    i++;
+                }
+                attrVal = rawAttrs.slice(valStart, i);
+                if (i < len && rawAttrs[i] === quote) {
+                    i++;
+                }
+            } else {
+                const valStart = i;
+                while (i < len && !isWhitespaceChar(rawAttrs[i]) && rawAttrs[i] !== '>') {
+                    i++;
+                }
+                attrVal = rawAttrs.slice(valStart, i);
+            }
+        }
+        if (attrName) {
+            attrs.push({ name: attrName, value: attrVal.trim() });
+        }
+    }
+    return attrs;
+}
+
+function assertNoActiveHtmlInjection(html: string, contextLabel: string): void {
+    // Linear O(N) HTML start-tag scanner: inspects every actual HTML start tag (ignoring
+    // escaped &lt;...&gt; text) and skips only our own nonce-locked inline <script>/<style> blocks.
+    const len = html.length;
+    let pos = 0;
+
+    while (pos < len) {
+        const lt = html.indexOf('<', pos);
+        if (lt === -1) {
+            break;
+        }
+        if (html.startsWith('<!--', lt)) {
+            const commentEnd = html.indexOf('-->', lt + 4);
+            pos = commentEnd === -1 ? len : commentEnd + 3;
+            continue;
+        }
+        const nextIdx = lt + 1;
+        if (nextIdx >= len || !isAsciiAlpha(html[nextIdx])) {
+            pos = nextIdx;
+            continue;
+        }
+
+        let nameEnd = nextIdx + 1;
+        while (nameEnd < len && isTagNameChar(html[nameEnd])) {
+            nameEnd++;
+        }
+        const tagName = html.slice(nextIdx, nameEnd).toLowerCase();
+
+        // Advance linearly to tag closing '>' while respecting quoted attribute values
+        let cursor = nameEnd;
+        let quote: string | null = null;
+        while (cursor < len) {
+            const ch = html[cursor];
+            if (quote) {
+                if (ch === quote) {
+                    quote = null;
+                }
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+            } else if (ch === '>') {
+                break;
+            }
+            cursor++;
+        }
+        if (cursor >= len) {
+            assert.ok(
+                !['script', 'img', 'iframe', 'object', 'embed'].includes(tagName),
+                `${contextLabel}: must not contain unclosed active <${tagName}> tag`
+            );
+            break;
+        }
+
+        const rawTag = html.slice(lt, cursor + 1);
+        const rawAttrs = html.slice(nameEnd, cursor);
+        const attrs = parseTagAttributesLinear(rawAttrs);
+        pos = cursor + 1;
+
+        // Skip our own nonce-locked inline <script nonce="...">...</script> and <style nonce="...">...</style> blocks
+        if (tagName === 'script' || tagName === 'style') {
+            const nonceAttr = attrs.find(a => a.name === 'nonce');
+            const hasOnlySafeOwnAttrs =
+                Boolean(nonceAttr && /^[A-Za-z0-9+/=_-]+$/.test(nonceAttr.value)) &&
+                attrs.every(a => a.name === 'nonce' || a.name === 'src');
+            const srcAttr = attrs.find(a => a.name === 'src');
+            if (hasOnlySafeOwnAttrs && !srcAttr) {
+                const closeToken = `</${tagName}>`;
+                const closeIdx = html.toLowerCase().indexOf(closeToken, pos);
+                pos = closeIdx === -1 ? len : closeIdx + closeToken.length;
+                continue;
+            }
+        }
+
         assert.ok(
             !['script', 'img', 'iframe', 'object', 'embed'].includes(tagName),
-            `${contextLabel}: must not contain active <${tagName}> tag (matched: ${match[0]})`
+            `${contextLabel}: must not contain active <${tagName}> tag (matched: ${rawTag})`
         );
 
-        const attrRegex = /([A-Za-z_:][-A-Za-z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-        let attrMatch: RegExpExecArray | null;
-        while ((attrMatch = attrRegex.exec(rawAttrs)) !== null) {
-            const attrName = attrMatch[1].toLowerCase();
-            const attrVal = (attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '').trim();
+        for (const attr of attrs) {
             assert.ok(
-                !/^on[a-z]+$/i.test(attrName),
-                `${contextLabel}: tag <${tagName}> must not have inline event handler attribute ${attrName}`
+                !/^on[a-z]+$/i.test(attr.name),
+                `${contextLabel}: tag <${tagName}> must not have inline event handler attribute ${attr.name}`
             );
-            if (attrName === 'href' || attrName === 'src' || attrName === 'data-uri') {
+            if (attr.name === 'href' || attr.name === 'src' || attr.name === 'data-uri') {
                 assert.ok(
-                    !/^(?:javascript|vbscript|data|command):/i.test(attrVal),
-                    `${contextLabel}: tag <${tagName}> attribute ${attrName} must not use dangerous scheme (${attrVal})`
+                    !/^(?:javascript|vbscript|data|command):/i.test(attr.value),
+                    `${contextLabel}: tag <${tagName}> attribute ${attr.name} must not use dangerous scheme (${attr.value})`
                 );
             }
         }
     }
-
-    assert.ok(!/<script\b/i.test(withoutOwnBlocks), `${contextLabel}: must not contain raw <script> tag`);
-    assert.ok(!/<img\b/i.test(withoutOwnBlocks), `${contextLabel}: must not contain raw <img> tag`);
-    assert.ok(!/<iframe\b/i.test(withoutOwnBlocks), `${contextLabel}: must not contain raw <iframe> tag`);
 }
 
 interface MiniElement {
@@ -1013,7 +1130,8 @@ suite('Unsafe HTML Rendering Prevention Test Suite', () => {
 
             const httpsUri = vscode.Uri.parse('https://evil.example/steal');
             const httpsResult = SourceLocationPresenter.formatMarkdownLink(httpsUri, 1, 'Docs');
-            assert.ok(!httpsResult.includes('https://evil.example'), 'External https: URI must not produce a source Markdown link');
+            assert.strictEqual(httpsResult, 'Docs', 'External https: URI must render as inert display label, not a source Markdown link');
+            assert.ok(!httpsResult.includes(']('), 'External https: URI must not produce a Markdown link');
         });
     });
 });
