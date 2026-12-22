@@ -17,6 +17,18 @@ The fastest way to install is via the VS Code Marketplace:
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install.gif" alt="Installation from the VS Code Marketplace" width="680" />
 </div>
 
+### Offline or Manual VSIX Installation
+
+If you are working in an air-gapped environment, testing a release candidate, or pinning an exact version from [GitHub Releases](https://github.com/carlos-camara/vscode-gherkin-powertools/releases):
+
+1. Download the `.vsix` package from the release assets.
+2. Open the **Extensions** panel (<kbd>Ctrl+Shift+X</kbd> / <kbd>Cmd+Shift+X</kbd>), click the `...` (**Views and More Actions**) menu in the top-right corner, and choose **Install from VSIX...**.
+3. Select the downloaded `.vsix` file (or run `code --install-extension gherkin-powertools-<version>.vsix` from a terminal).
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install-vsix.gif" alt="Manual installation from a VSIX package" width="680" />
+</div>
+
 ---
 
 ## 2. Your First `.feature` File

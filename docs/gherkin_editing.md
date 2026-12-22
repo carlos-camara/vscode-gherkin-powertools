@@ -106,6 +106,10 @@ The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 - You can navigate large `.feature` files easily by clicking on scenarios or rules in the sidebar.
 - Outline nodes update in real-time as you type, showing the full `Feature > Rule > Background / Scenario > Steps` hierarchy.
 
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/outline.gif" alt="Document Outline navigation for Feature, Rule, Scenario, and Step hierarchy" width="680" />
+</div>
+
 ### Semantic Folding & Native Editing Ergonomics
 
 Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
