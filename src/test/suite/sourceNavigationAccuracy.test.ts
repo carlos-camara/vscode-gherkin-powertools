@@ -84,7 +84,7 @@ function createFakeTextDocument(uri: vscode.Uri, text: string, languageId: strin
     } as unknown as vscode.TextDocument;
 }
 
-suite('COR-009: Source Navigation Accuracy Test Suite', () => {
+suite('Source Navigation Accuracy Test Suite', () => {
     test('Unicode code-point to UTF-16 conversion and line token range resolution', () => {
         // Astral-plane emoji '🚀' occupies 2 UTF-16 code units but 1 Unicode code point
         const tagLine = '@🚀 @café';
@@ -453,7 +453,7 @@ suite('COR-009: Source Navigation Accuracy Test Suite', () => {
     });
 
     test('Execution Inspector blocks unrelated files, validates remote staleness, and reports renamed/deleted files without opening lookalikes', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cor009-nav-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'src-nav-'));
         const runDir = path.join(tmpRoot, 'project-a', 'features');
         const otherDir = path.join(tmpRoot, 'unrelated-project', 'features');
         fs.mkdirSync(runDir, { recursive: true });
@@ -479,7 +479,7 @@ suite('COR-009: Source Navigation Accuracy Test Suite', () => {
             cancelRun: async () => false
         };
 
-        const runId = 'cor009-run-1';
+        const runId = 'src-nav-run-1';
         store.applyEvent({
             type: 'run_started',
             runId,

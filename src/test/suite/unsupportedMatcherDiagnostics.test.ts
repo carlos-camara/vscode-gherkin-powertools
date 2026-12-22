@@ -49,13 +49,13 @@ function createStubConfigService(): any {
     };
 }
 
-suite('COR-007: Unsupported Matcher Diagnostics Test Suite', () => {
+suite('Unsupported Matcher Diagnostics Test Suite', () => {
     let tmpDir: string;
     const origGetStepFiles = discoveryService.getStepFiles.bind(discoveryService);
     const origGetFeatureFiles = featureDiscoveryService.getFeatureFiles.bind(featureDiscoveryService);
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-cor007-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-unsup-matcher-'));
         astRepository.clear();
         diagnosticRegistry.clear();
     });

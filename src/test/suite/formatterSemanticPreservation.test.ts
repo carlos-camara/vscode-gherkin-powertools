@@ -12,7 +12,7 @@ import {
 
 let nextDocVersion = 1;
 
-function createFakeDoc(text: string, eol: '\n' | '\r\n' = '\n', uriPath = '/edt002/sample.feature'): vscode.TextDocument {
+function createFakeDoc(text: string, eol: '\n' | '\r\n' = '\n', uriPath = '/fmt-sem/sample.feature'): vscode.TextDocument {
     const lines = text.split(/\r?\n/);
     return {
         uri: vscode.Uri.file(uriPath),
@@ -75,7 +75,7 @@ function createProvider(overrides?: Partial<{
 
 const ACTIVE_TOKEN = { isCancellationRequested: false } as vscode.CancellationToken;
 
-suite('EDT-002: Formatter Semantic Content Preservation Test Suite', () => {
+suite('Formatter Semantic Content Preservation Test Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {
@@ -249,7 +249,7 @@ suite('EDT-002: Formatter Semantic Content Preservation Test Suite', () => {
         });
 
         const validMessy = 'Feature: Guard\nScenario: S\nGiven step\n';
-        const docGuard = createFakeDoc(validMessy, '\n', '/edt002/guard.feature');
+        const docGuard = createFakeDoc(validMessy, '\n', '/fmt-sem/guard.feature');
         const abortedDocEdits = await provider.provideDocumentFormattingEdits(docGuard, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
         const abortedRangeEdits = await provider.provideDocumentRangeFormattingEdits(
             docGuard,
@@ -269,14 +269,14 @@ suite('EDT-002: Formatter Semantic Content Preservation Test Suite', () => {
             'Feature: Broken\n  Given orphan step outside scenario\n'
         ];
         for (const bad of malformedInputs) {
-            const badDoc = createFakeDoc(bad, '\n', '/edt002/guard.feature');
+            const badDoc = createFakeDoc(bad, '\n', '/fmt-sem/guard.feature');
             const edits = await provider.provideDocumentFormattingEdits(badDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
             assert.strictEqual(edits.length, 0, 'Malformed input must never be destructively rewritten');
         }
 
         // Valid formatting on the same URI still succeeds cleanly afterwards
         const recoveredEdits = await provider.provideDocumentFormattingEdits(
-            createFakeDoc(validMessy, '\n', '/edt002/guard.feature'),
+            createFakeDoc(validMessy, '\n', '/fmt-sem/guard.feature'),
             {} as vscode.FormattingOptions,
             ACTIVE_TOKEN
         );

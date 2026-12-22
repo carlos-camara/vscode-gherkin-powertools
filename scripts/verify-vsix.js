@@ -71,7 +71,7 @@ const CONFIG = {
         { pattern: /esbuild\.js$/i, description: 'Build script file' },
         { pattern: /package-lock\.json$/i, description: 'NPM package lock file' },
         { pattern: /^extension\/dist\/cli\.js$/i, description: 'Standalone CLI bundle (distributed via npm, not VSIX)' },
-        { pattern: /^extension\/(checksums\.txt|provenance\.json|release_notes\.md|skip_upload\.marker)$/i, description: 'Release pipeline provenance/metadata artifact' }
+        { pattern: /^extension\/(checksums\.txt|provenance\.json|release_notes\.md|smoke-test-report\.json|skip_upload\.marker)$/i, description: 'Release pipeline provenance/metadata artifact' }
     ],
     secretContentPatterns: [
         { name: 'Private Key Block', pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },

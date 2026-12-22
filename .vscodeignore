@@ -45,6 +45,7 @@ private/**
 checksums.txt
 provenance.json
 release_notes.md
+smoke-test-report.json
 skip_upload.marker
 *.log
 *.tgz

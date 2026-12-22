@@ -145,7 +145,7 @@ function renderInspectorViews(store: ExecutionResultStore, tabScenarioId?: strin
     return { overviewHtml, timelineHtml, failuresHtml, outputHtml };
 }
 
-suite('Framework-Independent Execution Contract Suite (ARC-008)', () => {
+suite('Framework-Independent Execution Contract Suite', () => {
     let tempDir: string;
     let configDiags: vscode.DiagnosticCollection;
     let configService: ConfigurationService;

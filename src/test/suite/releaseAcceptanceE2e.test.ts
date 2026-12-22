@@ -138,7 +138,7 @@ function createRepresentativeBehaveProject(rootDir: string, options?: { includeS
     return { featurePath, stepsPath, envPath };
 }
 
-suite('End-to-End Release Acceptance Test Suite (DEV-011)', function () {
+suite('End-to-End Release Acceptance Test Suite', function () {
     this.timeout(30000);
 
     const cliPath = path.resolve(__dirname, '../../../dist/cli.js');

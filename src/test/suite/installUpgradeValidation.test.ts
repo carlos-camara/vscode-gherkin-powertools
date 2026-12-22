@@ -128,7 +128,7 @@ const V188_SUPPORTED_COMMANDS = [
     'gherkinPowerTools.diagnostics.explainCompletionRanking'
 ] as const;
 
-suite('Installation, Upgrade (v1.8.8 -> v1.8.9) & Reinstall Compatibility Suite (CFG-001, DEV-003)', () => {
+suite('Installation, Upgrade (v1.8.8 -> v1.8.9) & Reinstall Compatibility Suite', () => {
     const tempDirs: string[] = [];
     const originalGetConfiguration = vscode.workspace.getConfiguration;
     const originalGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;

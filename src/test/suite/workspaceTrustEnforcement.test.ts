@@ -90,7 +90,7 @@ function seedSampleRun(store: ExecutionResultStore, featureUri: vscode.Uri): str
     return runId;
 }
 
-suite('SEC-001: Workspace Trust Enforcement Audit Suite', () => {
+suite('Workspace Trust Enforcement Audit Suite', () => {
     let sandbox: sinon.SinonSandbox;
     let tempDir: string;
 

@@ -11,7 +11,7 @@ const {
     auditTestSource
 } = require('../../../scripts/audit-test-quality');
 
-suite('Test Coverage & Test Quality Audit (DEV-001)', () => {
+suite('Test Coverage & Test Quality Audit', () => {
     const repoRoot = path.resolve(__dirname, '..', '..', '..');
 
     test('Normal success case: repository test suites and coverage policies pass quality audit with zero violations', () => {

@@ -144,11 +144,11 @@ async function setupWorkspaceFixture(
     return { pyUri, featureUri, symbolCache, graph, refactoring, renameProvider, pyDoc, featureDoc };
 }
 
-suite('Python Step Rename Range Precision Test Suite (EDT-007)', () => {
+suite('Python Step Rename Range Precision Test Suite', () => {
     let tmpDir: string;
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-edt007-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-py-rename-'));
     });
 
     teardown(() => {

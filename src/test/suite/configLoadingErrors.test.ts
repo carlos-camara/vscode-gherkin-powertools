@@ -23,7 +23,7 @@ function createRecordingDiagnosticCollection(): {
 } {
     const entries = new Map<string, vscode.Diagnostic[]>();
     const collection = {
-        name: 'cfg002-test',
+        name: 'cfg-err-test',
         set: (uri: vscode.Uri, diags?: readonly vscode.Diagnostic[]) => {
             const key = ResourceIdentity.getCanonicalUriString(uri);
             if (!diags || diags.length === 0) {
@@ -44,7 +44,7 @@ function createRecordingDiagnosticCollection(): {
     return { collection, entries };
 }
 
-suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
+suite('Configuration Loading Error Handling Test Suite', () => {
     teardown(() => {
         setAsyncFsAdapterForTesting(undefined);
         clearBehaveProjectConfigCache();
@@ -86,7 +86,7 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
     });
 
     test('Normal success, malformed JSON, schema error, and deleted file transitions keep diagnostics and status consistent', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg002-lifecycle-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-err-lifecycle-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const warns: string[] = [];
 
@@ -96,7 +96,7 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
 
         try {
             const rootUri = vscode.Uri.file(tmpRoot);
-            const folder: vscode.WorkspaceFolder = { uri: rootUri, name: 'cfg002-root', index: 0 };
+            const folder: vscode.WorkspaceFolder = { uri: rootUri, name: 'cfg-err-root', index: 0 };
             const configPath = path.join(tmpRoot, '.gherkin-powertoolsrc.json');
             const configUri = vscode.Uri.file(configPath);
             const canonicalConfigKey = ResourceIdentity.getCanonicalUriString(configUri);
@@ -132,7 +132,7 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
             assert.strictEqual(entries.size, 0);
             assert.strictEqual(warns.length, 0);
 
-            // 3. Malformed JSON after valid load -> invalid_json, actionable diagnostic, retains last valid snapshot (CFG-003)
+            // 3. Malformed JSON after valid load -> invalid_json, actionable diagnostic, retains last valid snapshot
             fs.writeFileSync(configPath, '{\n  "indentation": {\n    "steps": }\n}', 'utf8');
             await configService.loadConfiguration(rootUri);
             const jsonStatus = configService.getLoadStatus(rootUri);
@@ -197,7 +197,7 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
     });
 
     test('EACCES permission failure avoids silent fallback, deduplicates notification, and recovers when permissions return', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg002-eacces-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-err-eacces-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const warns: string[] = [];
 
@@ -337,7 +337,7 @@ suite('CFG-002: Configuration Loading Error Handling Test Suite', () => {
     });
 
     test('Native Behave config loader distinguishes EACCES from missing and does not cache access failures', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg002-behave-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-err-behave-'));
         try {
             clearBehaveProjectConfigCache();
             let blockIni = true;

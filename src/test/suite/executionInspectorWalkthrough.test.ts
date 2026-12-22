@@ -55,7 +55,7 @@ function loadPackageJson(): any {
     return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
 }
 
-suite('Execution Inspector Walkthrough Suite (UX-008)', () => {
+suite('Execution Inspector Walkthrough Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

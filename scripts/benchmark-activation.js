@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Repeatable Activation & Startup Performance Benchmark (ARC-005).
+ * Repeatable Activation & Startup Performance Benchmark.
  *
  * Measures:
  * 1. Cold CJS bundle load (`require(bundlePath)`) in an isolated fresh Node process

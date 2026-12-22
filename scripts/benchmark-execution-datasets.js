@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Repeatable benchmark harness for large Gherkin Execution Inspector datasets (PER-003 / PER-004).
+ * Repeatable benchmark harness for large Gherkin Execution Inspector datasets.
  *
  * Generates deterministic 100, 1,000, and 5,000-case execution datasets plus targeted edge-case
  * workloads (large Scenario Outlines, long logs, high failure density, and burst events),

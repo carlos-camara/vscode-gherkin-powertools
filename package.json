@@ -1086,6 +1086,9 @@
     "check:release-notes": "node scripts/verify-release-notes.js",
     "verify:reproducible-build": "node scripts/verify-reproducible-build.js --mode full",
     "verify:vsix": "node scripts/verify-vsix.js",
+    "build:rc": "node scripts/smoke-test-release-candidate.js --mode build --out-dir .",
+    "smoke:rc": "node scripts/smoke-test-release-candidate.js --mode smoke --artifact-dir . --write-report",
+    "verify:rc": "node scripts/smoke-test-release-candidate.js --mode verify --artifact-dir .",
     "coverage": "vscode-test --label unitTests --coverage --coverage-reporter=lcov --coverage-reporter=text --coverage-reporter=html --coverage-reporter=json-summary",
     "postcoverage": "node scripts/filter-lcov.js"
   },

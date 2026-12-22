@@ -242,6 +242,24 @@ npx vsce package --no-dependencies
 
 This will generate a `vscode-gherkin-powertools-x.x.x.vsix` file in the root directory.
 
+### Release Candidate Build & Smoke Testing
+
+Before publishing any release, freeze features on a clean commit, build the candidate VSIX from that recorded SHA, install the exact packaged `.vsix` into a clean isolated VS Code profile, and verify its cryptographic identity:
+
+```bash
+# 1. Build RC from a clean recorded git commit (writes VSIX, provenance.json, checksums.txt, release_notes.md)
+node scripts/smoke-test-release-candidate.js --mode build --out-dir /tmp/rc-candidate
+
+# 2. Install the exact VSIX in an isolated profile and run smoke checks (writes hash-bound smoke-test-report.json)
+node scripts/smoke-test-release-candidate.js --mode smoke --artifact-dir /tmp/rc-candidate --expected-commit "$(git rev-parse HEAD)" --write-report
+
+# 3. Verify unambiguous final artifact identity (read-only check enforced in CI via release-quality-gate.js --require-smoke-report)
+node scripts/smoke-test-release-candidate.js --mode verify --artifact-dir /tmp/rc-candidate --expected-commit "$(git rev-parse HEAD)"
+```
+
+- **Rebuild / Retest Discipline**: Rebuilding a candidate automatically invalidates any previous `smoke-test-report.json`. Any commit mismatch (`STALE_COMMIT`), VSIX hash mismatch (`STALE_ARTIFACT_HASH`), or outdated smoke report (`STALE_SMOKE_REPORT`) fails verification and blocks the release gate until the newly built `.vsix` passes smoke testing.
+- **Automated Coverage**: `src/test/suite/releaseCandidateSmokeTesting.test.ts` covers normal RC build/install/smoke verification, failed smoke tests, candidate rebuild invalidation, and stale artifact rejection without leaving inconsistent state.
+
 ---
 
 ## 🤝 Submitting a Pull Request

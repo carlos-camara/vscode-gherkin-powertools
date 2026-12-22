@@ -73,7 +73,7 @@ function assertTerminalRunInvariants(run: ExecutionRun, label: string): void {
     }
 }
 
-suite('Execution State Machine & Native Finalization Regression Suite (REL-001)', () => {
+suite('Execution State Machine & Native Finalization Regression Suite', () => {
     const ALL_RUN_STATUSES: ExecutionRunStatus[] = ['starting', 'running', 'passed', 'failed', 'cancelled', 'errored'];
     const ALL_EXEC_STATUSES: ExecutionStatus[] = [
         'pending',

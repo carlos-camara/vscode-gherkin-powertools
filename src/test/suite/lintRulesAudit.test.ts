@@ -124,7 +124,7 @@ function makeFakeStepDef(pattern: string, uriStr: string = 'file:///steps.py', l
     };
 }
 
-suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', function () {
+suite('Comprehensive Lint Rules & False-Positive Audit Test Suite', function () {
     this.timeout(10000);
 
     let sandbox: sinon.SinonSandbox;
@@ -144,7 +144,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             collections.set(key, col);
             return col;
         };
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-edt004-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-lint-audit-'));
     });
 
     teardown(() => {
@@ -176,7 +176,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
 
         try {
             // Normal valid baseline passes every rule with zero diagnostics
-            const validUri = vscode.Uri.parse('file:///edt004/valid.feature');
+            const validUri = vscode.Uri.parse('file:///lint-audit/valid.feature');
             const validText = [
                 'Feature: Valid Baseline',
                 '  Rule: Core behavior',
@@ -194,7 +194,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual((col.get(validUri) || []).length, 0, 'Valid baseline must emit 0 diagnostics');
 
             // 1. syntax-error (cannot be disabled)
-            const syntaxUri = vscode.Uri.parse('file:///edt004/syntax.feature');
+            const syntaxUri = vscode.Uri.parse('file:///lint-audit/syntax.feature');
             setRules({ ...DEFAULT_CONFIG.rules, 'syntax-error': 'off' });
             await linter.lint(createFakeDoc(syntaxUri, 'Feature: Broken\n  Scenario: S\n    Given valid step\n    xyzzy_unexpected_token\n', 1));
             const syntaxDiags = col.get(syntaxUri) || [];
@@ -202,7 +202,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             setRules({ ...DEFAULT_CONFIG.rules });
 
             // 2. missing-colon (exact range at end of keyword)
-            const colonUri = vscode.Uri.parse('file:///edt004/missing-colon.feature');
+            const colonUri = vscode.Uri.parse('file:///lint-audit/missing-colon.feature');
             await linter.lint(createFakeDoc(colonUri, 'Feature Missing Colon\n  Scenario: S\n    Given valid step\n', 1));
             const colonDiag = (col.get(colonUri) || []).find(d => d.code === 'missing-colon');
             assert.ok(colonDiag, 'Expected missing-colon diagnostic');
@@ -211,7 +211,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual(colonDiag.range.start.character, 7);
 
             // 3. invalid-keyword (including indented Examples: range fix)
-            const kwUri = vscode.Uri.parse('file:///edt004/invalid-keyword.feature');
+            const kwUri = vscode.Uri.parse('file:///lint-audit/invalid-keyword.feature');
             await linter.lint(createFakeDoc(kwUri, 'Feature: Bad Keyword\n  Examples: Wrong place\n    Given valid step\n', 1));
             const kwDiag = (col.get(kwUri) || []).find(d => d.code === 'invalid-keyword');
             assert.ok(kwDiag, 'Expected invalid-keyword for misplaced Examples:');
@@ -221,7 +221,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual(kwDiag.range.end.character, 11);
 
             // 4. scenario-with-examples (default warning per RULES_REGISTRY)
-            const sweUri = vscode.Uri.parse('file:///edt004/scenario-with-examples.feature');
+            const sweUri = vscode.Uri.parse('file:///lint-audit/scenario-with-examples.feature');
             await linter.lint(createFakeDoc(sweUri, 'Feature: SWE\n  Scenario: Wrong\n    Given valid step\n    Examples:\n      | a |\n      | 1 |\n', 1));
             const sweDiag = (col.get(sweUri) || []).find(d => d.code === 'scenario-with-examples');
             assert.ok(sweDiag, 'Expected scenario-with-examples diagnostic');
@@ -229,7 +229,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual(sweDiag.range.start.line, 1);
 
             // 5. table-inconsistency
-            const tableUri = vscode.Uri.parse('file:///edt004/table-inconsistency.feature');
+            const tableUri = vscode.Uri.parse('file:///lint-audit/table-inconsistency.feature');
             await linter.lint(createFakeDoc(tableUri, 'Feature: Table\n  Scenario: S\n    Given valid step\n      | a | b |\n      | only_one |\n', 1));
             const tableDiag = (col.get(tableUri) || []).find(d => d.code === 'table-inconsistency');
             assert.ok(tableDiag, 'Expected table-inconsistency diagnostic');
@@ -237,7 +237,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual(tableDiag.range.start.line, 4);
 
             // 6 & 7. missing-example-column & unused-example-column
-            const outlineUri = vscode.Uri.parse('file:///edt004/outline-cols.feature');
+            const outlineUri = vscode.Uri.parse('file:///lint-audit/outline-cols.feature');
             await linter.lint(createFakeDoc(outlineUri, [
                 'Feature: Outline',
                 '  Scenario Outline: Use <missing>',
@@ -254,7 +254,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             assert.strictEqual(unusedCol.range.start.line, 4);
 
             // 8. undefined-step + alias override (`undefined-steps: 'off'`)
-            const undefUri = vscode.Uri.parse('file:///edt004/undefined.feature');
+            const undefUri = vscode.Uri.parse('file:///lint-audit/undefined.feature');
             await linter.lint(createFakeDoc(undefUri, 'Feature: Undef\n  Scenario: S\n    Given unknown step\n', 1));
             const undefDiag = (col.get(undefUri) || []).find(d => d.code === 'undefined-step');
             assert.ok(undefDiag && undefDiag.severity === vscode.DiagnosticSeverity.Error, 'Expected default error undefined-step');
@@ -266,7 +266,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
             setRules({ ...DEFAULT_CONFIG.rules });
 
             // 9. ambiguous-step (no arbitrary winner)
-            const ambigUri = vscode.Uri.parse('file:///edt004/ambiguous.feature');
+            const ambigUri = vscode.Uri.parse('file:///lint-audit/ambiguous.feature');
             await linter.lint(createFakeDoc(ambigUri, 'Feature: Ambig\n  Scenario: S\n    Given ambiguous step\n', 1));
             const ambigDiag = (col.get(ambigUri) || []).find(d => d.code === 'ambiguous-step');
             assert.ok(ambigDiag && ambigDiag.severity === vscode.DiagnosticSeverity.Error, 'Expected error ambiguous-step');
@@ -282,7 +282,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
                 uri: vscode.Uri.parse('file:///steps_custom.py'),
                 decoratorRange: new vscode.Range(3, 0, 3, 20)
             }];
-            const unsupUri = vscode.Uri.parse('file:///edt004/unsupported.feature');
+            const unsupUri = vscode.Uri.parse('file:///lint-audit/unsupported.feature');
             await linter.lint(createFakeDoc(unsupUri, 'Feature: Unsup\n  Scenario: S\n    Given unknown step\n', 1));
             const unsupDiags = col.get(unsupUri) || [];
             assert.strictEqual(unsupDiags.filter(d => d.code === 'undefined-step').length, 0, 'Must never report false undefined-step when unsupported matchers are in scope');
@@ -394,7 +394,7 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
 
         try {
             for (let i = 0; i < samples.length; i++) {
-                const uri = vscode.Uri.parse(`file:///edt004/prose-${i}.feature`);
+                const uri = vscode.Uri.parse(`file:///lint-audit/prose-${i}.feature`);
                 await linter.lint(createFakeDoc(uri, samples[i].text, 1));
                 const diags = col.get(uri) || [];
                 assert.strictEqual(
@@ -432,9 +432,9 @@ suite('EDT-004: Comprehensive Lint Rules & False-Positive Audit Test Suite', fun
         // 2. Oversized Feature reports exact Feature line (not 0), Oversized Scenario, Excessive Tags (default info),
         //    Inconsistent Formatting (spaces + tabs, default info, exact step line in affectedItems),
         //    Duplicated Steps, Unused Steps, Ambiguous Step Definition (1-based .feature trigger line), Unsupported Step Matcher
-        const featUri = 'file:///edt004/ap/heavy.feature';
-        const pyUriA = 'file:///edt004/ap/steps_a.py';
-        const pyUriB = 'file:///edt004/ap/steps_b.py';
+        const featUri = 'file:///lint-audit/ap/heavy.feature';
+        const pyUriA = 'file:///lint-audit/ap/steps_a.py';
+        const pyUriB = 'file:///lint-audit/ap/steps_b.py';
 
         graph.setNodeForTest({
             id: 'feat1',

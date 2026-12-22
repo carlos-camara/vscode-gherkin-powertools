@@ -110,7 +110,7 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 1500): Pro
     }
 }
 
-suite('Loading & Indexing Feedback Audit Suite (ARC-005)', () => {
+suite('Loading & Indexing Feedback Audit Suite', () => {
     test('Normal success case: fast healthy startup avoids spinner flicker, reports truthful readiness, and omits retry when healthy', async () => {
         const { components, eventBus } = createMockComponents();
         const mockBar = createMockStatusBar();

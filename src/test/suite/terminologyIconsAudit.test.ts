@@ -155,7 +155,7 @@ function makeTestRun(overrides: Partial<ExecutionRun> = {}): ExecutionRun {
     };
 }
 
-suite('Terminology, Icons & User-Facing Messages Audit (INS-006)', () => {
+suite('Terminology, Icons & User-Facing Messages Audit', () => {
     const repoRoot = path.resolve(__dirname, '..', '..', '..');
 
     test('Normal success case: canonical vocabulary has exact parity across vocabulary.ts, webview helpers, sidebar, and Markdown export', () => {

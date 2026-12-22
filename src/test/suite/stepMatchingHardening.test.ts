@@ -52,13 +52,13 @@ function createStubConfigService(): any {
     };
 }
 
-suite('Step Matching & Ambiguity Detection Hardening Suite (COR-003)', () => {
+suite('Step Matching & Ambiguity Detection Hardening Suite', () => {
     let tmpDir: string;
     const origGetStepFiles = discoveryService.getStepFiles.bind(discoveryService);
     const origGetFeatureFiles = featureDiscoveryService.getFeatureFiles.bind(featureDiscoveryService);
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-cor003-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-step-match-'));
         astRepository.clear();
         diagnosticRegistry.clear();
     });
@@ -510,7 +510,7 @@ suite('Step Matching & Ambiguity Detection Hardening Suite (COR-003)', () => {
             assert.strictEqual(opaqueRes.status, 'resolved');
             assert.deepStrictEqual(opaqueRes.uncertainCustomTypes, ['OpaqueCode']);
 
-            // Unsafe ReDoS custom type is rejected cleanly as `unsafe_custom_type` (PER-007 preserved)
+            // Unsafe ReDoS custom type is rejected cleanly as `unsafe_custom_type` (ReDoS protection preserved)
             const unsupported = await cache.getUnsupportedStepDefinitions('then');
             assert.strictEqual(unsupported.length, 1);
             assert.strictEqual(unsupported[0].functionName, 'step_dangerous');

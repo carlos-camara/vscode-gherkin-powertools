@@ -110,7 +110,7 @@ function runReproCli(args: string[], envOverrides?: NodeJS.ProcessEnv): cp.Spawn
     });
 }
 
-suite('Clean & Reproducible Build Validation Suite (SEC-007)', () => {
+suite('Clean & Reproducible Build Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

@@ -12,13 +12,13 @@ import { featureDiscoveryService } from '../../featureDiscovery';
 import { astRepository } from '../../ast';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
 
-suite('COR-008: Impact Analysis Completeness Test Suite', () => {
+suite('Impact Analysis Completeness Test Suite', () => {
     let tmpDir: string;
     const origGetStepFiles = discoveryService.getStepFiles.bind(discoveryService);
     const origGetFeatureFiles = featureDiscoveryService.getFeatureFiles.bind(featureDiscoveryService);
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-cor008-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-impact-comp-'));
         astRepository.clear();
     });
 

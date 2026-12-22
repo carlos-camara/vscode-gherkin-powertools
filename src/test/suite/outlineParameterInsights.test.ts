@@ -119,7 +119,7 @@ function loadOutlineWebviewHarness(initialSnapshot: unknown): OutlineWebviewHarn
     return sandbox.__harness as OutlineWebviewHarness;
 }
 
-suite('Scenario Outline Parameter Insights (INS-003)', () => {
+suite('Scenario Outline Parameter Insights', () => {
     test('Normal success case: descriptive counts by parameter reconcile strictly with rows without causal claims', () => {
         const scenarios = [
             makeOutlineScenario(0, { status: 'passed', columns: ['region', 'tier'], values: ['eu', 'gold'] }),

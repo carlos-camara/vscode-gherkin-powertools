@@ -46,7 +46,7 @@ function applyTextEditsToString(text: string, edits: readonly vscode.TextEdit[])
     return out;
 }
 
-suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
+suite('Quick Fix & Fix All Validation Test Suite', function () {
     this.timeout(10000);
 
     let sandbox: sinon.SinonSandbox;
@@ -74,7 +74,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
             '      | discount |',
             '      | 10%      |'
         ].join('\n');
-        const doc = createFakeDoc(original, 'file:///edt005/normal.feature', 1);
+        const doc = createFakeDoc(original, 'file:///quickfix/normal.feature', 1);
 
         const diags = [
             new RuleDiagnostic(new vscode.Range(0, 7, 0, 7), "Missing colon", vscode.DiagnosticSeverity.Error, 'missing-colon', 1, { replacementText: ':' }),
@@ -111,7 +111,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
             '      | col1   | col2 |',
             '      | a \\| b | ok   | extra | # keep comment'
         ].join('\n');
-        const doc = createFakeDoc(text, 'file:///edt005/escaped-table.feature', 1);
+        const doc = createFakeDoc(text, 'file:///quickfix/escaped-table.feature', 1);
         const diag = new RuleDiagnostic(
             new vscode.Range(4, 6, 4, 46),
             'Inconsistent table row',
@@ -140,7 +140,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
             '      | col1 | col2 | col3 |',
             '      | a \\| b | # keep note'
         ].join('\n');
-        const missingDoc = createFakeDoc(missingText, 'file:///edt005/escaped-missing.feature', 1);
+        const missingDoc = createFakeDoc(missingText, 'file:///quickfix/escaped-missing.feature', 1);
         const missingDiag = new RuleDiagnostic(
             new vscode.Range(4, 6, 4, 28),
             'Inconsistent table row',
@@ -161,7 +161,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
     });
 
     test('Conflicting fixes, touching ranges, duplicate/no-op edits, and out-of-bounds ranges are validated and deduplicated safely', () => {
-        const doc = createFakeDoc('Givn step\nScenario: Keep', 'file:///edt005/conflicts.feature', 1);
+        const doc = createFakeDoc('Givn step\nScenario: Keep', 'file:///quickfix/conflicts.feature', 1);
 
         // Range bounds helper
         assert.strictEqual(isValidRangeInDocument(doc, new vscode.Range(0, 0, 0, 4)), true);
@@ -199,7 +199,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
     });
 
     test('Changed document, closed document, cancellation, and rejected/throwing applyEdit never report false success', async () => {
-        const doc = createFakeDoc('Feature Missing\n  Scenario: S\n    Given ok', 'file:///edt005/reject.feature', 2);
+        const doc = createFakeDoc('Feature Missing\n  Scenario: S\n    Given ok', 'file:///quickfix/reject.feature', 2);
         const diag = new RuleDiagnostic(new vscode.Range(0, 7, 0, 7), 'Missing colon', vscode.DiagnosticSeverity.Error, 'missing-colon', 2, { replacementText: ':' });
 
         // 1. Stale expectedVersion aborts before calling applyEdit
@@ -209,7 +209,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
         assert.strictEqual(applyStub.called, false);
 
         // 2. Closed document aborts before calling applyEdit
-        const closedDoc = createFakeDoc('Feature Missing', 'file:///edt005/closed.feature', 2, true);
+        const closedDoc = createFakeDoc('Feature Missing', 'file:///quickfix/closed.feature', 2, true);
         const closedRes = await applySafeFixAll(closedDoc, [diag]);
         assert.strictEqual(closedRes.status, 'stale-document');
         assert.strictEqual(applyStub.called, false);
@@ -239,7 +239,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
 
         // 6. createStepDefinition & batchCreateStepDefinitions when applyEdit returns false:
         //    must show error, must NOT open/save document, must NOT show success message, and must return undefined
-        const stepFileUri = vscode.Uri.file('/edt005/steps.py');
+        const stepFileUri = vscode.Uri.file('/quickfix/steps.py');
         sandbox.stub(discoveryService, 'getStepFiles').resolves([stepFileUri]);
         const origFs = vscode.workspace.fs;
         Object.defineProperty(vscode.workspace, 'fs', {
@@ -270,7 +270,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
         }
     });
 
-    test('Workspace Trust (SEC-001): untrusted workspaces disable disk-writing Quick Fixes and block Python/suppression writes', async () => {
+    test('Workspace Trust: untrusted workspaces disable disk-writing Quick Fixes and block Python/suppression writes', async () => {
         const origIsTrusted = Object.getOwnPropertyDescriptor(vscode.workspace, 'isTrusted');
         Object.defineProperty(vscode.workspace, 'isTrusted', {
             get: () => false,
@@ -279,7 +279,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
 
         const warnStub = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
         const applyStub = sandbox.stub(vscode.workspace, 'applyEdit').resolves(true);
-        const getFilesStub = sandbox.stub(discoveryService, 'getStepFiles').resolves([vscode.Uri.file('/edt005/untrusted.py')]);
+        const getFilesStub = sandbox.stub(discoveryService, 'getStepFiles').resolves([vscode.Uri.file('/quickfix/untrusted.py')]);
 
         try {
             // 1. Direct calls to createStepDefinition and batchCreateStepDefinitions are blocked with warning
@@ -293,7 +293,7 @@ suite('EDT-005: Quick Fix & Fix All Validation Test Suite', function () {
 
             // 2. GherkinCodeActionProvider disables disk-writing actions (create step, suppress, extract)
             //    while keeping safe in-memory Gherkin edits available
-            const doc = createFakeDoc('Feature Missing\n  Scenario: S\n    Given missing step\n    When another step', 'file:///edt005/untrusted.feature', 1);
+            const doc = createFakeDoc('Feature Missing\n  Scenario: S\n    Given missing step\n    When another step', 'file:///quickfix/untrusted.feature', 1);
             const missingColonDiag = new RuleDiagnostic(new vscode.Range(0, 7, 0, 7), 'Missing colon', vscode.DiagnosticSeverity.Error, 'missing-colon', 1, { replacementText: ':' });
             const undefDiag = new RuleDiagnostic(new vscode.Range(2, 10, 2, 22), 'Undefined step', vscode.DiagnosticSeverity.Error, 'undefined-step', 1, { stepText: 'missing step', stepKeyword: 'Given' });
             diagnosticRegistry.set(doc.uri.toString(), [missingColonDiag, undefDiag]);
