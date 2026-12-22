@@ -83,7 +83,7 @@ Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to au
 Quick Fixes, Fix All, and batch step creation honor cooperative cancellation tokens and document version checks, aborting without applying partial edits if cancelled or if the document changes mid-operation.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="680" />
 </div>
 
 ---
@@ -97,7 +97,7 @@ Gherkin PowerTools ships a built-in, theme-adaptive TextMate grammar (`syntaxes/
 - **Steps, Data & Tags:** Highlights `@tags` / `@fixture.*`, keywords, quoted strings, `<placeholders>`, numeric values, and Data Table pipes (`|` and `\|` escapes).
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/highlighting.gif" alt="Semantic syntax highlighting" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/highlighting.gif" alt="Semantic syntax highlighting" width="680" />
 </div>
 
 ### Document Outline

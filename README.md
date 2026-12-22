@@ -29,7 +29,7 @@
 <br/>
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Run and Debug a Behave scenario from Test Explorer" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Run and Debug a Behave scenario from Test Explorer" width="680" />
 </div>
 
 <p align="center">
@@ -77,7 +77,7 @@ Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a vali
 - **Workspace-Aware:** Intelligently infers the optimal destination based on your `stepGlobs` configuration, resolving ambiguity safely via QuickPick.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Generate a Python step stub from undefined Gherkin" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Generate a Python step stub from undefined Gherkin" width="680" />
 </div>
 
 ### 2. Gherkin Health Dashboard & Anti-pattern Engine
@@ -86,14 +86,14 @@ Powered by the new **BDD Anti-pattern Detection Engine**, you can now visually i
 - **Batch Fix Workflow:** Run the `Fix All Safe Auto-Fixable Problems` command to automatically correct semantics-preserving errors across a whole document.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Interactive BDD source analytics and project health dashboard" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Interactive BDD source analytics and project health dashboard" width="680" />
 </div>
 
 ### 3. Real-Time Impact Analysis
 A Blast Radius CodeLens appears above every Python step definition. View exactly how many scenarios will be impacted before refactoring, or instantly see if a step is involved in multiple colliding matchers (`Impact: Ambiguous`). Click the CodeLens to jump directly to the affected scenarios.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
 </div>
 
 ### 4. Gherkin Execution Inspector (*Execution Intelligence*)
@@ -104,6 +104,14 @@ A Blast Radius CodeLens appears above every Python step definition. View exactly
   Includes paginated multi-block **Scenario Outline Results** tables (preserving exact row values and partial selections) with non-causal **Parameter Breakdown** counts, capped **Outline Examples** switcher (`+N more`), enriched skipped/not-executed states, and one-click source jumps.
 - **Failure Inspector & Execution Output:** Automatic root-cause failure clustering (`By Cause | Scenarios`), cleaned runner-free error callouts with direct `ParserError` file/line jumps, and highlighted step trails.
   Also includes collapsible stack traces with clickable source links, structured Expected vs Actual diffs when reported, an ANSI-safe output drawer, Markdown summary export, and one-click **Rerun / Rerun Failed / Debug** powered by the single native `TestController`.
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector walkthrough showing Light-theme Overview, Timeline with Scenario Outline Examples, Failures, and Dark-theme parity" width="740" />
+</div>
+
+<p align="center">
+  <em>Gherkin Execution Inspector in VS Code Light and Dark themes across Overview, Timeline with Scenario Outline Parameter Breakdown, and Failure Analysis.</em>
+</p>
 
 ---
 

@@ -106,7 +106,7 @@ If your project contains identical step definitions (ambiguous steps), Gherkin P
 Source file paths inside Hover, Autocomplete documentation, Impact Analysis Quick Picks, and Diagnostics natively support multi-root workspaces. They securely render workspace-relative paths and drop redundant prefixes to prevent exposing absolute disk paths or confusing developers.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/completion.gif" alt="IntelliSense - type-ahead suggestions from your Python step library" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/completion.gif" alt="IntelliSense - type-ahead suggestions from your Python step library" width="680" />
 </div>
 
 ### Scenario Outline Parameters
@@ -118,7 +118,7 @@ within the same scenario. If your document is temporarily malformed while typing
 instantaneous text scanner to keep suggestions perfectly fluid.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/outline-completion.gif" alt="Autocomplete suggesting Examples table column headers" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/outline-completion.gif" alt="Autocomplete suggesting Examples table column headers" width="680" />
 </div>
 
 ---
@@ -132,7 +132,7 @@ You can jump from any Gherkin step directly to its implementing Python decorator
 - Or place your cursor on the step and press **`F12`**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/goto-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/goto-definition.gif" alt="Cmd+Click on a Gherkin step to jump to its Python implementation" width="680" />
 </div>
 
 ### Find All References
@@ -150,7 +150,7 @@ Hovering over any valid step in your `.feature` file reveals its Python implemen
 - The Python docstring (if provided).
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-step.gif" alt="Hover on a step - shows the Python function signature and docstring" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-step.gif" alt="Hover on a step - shows the Python function signature and docstring" width="680" />
 </div>
 
 ### Scenario Outline Row Preview
@@ -181,7 +181,7 @@ A CodeLens appears directly above every step definition in your `.py` files show
 Clicking the CodeLens opens an interactive menu listing every specific scenario that uses this step. The QuickPick menu uses a simplified path display for better readability. Selecting a scenario instantly opens the `.feature` file and navigates directly to the exact step (rather than just the top of the scenario), allowing you to quickly prioritize your testing when refactoring.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
 </div>
 *(Note: Impact Analysis can be disabled via the `gherkinPowerTools.impactAnalysis.enabled` setting if you prefer to reduce CodeLens noise).*
 
@@ -197,7 +197,7 @@ The real-time linter actively validates your steps against the Python backend:
 - **Semantic And/But Matching:** Steps using the `And` or `But` keywords inherit the semantic context of their preceding step (`Given`, `When`, or `Then`). This ensures precise pattern matching, preventing false positives for "Unused Steps" and accurately disambiguating steps that share the same regex but have different keyword decorators.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/recommendation-engine.gif" alt="Diagnostic warnings for ambiguous and undefined steps" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/recommendation-engine.gif" alt="Diagnostic warnings for ambiguous and undefined steps" width="680" />
 </div>
 
 ---
@@ -227,7 +227,7 @@ Gherkin PowerTools provides step refactoring operations accessible from the edit
 ### Rename Step
 
 <figure>
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/rename-step.gif" alt="Rename a Gherkin step across multiple feature files simultaneously" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/rename-step.gif" alt="Rename a Gherkin step across multiple feature files simultaneously" width="680" />
 </figure>
 
 The native VS Code `Rename Symbol` action (default <kbd>F2</kbd>) on a Gherkin step or Python step decorator renames the step text and updates all usages across `.feature` files.
@@ -270,7 +270,7 @@ If you write a step in your `.feature` file that doesn't exist yet, Gherkin Powe
    - **Safety First**: The generation logic prioritizes reading the in-memory, unsaved state of your open editors instead of the disk state. This strictly prevents concurrent file modification race conditions, guaranteeing your unsaved work is never accidentally overwritten when appending new steps.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="680" />
 </div>
 
 ---

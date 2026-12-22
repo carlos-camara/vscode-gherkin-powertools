@@ -33,7 +33,7 @@ You can run your tests at any level of granularity:
 - **Run Example Row:** Click the Play button next to a single row inside a Scenario Outline.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/run-demo.gif" alt="Run a Behave scenario from Test Explorer" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/run-demo.gif" alt="Run a Behave scenario from Test Explorer" width="680" />
 </div>
 
 ### Running Individual Example Rows
@@ -45,7 +45,7 @@ Version 1.7.8 introduced the ability to run or debug specific data rows within a
 - **Deleted & Stale Targets:** Reruns from Test Explorer, editor commands, or Execution Inspector history re-validate source files on disk and explain cleanly if a file was deleted or a scenario line moved instead of running the wrong scope.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/examples-run.gif" alt="Run a specific example row inside a Scenario Outline" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/examples-run.gif" alt="Run a specific example row inside a Scenario Outline" width="680" />
 </div>
 
 ### Console Output & Failure Reporting
@@ -84,7 +84,7 @@ sequenceDiagram
 ```
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/live-tracking.gif" alt="Live Step Tracking animating the execution of a Gherkin scenario" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/live-tracking.gif" alt="Live Step Tracking animating the execution of a Gherkin scenario" width="680" />
 </div>
 
 ### Inline Step Duration Badges (Live Performance Lens)
@@ -100,7 +100,7 @@ Badges automatically clear when you start a new run or edit the `.feature` file,
 When a scenario finishes executing, Gherkin PowerTools automatically inspects the Behave `context` object and extracts all variables that were dynamically set during the run. This snapshot is formatted and injected directly into the **Test Results** output, allowing you to easily verify your test data state without needing to attach a debugger.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/context-snapshot.gif" alt="Context Snapshot showing Behave variables in the Test Output" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/context-snapshot.gif" alt="Context Snapshot showing Behave variables in the Test Output" width="680" />
 </div>
 
 **Navigation & Focus Mode:** Clicking on any Feature, Scenario, or Example row in the Test Explorer will intuitively navigate you directly to its definition in the `.feature` file. The **Focus Mode** automatically illuminates the selected block with a strong accent border, making it instantly distinguishable even in massive files.
@@ -126,7 +126,7 @@ Gherkin PowerTools makes attaching the Python debugger to Behave trivial.
 The extension will launch Behave attached to `debugpy`. Execution will halt at your breakpoint, allowing you to inspect variables, step into functions, and evaluate expressions in the Debug Console.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Debug a Behave scenario" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Debug a Behave scenario" width="680" />
 </div>
 
 ### Debug vs Run Profiles
@@ -215,6 +215,20 @@ stack-trace links, and Test Explorer navigation.
 > *Execution Intelligence — Don't just run your tests. Understand them.*
 
 Gherkin Execution Inspector complements the native VS Code **Testing** view and the **Gherkin Health Dashboard** with a dedicated real-time execution analytics workspace directly inside Visual Studio Code. It never launches duplicate test processes: every run and debug session started from the native Test Explorer streams normalized events into a single shared in-memory `ExecutionResultStore`.
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-demo.gif" alt="Gherkin Execution Inspector animated demonstration in Light and Dark themes across Overview, Timeline, Examples, and Failures" width="760" />
+</div>
+
+### Candidate UI Gallery (Light, Dark, Examples, Failures & Split Editor)
+
+| View | Preview |
+| --- | --- |
+| **Overview (Light Theme)** | ![Execution Inspector Overview in VS Code Light theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-light.png) |
+| **Timeline, Scenario Outline Examples & Parameter Breakdown** | ![Execution Inspector Timeline with Scenario Outline Results and Parameter Breakdown](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-timeline-examples.png) |
+| **Failure Analysis & Clustered Stack Traces** | ![Execution Inspector Failure Analysis and Step Trail](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-failures.png) |
+| **Narrow Split Editor Layout (`540px`)** | ![Execution Inspector responsive narrow split-editor layout](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-narrow.png) |
+| **Overview (Dark Theme)** | ![Execution Inspector Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-dark.png) |
 
 ```mermaid
 flowchart LR

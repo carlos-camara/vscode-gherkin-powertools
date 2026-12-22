@@ -101,7 +101,7 @@ To generate the dashboard:
 A Webview panel will open in VS Code displaying the generated HTML report. The dashboard is designed with a strict modern aesthetic, ensuring a premium, responsive, and minimalist native feel.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Gherkin Health Dashboard - showing maintainability, complexity, and tech debt metrics" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Gherkin Health Dashboard - showing maintainability, complexity, and tech debt metrics" width="680" />
 </div>
 
 > **Note**: The legacy "Analyze Step Definitions" command has been fully replaced by the unified Gherkin Health Dashboard.
@@ -117,7 +117,7 @@ Each time you generate the dashboard, a lightweight snapshot is recorded. The da
 - **Delta Indicators**: Quick visual cues (e.g., `+5% ↑` / `-5% ↓`) showing improvements or regressions compared to the previous dashboard run.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="680" />
 </div>
 
 > **Privacy & Offline First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
@@ -148,7 +148,7 @@ Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calcula
 This helps you understand the "blast radius" of executing a specific tag before you push code to CI.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-tags.gif" alt="Hover on a tag - shows the number of scenarios it affects across the workspace" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-tags.gif" alt="Hover on a tag - shows the number of scenarios it affects across the workspace" width="680" />
 </div>
 
 ---

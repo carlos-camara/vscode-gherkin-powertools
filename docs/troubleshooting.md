@@ -212,7 +212,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 2. Enable `gherkinPowerTools.diagnostics.metricsEnabled` and run the **Show Developer Metrics** command to identify if specific files have high parsing durations, poor cache hit ratios, or if **Cache Evictions** are rapidly exhausting the 50MB memory budget.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing AST Parser and Cache performance metrics" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/metrics-snapshot.gif" alt="Output Channel showing AST Parser and Cache performance metrics" width="680" />
 </div>
 
 ## Rename Step does not find all usages
@@ -224,7 +224,7 @@ Wait a few seconds for the lazy-initialization to complete. If it still doesn't 
 2. Run **Gherkin PowerTools: Diagnose Workspace** and check the **Bootstrap Capabilities** section. If the `Workspace Graph` shows a `failed` state, review the error message provided.
 
     <div align="center">
-      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="600" height="340" />
+      <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/diagnostics.gif" alt="User running Diagnose Workspace command to check extension startup capability statuses" width="680" />
     </div>
 
 3. Check the "Discovered Steps" section.
