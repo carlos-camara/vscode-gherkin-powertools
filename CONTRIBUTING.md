@@ -120,17 +120,24 @@ npm run typecheck
 npm run lint
 npm run check:config
 npm run check:security
+npm run check:deps
 npm run check:workflows
 npm run check:test-quality
 npm run check:release-gate
 npm run check:reproducible-build
 npm run check:ci-reliability
+npm run check:release-notes
+npm run check:recovery
+npm run check:media
+npm run check:marketplace
 ```
+
+*(For offline environments, run `npm run check:deps:offline` instead of `npm run check:deps`.)*
 
 ### Coverage & Test Quality Matrix
 
 CI runs `npm run coverage` on Linux (`c8` filtered to production `src/**/*.ts` via `scripts/filter-lcov.js`) and enforces both line coverage (`MIN_COVERAGE`, default `70%`) and branch coverage (`MIN_BRANCH_COVERAGE`, default `75%`) in `.github/scripts/report-coverage.sh`.
-Baseline v1.8.9 coverage stands at `92.52%` lines, `94.86%` functions, and `88.61%` branches across `1,000+` Extension Host tests plus cross-OS E2E suites.
+Baseline v1.8.9 coverage stands at `95.11%` lines, `91.50%` functions, and `100%` branches across `1,200+` Extension Host tests (`160` suites) plus cross-OS E2E suites.
 
 | Critical Behavior Area | Primary Test Suites | Audited Gap Status |
 | --- | --- | --- |
@@ -147,7 +154,7 @@ Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detec
 To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
 npm run build:cli
-node dist/cli.js --version
+node dist-cli/cli.js --version
 ```
 
 ### Unit and Architecture Tests
@@ -229,7 +236,7 @@ To execute two consecutive clean production VSIX builds in an isolated fresh env
 npm run verify:reproducible-build
 ```
 
-**Nondeterministic VSIX Metadata Explained**: Two clean builds from the same commit produce 100% byte-identical decompressed file payloads across all 33 archived entries, verified by a deterministic canonical `contentDigest` recorded alongside toolchain versions in `provenance.json`.
+**Nondeterministic VSIX Metadata Explained**: Two clean builds from the same commit produce 100% byte-identical decompressed file payloads across all 37 archived entries, verified by a deterministic canonical `contentDigest` recorded alongside toolchain versions in `provenance.json`.
 The outer `.vsix` container SHA-256 can still differ across runs or operating systems because `@vscode/vsce` (`yazl`) stamps wall-clock DOS `mtime` timestamps into ZIP headers for freshly generated files (`extension/dist/extension.js`, `[Content_Types].xml`, `extension.vsixmanifest`) and writes non-deterministic async entry order.
 Cross-OS builds also differ in ZIP `versionMadeBy`, file-mode attributes, and Git checkout line endings (`CRLF` vs `LF`) when `core.autocrlf` differs across platforms.
 Comparing both `contentDigest` and per-entry SHA-256 digests isolates real functional drift from benign ZIP container metadata.
@@ -253,7 +260,7 @@ node scripts/smoke-test-release-candidate.js --mode build --out-dir /tmp/rc-cand
 # 2. Install the exact VSIX in an isolated profile and run smoke checks (writes hash-bound smoke-test-report.json)
 node scripts/smoke-test-release-candidate.js --mode smoke --artifact-dir /tmp/rc-candidate --expected-commit "$(git rev-parse HEAD)" --write-report
 
-# 3. Verify unambiguous final artifact identity (read-only check enforced in CI via release-quality-gate.js --require-smoke-report)
+# 3. Verify unambiguous final artifact identity (read-only check enforced in CI via release-quality-gate.js --require-smoke-report; shorthand: npm run verify:rc)
 node scripts/smoke-test-release-candidate.js --mode verify --artifact-dir /tmp/rc-candidate --expected-commit "$(git rev-parse HEAD)"
 ```
 
