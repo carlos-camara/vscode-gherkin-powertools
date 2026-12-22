@@ -431,7 +431,7 @@ suite('Generated Step Definitions Validation Suite', () => {
         const pyDoc = createMockDoc(pyHeader, pyUri, 1, 'python');
         sandbox.stub(vscode.workspace, 'openTextDocument').resolves(pyDoc);
 
-        // 1. Untrusted workspace must block extractStep directly (SEC-001)
+        // 1. Untrusted workspace must block extractStep directly
         const trustStub = sandbox.stub(vscode.workspace, 'isTrusted').value(false);
         const warnSpy = sandbox.stub(vscode.window, 'showWarningMessage').resolves(undefined);
 

@@ -24,7 +24,7 @@ import {
 import type { AntiPattern } from '../../antiPatternEngine';
 import type { ProjectHealthMetrics } from '../../healthMetricsTypes';
 
-suite('CLI Security, Path Validation, Symlink & Report Sanitization Suite (TST-012)', () => {
+suite('CLI Security, Path Validation, Symlink & Report Sanitization Suite', () => {
     const cliPath = path.resolve(__dirname, '../../../dist/cli.js');
     const nodeExecutable = process.env.npm_node_execpath || process.execPath;
     const tempDirs: string[] = [];

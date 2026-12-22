@@ -64,7 +64,7 @@ function applyTextEdits(text: string, edits: readonly vscode.TextEdit[]): string
     return out;
 }
 
-suite('EDT-006: Multilingual Step Rename & Outline Placeholder Preservation Test Suite', function () {
+suite('Multilingual Step Rename & Outline Placeholder Preservation Test Suite', function () {
     this.timeout(15000);
 
     let sandbox: sinon.SinonSandbox;
@@ -72,7 +72,7 @@ suite('EDT-006: Multilingual Step Rename & Outline Placeholder Preservation Test
 
     setup(() => {
         sandbox = sinon.createSandbox();
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-edt006-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-step-rename-'));
     });
 
     teardown(() => {

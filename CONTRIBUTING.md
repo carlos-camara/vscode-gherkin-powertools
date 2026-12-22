@@ -242,7 +242,7 @@ npx vsce package --no-dependencies
 
 This will generate a `vscode-gherkin-powertools-x.x.x.vsix` file in the root directory.
 
-### Release Candidate Build & Smoke Testing (`DEV-003`)
+### Release Candidate Build & Smoke Testing
 
 Before publishing any release, freeze features on a clean commit, build the candidate VSIX from that recorded SHA, install the exact packaged `.vsix` into a clean isolated VS Code profile, and verify its cryptographic identity:
 

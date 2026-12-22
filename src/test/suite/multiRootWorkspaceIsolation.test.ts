@@ -78,7 +78,7 @@ function createFakeDoc(uri: vscode.Uri, text: string, languageId: string): vscod
 
 function createNoopDiagnostics(): vscode.DiagnosticCollection {
     return {
-        name: 'cfg004-test',
+        name: 'multiroot-test',
         set: () => undefined,
         delete: () => undefined,
         clear: () => undefined,
@@ -89,7 +89,7 @@ function createNoopDiagnostics(): vscode.DiagnosticCollection {
     } as unknown as vscode.DiagnosticCollection;
 }
 
-suite('CFG-004: Multi-Root Workspace Isolation Test Suite', () => {
+suite('Multi-Root Workspace Isolation Test Suite', () => {
     teardown(() => {
         clearAllExecutionReservations();
     });
@@ -138,7 +138,7 @@ suite('CFG-004: Multi-Root Workspace Isolation Test Suite', () => {
     });
 
     test('Same filenames across two roots: index, tags, environment hooks, Go to Definition, References, and Graph stay strictly isolated', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg004-samefiles-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'multiroot-samefiles-'));
         const rootADir = path.join(tmpRoot, 'project-a');
         const rootBDir = path.join(tmpRoot, 'project-b');
         fs.mkdirSync(path.join(rootADir, 'features', 'steps'), { recursive: true });
@@ -268,7 +268,7 @@ suite('CFG-004: Multi-Root Workspace Isolation Test Suite', () => {
     });
 
     test('Different interpreters, configurations, session arguments, and history remain isolated per project root', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg004-interp-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'multiroot-interp-'));
         const rootADir = path.join(tmpRoot, 'proj-a');
         const rootBDir = path.join(tmpRoot, 'proj-b');
         fs.mkdirSync(path.join(rootADir, 'features'), { recursive: true });
@@ -369,7 +369,7 @@ suite('CFG-004: Multi-Root Workspace Isolation Test Suite', () => {
     });
 
     test('Remove root during active execution cancels only removed root runs and preserves sibling root runs cleanly', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg004-removerun-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'multiroot-removerun-'));
         const rootADir = path.join(tmpRoot, 'run-root-a');
         const rootBDir = path.join(tmpRoot, 'run-root-b');
         fs.mkdirSync(path.join(rootADir, 'features'), { recursive: true });
@@ -466,7 +466,7 @@ suite('CFG-004: Multi-Root Workspace Isolation Test Suite', () => {
         const testController = new GherkinTestController(
             mockCtx,
             configService,
-            `cfg004-ctrl-${Date.now()}`,
+            `multiroot-ctrl-${Date.now()}`,
             store,
             registry
         );

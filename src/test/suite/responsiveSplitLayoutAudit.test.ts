@@ -115,7 +115,7 @@ function makeLongTextMetrics(longToken: string): ProjectHealthMetrics {
     };
 }
 
-suite('Responsive & Split Editor Layout Validation Suite (PER-004)', () => {
+suite('Responsive & Split Editor Layout Validation Suite', () => {
     test('Normal success case: Inspector and Dashboard define responsive breakpoints, overflow-safe grids, and intentional keyboard-scrollable tables', () => {
         const inspectorCss = getExecutionInspectorStyles();
 

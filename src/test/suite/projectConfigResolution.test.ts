@@ -25,7 +25,7 @@ function createRecordingDiagnosticCollection(): {
 } {
     const entries = new Map<string, vscode.Diagnostic[]>();
     const collection = {
-        name: 'cfg001-test',
+        name: 'cfg-res-test',
         set: (uri: vscode.Uri, diags?: readonly vscode.Diagnostic[]) => {
             const key = ResourceIdentity.getCanonicalUriString(uri);
             if (!diags || diags.length === 0) {
@@ -46,7 +46,7 @@ function createRecordingDiagnosticCollection(): {
     return { collection, entries };
 }
 
-suite('CFG-001: Project Configuration File Resolution Test Suite', () => {
+suite('Project Configuration File Resolution Test Suite', () => {
     teardown(() => {
         setAsyncFsAdapterForTesting(undefined);
     });
@@ -78,7 +78,7 @@ suite('CFG-001: Project Configuration File Resolution Test Suite', () => {
     });
 
     test('Normal success case and missing file handling across Node and VS Code loaders', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg001-normal-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-res-normal-'));
         try {
             const rootUri = vscode.Uri.file(tmpRoot);
 
@@ -105,7 +105,7 @@ suite('CFG-001: Project Configuration File Resolution Test Suite', () => {
     });
 
     test('Multiple aliases follow strict deterministic precedence, promote on deletion, and skip matching directories', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg001-aliases-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-res-aliases-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const origGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
         const origGetConfig = vscode.workspace.getConfiguration;
@@ -173,7 +173,7 @@ suite('CFG-001: Project Configuration File Resolution Test Suite', () => {
     });
 
     test('Nested roots isolate project configs cleanly and ignore non-root subdirectory config files', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg001-nested-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-res-nested-'));
         const outerDir = path.join(tmpRoot, 'monorepo');
         const nestedRootDir = path.join(outerDir, 'services', 'billing');
         const nonRootSubDir = path.join(outerDir, 'sub');
@@ -251,7 +251,7 @@ suite('CFG-001: Project Configuration File Resolution Test Suite', () => {
     });
 
     test('Failure paths: broken or unreadable higher-precedence config does not fall through and clears stale diagnostics on deletion', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg001-failure-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-res-failure-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const origGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
         const origGetConfig = vscode.workspace.getConfiguration;

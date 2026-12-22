@@ -30,7 +30,7 @@ function runReliabilityCli(args: string[] = []): cp.SpawnSyncReturns<string> {
     });
 }
 
-suite('GitHub Actions Reliability Audit Suite (SEC-009)', () => {
+suite('GitHub Actions Reliability Audit Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

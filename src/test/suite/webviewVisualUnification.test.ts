@@ -54,7 +54,7 @@ function makeSampleMetrics(): ProjectHealthMetrics {
     };
 }
 
-suite('Webview Visual Style Unification & Theme Adaptation Suite (UX-003)', () => {
+suite('Webview Visual Style Unification & Theme Adaptation Suite', () => {
     test('Normal success case: Dashboard and Execution Inspector share all canonical VS Code theme tokens and consistent status styling', () => {
         const sharedCss = getSharedWebviewThemeStyles();
         const inspectorCss = getExecutionInspectorStyles();

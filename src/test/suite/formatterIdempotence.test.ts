@@ -15,7 +15,7 @@ interface MockFormatterConfig {
 
 let nextDocVersion = 1;
 
-function createFakeDocument(text: string, eol: '\n' | '\r\n' = '\n', uriPath = '/edt001/test.feature'): vscode.TextDocument {
+function createFakeDocument(text: string, eol: '\n' | '\r\n' = '\n', uriPath = '/fmt-idemp/test.feature'): vscode.TextDocument {
     const lines = text.split(/\r?\n/);
     return {
         uri: vscode.Uri.file(uriPath),
@@ -164,7 +164,7 @@ async function assertIdempotentDocumentFormat(
     return pass1;
 }
 
-suite('EDT-001: Formatter Idempotence Test Suite', () => {
+suite('Formatter Idempotence Test Suite', () => {
     test('Normal success case & matrix: format(format(x)) === format(x) across settings profiles, Rules, Tables, Comments, CRLF, and multilingual dialects', async () => {
         const fixtures: ReadonlyArray<{ name: string; text: string; eol: '\n' | '\r\n' }> = [
             {
@@ -426,7 +426,7 @@ suite('EDT-001: Formatter Idempotence Test Suite', () => {
         ];
 
         for (const broken of brokenSamples) {
-            const doc = createFakeDocument(broken, '\n', '/edt001/shared.feature');
+            const doc = createFakeDocument(broken, '\n', '/fmt-idemp/shared.feature');
             const docEdits = await provider.provideDocumentFormattingEdits(doc, {} as vscode.FormattingOptions, TOKEN_ACTIVE);
             const rangeEdits = await provider.provideDocumentRangeFormattingEdits(
                 doc,
@@ -439,7 +439,7 @@ suite('EDT-001: Formatter Idempotence Test Suite', () => {
         }
 
         // Cancelled token returns [] cleanly
-        const validDoc = createFakeDocument('Feature: Valid\nScenario: S\nGiven a\n', '\n', '/edt001/shared.feature');
+        const validDoc = createFakeDocument('Feature: Valid\nScenario: S\nGiven a\n', '\n', '/fmt-idemp/shared.feature');
         const cancelledEdits = await provider.provideDocumentFormattingEdits(validDoc, {} as vscode.FormattingOptions, TOKEN_CANCELLED);
         assert.strictEqual(cancelledEdits.length, 0, 'Cancelled format request must return zero edits');
 

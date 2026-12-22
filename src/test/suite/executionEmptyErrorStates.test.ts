@@ -61,7 +61,7 @@ function makeRunStartEvent(overrides: Partial<Extract<NormalizedExecutionEvent, 
     };
 }
 
-suite('Execution Inspector Empty, Unsupported, Cancelled & Error States Suite (INS-011)', () => {
+suite('Execution Inspector Empty, Unsupported, Cancelled & Error States Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

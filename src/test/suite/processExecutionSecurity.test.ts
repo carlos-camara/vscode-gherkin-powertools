@@ -27,7 +27,7 @@ import { ConfigurationService } from '../../configuration';
 import { DiagnosticEngine, redactReportText } from '../../diagnostics';
 import { logger } from '../../logger';
 
-suite('SEC-005 Process Execution & Argument Handling Security Audit Suite', () => {
+suite('Process Execution & Argument Handling Security Audit Suite', () => {
     let tempRoot: string;
     let echoArgvScript: string;
     let unicodeFeaturePath: string;
@@ -39,7 +39,7 @@ suite('SEC-005 Process Execution & Argument Handling Security Audit Suite', () =
     let originalShowErrorMessage: typeof vscode.window.showErrorMessage;
 
     setup(() => {
-        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-sec005-'));
+        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-proc-sec-'));
         const featuresDir = path.join(tempRoot, 'features', 'sub dir');
         fs.mkdirSync(featuresDir, { recursive: true });
 
@@ -62,7 +62,7 @@ suite('SEC-005 Process Execution & Argument Handling Security Audit Suite', () =
 
         (vscode.workspace as any).getWorkspaceFolder = () => ({
             uri: vscode.Uri.file(tempRoot),
-            name: 'sec005-workspace',
+            name: 'proc-sec-workspace',
             index: 0
         });
         (vscode.workspace as any).asRelativePath = (uri: vscode.Uri) =>

@@ -93,7 +93,7 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
   `migrateLegacyExecutionSettings()` migrates deprecated `behave.command` across Global, Workspace, and multi-root `WorkspaceFolder` scopes without overwriting an existing `behave.execution` setting or deleting `behave.command` if a write fails, and defers workspace/folder migrations in Restricted Mode.
   `MetricsHistory` migrates legacy `v0` snapshot arrays, preserves `v1` history, and archives corrupted state safely; Execution Inspector view state degrades cleanly when absent or version-mismatched.
   Verified on `2026-12-21` via isolated-profile VSIX install (`v1.8.8` -> candidate `v1.8.9` -> uninstall -> reinstall -> clean install) on VS Code `1.93.0` plus `src/test/suite/installUpgradeValidation.test.ts`.
-- **End-to-End Release Acceptance (`DEV-011`):** `src/test/suite/releaseAcceptanceE2e.test.ts` validates a representative real Python Behave project (`Python 3.13.17`, `Behave 1.3.3`) end-to-end across discovery, formatting, live execution (pass, failure, skip, and Scenario Outline rows), debug launch, and mid-run cancellation.
+- **End-to-End Release Acceptance:** `src/test/suite/releaseAcceptanceE2e.test.ts` validates a representative real Python Behave project (`Python 3.13.17`, `Behave 1.3.3`) end-to-end across discovery, formatting, live execution (pass, failure, skip, and Scenario Outline rows), debug launch, and mid-run cancellation.
   It also verifies Execution Inspector view models and Markdown export, isolated Health Dashboard analytics, standalone CLI SARIF/stats output, multi-root isolation, untrusted workspaces, and missing-executable failure recovery on the verified `v1.8.9` candidate VSIX.
 
 ## Workspace Constraints

@@ -15,7 +15,7 @@ function createRecordingDiagnosticCollection(): {
 } {
     const entries = new Map<string, vscode.Diagnostic[]>();
     const collection = {
-        name: 'cfg003-test',
+        name: 'cfg-snap-test',
         set: (uri: vscode.Uri, diags?: readonly vscode.Diagnostic[]) => {
             const key = ResourceIdentity.getCanonicalUriString(uri);
             if (!diags || diags.length === 0) {
@@ -36,13 +36,13 @@ function createRecordingDiagnosticCollection(): {
     return { collection, entries };
 }
 
-suite('CFG-003: Preserve Last Valid Project Configuration Test Suite', () => {
+suite('Preserve Last Valid Project Configuration Test Suite', () => {
     teardown(() => {
         setAsyncFsAdapterForTesting(undefined);
     });
 
     test('Partial save (truncated JSON & 0-byte empty save) retains last valid snapshot with zero spurious reset events, then recovers automatically', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg003-partial-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-snap-partial-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const eventBus = new WorkspaceEventBus();
         const publishedEvents: WorkspaceEventType[] = [];
@@ -144,7 +144,7 @@ suite('CFG-003: Preserve Last Valid Project Configuration Test Suite', () => {
     });
 
     test('First load invalid falls back safely to VS Code settings/defaults, then captures snapshot once fixed', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg003-first-invalid-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-snap-first-invalid-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const origGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
         const origGetConfig = vscode.workspace.getConfiguration;
@@ -199,7 +199,7 @@ suite('CFG-003: Preserve Last Valid Project Configuration Test Suite', () => {
     });
 
     test('Explicit deletion clears retained snapshot and reverts cleanly to VS Code settings/defaults', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg003-delete-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-snap-delete-'));
         const { collection, entries } = createRecordingDiagnosticCollection();
         const eventBus = new WorkspaceEventBus();
         const publishedEvents: WorkspaceEventType[] = [];
@@ -255,7 +255,7 @@ suite('CFG-003: Preserve Last Valid Project Configuration Test Suite', () => {
     });
 
     test('Multi-root isolation: transient invalid edit or access error in root A preserves root A snapshot, layers live VS Code settings, and never affects root B', async () => {
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg003-multiroot-'));
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-snap-multiroot-'));
         const dirA = path.join(tmpRoot, 'root-a');
         const dirB = path.join(tmpRoot, 'root-b');
         fs.mkdirSync(dirA, { recursive: true });

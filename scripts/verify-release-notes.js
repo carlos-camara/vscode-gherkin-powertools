@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Zero-dependency Release Notes & CHANGELOG validator (DEV-005).
+ * Zero-dependency Release Notes & CHANGELOG validator.
  *
  * Verifies:
  *   1. Active version in `package.json` has a single properly dated Keep-a-Changelog

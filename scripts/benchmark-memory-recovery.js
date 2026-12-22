@@ -4,7 +4,7 @@
 /**
  * Repeatable GC-stabilized memory recovery benchmark for repeated executions,
  * Execution Inspector panel open/close cycles, cancel loops, huge logs, and
- * workspace folder removal (PER-001 / ARC-007).
+ * workspace folder removal.
  *
  * Usage:
  *   npm run bench:memory

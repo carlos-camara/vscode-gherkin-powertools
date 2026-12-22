@@ -137,7 +137,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number = 3000, int
     throw new Error(`Timed out after ${timeoutMs}ms waiting for expected diagnostic state`);
 }
 
-suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
+suite('Stale Lint Diagnostics Elimination Test Suite', function () {
     this.timeout(10000);
 
     let sandbox: sinon.SinonSandbox;
@@ -177,7 +177,7 @@ suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
         const linter = new GherkinLinter(cache, configService);
         linter.setEventBus(bus);
 
-        const uri = vscode.Uri.parse('file:///edt003/normal.feature');
+        const uri = vscode.Uri.parse('file:///stale-lint/normal.feature');
         const col = collections.get('gherkin')!;
 
         try {
@@ -239,7 +239,7 @@ suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
         const linter = new GherkinLinter(cache, configService);
         linter.setEventBus(bus);
 
-        const uri = vscode.Uri.parse('file:///edt003/rapid.feature');
+        const uri = vscode.Uri.parse('file:///stale-lint/rapid.feature');
         const col = collections.get('gherkin')!;
 
         try {
@@ -309,7 +309,7 @@ suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
         const linter = new GherkinLinter(cache, configService);
         linter.setEventBus(bus);
 
-        const uri = vscode.Uri.parse('file:///edt003/slow-cache.feature');
+        const uri = vscode.Uri.parse('file:///stale-lint/slow-cache.feature');
         const col = collections.get('gherkin')!;
 
         try {
@@ -398,8 +398,8 @@ suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
         const linterCol = collections.get('gherkin')!;
         const apCol = collections.get('gherkin-antipatterns')!;
 
-        const oldUri = vscode.Uri.parse('file:///edt003/rename/old.feature');
-        const newUri = vscode.Uri.parse('file:///edt003/rename/new.feature');
+        const oldUri = vscode.Uri.parse('file:///stale-lint/rename/old.feature');
+        const newUri = vscode.Uri.parse('file:///stale-lint/rename/new.feature');
 
         try {
             // 1. Seed linter diagnostics on oldUri, then simulate rename to newUri
@@ -527,8 +527,8 @@ suite('EDT-003: Stale Lint Diagnostics Elimination Test Suite', function () {
         linter.setEventBus(bus);
 
         const col = collections.get('gherkin')!;
-        const uriA = vscode.Uri.parse('file:///edt003/cancel-a.feature');
-        const uriB = vscode.Uri.parse('file:///edt003/healthy-b.feature');
+        const uriA = vscode.Uri.parse('file:///stale-lint/cancel-a.feature');
+        const uriB = vscode.Uri.parse('file:///stale-lint/healthy-b.feature');
 
         try {
             // 1. Pre-cancelled token produces zero diagnostics

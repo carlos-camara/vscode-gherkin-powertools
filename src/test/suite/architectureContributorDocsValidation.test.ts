@@ -71,7 +71,7 @@ function createSyntheticContributorAdapter(options: {
     };
 }
 
-suite('Architecture & Contributor Documentation Alignment Suite (ARC-001)', () => {
+suite('Architecture & Contributor Documentation Alignment Suite', () => {
     test('Normal success case: docs/architecture.md and CONTRIBUTING.md accurately reference real v1.8.9 modules, scripts, and contracts', () => {
         const archDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture.md'), 'utf8');
         const contribDoc = fs.readFileSync(path.join(REPO_ROOT, 'CONTRIBUTING.md'), 'utf8');

@@ -3,7 +3,7 @@
 
 /**
  * Repeatable bounded stress test harness for large workspaces and heavy execution
- * workloads (PER-002 / PER-006).
+ * workloads.
  *
  * Intentionally separated from the fast unit test suite (`npm test`) so heavy
  * multi-root indexing, 5,000-row Scenario Outlines, 30,000-record event bursts,
@@ -1360,7 +1360,7 @@ async function main() {
     if (jsonMode) {
         console.log(JSON.stringify(report, null, 2));
     } else {
-        console.log('\n=== Large Workspace & Execution Stress Suite (PER-002 / PER-006) ===');
+        console.log('\n=== Large Workspace & Execution Stress Suite ===');
         console.log(`Node ${report.nodeVersion} | ${report.platform} | --expose-gc: ${report.gcExposed ? 'yes' : 'no'}\n`);
         for (const r of results) {
             if (r.passed) {

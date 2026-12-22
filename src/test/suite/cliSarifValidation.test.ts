@@ -12,7 +12,7 @@ import {
 import { toSafeReportArtifactPath } from '../../cli/security';
 import type { AntiPattern } from '../../antiPatternEngine';
 
-suite('CLI Commands, Exit Codes & SARIF 2.1.0 Validation Suite (SEC-010)', () => {
+suite('CLI Commands, Exit Codes & SARIF 2.1.0 Validation Suite', () => {
     const cliPath = path.resolve(__dirname, '../../../dist/cli.js');
     const nodeExecutable = process.env.npm_node_execpath || process.execPath;
     const tempDirs: string[] = [];

@@ -115,7 +115,7 @@ function applyTextEdits(original: string, edits: vscode.TextEdit[], eol: vscode.
     return result;
 }
 
-suite('Cross-Platform Regression Test Suite (ARC-004, SEC-005)', () => {
+suite('Cross-Platform Regression Test Suite', () => {
     let tempRoot: string;
     let echoArgvScript: string;
     let originalWorkspaceFolder: typeof vscode.workspace.getWorkspaceFolder;

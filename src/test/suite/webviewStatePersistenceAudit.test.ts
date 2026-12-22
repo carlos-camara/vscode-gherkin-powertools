@@ -153,7 +153,7 @@ function makeSampleMetrics(): ProjectHealthMetrics {
     };
 }
 
-suite('Webview State Persistence Across Navigation Audit Suite (INS-009)', () => {
+suite('Webview State Persistence Across Navigation Audit Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

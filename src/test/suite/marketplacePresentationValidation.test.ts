@@ -29,7 +29,7 @@ function copyFixtureWorkspace(destDir: string): void {
     }
 }
 
-suite('Marketplace Presentation Validation Suite (DEV-005, DEV-008)', () => {
+suite('Marketplace Presentation Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

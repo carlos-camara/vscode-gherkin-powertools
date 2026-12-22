@@ -51,7 +51,7 @@ function createNoopRunner(): ExecutionTargetRunner {
     };
 }
 
-suite('Minimum Supported VS Code Compatibility Suite (DEV-003)', () => {
+suite('Minimum Supported VS Code Compatibility Suite', () => {
     const repoRoot = path.resolve(__dirname, '../../..');
     const pkgPath = path.join(repoRoot, 'package.json');
     const esbuildPath = path.join(repoRoot, 'esbuild.js');

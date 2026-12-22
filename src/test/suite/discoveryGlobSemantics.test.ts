@@ -33,11 +33,11 @@ async function waitUntil(
     return Boolean(await predicate());
 }
 
-suite('Unified Discovery Glob Semantics Suite (COR-005)', () => {
+suite('Unified Discovery Glob Semantics Suite', () => {
     let tmpDir: string;
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-cor005-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-disc-glob-'));
         clearGlobMatcherCache();
     });
 
@@ -136,7 +136,7 @@ suite('Unified Discovery Glob Semantics Suite (COR-005)', () => {
         }
     });
 
-    test('Case-sensitive paths: respects Linux and remote URI case sensitivity while preserving Windows case-insensitivity (ARC-004)', () => {
+    test('Case-sensitive paths: respects Linux and remote URI case sensitivity while preserving Windows case-insensitivity', () => {
         const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
         try {
             // 1. Linux case-sensitive filesystem

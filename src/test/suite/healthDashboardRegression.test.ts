@@ -254,7 +254,7 @@ function buildGraphGeneration(options: {
     return new WorkspaceGraphGeneration(1, nodes, uriToNodes, unresolvedSteps, new Map());
 }
 
-suite('Health Dashboard Regression Scenarios Suite (PER-005)', () => {
+suite('Health Dashboard Regression Scenarios Suite', () => {
     const originalCreateWebviewPanel = vscode.window.createWebviewPanel;
     const originalWithProgress = vscode.window.withProgress;
 
@@ -582,7 +582,7 @@ suite('Health Dashboard Regression Scenarios Suite (PER-005)', () => {
         }
     });
 
-    test('Large graph (PER-005): O(F+S) metrics stay fast and Dashboard HTML bounds DOM items and inline script payloads', async () => {
+    test('Large graph: O(F+S) metrics stay fast and Dashboard HTML bounds DOM items and inline script payloads', async () => {
         const symbolCache = new SymbolCache();
         const largeGen = buildGraphGeneration({
             featureCount: 300,

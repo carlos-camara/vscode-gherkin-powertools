@@ -22,7 +22,7 @@ function loadPackageJson(): any {
     return JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 }
 
-suite('Execution Inspector Discoverability Audit Suite (DEV-007)', () => {
+suite('Execution Inspector Discoverability Audit Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

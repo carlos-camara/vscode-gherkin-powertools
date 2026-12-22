@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Zero-dependency VS Code Marketplace listing validator (DEV-005 / DEV-008).
+ * Zero-dependency VS Code Marketplace listing validator.
  *
  * Verifies that the Marketplace listing (`package.json` metadata + `README.md`
  * presentation + referenced `assets/*` media + `.vscodeignore` packaging rules)

@@ -125,7 +125,7 @@ function createSyntheticCandidate(
     return { version, commit, vsixName, vsixPath, sha256 };
 }
 
-suite('Release Candidate Build & Smoke Testing Suite (DEV-003)', function () {
+suite('Release Candidate Build & Smoke Testing Suite', function () {
     this.timeout(120000);
 
     const tempDirs: string[] = [];

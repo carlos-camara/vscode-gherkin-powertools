@@ -3,7 +3,7 @@
 
 /**
  * Zero-dependency validator for Execution Inspector documentation screenshots and
- * demonstration GIFs (TST-015).
+ * demonstration GIFs.
  *
  * Verifies:
  *   1. All expected screenshots and animated demo GIF exist and are non-empty.

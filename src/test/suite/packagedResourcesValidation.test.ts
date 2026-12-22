@@ -130,7 +130,7 @@ function createSampleMetrics(): ProjectHealthMetrics {
     };
 }
 
-suite('Packaged VSIX & Bundled Resources Validation Suite (SEC-008)', () => {
+suite('Packaged VSIX & Bundled Resources Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

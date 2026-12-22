@@ -21,13 +21,13 @@ import { featureDiscoveryService } from '../../featureDiscovery';
 import { astRepository } from '../../ast';
 import { DEFAULT_CONFIG } from '../../configuration';
 
-suite('Background & Rule Inheritance Validation Suite (COR-004)', () => {
+suite('Background & Rule Inheritance Validation Suite', () => {
     let tmpDir: string;
     const origGetStepFiles = discoveryService.getStepFiles.bind(discoveryService);
     const origGetFeatureFiles = featureDiscoveryService.getFeatureFiles.bind(featureDiscoveryService);
 
     setup(() => {
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-cor004-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-bg-rule-'));
         astRepository.clear();
     });
 
@@ -107,7 +107,7 @@ suite('Background & Rule Inheritance Validation Suite (COR-004)', () => {
         assert.strictEqual(ruleSc.authoredSteps[0].semanticType, 'step');
         assert.strictEqual(ruleSc.authoredSteps[1].semanticType, 'when');
 
-        // 3. Multilingual (Spanish) parity (related COR-002)
+        // 3. Multilingual (Spanish) parity
         const esFeature = [
             '# language: es',
             'Característica: Pedidos',
@@ -343,7 +343,7 @@ suite('Background & Rule Inheritance Validation Suite (COR-004)', () => {
         const stubConfigService = {
             getConfiguration: () => DEFAULT_CONFIG
         } as any;
-        const controller = new GherkinTestController(mockContext, stubConfigService, `gherkin-cor004-${Date.now()}`);
+        const controller = new GherkinTestController(mockContext, stubConfigService, `gherkin-bg-rule-${Date.now()}`);
         try {
             const uri = vscode.Uri.file(featurePath);
             const fileItem = (controller as any).getOrCreateFile(uri);

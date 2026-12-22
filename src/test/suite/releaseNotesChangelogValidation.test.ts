@@ -22,7 +22,7 @@ function makeMinimalValidRepo(destDir: string, changelogBody: string, version = 
     fs.writeFileSync(path.join(destDir, 'CHANGELOG.md'), changelogBody, 'utf8');
 }
 
-suite('Release Notes & Changelog Validation Suite (DEV-005)', () => {
+suite('Release Notes & Changelog Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

@@ -358,7 +358,7 @@ function createNoopRunner(): ExecutionTargetRunner {
     };
 }
 
-suite('Extension Lifecycle & Resource Leak Test Suite (ARC-007, PER-010)', () => {
+suite('Extension Lifecycle & Resource Leak Test Suite', () => {
     let cleanupRegistry: (() => void) | undefined;
 
     teardown(() => {

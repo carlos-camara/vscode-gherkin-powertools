@@ -81,7 +81,7 @@ function collectLeafItems(root: vscode.TestItem): vscode.TestItem[] {
     return leaves;
 }
 
-suite('Scenario Outline Results End-to-End Regression Suite (INS-003, INS-004)', () => {
+suite('Scenario Outline Results End-to-End Regression Suite', () => {
     let tempRoot: string;
     let configDiagnostics: vscode.DiagnosticCollection;
     let configService: ConfigurationService;

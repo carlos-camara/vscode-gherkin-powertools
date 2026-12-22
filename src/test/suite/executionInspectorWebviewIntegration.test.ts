@@ -826,7 +826,7 @@ async function waitMs(ms: number): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, ms));
 }
 
-suite('Execution Inspector Webview Integration Suite (ARC-003)', () => {
+suite('Execution Inspector Webview Integration Suite', () => {
     test('Real Extension Host WebviewPanel: opens, syncs with sidebar providers, rotates CSP nonce on reopen, and disposes cleanly', async () => {
         const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
         const memento = createInMemoryMemento();

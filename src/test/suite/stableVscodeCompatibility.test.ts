@@ -35,7 +35,7 @@ function createNoopRunner(): ExecutionTargetRunner {
     };
 }
 
-suite('Current Stable VS Code Compatibility Suite (TST-009)', () => {
+suite('Current Stable VS Code Compatibility Suite', () => {
     const repoRoot = path.resolve(__dirname, '../../..');
     const pkgPath = path.join(repoRoot, 'package.json');
     const vscodeTestConfigPath = path.join(repoRoot, '.vscode-test.js');

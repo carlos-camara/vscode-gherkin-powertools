@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency Test Coverage & Test Quality Auditor (DEV-001).
+ * Zero-dependency Test Coverage & Test Quality Auditor.
  *
  * Inspects test suites under `src/test/**`, coverage configuration (`package.json`,
  * `scripts/filter-lcov.js`, `.github/scripts/report-coverage.sh`) to detect:

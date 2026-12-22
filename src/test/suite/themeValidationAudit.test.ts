@@ -107,7 +107,7 @@ function extractInlineScriptBlocks(html: string): string[] {
     return blocks;
 }
 
-suite('Light, Dark & High Contrast Theme Validation Suite (UX-004)', () => {
+suite('Light, Dark & High Contrast Theme Validation Suite', () => {
     test('Normal success case: all four VS Code theme fallback palettes meet WCAG AA contrast and Activity Bar SVG uses currentColor', () => {
         const themeKinds: WebviewThemeKind[] = ['dark', 'light', 'high-contrast-dark', 'high-contrast-light'];
 

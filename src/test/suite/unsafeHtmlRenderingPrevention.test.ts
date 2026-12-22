@@ -378,7 +378,7 @@ function createInspectorVmHarness(initialSnapshot: InspectorSnapshot) {
     };
 }
 
-suite('SEC-004 Unsafe HTML Rendering Prevention Test Suite', () => {
+suite('Unsafe HTML Rendering Prevention Test Suite', () => {
     suite('Pure escaping, attribute, CSS, and Markdown security helpers', () => {
         test('escapeHtml and escapeHtmlAttribute neutralize HTML, quotes, backticks, and control chars', () => {
             assert.strictEqual(escapeHtml('<script>alert(1)</script>'), '&lt;script&gt;alert(1)&lt;/script&gt;');
@@ -661,7 +661,7 @@ suite('SEC-004 Unsafe HTML Rendering Prevention Test Suite', () => {
     suite('Execution Inspector webview DOM sinks, Examples, logs, errors, and URL validation', () => {
         function seedMixedSecurityStore(): ExecutionResultStore {
             const store = new ExecutionResultStore();
-            const runId = 'run-sec-004';
+            const runId = 'run-xss-audit';
             store.applyEvent({
                 type: 'run_started',
                 runId,
@@ -853,7 +853,7 @@ suite('SEC-004 Unsafe HTML Rendering Prevention Test Suite', () => {
                 protocolVersion: 1,
                 version: 2,
                 type: 'selection_patch',
-                selection: { runId: 'run-sec-004', tab: 'timeline', scenarioId: 'sc-xss-outline', showOutput: true }
+                selection: { runId: 'run-xss-audit', tab: 'timeline', scenarioId: 'sc-xss-outline', showOutput: true }
             });
             assertNoActiveHtmlInjection(harness.mainContent.innerHTML, 'Inspector Timeline Tab & Scenario Outline Results');
             assert.ok(
@@ -882,7 +882,7 @@ suite('SEC-004 Unsafe HTML Rendering Prevention Test Suite', () => {
                 protocolVersion: 1,
                 version: 3,
                 type: 'selection_patch',
-                selection: { runId: 'run-sec-004', tab: 'failures', scenarioId: 'sc-xss-outline', showOutput: true }
+                selection: { runId: 'run-xss-audit', tab: 'failures', scenarioId: 'sc-xss-outline', showOutput: true }
             });
             assertNoActiveHtmlInjection(harness.mainContent.innerHTML, 'Inspector Failures Tab');
             assert.ok(
@@ -913,7 +913,7 @@ suite('SEC-004 Unsafe HTML Rendering Prevention Test Suite', () => {
                 protocolVersion: 1,
                 version: 4,
                 type: 'output_patch',
-                runId: 'run-sec-004',
+                runId: 'run-xss-audit',
                 scenarioId: 'sc-xss-outline',
                 outputDelta: '</pre><script>alert("patch")</script><img src=x onerror=alert(99)>',
                 scenarioOutputDelta: '</pre><script>alert("patch")</script>'

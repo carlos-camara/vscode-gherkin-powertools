@@ -33,7 +33,7 @@ const PINNED_DOWNLOAD = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac
 const PINNED_LABELER = 'actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13';
 const PINNED_TEST_REPORTER = 'EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f';
 
-suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite (DEV-004)', () => {
+suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite', () => {
     const tempDirs: string[] = [];
 
     function createTempDir(prefix: string): string {

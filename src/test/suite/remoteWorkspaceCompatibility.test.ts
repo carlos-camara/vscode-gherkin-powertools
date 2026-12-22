@@ -30,7 +30,7 @@ import {
 import { getUriBaseName, isFeatureResourceUri } from '../../utils/sourceNavigation';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
 
-suite('CFG-005: Remote Workspace Compatibility Test Suite', () => {
+suite('Remote Workspace Compatibility Test Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

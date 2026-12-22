@@ -84,7 +84,7 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
     return { promise, resolve };
 }
 
-suite('Multi-Root & Concurrent Execution Integration Suite (REL-008, CFG-004)', () => {
+suite('Multi-Root & Concurrent Execution Integration Suite', () => {
     let origFolders: readonly vscode.WorkspaceFolder[] | undefined;
     let origGetFolder: typeof vscode.workspace.getWorkspaceFolder;
     let origGetConfig: typeof vscode.workspace.getConfiguration;

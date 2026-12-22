@@ -51,13 +51,13 @@ function makeMetrics(featureUri: vscode.Uri, undefinedSteps: any[] = []): Projec
 }
 
 function seedRunWithSteps(store: ExecutionResultStore, workspaceDir: string, featureUri: vscode.Uri): string {
-    const runId = 'sec003-r1';
+    const runId = 'wv-sec-r1';
     const scenarioId = `${featureUri.toString()}#scenario:3`;
     const now = Date.now();
     store.applyEvent({
         type: 'run_started',
         runId,
-        name: 'SEC-003 Run',
+        name: 'Security Audit Run',
         mode: 'run',
         workspaceId: vscode.Uri.file(workspaceDir).toString(),
         framework: 'Behave',
@@ -110,13 +110,13 @@ function seedRunWithSteps(store: ExecutionResultStore, workspaceDir: string, fea
     return runId;
 }
 
-suite('SEC-003: Webview Message & Command Validation Suite', () => {
+suite('Webview Message & Command Validation Suite', () => {
     let sandbox: sinon.SinonSandbox;
     let tempDir: string;
 
     setup(() => {
         sandbox = sinon.createSandbox();
-        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-sec003-'));
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-wv-sec-'));
     });
 
     teardown(() => {

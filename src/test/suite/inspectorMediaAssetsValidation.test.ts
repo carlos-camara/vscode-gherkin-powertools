@@ -46,7 +46,7 @@ function makeMinimalValidPngWithText(textChunkPayload?: string): Buffer {
     return Buffer.concat(chunks);
 }
 
-suite('Execution Inspector Screenshots & Demo GIF Validation Suite (TST-015)', () => {
+suite('Execution Inspector Screenshots & Demo GIF Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

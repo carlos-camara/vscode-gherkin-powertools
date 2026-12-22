@@ -276,7 +276,7 @@ function createMockElement(
     return el;
 }
 
-suite('Keyboard Navigation & Accessibility Audit Suite (UX-003 / A11Y)', () => {
+suite('Keyboard Navigation & Accessibility Audit Suite', () => {
     test('Normal success case: Inspector and Dashboard provide semantic landmarks, skip links, accessible names, logical tab order, and reduced-motion rules', () => {
         const sharedCss = getSharedWebviewThemeStyles();
         assert.ok(sharedCss.includes('.gpt-sr-only'), 'Shared theme styles must provide screen-reader-only utility class');

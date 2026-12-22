@@ -218,7 +218,7 @@ function getGraphNodesUnderRoot(graph: WorkspaceGraph, rootUri: vscode.Uri): str
     return matched;
 }
 
-suite('COR-006: File Creation, Deletion & Rename Lifecycle Hardening Test Suite', function () {
+suite('File Creation, Deletion & Rename Lifecycle Hardening Test Suite', function () {
     this.timeout(15_000);
 
     let rootA: string;

@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Deterministic candidate UI media generator for Gherkin Execution Inspector (TST-015).
+ * Deterministic candidate UI media generator for Gherkin Execution Inspector.
  *
  * Renders the ACTUAL compiled candidate webview (`out/executionInspector/webview/htmlTemplate.js`)
  * driven by a real `ExecutionResultStore` and `buildInspectorSnapshot()` populated strictly with

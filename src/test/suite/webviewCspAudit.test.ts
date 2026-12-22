@@ -69,7 +69,7 @@ function makeMetrics(overrides?: Partial<ProjectHealthMetrics>): ProjectHealthMe
     };
 }
 
-suite('SEC-002: Webview Content Security Policy Audit Suite', () => {
+suite('Webview Content Security Policy Audit Suite', () => {
     let sandbox: sinon.SinonSandbox;
 
     setup(() => {

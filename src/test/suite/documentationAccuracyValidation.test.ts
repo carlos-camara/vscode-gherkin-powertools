@@ -44,7 +44,7 @@ function findBrokenRelativeMarkdownLinks(markdownPath: string): string[] {
     return broken;
 }
 
-suite('README & Feature Documentation Accuracy Validation Suite (TST-015)', () => {
+suite('README & Feature Documentation Accuracy Validation Suite', () => {
     const tempDirs: string[] = [];
 
     function makeTempDir(prefix: string): string {

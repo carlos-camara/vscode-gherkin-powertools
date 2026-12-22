@@ -18,7 +18,7 @@ import { resolveVsCodeProjectConfig } from '../../projectConfigResolution';
 function createMemoryDiagnostics() {
     const entries = new Map<string, readonly vscode.Diagnostic[]>();
     const collection = {
-        name: 'cfg006-test',
+        name: 'cfg-msg-test',
         set: (uri: vscode.Uri, diags: readonly vscode.Diagnostic[] | undefined) => {
             if (!diags || diags.length === 0) {
                 entries.delete(uri.toString());
@@ -36,13 +36,13 @@ function createMemoryDiagnostics() {
     return { collection, entries };
 }
 
-suite('CFG-006: Configuration Validation Messages & Safe Navigation Test Suite', () => {
+suite('Configuration Validation Messages & Safe Navigation Test Suite', () => {
     let sandbox: sinon.SinonSandbox;
     let tmpDir: string;
 
     setup(() => {
         sandbox = sinon.createSandbox();
-        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg006-'));
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-msg-'));
     });
 
     teardown(() => {
