@@ -174,7 +174,8 @@ To run native UI integration tests that launch a real VS Code instance and test 
 npm run test:e2e
 ```
 
-> **Important:** Always ensure that all tests pass before submitting a Pull Request. If you are adding a new feature, please add a corresponding test case in the `src/test/` directory.
+> [!IMPORTANT]
+> Always ensure that all tests pass before submitting a Pull Request. If you are adding a new feature, please add a corresponding test case in the `src/test/` directory.
 
 ---
 

@@ -52,7 +52,8 @@ Try out both live table alignment and the AST-powered document formatter:
 - Or open the Command Palette and type **Format Document**.
 - Or right-click in the editor and select **Gherkin PowerTools > Format Gherkin Document**.
 
-> **Note:** The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
+> [!NOTE]
+> The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
 > If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
@@ -104,7 +105,8 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 
 ---
 
-> **Warning (Workspace Folder Required):** To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+> [!WARNING]
+> **Workspace Folder Required:** To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
 > Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.

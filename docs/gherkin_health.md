@@ -104,7 +104,8 @@ A Webview panel will open in VS Code displaying the generated HTML report. The d
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Gherkin Health Dashboard - showing maintainability, complexity, and tech debt metrics" width="680" />
 </div>
 
-> **Note**: The legacy "Analyze Step Definitions" command has been fully replaced by the unified Gherkin Health Dashboard.
+> [!NOTE]
+> The legacy "Analyze Step Definitions" command has been fully replaced by the unified Gherkin Health Dashboard.
 
 ---
 
@@ -120,7 +121,8 @@ Each time you generate the dashboard, a lightweight snapshot is recorded. The da
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="680" />
 </div>
 
-> **Privacy & Offline First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
+> [!IMPORTANT]
+> **Privacy & Offline First:** All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
 
 This feature is enabled by default and retains the last 30 snapshots (configurable).
 

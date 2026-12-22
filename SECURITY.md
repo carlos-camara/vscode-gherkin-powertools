@@ -76,7 +76,8 @@ Gherkin PowerTools uses local storage provided by VS Code to persist certain con
 
 ## 5. Reporting a Vulnerability
 
-> **Caution:** If you believe you have found a security vulnerability, please do **not** open a public issue. Instead, follow our coordinated disclosure process:
+> [!CAUTION]
+> If you believe you have found a security vulnerability, please do **not** open a public issue. Instead, follow our coordinated disclosure process:
 
 1. **Contact**: Report the vulnerability via GitHub's [Private Vulnerability Reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability) feature on this repository.
 2. **Information Required**:

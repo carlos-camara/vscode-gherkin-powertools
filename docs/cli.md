@@ -14,7 +14,8 @@ flowchart LR
     CLI --> JSON["JSON (stats / analyze)"]
 ```
 
-> **Note:** During local development, you can build the standalone CLI bundle at any time by running `npm run esbuild && npm run build:cli` (output in `dist-cli/`).
+> [!NOTE]
+> During local development, you can build the standalone CLI bundle at any time by running `npm run esbuild && npm run build:cli` (output in `dist-cli/`).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="680" />

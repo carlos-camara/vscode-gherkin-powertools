@@ -39,7 +39,7 @@ jobs:
           python-version: '3.12'
 
       - name: 📦 Install MkDocs
-        run: pip install mkdocs-material==9.5.17
+        run: pip install mkdocs-material==9.5.17 markdown-gfm-admonition==0.3.0
 
       - name: 🔨 Build MkDocs (Strict)
         run: mkdocs build --strict
