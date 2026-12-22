@@ -1084,6 +1084,7 @@
     "check:media": "node scripts/verify-inspector-media.js",
     "check:marketplace": "node scripts/verify-marketplace-listing.js",
     "check:release-notes": "node scripts/verify-release-notes.js",
+    "check:recovery": "node scripts/verify-release-recovery.js --mode policy",
     "verify:reproducible-build": "node scripts/verify-reproducible-build.js --mode full",
     "verify:vsix": "node scripts/verify-vsix.js",
     "build:rc": "node scripts/smoke-test-release-candidate.js --mode build --out-dir .",
