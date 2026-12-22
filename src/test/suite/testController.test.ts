@@ -368,14 +368,51 @@ Feature: Fail Feature
             findScenario(fileItem);
             assert.ok(scenarioItem, 'Should find Fail scenario');
 
-            // Should have created an error child item
-            let foundErrorChild = false;
+            // Should have created an error child item without a duplicate gutter range
+            let errorChild: vscode.TestItem | undefined;
             scenarioItem.children.forEach((child: vscode.TestItem) => {
                 if (child.id.includes('#error:')) {
-                    foundErrorChild = true;
+                    errorChild = child;
                 }
             });
-            assert.ok(foundErrorChild, 'Should have created an error child item');
+            assert.ok(errorChild, 'Should have created an error child item');
+            assert.strictEqual(
+                errorChild.range,
+                undefined,
+                'Synthetic #error: child should omit range so VS Code does not render a duplicate gutter icon'
+            );
+
+            // Re-running the synthetic #error: child directly must unwrap to its parent scenario
+            let rerunSpawnCount = 0;
+            cp.spawn = () => {
+                rerunSpawnCount++;
+                const EventEmitter = require('events');
+                const child: any = new EventEmitter();
+                child.stdout = new EventEmitter();
+                child.stderr = new EventEmitter();
+                child.kill = () => {};
+
+                setTimeout(() => {
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT: {"event": "scenario", "data": {"line": 3, "name": "Fail scenario"}}\n'));
+                    child.stdout.emit('data', Buffer.from('##VSCODE_BEHAVE_EVENT: {"event": "scenario_result", "data": {"status": "passed", "line": 3}}\n'));
+                    child.emit('close', 0);
+                }, 10);
+
+                return child;
+            };
+
+            const rerunRequest = new vscode.TestRunRequest([errorChild]);
+            const rerunTokenSource = new vscode.CancellationTokenSource();
+            await testControllerPrivate.runHandler(rerunRequest, rerunTokenSource.token, 'run');
+
+            assert.strictEqual(rerunSpawnCount, 1, 'Re-running #error: child should execute its parent scenario');
+            let remainingErrorChild = false;
+            scenarioItem.children.forEach((child: vscode.TestItem) => {
+                if (child.id.includes('#error:')) {
+                    remainingErrorChild = true;
+                }
+            });
+            assert.strictEqual(remainingErrorChild, false, 'Stale #error: child should be cleared after passing re-run');
         } finally {
             cp.spawn = originalSpawn;
         }

@@ -1432,6 +1432,12 @@ export class GherkinTestController {
             }
         };
         for (const root of includeRoots) {
+            if (root.id.includes('#error:')) {
+                if (!excludedIds.has(root.id) && root.parent) {
+                    collectExecutionTargets(root.parent);
+                }
+                continue;
+            }
             collectExecutionTargets(root);
         }
 
@@ -2130,7 +2136,9 @@ export class GherkinTestController {
                                             const pos = new vscode.Position(errorLocation.line - 1, 0);
                                             msg.location = new vscode.Location(errUri, pos);
 
-                                            // Create a child TestItem so clicking the scenario doesn't auto-open peek view
+                                            // Create a child TestItem so clicking the scenario doesn't auto-open peek view.
+                                            // Omit stepItem.range so VS Code does not draw a duplicate gutter icon on the
+                                            // failing step line; msg.location still renders the inline failure callout there.
                                             const stepId = `${targetScenarioItem.id}#error:${errorLocation.line}`;
                                             stepItem = this.controller.createTestItem(
                                                 stepId,
@@ -2138,7 +2146,6 @@ export class GherkinTestController {
                                                 errUri
                                             );
                                             stepItem.description = 'Exception';
-                                            stepItem.range = new vscode.Range(pos, pos);
                                             targetScenarioItem.children.add(stepItem);
                                             run.started(stepItem);
                                             run.failed(stepItem, msg, effectiveDurationMs);
