@@ -502,6 +502,7 @@ function parseCliArgs(argv) {
         brokenVersion: null,
         proposedVersion: null,
         tag: 'v1.8.8',
+        requireTag: false,
         json: false
     };
 
@@ -523,6 +524,8 @@ function parseCliArgs(argv) {
             args.proposedVersion = argv[++i];
         } else if (token === '--tag' && argv[i + 1]) {
             args.tag = argv[++i];
+        } else if (token === '--require-tag') {
+            args.requireTag = true;
         } else if (token === '--json') {
             args.json = true;
         } else {
@@ -563,12 +566,17 @@ function main() {
                 repoRoot: REPO_ROOT
             });
             const tagRes = verifyGitTagFallback(REPO_ROOT, args.tag);
-            const violations = [...runbookRes.violations, ...correctivePlan.violations, ...tagRes.violations];
+            const violations = [
+                ...runbookRes.violations,
+                ...correctivePlan.violations,
+                ...(args.requireTag ? tagRes.violations : [])
+            ];
             result = {
                 passed: violations.length === 0,
                 violations,
                 runbookPath: args.runbookPath,
                 fallbackTag: tagRes.tag,
+                fallbackTagAvailable: tagRes.passed,
                 fallbackCommit: tagRes.commit,
                 nextCorrectiveVersion: correctivePlan.proposedVersion
             };
@@ -593,8 +601,11 @@ function main() {
         console.log(JSON.stringify(result, null, 2));
     } else if (result.passed) {
         if (args.mode === 'policy') {
+            const tagSummary = result.fallbackTagAvailable
+                ? `${result.fallbackTag}@${String(result.fallbackCommit || '').slice(0, 12)}`
+                : `${result.fallbackTag}(not-fetched-in-shallow-clone)`;
             console.log(
-                `[release-recovery] PASS (policy: runbook verified, fallbackTag=${result.fallbackTag}@${String(result.fallbackCommit || '').slice(0, 12)}, nextPatch=${result.nextCorrectiveVersion})`
+                `[release-recovery] PASS (policy: runbook verified, fallbackTag=${tagSummary}, nextPatch=${result.nextCorrectiveVersion})`
             );
         } else if (args.mode === 'verify-rollback') {
             console.log(

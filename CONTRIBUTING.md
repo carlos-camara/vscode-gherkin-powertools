@@ -259,7 +259,7 @@ node scripts/smoke-test-release-candidate.js --mode verify --artifact-dir /tmp/r
 
 - **Rebuild / Retest Discipline**: Rebuilding a candidate automatically invalidates any previous `smoke-test-report.json`. Any commit mismatch (`STALE_COMMIT`), VSIX hash mismatch (`STALE_ARTIFACT_HASH`), or outdated smoke report (`STALE_SMOKE_REPORT`) fails verification and blocks the release gate until the newly built `.vsix` passes smoke testing.
 - **Automated Coverage**: `src/test/suite/releaseCandidateSmokeTesting.test.ts` covers normal RC build/install/smoke verification, failed smoke tests, candidate rebuild invalidation, and stale artifact rejection without leaving inconsistent state.
-- **Release Rollback & Recovery**: For stop-publish steps, post-release regression triage, verified previous-version installation (`v1.8.8`), Git-tag rebuild fallbacks, and forward corrective patch releases (`v1.8.10`), see [`docs/release_recovery.md`](docs/release_recovery.md) and run `npm run check:recovery`.
+- **Release Rollback & Recovery**: For stop-publish steps, post-release regression triage, verified previous-version installation (`v1.8.8`), Git-tag rebuild fallbacks, and forward corrective patch releases (`v1.8.10`), see `docs/release_recovery.md` and run `npm run check:recovery`.
 
 ---
 

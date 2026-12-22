@@ -236,8 +236,25 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         assert.strictEqual(policyCli.status, 0, `policy CLI failed: ${policyCli.stderr || policyCli.stdout}`);
         assert.match(policyCli.stdout, /\[release-recovery\] PASS/);
 
-        // 2. Immutable previous stable Git tag v1.8.8 is verified available as rebuild fallback
-        const tagFallback = recoveryModule.verifyGitTagFallback(REPO_ROOT, 'v1.8.8');
+        // 2. Immutable Git tag fallback resolves cleanly to a 40-hex commit (verified in an isolated repo so shallow CI clones also pass)
+        const tagRepoDir = makeTempDir('gpt-tag-fallback-repo-');
+        const gitEnv = {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Release Test',
+            GIT_AUTHOR_EMAIL: 'release-test@example.com',
+            GIT_COMMITTER_NAME: 'Release Test',
+            GIT_COMMITTER_EMAIL: 'release-test@example.com'
+        };
+        assert.strictEqual(cp.spawnSync('git', ['init'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
+        fs.writeFileSync(path.join(tagRepoDir, 'package.json'), '{"version":"1.8.8"}\n', 'utf8');
+        assert.strictEqual(cp.spawnSync('git', ['add', 'package.json'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
+        assert.strictEqual(
+            cp.spawnSync('git', ['commit', '-m', 'release v1.8.8'], { cwd: tagRepoDir, encoding: 'utf8', env: gitEnv }).status,
+            0
+        );
+        assert.strictEqual(cp.spawnSync('git', ['tag', 'v1.8.8'], { cwd: tagRepoDir, encoding: 'utf8' }).status, 0);
+
+        const tagFallback = recoveryModule.verifyGitTagFallback(tagRepoDir, 'v1.8.8');
         assert.strictEqual(tagFallback.passed, true, `Expected v1.8.8 fallback tag: ${JSON.stringify(tagFallback.violations)}`);
         assert.match(tagFallback.commit, /^[a-f0-9]{40}$/i);
         assert.ok(tagFallback.rebuildCommands.some((cmd: string) => cmd.includes('git worktree add')));

@@ -6,7 +6,7 @@ This runbook defines the operational procedure for halting a faulty release cand
 
 | Distribution Channel | How It Is Published | Rollback Capability | Immutability Rule |
 | :--- | :--- | :--- | :--- |
-| **GitHub Releases** | Automated via `.github/workflows/release.yml` (`workflow_dispatch`, `dry_run: true` by default; live publish restricted to `refs/heads/main`) | Can edit release notes with an advisory or mark prerelease; previous `.vsix` releases remain downloadable | Never delete, overwrite, or force-move a published Git tag (`vX.Y.Z`); `scripts/verify-release-candidate.js` and `scripts/verify-publish-artifact.js` reject tag and asset SHA mismatches |
+| **GitHub Releases** | `.github/workflows/release.yml` (`workflow_dispatch`, `dry_run: true` default; live publish on `main` only) | Edit release notes with an advisory; archived `.vsix` releases stay downloadable | Never force-move or overwrite a published tag (`vX.Y.Z`); provenance scripts reject tag/SHA mismatches |
 | **VS Code Marketplace** | Manual upload by the publisher (`carloscamara`) after verifying the GitHub Release `.vsix` | Users can pin or downgrade via **Install Specific Version** or local `.vsix`; Marketplace does not auto-downgrade installed users | Version numbers cannot be reused or silently replaced; permanent remediation requires a forward patch release (`v1.8.10`) |
 | **Standalone CLI (`@carlos-camara/gherkin-pt`)** | Built via `npm run build:cli` (`dist-cli/`) and published manually when updated | Users can pin `@carlos-camara/gherkin-pt@<previous>` or deprecate the faulty version (`npm deprecate`) | Published npm versions are immutable; ship a forward patch version |
 
