@@ -1456,5 +1456,9 @@ module.exports = {
     loadCandidateModules,
     buildSyntheticShowcaseStore,
     buildCandidateShowcaseHtml,
-    buildSyntheticDashboardShowcaseHtml
+    buildSyntheticDashboardShowcaseHtml,
+    findPlaywrightBinary,
+    capturePngWithChromium,
+    decodePngToRgb,
+    buildOptimizedDemoGif
 };

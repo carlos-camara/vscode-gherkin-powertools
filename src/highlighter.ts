@@ -21,7 +21,15 @@ export class GherkinHighlighter {
             if (e.type === 'activeEditorChanged' && e.editor) {
                 this.highlight(e.editor);
             } else if (e.type === 'textDocumentChanged') {
-                if (vscode.window.activeTextEditor && e.event.document === vscode.window.activeTextEditor.document) {
+                const changedDoc = e.event.document;
+                const matchingEditors = vscode.window.visibleTextEditors.filter(
+                    editor => editor.document === changedDoc
+                );
+                if (matchingEditors.length > 0) {
+                    for (const editor of matchingEditors) {
+                        this.highlight(editor);
+                    }
+                } else if (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === changedDoc) {
                     this.highlight(vscode.window.activeTextEditor);
                 }
             }
@@ -33,22 +41,26 @@ export class GherkinHighlighter {
     private tagDecoration: vscode.TextEditorDecorationType;
 
     constructor() {
+        // ClosedClosed prevents decorations from stretching into adjacent text during cross-file edits (e.g. Rename Step).
         // Professional VS Code Native Purple for Structure
         this.structureDecoration = vscode.window.createTextEditorDecorationType({
             color: '#C586C0',
-            fontWeight: 'bold'
+            fontWeight: 'bold',
+            rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed
         });
 
         // Professional VS Code Native Blue for Actions
         this.actionDecoration = vscode.window.createTextEditorDecorationType({
-            color: '#569CD6', 
-            fontWeight: 'bold'
+            color: '#569CD6',
+            fontWeight: 'bold',
+            rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed
         });
 
         // Professional VS Code Native Cyan for Tags
         this.tagDecoration = vscode.window.createTextEditorDecorationType({
-            color: '#4EC9B0', 
-            fontStyle: 'italic'
+            color: '#4EC9B0',
+            fontStyle: 'italic',
+            rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed
         });
     }
 

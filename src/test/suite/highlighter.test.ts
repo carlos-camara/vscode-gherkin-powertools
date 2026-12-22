@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { GherkinHighlighter } from '../../highlighter';
+import { WorkspaceEventBus } from '../../eventBus';
 
 suite('Highlighter Test Suite', () => {
     test('Highlights structural, action, and tag keywords correctly', async () => {
@@ -77,5 +78,81 @@ suite('Highlighter Test Suite', () => {
         assert.strictEqual(called, false);
         
         highlighter.dispose();
+    });
+
+    test('Uses ClosedClosed rangeBehavior and refreshes unfocused visible split editors on textDocumentChanged', async () => {
+        const capturedOptions: vscode.DecorationRenderOptions[] = [];
+        const origCreate = vscode.window.createTextEditorDecorationType;
+        let highlighter: GherkinHighlighter | undefined;
+        const eventBus = new WorkspaceEventBus();
+
+        try {
+            (vscode.window as unknown as {
+                createTextEditorDecorationType: typeof vscode.window.createTextEditorDecorationType;
+            }).createTextEditorDecorationType = (options: vscode.DecorationRenderOptions) => {
+                capturedOptions.push(options);
+                return origCreate.call(vscode.window, options);
+            };
+
+            highlighter = new GherkinHighlighter();
+            assert.strictEqual(capturedOptions.length, 3, 'Expected 3 decoration types');
+            for (const opt of capturedOptions) {
+                assert.strictEqual(
+                    opt.rangeBehavior,
+                    vscode.DecorationRangeBehavior.ClosedClosed,
+                    'Keyword decorations must use ClosedClosed to avoid bleeding into renamed step text'
+                );
+            }
+
+            const docA = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: 'Feature: Primary\n  Scenario: S1\n    When standard shipping is calculated\n'
+            });
+            const docB = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: 'Feature: Secondary\n  Scenario: S2\n    When flat-rate shipping is calculated\n'
+            });
+
+            // Show docB in a second column, then focus docA so docB is visible but NOT activeTextEditor
+            const editorA = await vscode.window.showTextDocument(docA, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+            const editorB = await vscode.window.showTextDocument(docB, { viewColumn: vscode.ViewColumn.Two, preserveFocus: true });
+            assert.strictEqual(vscode.window.activeTextEditor?.document, editorA.document);
+            assert.ok(
+                vscode.window.visibleTextEditors.some(e => e.document === editorB.document),
+                'Secondary editor should be visible in split view'
+            );
+
+            const highlightedDocs: vscode.TextDocument[] = [];
+            const origHighlight = highlighter.highlight.bind(highlighter);
+            highlighter.highlight = (editor: vscode.TextEditor | undefined) => {
+                if (editor) {
+                    highlightedDocs.push(editor.document);
+                }
+                origHighlight(editor);
+            };
+
+            highlighter.setEventBus(eventBus);
+
+            // Simulate cross-file WorkspaceEdit changing the unfocused visible editor (docB)
+            eventBus.publish({
+                type: 'textDocumentChanged',
+                event: {
+                    document: docB,
+                    contentChanges: [],
+                    reason: undefined
+                }
+            });
+
+            assert.ok(
+                highlightedDocs.includes(docB),
+                'Unfocused visible split editor must be re-highlighted when its document changes'
+            );
+        } finally {
+            (vscode.window as unknown as {
+                createTextEditorDecorationType: typeof vscode.window.createTextEditorDecorationType;
+            }).createTextEditorDecorationType = origCreate;
+            highlighter?.dispose();
+            eventBus.dispose();
+        }
     });
 });
