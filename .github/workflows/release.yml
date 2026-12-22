@@ -46,6 +46,7 @@ jobs:
           npm run check:release-gate
           npm run check:reproducible-build
           npm run check:ci-reliability
+          npm run check:release-notes
 
       - name: 🔐 Run Supply-Chain & Security Policy Gates
         run: |
@@ -80,6 +81,14 @@ jobs:
       - name: 📝 Extract Changelog & Generate Provenance
         run: node scripts/verify-release-candidate.js
 
+      - name: 🧪 Run Release Candidate VSIX Smoke Tests
+        run: |
+          node scripts/smoke-test-release-candidate.js \
+            --mode smoke \
+            --artifact-dir . \
+            --expected-commit "${{ github.sha }}" \
+            --write-report
+
       - name: 📤 Upload Release Candidate Artifacts
         # v7.0.1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -90,6 +99,7 @@ jobs:
             provenance.json
             checksums.txt
             release_notes.md
+            smoke-test-report.json
           if-no-files-found: error
           retention-days: 1
 
@@ -129,6 +139,7 @@ jobs:
             --workflow .github/workflows/release.yml \
             --artifact-dir . \
             --expected-commit "${{ github.sha }}" \
+            --require-smoke-report \
             --job "build-and-validate=${{ needs.build-and-validate.result }}"
 
   publish:

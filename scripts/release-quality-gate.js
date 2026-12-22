@@ -23,6 +23,7 @@ const REQUIRED_RELEASE_CHECKS = [
     { id: 'release-gate-policy', label: 'Release quality gate policy', pattern: /\bnpm run check:release-gate\b/ },
     { id: 'reproducible-build-policy', label: 'Clean & reproducible build policy', pattern: /\bnpm run check:reproducible-build\b/ },
     { id: 'ci-reliability-policy', label: 'GitHub Actions reliability policy', pattern: /\bnpm run check:ci-reliability\b/ },
+    { id: 'release-notes-policy', label: 'Release notes & changelog validation', pattern: /\bnpm run check:release-notes\b/ },
     { id: 'workflow-policy', label: 'Workflow supply-chain policy', pattern: /\bnpm run check:workflows\b/ },
     { id: 'security-version', label: 'Security policy version check', pattern: /\bnpm run check:security\b/ },
     { id: 'npm-audit', label: 'Production dependency audit', pattern: /\bnpm audit\b[^\n]*--omit=dev/ },
@@ -33,7 +34,8 @@ const REQUIRED_RELEASE_CHECKS = [
     { id: 'cli-build', label: 'Standalone CLI bundle build', pattern: /\bnpm run build:cli\b/ },
     { id: 'vsix-package', label: 'VSIX packaging', pattern: /\bvsce package\b/ },
     { id: 'vsix-integrity', label: 'VSIX integrity verification', pattern: /\bnpm run verify:vsix\b/ },
-    { id: 'release-provenance', label: 'Release provenance & changelog extraction', pattern: /\bscripts\/verify-release-candidate\.js\b/ }
+    { id: 'release-provenance', label: 'Release provenance & changelog extraction', pattern: /\bscripts\/verify-release-candidate\.js\b/ },
+    { id: 'rc-smoke-test', label: 'Release candidate VSIX smoke testing', pattern: /\bscripts\/smoke-test-release-candidate\.js\b/ }
 ];
 
 const IGNORED_FAILURE_PATTERNS = [
@@ -249,6 +251,45 @@ function verifyReleaseArtifacts(artifactDir, options = {}) {
         });
     }
 
+    const smokeReportPath = path.join(artifactDir, 'smoke-test-report.json');
+    const hasSmokeReport = fs.existsSync(smokeReportPath) && fs.statSync(smokeReportPath).isFile();
+    if (options.requireSmokeReport && !hasSmokeReport) {
+        violations.push({
+            code: 'MISSING_SMOKE_REPORT',
+            artifact: 'smoke-test-report.json',
+            message: 'Required artifact smoke-test-report.json is missing.'
+        });
+    } else if (hasSmokeReport) {
+        try {
+            const smokeReport = JSON.parse(fs.readFileSync(smokeReportPath, 'utf8'));
+            if (smokeReport.status !== 'passed') {
+                violations.push({
+                    code: 'SMOKE_TEST_FAILED',
+                    artifact: 'smoke-test-report.json',
+                    message: `Release candidate smoke test status is '${smokeReport.status || 'unknown'}' (must be 'passed').`
+                });
+            }
+            if (
+                String(smokeReport.sha256 || '').toLowerCase() !== actualSha256.toLowerCase() ||
+                String(smokeReport.commit || '').toLowerCase() !== provenance.commit.toLowerCase() ||
+                smokeReport.vsixName !== provenance.vsixName ||
+                smokeReport.version !== provenance.version
+            ) {
+                violations.push({
+                    code: 'STALE_SMOKE_REPORT',
+                    artifact: 'smoke-test-report.json',
+                    message: `smoke-test-report.json does not match candidate VSIX (${provenance.vsixName}, commit=${provenance.commit}, sha256=${actualSha256}). Rebuild requires re-testing.`
+                });
+            }
+        } catch (err) {
+            violations.push({
+                code: 'INVALID_SMOKE_REPORT',
+                artifact: 'smoke-test-report.json',
+                message: `Failed to parse smoke-test-report.json: ${err.message}`
+            });
+        }
+    }
+
     return {
         passed: violations.length === 0,
         violations,
@@ -365,7 +406,7 @@ function auditReleaseWorkflowGate(workflowContent) {
                     });
                 }
                 const uploadPath = String(uploadWith.path || '');
-                for (const requiredFile of ['*.vsix', 'provenance.json', 'checksums.txt', 'release_notes.md']) {
+                for (const requiredFile of ['*.vsix', 'provenance.json', 'checksums.txt', 'release_notes.md', 'smoke-test-report.json']) {
                     if (!uploadPath.includes(requiredFile)) {
                         violations.push({
                             code: 'MISSING_UPLOAD_ARTIFACT_ENTRY',
@@ -549,7 +590,8 @@ function evaluateReleaseQualityGate(input) {
 
         const artifactEval = verifyReleaseArtifacts(input.artifactDir, {
             expectedVersion: input.expectedVersion,
-            expectedCommit: input.expectedCommit
+            expectedCommit: input.expectedCommit,
+            requireSmokeReport: Boolean(input.requireSmokeReport)
         });
         violations.push(...artifactEval.violations);
     }
@@ -568,6 +610,7 @@ function parseCliArgs(argv) {
         artifactDir: undefined,
         expectedVersion: undefined,
         expectedCommit: undefined,
+        requireSmokeReport: false,
         requiredJobs: [],
         jobResults: {}
     };
@@ -584,6 +627,8 @@ function parseCliArgs(argv) {
             parsed.expectedVersion = argv[++i];
         } else if (arg === '--expected-commit' && argv[i + 1]) {
             parsed.expectedCommit = argv[++i];
+        } else if (arg === '--require-smoke-report') {
+            parsed.requireSmokeReport = true;
         } else if (arg === '--job' && argv[i + 1]) {
             const pair = argv[++i];
             const eq = pair.indexOf('=');
