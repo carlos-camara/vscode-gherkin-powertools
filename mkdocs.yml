@@ -81,4 +81,5 @@ nav:
   - Troubleshooting: troubleshooting.md
   - Architecture: architecture.md
   - Contributing: contributing.md
+  - Release Rollback & Recovery: release_recovery.md
   - Changelog: changelog.md
