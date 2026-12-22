@@ -22,14 +22,19 @@ export class GherkinHighlighter {
                 this.highlight(e.editor);
             } else if (e.type === 'textDocumentChanged') {
                 const changedDoc = e.event.document;
+                const changedUri = changedDoc.uri.toString();
                 const matchingEditors = vscode.window.visibleTextEditors.filter(
-                    editor => editor.document === changedDoc
+                    editor => editor.document === changedDoc || editor.document.uri.toString() === changedUri
                 );
                 if (matchingEditors.length > 0) {
                     for (const editor of matchingEditors) {
                         this.highlight(editor);
                     }
-                } else if (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === changedDoc) {
+                } else if (
+                    vscode.window.activeTextEditor &&
+                    (vscode.window.activeTextEditor.document === changedDoc ||
+                        vscode.window.activeTextEditor.document.uri.toString() === changedUri)
+                ) {
                     this.highlight(vscode.window.activeTextEditor);
                 }
             }
