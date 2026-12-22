@@ -4,11 +4,11 @@
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/logo-transparent.png" alt="Gherkin PowerTools logo" width="120" />
 </div>
 
-<h1 align="center">Gherkin PowerTools: Workspace Intelligence for Python Behave</h1>
+<h1 align="center">Gherkin PowerTools: BDD &amp; Python Behave Toolkit for VS Code</h1>
 
 <p align="center">
-  <strong>Visual execution, AST-powered linting, and real-time impact analysis for enterprise BDD teams.</strong><br>
-  <em>A premium VS Code testing environment that transforms plain-text Gherkin specifications into an interactive, debuggable, and strictly validated codebase.</em>
+  <strong>AST-powered Gherkin editing, native Python Behave Test Explorer, Execution Inspector, and offline Project Health analytics.</strong><br>
+  <em>Works out of the box for <code>.feature</code> formatting and linting across 70+ dialects, with optional Python Behave execution, debugging, and impact analysis.</em>
 </p>
 
 <div align="center">
@@ -29,11 +29,11 @@
 <br/>
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/debug-demo.gif" alt="Run and Debug a Behave scenario from Test Explorer" width="680" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/run-demo.gif" alt="Run a Python Behave scenario from VS Code Test Explorer with live step tracking and Context Snapshot" width="680" />
 </div>
 
 <p align="center">
-  <em>Visually run, debug, and track your Python Behave scenarios directly from the VS Code Test Explorer.</em>
+  <em>Run and trace Python Behave scenarios directly from the VS Code Test Explorer with live step highlights, inline duration badges, and automatic Context Snapshots.</em>
 </p>
 
 ---
@@ -41,19 +41,19 @@
 ## ⚡ Quick Start
 
 1. **Install** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools).
-2. **Open** any `.feature` file to rapidly activate formatting and linting.
-3. *(Behave only)* Gherkin PowerTools automatically discovers your project and offers a guided Walkthrough.
+2. **Open** any `.feature` file to activate AST formatting, live table alignment, syntax highlighting, and linting immediately (no Python required).
+3. *(Optional, Python Behave)* Open the **Testing** sidebar to run scenarios, or follow the built-in **Getting Started** and **Gherkin PowerTools: Execution Inspector** walkthroughs.
 
 ---
 
 ## Why Gherkin PowerTools?
 
-A premium testing environment that eliminates the friction between plain-text `.feature` files and your Python backend logic:
+Connect plain-text `.feature` specifications directly to your Python Behave step definitions without leaving VS Code:
 
-- **Visual Testing Integration:** Run, debug, and trace Python Behave scenarios visually directly from the VS Code sidebar.
-- **Workspace Intelligence:** Context-aware IntelliSense and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation with fast in-memory indexing.
-- **Impact-Aware Safe Refactoring:** Natively rename steps across your entire workspace (<kbd>F2</kbd>) and receive automatic alerts when the blast radius is large before committing the change.
-- **Catch Errors Before CI:** Dialect-aware real-time AST linting catches malformed syntax as you type.
+- **Native Test Explorer & Execution Inspector:** Run and trace Python Behave features, scenarios, and individual `Scenario Outline` rows from the VS Code sidebar, then inspect timelines, parameter breakdowns, and clustered failures.
+- **Workspace Intelligence:** Context-aware IntelliSense, inline Python parameter inlay hints, and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation backed by bounded in-memory indexing.
+- **Impact-Aware Safe Refactoring:** Rename steps across `.feature` and Python files (<kbd>F2</kbd>) with VS Code's Refactor Preview and Blast Radius CodeLens before applying changes.
+- **Early Structural Validation:** Dialect-aware AST linting catches missing colons, malformed outlines, and mismatched `Examples:` columns as you edit.
 
 ### How It Compares to Legacy Gherkin Extensions
 
@@ -73,24 +73,24 @@ A premium testing environment that eliminates the friction between plain-text `.
 > **[See all features in the Full Documentation →](https://carlos-camara.github.io/vscode-gherkin-powertools/)**
 
 ### 1. Missing Python Step Generation & Cross-Keyword Quick Fixes
-Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to instantly generate a valid Python stub—complete with extracted regex parameters—from any undefined Gherkin step, or switch a mismatched keyword (e.g., `Then` → `Given` when already defined under `@given`) in one keypress.
-- **Workspace-Aware:** Intelligently infers the optimal destination based on your `stepGlobs` configuration, resolving ambiguity safely via QuickPick.
+Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) to generate a valid Python stub (including extracted parameter placeholders) from any undefined Gherkin step, or switch a mismatched keyword (e.g., `Then` → `Given` when already defined under `@given`) in one keypress.
+- **Workspace-Aware:** Infers the destination step file from your `stepGlobs` configuration and prompts via QuickPick when multiple targets match.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Generate a Python step stub from undefined Gherkin" width="680" />
 </div>
 
 ### 2. Gherkin Health Dashboard & Anti-pattern Engine
-Powered by the new **BDD Anti-pattern Detection Engine**, you can now visually identify unused, duplicated, ambiguous, or highly complex step definitions and scenarios. Gherkin PowerTools calculates Technical Debt and Maintainability, persisting branch-isolated historical snapshots to securely visualize your project's evolution over time in a premium, interactive dashboard.
-- **Finding Suppression:** Safely suppress deliberate anti-patterns using Quick Fixes, with all suppressions persisted to a centralized ledger (`.gherkin-pt-suppressions.json`).
-- **Batch Fix Workflow:** Run the `Fix All Safe Auto-Fixable Problems` command to automatically correct semantics-preserving errors across a whole document.
+Powered by the **BDD Anti-pattern Detection Engine**, visually identify unused, duplicated, ambiguous, or oversized step definitions and scenarios. Gherkin PowerTools calculates Technical Debt and Maintainability scores, persisting branch-isolated historical snapshots in an offline interactive dashboard (vendored Chart.js, strict nonce CSP).
+- **Finding Suppression:** Suppress intentional anti-patterns via Quick Fixes persisted in `.gherkin-pt-suppressions.json`.
+- **Batch Fix Workflow:** Run `Fix All Safe Auto-Fixable Problems` to resolve semantics-preserving diagnostics across a document.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Interactive BDD source analytics and project health dashboard" width="680" />
 </div>
 
 ### 3. Real-Time Impact Analysis
-A Blast Radius CodeLens appears above every Python step definition. View exactly how many scenarios will be impacted before refactoring, or instantly see if a step is involved in multiple colliding matchers (`Impact: Ambiguous`). Click the CodeLens to jump directly to the affected scenarios.
+A Blast Radius CodeLens appears above every Python step definition so you can check how many scenarios and outline rows depend on a step before refactoring, or spot colliding matchers (`Impact: Ambiguous`). Click the CodeLens to jump directly to affected scenarios.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
@@ -121,9 +121,9 @@ Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Pytho
 
 | Framework / Environment | Formatting, Grammar, Linting, Folding & Dashboard | Step Navigation, IntelliSense, Refactoring & Test Execution |
 | --- | --- | --- |
-| **Python Behave** (`behave`) | ✅ Full support | ✅ Full support (Test Explorer Run/Debug, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`) |
+| **Python Behave** (`behave`) | ✅ Full support | ✅ Full support (Test Explorer Run, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`; optional `ms-python.python` or `ms-python.debugpy` required for breakpoint debugging) |
 | **Other Gherkin Frameworks** (Cucumber, SpecFlow, Reqnroll, Playwright-BDD, etc.) | ✅ Full editor, AST formatting, linting, folding, Health Dashboard & standalone CLI | ❌ Not executed by built-in runner (editor & static analysis only; execution model is adapter-ready for future runners) |
-| **No Python / Restricted Mode** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, debugging & code-mutating refactors blocked safely with clear guidance |
+| **No Python / Restricted Mode / Virtual Workspaces** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, debugging & code-mutating refactors safely disabled with clear guidance |
 
 ### Universal Gherkin Features (Works Without Python)
 - **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (enabled by default for `.feature` files), and automatically format embedded JSON DocStrings.
@@ -174,7 +174,7 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 - **VS Code & Host Requirements:** Requires VS Code `1.93.0+` (validated against both `1.93.0` and current stable).
   Virtual workspaces (such as `github.dev`) support editing, formatting, linting, and static navigation, while Behave test execution and debugging require Desktop, WSL, SSH, Dev Containers, or Codespaces ([Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html)).
 - **Execution History & Behave Formatter Scope:** Execution Inspector retains active runs plus the latest 5 completed runs in memory for the current session (bounded logs are never written to disk). Default Behave execution does not emit lifecycle hook durations (`before_scenario`, `after_step`) or step-scoped stdout capture; unavailable metrics are explicitly omitted rather than fabricated.
-- **Debugging Requires Python Extension:** Interactive breakpoint debugging requires the official Microsoft Python extension (`ms-python.python`) in a trusted workspace folder.
+- **Debugging Requires Optional Python Extension:** Interactive breakpoint debugging requires the official Microsoft Python extension (`ms-python.python`) or Python Debugger (`ms-python.debugpy`) in a trusted Desktop or Remote workspace folder; when absent, editing, linting, and Test Explorer **Run** continue working normally.
 - **Quick Troubleshooting:**
   - **Missing Python or `behave`:** Static editing, formatting, linting, and the Health Dashboard still work without Python. To run tests, install `behave` in your project environment or set `gherkinPowerTools.behave.execution` / `gherkinPowerTools.behave.localExecutable`, then run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`).
   - **Indexing or Degraded Startup:** Run **Gherkin PowerTools: Show Indexing Status** to inspect background service readiness and retry failed services cleanly.
