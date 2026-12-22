@@ -21,24 +21,34 @@ export class GherkinHighlighter {
             if (e.type === 'activeEditorChanged' && e.editor) {
                 this.highlight(e.editor);
             } else if (e.type === 'textDocumentChanged') {
-                const changedDoc = e.event.document;
-                const changedUri = changedDoc.uri.toString();
-                const matchingEditors = vscode.window.visibleTextEditors.filter(
-                    editor => editor.document === changedDoc || editor.document.uri.toString() === changedUri
-                );
-                if (matchingEditors.length > 0) {
-                    for (const editor of matchingEditors) {
-                        this.highlight(editor);
-                    }
-                } else if (
-                    vscode.window.activeTextEditor &&
-                    (vscode.window.activeTextEditor.document === changedDoc ||
-                        vscode.window.activeTextEditor.document.uri.toString() === changedUri)
-                ) {
-                    this.highlight(vscode.window.activeTextEditor);
-                }
+                this.highlightVisibleEditorsForDocument(e.event.document);
             }
         });
+    }
+
+    /**
+     * Re-highlights every visible editor displaying `document` (falling back to the active
+     * editor when `visibleEditors` does not list it). Prevents stale keyword decorations in
+     * unfocused split panes after cross-file edits such as Rename Step.
+     */
+    public highlightVisibleEditorsForDocument(
+        document: vscode.TextDocument,
+        visibleEditors: readonly vscode.TextEditor[] = vscode.window.visibleTextEditors,
+        activeEditor: vscode.TextEditor | undefined = vscode.window.activeTextEditor
+    ): void {
+        const changedUri = document.uri.toString();
+        const matchingEditors = visibleEditors.filter(
+            editor => editor.document === document || editor.document.uri.toString() === changedUri
+        );
+        if (matchingEditors.length > 0) {
+            for (const editor of matchingEditors) {
+                this.highlight(editor);
+            }
+            return;
+        }
+        if (activeEditor && (activeEditor.document === document || activeEditor.document.uri.toString() === changedUri)) {
+            this.highlight(activeEditor);
+        }
     }
 
     private structureDecoration: vscode.TextEditorDecorationType;
@@ -128,7 +138,7 @@ export class GherkinHighlighter {
             // Check Action Keywords
             const actionMatch = trimmedLine.match(actionRegex);
             if (actionMatch) {
-                const keyword = actionMatch[1]; // Just the word, not the space
+                const keyword = actionMatch[1].trimEnd(); // Just the word, not the trailing space
                 const start = line.indexOf(keyword);
                 const end = start + keyword.length;
                 actionRanges.push(new vscode.Range(i, start, i, end));

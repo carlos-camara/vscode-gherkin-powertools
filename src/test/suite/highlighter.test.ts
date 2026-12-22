@@ -104,8 +104,6 @@ suite('Highlighter Test Suite', () => {
                 );
             }
 
-            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-
             const docA = await vscode.workspace.openTextDocument({
                 language: 'feature',
                 content: 'Feature: Primary\n  Scenario: S1\n    When standard shipping is calculated\n'
@@ -115,38 +113,41 @@ suite('Highlighter Test Suite', () => {
                 content: 'Feature: Secondary\n  Scenario: S2\n    When flat-rate shipping is calculated\n'
             });
 
-            // Open docA in Column 1, docB Beside in Column 2, then refocus docA so docB is visible but unfocused
-            await vscode.window.showTextDocument(docA, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
-            await vscode.window.showTextDocument(docB, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false });
-            await vscode.window.showTextDocument(docA, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+            let editorACalls = 0;
+            const editorBRanges: vscode.Range[][] = [];
+            const mockEditorA = {
+                document: docA,
+                setDecorations: () => {
+                    editorACalls++;
+                }
+            } as unknown as vscode.TextEditor;
+            const mockEditorB = {
+                document: docB,
+                setDecorations: (_type: vscode.TextEditorDecorationType, ranges: readonly vscode.Range[]) => {
+                    editorBRanges.push([...ranges]);
+                }
+            } as unknown as vscode.TextEditor;
 
-            // Wait briefly for VS Code to settle visibleTextEditors across split groups on slower CI runners
-            const deadline = Date.now() + 2000;
-            while (
-                Date.now() < deadline &&
-                !vscode.window.visibleTextEditors.some(e => e.document.uri.toString() === docB.uri.toString())
-            ) {
-                await new Promise(resolve => setTimeout(resolve, 25));
-            }
-
-            assert.strictEqual(vscode.window.activeTextEditor?.document.uri.toString(), docA.uri.toString());
-            assert.ok(
-                vscode.window.visibleTextEditors.some(e => e.document.uri.toString() === docB.uri.toString()),
-                'Secondary editor should be visible in split view'
+            // Simulate docB being visible in an unfocused split pane while mockEditorA is active
+            highlighter.highlightVisibleEditorsForDocument(docB, [mockEditorA, mockEditorB], mockEditorA);
+            assert.strictEqual(editorACalls, 0, 'Unchanged active editor must not be unnecessarily re-highlighted');
+            assert.strictEqual(editorBRanges.length, 3, 'Unfocused visible split editor must receive all 3 decoration sets');
+            const actionRanges = editorBRanges.find(r => r.length === 1 && r[0].start.line === 2);
+            assert.ok(actionRanges, 'Action keyword range on line 2 of docB should be recalculated');
+            assert.strictEqual(
+                docB.getText(actionRanges[0]),
+                'When',
+                'Action decoration must cover only the When keyword, never bleeding into renamed step text'
             );
 
-            const highlightedUris: string[] = [];
-            const origHighlight = highlighter.highlight.bind(highlighter);
-            highlighter.highlight = (editor: vscode.TextEditor | undefined) => {
-                if (editor) {
-                    highlightedUris.push(editor.document.uri.toString());
-                }
-                origHighlight(editor);
+            // Also verify eventBus wiring dispatches textDocumentChanged to highlightVisibleEditorsForDocument
+            const dispatchedUris: string[] = [];
+            const origRefresh = highlighter.highlightVisibleEditorsForDocument.bind(highlighter);
+            highlighter.highlightVisibleEditorsForDocument = (doc, visible, active) => {
+                dispatchedUris.push(doc.uri.toString());
+                origRefresh(doc, visible, active);
             };
-
             highlighter.setEventBus(eventBus);
-
-            // Simulate cross-file WorkspaceEdit changing the unfocused visible editor (docB)
             eventBus.publish({
                 type: 'textDocumentChanged',
                 event: {
@@ -155,18 +156,20 @@ suite('Highlighter Test Suite', () => {
                     reason: undefined
                 }
             });
-
             assert.ok(
-                highlightedUris.includes(docB.uri.toString()),
-                'Unfocused visible split editor must be re-highlighted when its document changes'
+                dispatchedUris.includes(docB.uri.toString()),
+                'WorkspaceEventBus textDocumentChanged must trigger visible-editor re-highlighting'
             );
+
+            // Verify active-editor fallback when visibleEditors is empty
+            highlighter.highlightVisibleEditorsForDocument(docA, [], mockEditorA);
+            assert.strictEqual(editorACalls, 3, 'Active editor fallback should refresh when visibleEditors is empty');
         } finally {
             (vscode.window as unknown as {
                 createTextEditorDecorationType: typeof vscode.window.createTextEditorDecorationType;
             }).createTextEditorDecorationType = origCreate;
             highlighter?.dispose();
             eventBus.dispose();
-            await vscode.commands.executeCommand('workbench.action.closeAllEditors');
         }
     });
 });
