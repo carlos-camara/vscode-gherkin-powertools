@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
+    name: 🔨 Build Docs Artifact
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/main') ||
@@ -26,12 +27,7 @@ jobs:
        github.event.workflow_run.head_repository.full_name ==
        github.repository)
     permissions:
-      contents: read
-      pages: write # Required to deploy to GitHub Pages
-      id-token: write # Required for GitHub Pages deployment authentication
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      contents: read # Strictly unprivileged during dependency install and build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -61,6 +57,28 @@ jobs:
         with:
           path: site/
 
+  deploy:
+    name: 🚀 Deploy to GitHub Pages
+    needs: build
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name ==
+       github.repository)
+    permissions:
+      contents: read
+      pages: write # Isolated to the artifact deployment job
+      id-token: write # Required for GitHub Pages OIDC authentication
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
       - name: 🚀 Deploy to GitHub Pages
         id: deployment
+        # v4
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
