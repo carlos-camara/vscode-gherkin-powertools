@@ -1,30 +1,45 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
-import * as fs from 'fs';
 import { SymbolCache, FeatureCache } from './cache';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
-import { ConfigurationService } from './configuration';
+import {
+    ConfigurationService,
+    formatConfigResourceLabel,
+    openConfigurationSafely,
+    redactConfigErrorText,
+    validateAndMergeConfig
+} from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
-import { loadBehaveProjectConfig } from './behaveConfig';
+import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
+import { resolveVsCodeProjectConfig } from './projectConfigResolution';
+import { getUriBaseName } from './utils/sourceNavigation';
+import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
+import { redactCommandLogText, redactExecutionArgs } from './execution';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
     extensionVersion: string;
     vscodeVersion: string;
     operatingSystem: string;
+    remoteEnvironment: string;
+    workspaceSchemes: string[];
     workspaceFolderCount: number;
     stepGlobs: string[];
     ignoreGlobs: string[];
     featureFilesCount: number;
     stepFilesCount: number;
     indexedDefinitionsCount: number;
+    unsupportedDefinitionsCount: number;
+    unsafeRegexDefinitionsCount: number;
     pythonExtensionInstalled: boolean;
     pythonInterpreterPath?: string;
     behaveExecution: string;
     behaveExecutableStatus: string;
     projectConfigStatus: string;
+    projectConfigUri?: vscode.Uri;
+    projectConfigHasError?: boolean;
     nativeBehaveConfigStatus?: string;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
@@ -54,7 +69,7 @@ export function redactPath(input: string, customHome?: string, customUser?: stri
 }
 
 export function redactReportText(text: string): string {
-    return redactPath(text);
+    return redactCommandLogText(redactPath(text));
 }
 
 export class DiagnosticEngine {
@@ -73,10 +88,12 @@ export class DiagnosticEngine {
         const workspaceFolderCount = workspaceFolders.length;
 
         const mainFolder = workspaceFolders[0]?.uri;
+        const remoteEnvironment = getRemoteEnvironmentLabel(mainFolder);
+        const workspaceSchemes = Array.from(new Set(workspaceFolders.map(f => f.uri.scheme))).sort();
         const config = configService ? configService.getConfiguration(mainFolder) : {
             behave: {
                 stepGlobs: ['**/steps/**/*.py', '**/features/steps/**/*.py'],
-                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**'],
+                ignoreGlobs: ['**/node_modules/**', '**/.venv/**', '**/venv/**', '**/env/**', '**/.git/**'],
                 execution: {
                     executable: 'behave',
                     arguments: []
@@ -86,7 +103,12 @@ export class DiagnosticEngine {
 
         const stepGlobs = config.behave.stepGlobs;
         const ignoreGlobs = config.behave.ignoreGlobs;
-        const behaveExecution = JSON.stringify(config.behave.execution || { executable: 'behave', arguments: [] });
+        const rawExecution = config.behave.execution || { executable: 'behave', arguments: [] };
+        const sanitizedExecution = {
+            executable: redactCommandLogText(rawExecution.executable || 'behave'),
+            arguments: redactExecutionArgs(Array.isArray(rawExecution.arguments) ? rawExecution.arguments : [])
+        };
+        const behaveExecution = JSON.stringify(sanitizedExecution);
 
         // Discovered files
         let featureFilesCount = 0;
@@ -106,12 +128,24 @@ export class DiagnosticEngine {
         }
 
         let indexedDefinitionsCount = 0;
+        let unsupportedDefinitionsCount = 0;
+        let unsafeRegexDefinitionsCount = 0;
         if (symbolCache) {
             try {
                 const allDefs = await symbolCache.getAllStepDefinitions();
                 indexedDefinitionsCount = allDefs.length;
+                for (const def of allDefs) {
+                    if (!def.evaluable) {
+                        unsupportedDefinitionsCount++;
+                        if (def.regexSafetyIssue && def.regexSafetyIssue.code !== 'syntax_error') {
+                            unsafeRegexDefinitionsCount++;
+                        }
+                    }
+                }
             } catch {
                 indexedDefinitionsCount = 0;
+                unsupportedDefinitionsCount = 0;
+                unsafeRegexDefinitionsCount = 0;
             }
         }
 
@@ -131,22 +165,56 @@ export class DiagnosticEngine {
         // Behave executable check
         let behaveExecutableStatus = 'Configured';
         if (config.behave.execution && config.behave.execution.executable) {
-            behaveExecutableStatus = `Configured as "${config.behave.execution.executable}" (with ${config.behave.execution.arguments.length} args)`;
+            behaveExecutableStatus = `Configured as "${redactCommandLogText(config.behave.execution.executable)}" (with ${config.behave.execution.arguments.length} args)`;
         } else {
             behaveExecutableStatus = 'Not configured';
         }
 
-        // Project config file status (.gherkin-powertoolsrc.json)
+        // Project config file status (all canonical filenames across local & remote workspaces)
         let projectConfigStatus = 'Not present';
+        let activeProjectConfigName = '.gherkin-powertoolsrc.json';
+        let activeProjectConfigUri: vscode.Uri | undefined;
+        let projectConfigErrorCategory: 'ok' | 'not_found' | 'permission' | 'io_error' | 'invalid_json' | 'schema_error' = 'not_found';
+        let projectConfigSchemaErrors: string[] = [];
+        let projectConfigIsRemote = false;
+        let shadowedConfigNames: string[] = [];
         if (mainFolder) {
-            const configFilePath = path.join(mainFolder.fsPath, '.gherkin-powertoolsrc.json');
-            if (fs.existsSync(configFilePath)) {
-                try {
-                    const raw = fs.readFileSync(configFilePath, 'utf8');
-                    JSON.parse(raw);
-                    projectConfigStatus = 'Present & Valid JSON';
-                } catch {
-                    projectConfigStatus = 'Present & Invalid JSON (Syntax Error)';
+            const resolvedProjectConfig = await resolveVsCodeProjectConfig(mainFolder);
+            if (resolvedProjectConfig) {
+                activeProjectConfigUri = resolvedProjectConfig.uri;
+                activeProjectConfigName = resolvedProjectConfig.fileName
+                    || (resolvedProjectConfig.uri ? getUriBaseName(resolvedProjectConfig.uri) : activeProjectConfigName);
+                const projectConfigResource = formatConfigResourceLabel(workspaceFolders[0], activeProjectConfigName);
+                projectConfigIsRemote = Boolean(resolvedProjectConfig.isRemoteError || mainFolder.scheme !== 'file');
+                if (resolvedProjectConfig.shadowedUris && resolvedProjectConfig.shadowedUris.length > 0) {
+                    shadowedConfigNames = resolvedProjectConfig.shadowedUris.map(u => getUriBaseName(u));
+                }
+                const aliasSuffix = activeProjectConfigName !== '.gherkin-powertoolsrc.json'
+                    ? ` [${activeProjectConfigName}]`
+                    : '';
+                const shadowedSuffix = shadowedConfigNames.length > 0
+                    ? ` (shadowed: ${shadowedConfigNames.join(', ')})`
+                    : '';
+                if (resolvedProjectConfig.readError || resolvedProjectConfig.errorCategory === 'permission' || resolvedProjectConfig.errorCategory === 'io_error') {
+                    projectConfigErrorCategory = resolvedProjectConfig.errorCategory === 'permission' ? 'permission' : 'io_error';
+                    const code = resolvedProjectConfig.readErrorCode || 'UNKNOWN';
+                    projectConfigStatus = `Present & Unreadable (${code})${aliasSuffix}${shadowedSuffix}`;
+                } else if (resolvedProjectConfig.errorCategory === 'invalid_json' || resolvedProjectConfig.parseError !== undefined || (resolvedProjectConfig.parsed === null && resolvedProjectConfig.content.trim() !== '' && resolvedProjectConfig.content.trim() !== 'null')) {
+                    projectConfigErrorCategory = 'invalid_json';
+                    projectConfigStatus = `Present & Invalid JSON (Syntax Error)${aliasSuffix}${shadowedSuffix}`;
+                } else if (resolvedProjectConfig.parsed !== null || resolvedProjectConfig.content.trim() === 'null') {
+                    const validation = validateAndMergeConfig(resolvedProjectConfig.parsed, undefined, { resource: projectConfigResource });
+                    if (validation.errors.length > 0) {
+                        projectConfigErrorCategory = 'schema_error';
+                        projectConfigSchemaErrors = validation.errors.map(e => redactConfigErrorText(e.message));
+                        projectConfigStatus = `Present & Schema Errors (${validation.errors.length} issue${validation.errors.length === 1 ? '' : 's'})${aliasSuffix}${shadowedSuffix}`;
+                    } else {
+                        projectConfigErrorCategory = 'ok';
+                        projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
+                    }
+                } else {
+                    projectConfigErrorCategory = 'ok';
+                    projectConfigStatus = `Present & Valid JSON${aliasSuffix}${shadowedSuffix}`;
                 }
             }
         }
@@ -158,6 +226,17 @@ export class DiagnosticEngine {
         if (workspaceFolderCount === 0) {
             warnings.push('No workspace folder is currently open in VS Code.');
             recommendations.push('Open a project folder containing .feature and Python step files.');
+        }
+
+        if (workspaceFolders.some(f => isVirtualWorkspaceUri(f.uri))) {
+            warnings.push(`Virtual workspace detected (${workspaceSchemes.join(', ')}): Behave test execution and debugging are unavailable without a local or remote OS host.`);
+            recommendations.push('Open this repository locally or in WSL, Remote-SSH, Dev Containers, or GitHub Codespaces to run or debug Behave scenarios.');
+        }
+
+        const configuredLocalExe = (config.behave as { localExecutable?: string }).localExecutable;
+        if (configuredLocalExe && isCrossPlatformPathMismatch(configuredLocalExe, mainFolder)) {
+            warnings.push(`Configured localExecutable uses a Windows drive path inside a remote (${remoteEnvironment}) workspace.`);
+            recommendations.push('Update gherkinPowerTools.behave.localExecutable to a path that exists inside the remote host environment.');
         }
 
         if (featureFilesCount === 0 && workspaceFolderCount > 0) {
@@ -175,9 +254,24 @@ export class DiagnosticEngine {
             recommendations.push('Install ms-python.python from VS Code Marketplace to enable interactive Python scenario debugging.');
         }
 
-        if (projectConfigStatus.includes('Invalid JSON')) {
-            warnings.push('Your project .gherkin-powertoolsrc.json file contains syntax errors.');
-            recommendations.push('Fix JSON syntax errors in .gherkin-powertoolsrc.json to enable team configuration overrides.');
+        if (projectConfigErrorCategory === 'invalid_json') {
+            warnings.push(`Your project ${activeProjectConfigName} file contains syntax errors.`);
+            recommendations.push(`Fix JSON syntax errors in ${activeProjectConfigName} to enable team configuration overrides.`);
+        } else if (projectConfigErrorCategory === 'schema_error') {
+            const listedErrors = projectConfigSchemaErrors.slice(0, 3).join(' ');
+            const extraCount = projectConfigSchemaErrors.length > 3 ? ` (+${projectConfigSchemaErrors.length - 3} more)` : '';
+            warnings.push(`Your project ${activeProjectConfigName} file has ${projectConfigSchemaErrors.length} schema validation error(s): ${listedErrors}${extraCount}`);
+            recommendations.push(`Fix invalid keys or value types in ${activeProjectConfigName} (use "Open Config" or the Problems panel to jump directly to each key).`);
+        } else if (projectConfigErrorCategory === 'permission') {
+            warnings.push(`Permission denied reading project configuration ${activeProjectConfigName}.`);
+            recommendations.push(`Verify file permissions for ${activeProjectConfigName} to enable team configuration overrides.`);
+        } else if (projectConfigErrorCategory === 'io_error') {
+            warnings.push(`Failed to read ${projectConfigIsRemote ? 'remote ' : ''}project configuration ${activeProjectConfigName}.`);
+            recommendations.push(`Verify ${projectConfigIsRemote ? 'remote workspace connectivity' : 'filesystem availability'} for ${activeProjectConfigName} to enable team configuration overrides.`);
+        }
+        if (shadowedConfigNames.length > 0) {
+            warnings.push(`Multiple project configuration aliases detected in workspace root (${activeProjectConfigName} shadows ${shadowedConfigNames.join(', ')}).`);
+            recommendations.push(`Consolidate settings into ${activeProjectConfigName} and remove shadowed alias file(s): ${shadowedConfigNames.join(', ')}.`);
         }
 
         if (indexedDefinitionsCount === 0 && stepFilesCount > 0) {
@@ -185,15 +279,29 @@ export class DiagnosticEngine {
             recommendations.push('Ensure your Python functions are decorated with @given, @when, @then, or @step decorators using string literals.');
         }
 
+        if (unsafeRegexDefinitionsCount > 0) {
+            warnings.push(`${unsafeRegexDefinitionsCount} step definition(s) were rejected by the ReDoS regex safety guard to protect Extension Host responsiveness.`);
+            recommendations.push('Simplify nested quantifiers, overlapping alternations inside repetitions, or excessive wildcards in your @given/@when/@then regex decorators.');
+        } else if (unsupportedDefinitionsCount > 0) {
+            warnings.push(`${unsupportedDefinitionsCount} step definition(s) use unsupported custom matchers, dynamic expressions, or invalid syntax and cannot be statically matched.`);
+            recommendations.push('Prefer literal parse, cfparse, or valid regular expression strings in Behave step decorators.');
+        }
+
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
         let nativeBehaveConfigStatus = 'None detected';
-        if (workspaceFolders.length > 0) {
-            const nativeCfg = loadBehaveProjectConfig(workspaceFolders[0].uri.fsPath);
-            if (nativeCfg) {
+        if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
+            const nativeOutcome = await loadBehaveProjectConfigWithStatusAsync(workspaceFolders[0].uri.fsPath);
+            if (nativeOutcome.status === 'ok') {
+                const nativeCfg = nativeOutcome.config;
                 const baseName = path.basename(nativeCfg.sourceFile);
                 const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
                 nativeBehaveConfigStatus = `${baseName}${pathsSummary}`;
+            } else if (nativeOutcome.status === 'error') {
+                const baseName = path.basename(nativeOutcome.error.filePath);
+                nativeBehaveConfigStatus = `${baseName} (Unreadable: ${nativeOutcome.error.code})`;
+                warnings.push(`Native Behave config ${baseName} could not be read (${nativeOutcome.error.code}).`);
+                recommendations.push(`Check ${nativeOutcome.error.category === 'permission' ? 'file permissions' : 'filesystem availability'} for ${baseName}.`);
             }
         }
 
@@ -201,17 +309,23 @@ export class DiagnosticEngine {
             extensionVersion,
             vscodeVersion,
             operatingSystem,
+            remoteEnvironment,
+            workspaceSchemes,
             workspaceFolderCount,
             stepGlobs,
             ignoreGlobs,
             featureFilesCount,
             stepFilesCount,
             indexedDefinitionsCount,
+            unsupportedDefinitionsCount,
+            unsafeRegexDefinitionsCount,
             pythonExtensionInstalled,
             pythonInterpreterPath: pythonInterpreterPath ? redactPath(pythonInterpreterPath) : undefined,
             behaveExecution,
             behaveExecutableStatus,
             projectConfigStatus,
+            ...(activeProjectConfigUri ? { projectConfigUri: activeProjectConfigUri } : {}),
+            projectConfigHasError: projectConfigErrorCategory !== 'ok' && projectConfigErrorCategory !== 'not_found',
             nativeBehaveConfigStatus,
             bootstrapCapabilities,
             warnings,
@@ -230,12 +344,16 @@ export class DiagnosticEngine {
         lines.push(`Extension Version : ${report.extensionVersion}`);
         lines.push(`VS Code Version   : ${report.vscodeVersion}`);
         lines.push(`OS & Architecture : ${report.operatingSystem}`);
+        lines.push(`Remote Context    : ${report.remoteEnvironment}${report.workspaceSchemes.length > 0 ? ` [${report.workspaceSchemes.join(', ')}]` : ''}`);
         lines.push(`Workspace Folders : ${report.workspaceFolderCount}`);
         lines.push('');
         lines.push('--- DISCOVERY & INDEXING ---');
         lines.push(`Feature Files Found     : ${report.featureFilesCount}`);
         lines.push(`Step Files Discovered   : ${report.stepFilesCount}`);
         lines.push(`Indexed Definitions     : ${report.indexedDefinitionsCount}`);
+        if (report.unsupportedDefinitionsCount > 0) {
+            lines.push(`Unsupported Matchers    : ${report.unsupportedDefinitionsCount} (${report.unsafeRegexDefinitionsCount} rejected for regex safety)`);
+        }
         lines.push(`Configured stepGlobs    : ${JSON.stringify(report.stepGlobs)}`);
         lines.push(`Configured ignoreGlobs  : ${JSON.stringify(report.ignoreGlobs)}`);
         lines.push('');
@@ -281,6 +399,20 @@ export class DiagnosticEngine {
 
 let diagnosticOutputChannel: vscode.OutputChannel | undefined;
 
+/**
+ * Idempotently disposes and clears the cached Diagnostics OutputChannel so
+ * deactivation never leaves a dangling channel reference across reactivations.
+ */
+export function disposeDiagnosticsChannel(): void {
+    const ch = diagnosticOutputChannel;
+    diagnosticOutputChannel = undefined;
+    try {
+        ch?.dispose();
+    } catch {
+        // Ignore
+    }
+}
+
 export async function showDiagnosticsReport(
     context: vscode.ExtensionContext,
     symbolCache?: SymbolCache,
@@ -302,13 +434,19 @@ export async function showDiagnosticsReport(
     diagnosticOutputChannel.appendLine(sanitizedMarkdown);
     diagnosticOutputChannel.show(true);
 
+    const actions = report.projectConfigHasError && report.projectConfigUri
+        ? ['📋 Copy Sanitized Report', 'Open Config']
+        : ['📋 Copy Sanitized Report'];
+
     vscode.window.showInformationMessage(
         'Gherkin: Diagnostic report generated in Output Channel.',
-        '📋 Copy Sanitized Report'
+        ...actions
     ).then(selection => {
         if (selection === '📋 Copy Sanitized Report') {
             vscode.env.clipboard.writeText(sanitizedMarkdown);
             vscode.window.showInformationMessage('Sanitized report copied to clipboard.');
+        } else if (selection === 'Open Config' && report.projectConfigUri) {
+            void openConfigurationSafely(report.projectConfigUri);
         }
     });
 

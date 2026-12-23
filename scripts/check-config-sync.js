@@ -91,6 +91,14 @@ const expectedSettings = [
     default: 1000
   },
   {
+    key: 'gherkinPowerTools.execution.autoOpenInspector',
+    section: 'execution',
+    prop: 'autoOpenInspector',
+    type: 'boolean',
+    schemaType: null,
+    default: false
+  },
+  {
     key: 'gherkinPowerTools.inlayHints.enabled',
     section: 'inlayHints',
     prop: 'enabled',
@@ -138,7 +146,7 @@ const expectedSettings = [
     prop: 'ignoreGlobs',
     type: 'array',
     schemaType: 'array',
-    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**"]
+    default: ["**/node_modules/**", "**/.venv/**", "**/venv/**", "**/env/**", "**/.git/**"]
   },
   {
     key: 'gherkinPowerTools.behave.additionalArguments',
@@ -209,6 +217,42 @@ for (const s of expectedSettings) {
   if (!docsConfigContent.includes(s.key)) {
     fail(`Setting "${s.key}" not documented in docs/configuration.md`);
   }
+}
+
+// Check unified rules object threshold schema parity across package.json and JSON schema
+const pkgRulesObjSchema = pkgProps['gherkinPowerTools.rules']?.additionalProperties?.anyOf?.find(s => s.type === 'object');
+const jsonRulesObjSchema = jsonSchema.properties?.rules?.definitions?.ruleConfig?.anyOf?.find(s => s.type === 'object');
+if (!pkgRulesObjSchema || !jsonRulesObjSchema) {
+  fail('Unified object rule schema missing in package.json or gherkin-powertools.schema.json');
+}
+for (const thresholdKey of ['severity', 'maxSteps', 'maxTags', 'maxFeatureTags', 'maxScenarioTags', 'params']) {
+  if (!pkgRulesObjSchema.properties?.[thresholdKey]) {
+    fail(`Rule threshold property "${thresholdKey}" missing in package.json gherkinPowerTools.rules`);
+  }
+  if (!jsonRulesObjSchema.properties?.[thresholdKey]) {
+    fail(`Rule threshold property "${thresholdKey}" missing in gherkin-powertools.schema.json rules.definitions.ruleConfig`);
+  }
+}
+
+// Check project configuration filename parity between package.json jsonValidation and src/projectConfigResolution.ts
+const resolutionSourcePath = path.join(rootDir, 'src', 'projectConfigResolution.ts');
+const resolutionSource = fs.readFileSync(resolutionSourcePath, 'utf8');
+const namesBlockMatch = resolutionSource.match(/export const PROJECT_CONFIG_FILENAMES\s*=\s*\[([\s\S]*?)\]\s*as const/);
+if (!namesBlockMatch) {
+  fail('Could not locate PROJECT_CONFIG_FILENAMES in src/projectConfigResolution.ts');
+}
+const canonicalConfigNames = Array.from(namesBlockMatch[1].matchAll(/['"]([^'"]+)['"]/g)).map(m => m[1]);
+const expectedFileMatch = canonicalConfigNames.map(name => `/${name}`);
+const projectSchemaValidation = (packageJson.contributes?.jsonValidation || []).find(
+  entry => entry && entry.url === './gherkin-powertools.schema.json'
+);
+if (!projectSchemaValidation || !Array.isArray(projectSchemaValidation.fileMatch)) {
+  fail('Missing contributes.jsonValidation entry for ./gherkin-powertools.schema.json in package.json');
+}
+if (JSON.stringify(projectSchemaValidation.fileMatch) !== JSON.stringify(expectedFileMatch)) {
+  fail(
+    `package.json jsonValidation fileMatch mismatch: expected ${JSON.stringify(expectedFileMatch)}, got ${JSON.stringify(projectSchemaValidation.fileMatch)}`
+  );
 }
 
 console.log('✅ Configuration synchronization check PASSED!');

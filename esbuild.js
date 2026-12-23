@@ -32,6 +32,7 @@ async function main() {
 		sourcemap: !production,
 		sourcesContent: false,
 		platform: 'node',
+		target: 'node20',
 		outfile: 'dist/extension.js',
 		external: ['vscode'],
 		logLevel: 'silent',
@@ -49,6 +50,7 @@ async function main() {
 		sourcemap: !production,
 		sourcesContent: false,
 		platform: 'node',
+		target: 'node18',
 		outfile: 'dist/cli.js',
 		alias: {
 			'vscode': './src/cli/vscode-mock.ts'

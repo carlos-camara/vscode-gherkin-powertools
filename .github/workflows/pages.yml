@@ -10,15 +10,25 @@ on:
 
 permissions:
   contents: read
-  pages: write # Required to deploy to GitHub Pages
-  id-token: write # Required for GitHub Pages deployment authentication
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name ==
+       github.repository)
+    permissions:
+      contents: read
+      pages: write # Required to deploy to GitHub Pages
+      id-token: write # Required for GitHub Pages deployment authentication
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -27,6 +37,8 @@ jobs:
     steps:
       - name: 🔍 Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 🐍 Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -34,7 +46,7 @@ jobs:
           python-version: '3.12'
 
       - name: 📦 Install MkDocs
-        run: pip install mkdocs-material==9.5.17
+        run: pip install mkdocs-material==9.5.17 markdown-gfm-admonition==0.3.0
 
       - name: 🔨 Build Docs
         run: mkdocs build --strict
@@ -45,7 +57,7 @@ jobs:
 
       - name: 📤 Upload Artifact
         # v3
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: site/
 

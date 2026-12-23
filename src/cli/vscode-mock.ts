@@ -1,38 +1,75 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import * as url from 'url';
 import glob from 'fast-glob';
 import { DEFAULT_CONFIG } from '../defaults';
 
 // --- Types ---
 export class Uri {
-    constructor(public scheme: string, public authority: string, public path: string, public query: string, public fragment: string) {}
+    private readonly _fsPath: string;
+
+    constructor(
+        public scheme: string,
+        public authority: string,
+        public path: string,
+        public query: string,
+        public fragment: string,
+        fsPath?: string
+    ) {
+        this._fsPath = fsPath ?? path;
+    }
 
     static file(filePath: string): Uri {
-        return new Uri('file', '', path.resolve(filePath), '', '');
+        const resolved = path.resolve(filePath);
+        const posixPath = resolved.replace(/\\/g, '/');
+        const uriPath = posixPath.startsWith('/') ? posixPath : `/${posixPath}`;
+        return new Uri('file', '', uriPath, '', '', resolved);
     }
 
     static parse(uriString: string): Uri {
         if (uriString.startsWith('file://')) {
-            return Uri.file(uriString.substring(7));
+            try {
+                return Uri.file(url.fileURLToPath(uriString));
+            } catch {
+                return Uri.file(uriString.substring(7));
+            }
         }
         return Uri.file(uriString);
     }
 
+    static joinPath(base: Uri, ...pathSegments: string[]): Uri {
+        if (base.scheme === 'file') {
+            return Uri.file(path.join(base.fsPath, ...pathSegments));
+        }
+        const joined = [base.path.replace(/\/+$/, ''), ...pathSegments.map(s => s.replace(/^\/+/, ''))].join('/');
+        return base.with({ path: joined });
+    }
+
     get fsPath(): string {
-        return this.path;
+        return this._fsPath;
     }
 
     toString(): string {
-        return `file://${this.path}`;
+        if (this.scheme === 'file') {
+            try {
+                return url.pathToFileURL(this._fsPath).href;
+            } catch {
+                return `file://${this.path}`;
+            }
+        }
+        return `${this.scheme}://${this.authority}${this.path}`;
     }
 
     with(change: { scheme?: string, authority?: string, path?: string, query?: string, fragment?: string }): Uri {
+        const nextScheme = change.scheme ?? this.scheme;
+        const nextPath = change.path ?? this.path;
         return new Uri(
-            change.scheme ?? this.scheme,
+            nextScheme,
             change.authority ?? this.authority,
-            change.path ?? this.path,
+            nextPath,
             change.query ?? this.query,
-            change.fragment ?? this.fragment
+            change.fragment ?? this.fragment,
+            nextScheme === 'file' && change.path === undefined ? this._fsPath : nextPath
         );
     }
 }
@@ -211,6 +248,8 @@ class TextDocument {
 }
 
 export const workspace = {
+    isTrusted: true,
+    onDidGrantWorkspaceTrust: new EventEmitter<void>().event,
     workspaceFolders: [{ uri: Uri.file(process.cwd()), name: path.basename(process.cwd()), index: 0 }],
     getWorkspaceFolder: (_uri: Uri) => ({ uri: Uri.file(process.cwd()), name: path.basename(process.cwd()), index: 0 }),
     asRelativePath: (pathOrUri: string | Uri, _includeWorkspaceFolder?: boolean) => {
@@ -235,8 +274,22 @@ export const workspace = {
         
         const ignore = exclude ? (typeof exclude === 'string' ? [exclude] : [exclude.pattern]) : ['**/node_modules/**', '**/.git/**'];
         
-        const files = await glob(incl, { cwd, ignore, absolute: true, suppressErrors: true });
-        return files.slice(0, maxResults || files.length).map(f => Uri.file(f));
+        const files = await glob(incl, {
+            cwd,
+            ignore,
+            absolute: true,
+            suppressErrors: true,
+            followSymbolicLinks: false
+        });
+        const resolvedCwd = path.resolve(cwd);
+        const normCwd = process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd;
+        const safeFiles = files.filter(f => {
+            const resolved = path.resolve(f);
+            const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+            const rel = path.relative(normCwd, normResolved);
+            return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+        });
+        return safeFiles.slice(0, maxResults || safeFiles.length).map(f => Uri.file(f));
     },
     openTextDocument: async (uri: Uri | string): Promise<TextDocument> => {
         const parsed = typeof uri === 'string' ? Uri.parse(uri) : uri;

@@ -1,11 +1,128 @@
 import * as vscode from 'vscode';
-import { SymbolCache, StepDefinition, FeatureCache } from './cache';
+import { SymbolCache, StepDefinition, FeatureCache, compareStepDefinitions } from './cache';
 import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { dialectService } from './dialect';
 import type { Dialect } from '@cucumber/gherkin';
 import { CompletionRankingService, RankingContext, RankingScore } from './completionRanking';
 import { astRepository } from './ast';
+import { unescapePythonStringLiteral } from './stepMatcher';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { SAFE_REGEX_LIMITS, safeRegexTest } from './utils/safeRegex';
+
+function compareAscii(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Builds a dialect-aware regex matching the leading step keyword and any trailing
+ * spaces or tabs (supporting multi-word keywords such as `Dado que `, elided
+ * apostrophe keywords such as `Lorsqu'`, `* `, and extra spacing).
+ */
+export function buildStepCompletionRegex(dialect: Dialect): RegExp {
+    const stepKeywords = [...dialectService.getStepKeywords(dialect)];
+    if (!stepKeywords.includes('* ')) {
+        stepKeywords.push('* ');
+    }
+    stepKeywords.sort((a, b) => b.length - a.length);
+    const patterns = stepKeywords.map(rawKw => {
+        const endsWithSpace = /\s$/.test(rawKw);
+        const trimmed = rawKw.trimEnd();
+        const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (endsWithSpace) {
+            return `${escaped}[ \\t]+`;
+        }
+        return `${escaped}[ \\t]*`;
+    });
+    return new RegExp(`^([ \\t]*(?:${patterns.join('|')}))`);
+}
+
+/**
+ * Converts a Behave `parse` / `cfparse` pattern into a safe VS Code `SnippetString`
+ * and human-readable label, decoding escaped `{{` / `}}` literal braces and safely
+ * escaping `$` / `\` in literal segments so inserted Gherkin text is never corrupted.
+ */
+export function buildParseSnippetAndLabel(effectivePattern: string): {
+    snippet: vscode.SnippetString;
+    label: string;
+} {
+    const snippet = new vscode.SnippetString();
+    let label = '';
+    let literalBuf = '';
+    let counter = 1;
+
+    const flushLiteral = () => {
+        if (literalBuf.length > 0) {
+            snippet.appendText(literalBuf);
+            label += literalBuf;
+            literalBuf = '';
+        }
+    };
+
+    for (let i = 0; i < effectivePattern.length; i++) {
+        const ch = effectivePattern[i];
+        if (ch === '{') {
+            if (effectivePattern[i + 1] === '{') {
+                literalBuf += '{';
+                i++;
+                continue;
+            }
+            const closeIdx = effectivePattern.indexOf('}', i + 1);
+            if (closeIdx !== -1) {
+                const inside = effectivePattern.slice(i + 1, closeIdx);
+                const colonIdx = inside.indexOf(':');
+                const rawName = (colonIdx === -1 ? inside : inside.slice(0, colonIdx)).trim();
+                const placeholderName = rawName.length > 0 ? rawName : `param${counter}`;
+                flushLiteral();
+                const displayToken = `<${placeholderName}>`;
+                snippet.appendPlaceholder(displayToken, counter++);
+                label += displayToken;
+                i = closeIdx;
+                continue;
+            }
+        } else if (ch === '}' && effectivePattern[i + 1] === '}') {
+            literalBuf += '}';
+            i++;
+            continue;
+        }
+        literalBuf += ch;
+    }
+
+    flushLiteral();
+    return { snippet, label };
+}
+
+function buildRegexSnippetFromSafe(safeSnippet: string): {
+    snippet: vscode.SnippetString;
+    label: string;
+} {
+    const snippet = new vscode.SnippetString();
+    let label = '';
+    const placeholderRe = /\$\{(\d+):([^}]+)\}/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = placeholderRe.exec(safeSnippet)) !== null) {
+        if (match.index > lastIndex) {
+            const literal = safeSnippet.slice(lastIndex, match.index);
+            snippet.appendText(literal);
+            label += literal;
+        }
+        const tabstop = Number(match[1]);
+        const displayToken = `<${match[2]}>`;
+        snippet.appendPlaceholder(displayToken, tabstop);
+        label += displayToken;
+        lastIndex = placeholderRe.lastIndex;
+    }
+
+    if (lastIndex < safeSnippet.length) {
+        const tail = safeSnippet.slice(lastIndex);
+        snippet.appendText(tail);
+        label += tail;
+    }
+
+    return { snippet, label };
+}
 
 interface CompletionContextSnapshot {
     version: number;
@@ -13,14 +130,22 @@ interface CompletionContextSnapshot {
     featureStepTexts: string[];
 }
 
-export class CompletionContextCache {
+export class CompletionContextCache implements vscode.Disposable {
+    private static readonly MAX_ENTRIES = 10;
     private cache = new Map<string, CompletionContextSnapshot>();
 
+    public get size(): number {
+        return this.cache.size;
+    }
+
     public async getSnapshot(document: vscode.TextDocument, stepRegex: RegExp): Promise<CompletionContextSnapshot> {
-        const uriStr = document.uri.toString();
+        const uriStr = ResourceIdentity.getCanonicalUriString(document.uri);
         const cached = this.cache.get(uriStr);
 
         if (cached && cached.version === document.version) {
+            // Refresh LRU order
+            this.cache.delete(uriStr);
+            this.cache.set(uriStr, cached);
             return cached;
         }
 
@@ -83,8 +208,8 @@ export class CompletionContextCache {
 
         this.cache.set(uriStr, snapshot);
 
-        // Bound memory to max 10 open documents
-        if (this.cache.size > 10) {
+        // Bound memory to max 10 open documents (LRU)
+        if (this.cache.size > CompletionContextCache.MAX_ENTRIES) {
             const firstKey = this.cache.keys().next().value;
             if (firstKey) this.cache.delete(firstKey);
         }
@@ -92,15 +217,28 @@ export class CompletionContextCache {
         return snapshot;
     }
 
-    public invalidate(uri: vscode.Uri) {
-        this.cache.delete(uri.toString());
+    public invalidate(uri: vscode.Uri): void {
+        this.cache.delete(ResourceIdentity.getCanonicalUriString(uri));
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        for (const key of Array.from(this.cache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, folderUri)) {
+                this.cache.delete(key);
+            }
+        }
+    }
+
+    public dispose(): void {
+        this.cache.clear();
     }
 }
 
 export function validateSnippetAgainstRegex(snippet: string, regex: RegExp): boolean {
-    let concrete = snippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
-    const result = regex.test(concrete);
-    return result;
+    const concrete = snippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
+    return safeRegexTest(regex, concrete, {
+        forceIsolation: concrete.length >= SAFE_REGEX_LIMITS.multiWildcardIsolationThreshold
+    }).matched;
 }
 
 /**
@@ -108,21 +246,29 @@ export function validateSnippetAgainstRegex(snippet: string, regex: RegExp): boo
  * If validation fails (e.g. complex lookarounds or failing classes), returns null.
  */
 export function generateSafeRegexSnippet(pattern: string, regex?: RegExp): string | null {
+    if (pattern.length > SAFE_REGEX_LIMITS.maxPatternLength) {
+        return null;
+    }
     let clean = pattern;
     let counter = 1;
+    const maxLoopIterations = 50;
 
     // Resolve alternations ANYWHERE inside parentheses: e.g. (first|second) -> pick first
-    let prev;
+    let prev: string;
+    let iter = 0;
     do {
         prev = clean;
         clean = clean.replace(/\(([^()|]*?)\|[^()]*\)/g, '($1)');
-    } while (clean !== prev);
+        iter++;
+    } while (clean !== prev && iter < maxLoopIterations);
 
     // Resolve non-capturing groups (?:a) -> a
+    iter = 0;
     do {
         prev = clean;
         clean = clean.replace(/\(\?:([^()]*)\)/g, '$1');
-    } while (clean !== prev);
+        iter++;
+    } while (clean !== prev && iter < maxLoopIterations);
 
     // Character classes FIRST
     clean = clean.replace(/\\d\+/g, '123');
@@ -196,10 +342,19 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
 
         const linePrefix = document.lineAt(position).text.substring(0, position.character);
 
+        // Never offer tag, placeholder, or step completions inside a DocString block
+        if (this.isInsideDocString(document, position.line)) {
+            return undefined;
+        }
+
         // Check if we are typing a Gherkin tag on a tag line (e.g., "@", "  @sm", "  @smoke @fixture.")
         const tagMatch = linePrefix.match(/^\s*(?:@[^\s@]+\s+)*@([^\s@]*)$/);
-        if (tagMatch && !this.isInsideDocString(document, position.line)) {
+        if (tagMatch) {
             return this.provideTagCompletions(document, position, tagMatch[1], token);
+        }
+
+        if (linePrefix.trimStart().startsWith('#')) {
+            return undefined;
         }
 
         const dialect = dialectService.getDialect(document);
@@ -210,6 +365,9 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         if (paramMatch) {
             const typedParamText = paramMatch[1];
             const headers = await this.getOutlineHeaders(document, position.line, dialect);
+            if (token.isCancellationRequested) {
+                return undefined;
+            }
 
             if (headers.length > 0) {
                 const fullLineText = document.lineAt(position).text;
@@ -235,11 +393,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         }
 
         // Ensure we only autocomplete when a valid step keyword is present
-        const stepKeywords = dialectService.getStepKeywords(dialect);
-        if (!stepKeywords.includes('* ')) stepKeywords.push('* ');
-        stepKeywords.sort((a, b) => b.length - a.length);
-        const escapedSteps = stepKeywords.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        const stepRegex = new RegExp(`^(\\s*(?:${escapedSteps.join('|')}))`);
+        const stepRegex = buildStepCompletionRegex(dialect);
 
         const match = linePrefix.match(stepRegex);
         if (!match) {
@@ -249,7 +403,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         const keywordPrefix = match[1];
         const typedText = linePrefix.substring(keywordPrefix.length);
 
-        // Range to replace (everything after the keyword up to the cursor)
+        // Range to replace (everything after the keyword and its spacing up to the cursor)
         const replaceRange = new vscode.Range(
             position.line,
             keywordPrefix.length,
@@ -260,9 +414,22 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         // Determine semantic type of the current step
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
 
-        const definitions = await this.symbolCache.getAllStepDefinitions(semanticType);
+        let definitions: StepDefinition[];
+        let isIncomplete = false;
+        try {
+            definitions = await this.symbolCache.getAllStepDefinitions(semanticType, document.uri, token);
+        } catch {
+            return new vscode.CompletionList([], true);
+        }
+        if (token.isCancellationRequested) {
+            return undefined;
+        }
+        if (this.symbolCache.state === 'initializing' || this.symbolCache.state === 'failed') {
+            isIncomplete = true;
+        }
+
         const completionItems: vscode.CompletionItem[] = [];
-        const seenPatterns = new Set<string>();
+        const seenOccurrences = new Set<string>();
 
         interface GroupedCompletion {
             readableLabel: string;
@@ -275,6 +442,9 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
 
         // Fast extraction of current document context for ranking via Snapshot Cache
         const snapshot = await this.contextCache.getSnapshot(document, stepRegex);
+        if (token.isCancellationRequested) {
+            return undefined;
+        }
 
         const rankingContext: RankingContext = {
             semanticType,
@@ -288,44 +458,43 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 return undefined;
             }
 
-            const pattern = def.rawPattern;
-            const defId = def.id;
-
-            // Avoid duplicates
-            if (seenPatterns.has(defId)) {
+            // Include decorator coordinates so distinct duplicate definitions sharing `def step_impl`
+            // in the same Python file are both preserved and grouped as ambiguous.
+            const occurrenceKey = `${def.id}@${def.decoratorRange?.start?.line ?? 0}:${def.decoratorRange?.start?.character ?? 0}`;
+            if (seenOccurrences.has(occurrenceKey)) {
                 continue;
             }
-            seenPatterns.add(defId);
+            seenOccurrences.add(occurrenceKey);
+
+            const effectivePattern = unescapePythonStringLiteral(def.rawPattern, def.isRawString ?? true);
 
             let kind = vscode.CompletionItemKind.Function;
             if (def.type === 'given') kind = vscode.CompletionItemKind.Event;
             else if (def.type === 'when') kind = vscode.CompletionItemKind.Method;
             else if (def.type === 'then') kind = vscode.CompletionItemKind.Value;
 
-            let snippetString = pattern;
-            let readableLabel = pattern;
-            let finalInsertText: string | vscode.SnippetString = pattern;
+            let readableLabel = effectivePattern;
+            let finalInsertText: string | vscode.SnippetString = effectivePattern;
 
-            if (def.matcherType === 're') {
-                const safeSnippet = generateSafeRegexSnippet(pattern, def.regex);
+            if (def.matcherType === 'custom' || def.evaluable === false) {
+                // Keep unsupported/custom matchers as plain literal text without parse snippet rewriting
+                finalInsertText = effectivePattern;
+                readableLabel = effectivePattern;
+            } else if (def.matcherType === 're') {
+                const safeSnippet = generateSafeRegexSnippet(effectivePattern, def.regex);
                 if (safeSnippet !== null) {
-                    const angleSnippet = safeSnippet.replace(/\$\{(\d+):([^}]+)\}/g, '${$1:<$2>}');
-                    finalInsertText = new vscode.SnippetString(angleSnippet);
-                    readableLabel = angleSnippet.replace(/\$\{\d+:([^}]+)\}/g, '$1');
+                    const built = buildRegexSnippetFromSafe(safeSnippet);
+                    finalInsertText = built.snippet;
+                    readableLabel = built.label;
                 } else {
                     // Fallback UX for unsupported or unsafe regex
                     finalInsertText = def.rawPattern;
                     readableLabel = def.rawPattern + ' [Regex]';
                 }
             } else {
-                let counter = 1;
-                // Replace {param} or {param:type} -> ${1:<param>} so placeholders are visually unmistakable
-                // and work seamlessly in both Scenarios (selected tabstop) and Scenario Outlines.
-                snippetString = snippetString.replace(/\{([^}:]+)(?::[^}]+)?\}/g, (_match, paramName) => {
-                    return `\${${counter++}:<${paramName}>}`;
-                });
-                finalInsertText = new vscode.SnippetString(snippetString);
-                readableLabel = snippetString.replace(/\$\{\d+:([^}]+)\}/g, '$1');
+                const built = buildParseSnippetAndLabel(effectivePattern);
+                finalInsertText = built.snippet;
+                readableLabel = built.label;
             }
 
             const score = this.rankingService.scoreItem(def, rankingContext);
@@ -366,16 +535,31 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         }
 
         for (const group of groups.values()) {
+            // Sort definitions deterministically regardless of async filesystem discovery order
+            group.defs.sort(compareStepDefinitions);
+
             const item = new vscode.CompletionItem(group.readableLabel, group.kind);
             item.insertText = group.finalInsertText;
 
             const defCount = group.defs.length;
-            const types = Array.from(new Set(group.defs.map(d => d.type))).join('/');
+            const uniqueTypes = Array.from(new Set(group.defs.map(d => d.type))).sort(compareAscii);
+            const typeLabel = uniqueTypes.length === 1
+                ? `@${uniqueTypes[0]}`
+                : uniqueTypes.map(t => `@${t}`).join('/');
 
             if (defCount === 1) {
-                item.detail = `(behave) @${types}`;
+                const onlyDef = group.defs[0];
+                if (onlyDef.isStringLiteral === false) {
+                    item.detail = `(behave) ${typeLabel} [unsupported]`;
+                } else if (onlyDef.matcherType === 'custom') {
+                    item.detail = `(behave) ${typeLabel} [custom: ${onlyDef.customMatcherName || 'unknown'}]`;
+                } else if (onlyDef.evaluable === false) {
+                    item.detail = `(behave) ${typeLabel} [unsupported]`;
+                } else {
+                    item.detail = `(behave) ${typeLabel}`;
+                }
             } else {
-                item.detail = `(behave) @${types} (${defCount} matching definitions)`;
+                item.detail = `(behave) ${typeLabel} (${defCount} matching definitions)`;
             }
 
             const doc = new vscode.MarkdownString();
@@ -445,7 +629,15 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             completionItems.push(item);
         }
 
-        return completionItems;
+        // Deterministic output ordering matching VS Code's lexicographical sortText order
+        completionItems.sort((a, b) =>
+            compareAscii(a.sortText ?? '', b.sortText ?? '') ||
+            compareAscii(String(a.label), String(b.label))
+        );
+
+        return isIncomplete
+            ? new vscode.CompletionList(completionItems, true)
+            : completionItems;
     }
 
     private async getOutlineHeaders(document: vscode.TextDocument, currentLine: number, dialect: Dialect): Promise<string[]> {
@@ -560,7 +752,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
                 } else if (trimmed.startsWith('```')) {
                     openDelimiter = '```';
                 }
-            } else if (trimmed.startsWith(openDelimiter)) {
+            } else if (trimmed === openDelimiter) {
                 openDelimiter = null;
             }
         }
@@ -572,7 +764,7 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
         position: vscode.Position,
         typedTag: string,
         token: vscode.CancellationToken
-    ): Promise<vscode.CompletionItem[]> {
+    ): Promise<vscode.CompletionItem[] | vscode.CompletionList> {
         interface TagCandidate {
             tag: string;
             usageCount: number;
@@ -616,10 +808,16 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             return candidate;
         };
 
-        // 1. Behave environment.py fixtures and lifecycle hooks (in-memory)
-        const envSymbols: EnvironmentSymbol[] = this.environmentIndex
-            ? await this.environmentIndex.getAllSymbols()
-            : [];
+        // 1. Behave environment.py fixtures and lifecycle hooks (strictly scoped to the owning workspace root)
+        let envSymbols: EnvironmentSymbol[] = [];
+        let isIncomplete = false;
+        if (this.environmentIndex) {
+            try {
+                envSymbols = await this.environmentIndex.getAllSymbols(document.uri);
+            } catch {
+                isIncomplete = true;
+            }
+        }
         if (token.isCancellationRequested) {
             return [];
         }
@@ -636,17 +834,24 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             }
         }
 
-        // 2. Workspace tags and scenario blast-radius frequencies from FeatureCache (in-memory)
+        // 2. Workspace tags and scenario blast-radius frequencies from FeatureCache (strictly scoped to root)
         if (this.featureCache) {
-            const tagCounts = await this.featureCache.getAllTagCounts();
-            if (token.isCancellationRequested) {
-                return [];
-            }
-            for (const [tag, count] of tagCounts.entries()) {
-                if (count > 0 && tag.length > 1) {
-                    const candidate = getOrCreate(tag);
-                    candidate.usageCount = count;
+            try {
+                const tagCounts = await this.featureCache.getAllTagCounts(document.uri);
+                if (token.isCancellationRequested) {
+                    return [];
                 }
+                if (this.featureCache.state === 'initializing' || this.featureCache.state === 'failed') {
+                    isIncomplete = true;
+                }
+                for (const [tag, count] of tagCounts.entries()) {
+                    if (count > 0 && tag.length > 1) {
+                        const candidate = getOrCreate(tag);
+                        candidate.usageCount = count;
+                    }
+                }
+            } catch {
+                isIncomplete = true;
             }
         }
 
@@ -757,6 +962,11 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             items.push(item);
         }
 
-        return items;
+        items.sort((a, b) =>
+            compareAscii(a.sortText ?? '', b.sortText ?? '') ||
+            compareAscii(String(a.label), String(b.label))
+        );
+
+        return isIncomplete ? new vscode.CompletionList(items, true) : items;
     }
 }

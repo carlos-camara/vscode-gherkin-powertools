@@ -3,6 +3,7 @@ set -e
 
 COVERAGE_FILE=${COVERAGE_FILE:-"coverage/coverage-summary.json"}
 MIN_COVERAGE=${MIN_COVERAGE:-"70.0"}
+MIN_BRANCH_COVERAGE=${MIN_BRANCH_COVERAGE:-"75.0"}
 
 if [ ! -f "$COVERAGE_FILE" ]; then
     echo "Coverage file not found: $COVERAGE_FILE"
@@ -31,8 +32,8 @@ EOF
 # Output for GitHub Actions log
 echo "$MARKDOWN_BODY"
 
-# Post the comment to the Pull Request if we are in a PR context
-if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+# Post the comment to the Pull Request if we are in a same-repository PR context
+if [ "${IS_SAME_REPO_PR:-true}" = "true" ] && [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
     echo "Checking for existing coverage comment on PR #$PR_NUMBER..."
     COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("## 📊 Code Coverage Report"))) | .id' | head -n 1)
 
@@ -44,12 +45,16 @@ if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
         gh pr comment "$PR_NUMBER" --body "$MARKDOWN_BODY" || echo "Failed to post comment, check permissions."
     fi
 else
-    echo "Not running in a PR context (or PR_NUMBER is missing). Skipping comment."
+    echo "Skipping PR coverage comment (non-PR or fork PR context)."
 fi
 
-# Optional: Fail the build if lines coverage is below min-coverage
+# Fail the build if line or branch coverage drops below minimum thresholds
 if (( $(echo "$LINES_PCT < $MIN_COVERAGE" | bc -l) )); then
-    echo "❌ Code coverage ($LINES_PCT%) is below the minimum threshold ($MIN_COVERAGE%)."
+    echo "❌ Line coverage ($LINES_PCT%) is below the minimum threshold ($MIN_COVERAGE%)."
     exit 1
 fi
-echo "✅ Code coverage ($LINES_PCT%) meets the minimum threshold."
+if (( $(echo "$BRNCH_PCT < $MIN_BRANCH_COVERAGE" | bc -l) )); then
+    echo "❌ Branch coverage ($BRNCH_PCT%) is below the minimum threshold ($MIN_BRANCH_COVERAGE%)."
+    exit 1
+fi
+echo "✅ Code coverage (Lines: $LINES_PCT% >= $MIN_COVERAGE%, Branches: $BRNCH_PCT% >= $MIN_BRANCH_COVERAGE%) meets minimum thresholds."

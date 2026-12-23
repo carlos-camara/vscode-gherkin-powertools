@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ProjectHealthMetrics } from './statistics';
+import type { ProjectHealthMetrics } from './healthMetricsTypes';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 
 /**
  * Reads the current Git branch name directly from `.git/HEAD` without spawning a subprocess.
@@ -73,7 +75,22 @@ export class MetricsHistory {
 
     constructor(private context: vscode.ExtensionContext) {}
 
-    private getCurrentBranch(): string {
+    private getStorageKey(folderUri?: vscode.Uri): string {
+        if (!folderUri) {
+            return MetricsHistory.STATE_KEY;
+        }
+        const rootUri = resolveWorkspaceRootForUri(folderUri) ?? folderUri;
+        return `${MetricsHistory.STATE_KEY}:${ResourceIdentity.getCanonicalUriString(rootUri)}`;
+    }
+
+    private getCurrentBranch(folderUri?: vscode.Uri): string {
+        if (folderUri) {
+            const rootUri = resolveWorkspaceRootForUri(folderUri) ?? folderUri;
+            if (rootUri.scheme === 'file') {
+                return readGitBranchFromRoot(rootUri.fsPath);
+            }
+            return 'default';
+        }
         const folders = vscode.workspace.workspaceFolders;
         if (folders && folders.length > 0) {
             return readGitBranchFromRoot(folders[0].uri.fsPath);
@@ -81,80 +98,94 @@ export class MetricsHistory {
         return 'default';
     }
 
-    private getWorkspaceName(): string {
+    private getWorkspaceName(folderUri?: vscode.Uri): string {
+        if (folderUri) {
+            const rootUri = resolveWorkspaceRootForUri(folderUri) ?? folderUri;
+            const folder = vscode.workspace.workspaceFolders?.find(f => ResourceIdentity.areEqual(f.uri, rootUri));
+            return folder?.name || path.basename(rootUri.path || rootUri.fsPath) || 'default';
+        }
         return vscode.workspace.name || 'default';
     }
 
-    public getHistoryStorage(): HistorySchemaV1 {
+    public getHistoryStorage(folderUri?: vscode.Uri): HistorySchemaV1 {
+        const storageKey = this.getStorageKey(folderUri);
         try {
-            const raw = this.context.workspaceState.get<any>(MetricsHistory.STATE_KEY);
+            const raw = this.context.workspaceState.get<any>(storageKey);
             if (!raw) {
-                return this.createEmptySchema();
+                return this.createEmptySchema(folderUri);
             }
 
             // Migration from v0 (Array) to v1
             if (Array.isArray(raw)) {
-                return this.migrateFromV0(raw);
+                return this.migrateFromV0(raw, folderUri);
             }
 
-            // If it has a schemaVersion, we can handle it
-            if (raw.schemaVersion === 1) {
+            // If it has a valid schemaVersion 1 structure, use it safely
+            if (
+                raw.schemaVersion === 1 &&
+                raw.branches &&
+                typeof raw.branches === 'object' &&
+                !Array.isArray(raw.branches)
+            ) {
                 return raw as HistorySchemaV1;
             }
 
             // Unrecognized schema
-            this.archiveCorrupted(raw);
-            return this.createEmptySchema();
+            this.archiveCorrupted(raw, storageKey);
+            return this.createEmptySchema(folderUri);
         } catch (e) {
-            this.context.workspaceState.update(MetricsHistory.STATE_KEY + '.corrupted', Date.now());
-            return this.createEmptySchema();
+            this.context.workspaceState.update(storageKey + '.corrupted', Date.now());
+            return this.createEmptySchema(folderUri);
         }
     }
 
-    private createEmptySchema(): HistorySchemaV1 {
+    private createEmptySchema(folderUri?: vscode.Uri): HistorySchemaV1 {
         return {
             schemaVersion: 1,
-            workspaceName: this.getWorkspaceName(),
+            workspaceName: this.getWorkspaceName(folderUri),
             branches: {}
         };
     }
 
-    private migrateFromV0(oldSnapshots: any[]): HistorySchemaV1 {
-        const schema = this.createEmptySchema();
-        const branch = this.getCurrentBranch();
+    private migrateFromV0(oldSnapshots: any[], folderUri?: vscode.Uri): HistorySchemaV1 {
+        const schema = this.createEmptySchema(folderUri);
+        const branch = this.getCurrentBranch(folderUri);
 
-        schema.branches[branch] = oldSnapshots.map(s => ({
-            timestamp: s.timestamp,
-            health: s.health,
-            maintainability: s.maintainability,
-            complexity: s.complexity,
-            techDebtTotal: s.techDebtTotal || 0,
-            metricsAlgorithmVersion: '1.0.0' // Explicitly mark old ones
-        }));
+        schema.branches[branch] = oldSnapshots
+            .filter(s => s && typeof s === 'object' && !Array.isArray(s))
+            .map(s => ({
+                timestamp: typeof s.timestamp === 'string' ? s.timestamp : new Date().toISOString(),
+                health: typeof s.health === 'number' && Number.isFinite(s.health) ? s.health : 0,
+                maintainability: typeof s.maintainability === 'number' && Number.isFinite(s.maintainability) ? s.maintainability : 0,
+                complexity: typeof s.complexity === 'number' && Number.isFinite(s.complexity) ? s.complexity : 0,
+                techDebtTotal: typeof s.techDebtTotal === 'number' && Number.isFinite(s.techDebtTotal) ? s.techDebtTotal : 0,
+                metricsAlgorithmVersion: '1.0.0' // Explicitly mark old ones
+            }));
 
         return schema;
     }
 
-    private archiveCorrupted(raw: any) {
-        this.context.workspaceState.update(MetricsHistory.STATE_KEY + '.corrupted_' + Date.now(), raw);
+    private archiveCorrupted(raw: any, storageKey: string = MetricsHistory.STATE_KEY) {
+        this.context.workspaceState.update(storageKey + '.corrupted_' + Date.now(), raw);
     }
 
-    public getSnapshots(branch?: string): VersionedSnapshot[] {
-        const history = this.getHistoryStorage();
-        const targetBranch = branch || this.getCurrentBranch();
+    public getSnapshots(branch?: string, folderUri?: vscode.Uri): VersionedSnapshot[] {
+        const history = this.getHistoryStorage(folderUri);
+        const targetBranch = branch || this.getCurrentBranch(folderUri);
         return history.branches[targetBranch] || [];
     }
 
-    public addSnapshot(metrics: ProjectHealthMetrics): VersionedSnapshot[] {
-        const config = vscode.workspace.getConfiguration('gherkinPowerTools');
+    public addSnapshot(metrics: ProjectHealthMetrics, folderUri?: vscode.Uri): VersionedSnapshot[] {
+        const config = vscode.workspace.getConfiguration('gherkinPowerTools', folderUri);
         const enabled = config.get<boolean>('analytics.historicalTrends.enabled', true);
 
         if (!enabled) {
-            return this.getSnapshots();
+            return this.getSnapshots(undefined, folderUri);
         }
 
-        const history = this.getHistoryStorage();
-        const branch = this.getCurrentBranch();
+        const storageKey = this.getStorageKey(folderUri);
+        const history = this.getHistoryStorage(folderUri);
+        const branch = this.getCurrentBranch(folderUri);
 
         if (!history.branches[branch]) {
             history.branches[branch] = [];
@@ -181,7 +212,7 @@ export class MetricsHistory {
 
                 // Update timestamp but don't append a new record
                 last.timestamp = new Date().toISOString();
-                this.saveStorage(history, maxStorageBytes);
+                this.saveStorage(history, maxStorageBytes, storageKey);
                 return snapshots;
             }
         }
@@ -201,11 +232,11 @@ export class MetricsHistory {
             snapshots.shift();
         }
 
-        this.saveStorage(history, maxStorageBytes);
+        this.saveStorage(history, maxStorageBytes, storageKey);
         return snapshots;
     }
 
-    private saveStorage(history: HistorySchemaV1, maxStorageBytes: number) {
+    private saveStorage(history: HistorySchemaV1, maxStorageBytes: number, storageKey: string = MetricsHistory.STATE_KEY) {
         // Enforce max storage size across all branches
         let serialized = JSON.stringify(history);
         while (serialized.length > maxStorageBytes) {
@@ -236,15 +267,19 @@ export class MetricsHistory {
             serialized = JSON.stringify(history);
         }
 
-        this.context.workspaceState.update(MetricsHistory.STATE_KEY, history);
+        this.context.workspaceState.update(storageKey, history);
     }
 
-    public exportHistory(): string {
-        const history = this.getHistoryStorage();
+    public exportHistory(folderUri?: vscode.Uri): string {
+        const history = this.getHistoryStorage(folderUri);
         return JSON.stringify(history, null, 2);
     }
 
-    public clearHistory(): void {
-        this.context.workspaceState.update(MetricsHistory.STATE_KEY, undefined);
+    public clearHistory(folderUri?: vscode.Uri): void {
+        this.context.workspaceState.update(this.getStorageKey(folderUri), undefined);
+    }
+
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        this.clearHistory(folderUri);
     }
 }

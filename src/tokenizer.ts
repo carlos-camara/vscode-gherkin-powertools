@@ -1,21 +1,67 @@
-export interface TokenizedDecorator {
-    type: 'given' | 'when' | 'then' | 'step';
-    argumentText: string;
-    isStringLiteral: boolean;
+import type { StepMatcherType } from './stepMatcher';
+
+export interface TextSpan {
     startLine: number;
     startCol: number;
     endLine: number;
     endCol: number;
+}
+
+export type PythonQuoteDelimiter = "'" | '"' | "'''" | '"""';
+
+export interface TokenizedDecorator {
+    type: 'given' | 'when' | 'then' | 'step';
+    argumentText: string;
+    isStringLiteral: boolean;
+    isRawString?: boolean;
+    isInterpolatedFString?: boolean;
+    startLine: number;
+    startCol: number;
+    endLine: number;
+    endCol: number;
+    patternSpan?: TextSpan;
+    literalSpan?: TextSpan;
+    quoteDelimiter?: PythonQuoteDelimiter;
+    stringPrefix?: string;
     rawArg: string;
-    matcherHint?: 'parse' | 'cfparse' | 're';
+    matcherHint?: StepMatcherType;
+    customMatcherName?: string;
+    reFlags?: string;
+}
+
+/**
+ * Returns true when a Python f-string body contains unescaped runtime `{expr}` interpolation
+ * (escaped `{{` and `}}` represent literal braces and remain statically evaluable).
+ */
+function hasFStringInterpolation(text: string): boolean {
+    const strippedEscapes = text.replace(/\{\{|\}\}/g, '');
+    return strippedEscapes.includes('{') || strippedEscapes.includes('}');
+}
+
+export interface ParsedPythonDecoratorsResult {
+    readonly decorators: TokenizedDecorator[];
+    readonly activeMatcher: StepMatcherType;
 }
 
 export function parsePythonDecorators(content: string): TokenizedDecorator[] {
+    return parsePythonDecoratorsWithContext(content).decorators;
+}
+
+/**
+ * Returns the Behave step matcher active at the end of a Python file
+ * (defaults to `'parse'` when no `use_step_matcher(...)` call is present).
+ */
+export function detectActiveStepMatcher(content: string): StepMatcherType {
+    return parsePythonDecoratorsWithContext(content).activeMatcher;
+}
+
+export function parsePythonDecoratorsWithContext(content: string): ParsedPythonDecoratorsResult {
     const decorators: TokenizedDecorator[] = [];
     const len = content.length;
     let line = 0;
     let col = 0;
-    let currentMatcher: 'parse' | 'cfparse' | 're' | undefined;
+    let currentMatcher: StepMatcherType | undefined;
+    let currentCustomMatcherName: string | undefined;
 
     let i = 0;
     while (i < len) {
@@ -54,14 +100,29 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
             }
         }
 
-        // Track file-scoped Behave use_step_matcher("re" | "cfparse" | "parse") calls
+        // Track file-scoped Behave use_step_matcher(...) calls, including custom/dynamic matchers
         if (char === 'u' && content.startsWith('use_step_matcher', i)) {
             const prev = i > 0 ? content[i - 1] : '';
             if (!/[a-zA-Z0-9_]/.test(prev)) {
-                const matcherMatch = content.substring(i, Math.min(len, i + 80)).match(/^use_step_matcher\s*\(\s*['"](parse|cfparse|re)['"]\s*\)/);
-                if (matcherMatch) {
-                    currentMatcher = matcherMatch[1] as 'parse' | 'cfparse' | 're';
-                    advance(matcherMatch[0].length);
+                const slice = content.substring(i, Math.min(len, i + 160));
+                const callMatch = slice.match(/^use_step_matcher\s*\(([^)\n]*)\)/);
+                if (callMatch) {
+                    const rawMatcherArg = callMatch[1].trim();
+                    const literalMatch = rawMatcherArg.match(/^(?:name\s*=\s*)?(?:[rRuU])?(['"])([^'"]*)\1\s*,?$/);
+                    if (literalMatch) {
+                        const matcherName = literalMatch[2].trim();
+                        if (matcherName === 'parse' || matcherName === 'cfparse' || matcherName === 're') {
+                            currentMatcher = matcherName;
+                            currentCustomMatcherName = undefined;
+                        } else {
+                            currentMatcher = 'custom';
+                            currentCustomMatcherName = matcherName || 'unknown';
+                        }
+                    } else if (rawMatcherArg.length > 0) {
+                        currentMatcher = 'custom';
+                        currentCustomMatcherName = rawMatcherArg;
+                    }
+                    advance(callMatch[0].length);
                     continue;
                 }
             }
@@ -74,7 +135,7 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
             // Check for @given/@when/@then/@step or module-qualified @behave.given(...)
             let matchType: 'given' | 'when' | 'then' | 'step' | null = null;
             let keywordAdvanceLen = 0;
-            const rest = content.substring(i + 1, i + 25);
+            const rest = content.substring(i + 1, i + 80);
             const decMatch = rest.match(/^(?:(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*)(given|when|then|step)(?=\s*\()/i);
             if (decMatch) {
                 matchType = decMatch[1].toLowerCase() as 'given' | 'when' | 'then' | 'step';
@@ -105,7 +166,18 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                     // Parse until we hit matching ')'
                     let parens = 1;
                     const argStartIndex = i;
-                    let stringsFound: string[] = [];
+                    let stringsFound: Array<{
+                        text: string;
+                        isRaw: boolean;
+                        isFString: boolean;
+                        closed: boolean;
+                        prefix: string;
+                        quoteDelimiter: PythonQuoteDelimiter;
+                        patternSpan: TextSpan;
+                        literalSpan: TextSpan;
+                        literalStartOffset: number;
+                        literalEndOffset: number;
+                    }> = [];
                     let nonWhitespaceEncounteredOutsideString = false;
 
                     while (i < len && parens > 0) {
@@ -124,19 +196,30 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                         } else {
                             let isQuote = c === '\'' || c === '"';
                             let quoteIndex = i;
+                            let isRawLiteral = false;
+                            let isFStringLiteral = false;
                             if (!isQuote) {
                                 const p1 = content.substring(i, i + 1).toLowerCase();
                                 const p2 = content.substring(i, i + 2).toLowerCase();
                                 if (['r', 'u', 'f', 'b'].includes(p1) && (content[i + 1] === '\'' || content[i + 1] === '"')) {
                                     isQuote = true;
                                     quoteIndex = i + 1;
+                                    isRawLiteral = p1 === 'r';
+                                    isFStringLiteral = p1 === 'f';
                                 } else if (['fr', 'rf', 'br', 'rb'].includes(p2) && (content[i + 2] === '\'' || content[i + 2] === '"')) {
                                     isQuote = true;
                                     quoteIndex = i + 2;
+                                    isRawLiteral = p2.includes('r');
+                                    isFStringLiteral = p2.includes('f');
                                 }
                             }
 
                             if (isQuote) {
+                                const literalStartOffset = i;
+                                const literalStartLine = line;
+                                const literalStartCol = col;
+                                const prefixText = content.substring(i, quoteIndex);
+
                                 // Advance past the prefix
                                 if (quoteIndex > i) {
                                     advance(quoteIndex - i);
@@ -150,14 +233,27 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                                     isTriple = true;
                                 }
 
-                                const boundary = isTriple ? quoteChar + quoteChar + quoteChar : quoteChar;
+                                const boundary = (isTriple ? quoteChar + quoteChar + quoteChar : quoteChar) as PythonQuoteDelimiter;
                                 advance(boundary.length);
+
+                                const patternStartLine = line;
+                                const patternStartCol = col;
+                                let patternEndLine = line;
+                                let patternEndCol = col;
+                                let literalEndLine = line;
+                                let literalEndCol = col;
+                                let closed = false;
 
                                 // Scan until end of string
                                 let strContent = "";
                                 while (i < len) {
                                     if (content.startsWith(boundary, i)) {
+                                        patternEndLine = line;
+                                        patternEndCol = col;
                                         advance(boundary.length);
+                                        literalEndLine = line;
+                                        literalEndCol = col;
+                                        closed = true;
                                         break;
                                     } else if (content[i] === '\\') {
                                         strContent += content[i];
@@ -172,7 +268,28 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                                     }
                                 }
 
-                                stringsFound.push(strContent);
+                                stringsFound.push({
+                                    text: strContent,
+                                    isRaw: isRawLiteral,
+                                    isFString: isFStringLiteral,
+                                    closed,
+                                    prefix: prefixText,
+                                    quoteDelimiter: boundary,
+                                    patternSpan: {
+                                        startLine: patternStartLine,
+                                        startCol: patternStartCol,
+                                        endLine: patternEndLine,
+                                        endCol: patternEndCol
+                                    },
+                                    literalSpan: {
+                                        startLine: literalStartLine,
+                                        startCol: literalStartCol,
+                                        endLine: literalEndLine,
+                                        endCol: literalEndCol
+                                    },
+                                    literalStartOffset,
+                                    literalEndOffset: i
+                                });
                             } else {
                                 if (c !== ' ' && c !== '\t' && c !== '\r' && c !== '\n' && c !== '#' && c !== ',') {
                                     nonWhitespaceEncounteredOutsideString = true;
@@ -191,20 +308,72 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
 
                     if (parens === 0) {
                         // Successfully found the end
-                        const rawArg = content.substring(argStartIndex, i - 1).trim();
+                        const argEndIndex = i - 1;
+                        const rawArg = content.substring(argStartIndex, argEndIndex).trim();
                         let argumentText = rawArg;
                         let isStringLiteral = false;
+                        let isRawString = false;
+                        let isInterpolatedFString = false;
+                        let reFlags: string | undefined;
+                        let patternSpan: TextSpan | undefined;
+                        let literalSpan: TextSpan | undefined;
+                        let quoteDelimiter: PythonQuoteDelimiter | undefined;
+                        let stringPrefix: string | undefined;
 
-                        if (stringsFound.length === 1 && !nonWhitespaceEncounteredOutsideString) {
-                            argumentText = stringsFound[0];
-                            isStringLiteral = true;
-                        } else if (stringsFound.length === 1) {
-                            const trimmed = rawArg.trim();
-                            const matchReCompile = /^re\.compile\s*\(\s*(?:r|u|f|b|fr|rf|br|rb)?(?:'''|"""|'|")[\s\S]*(?:'''|"""|'|")\s*\)$/i;
-                            
-                            if (matchReCompile.test(trimmed)) {
-                                argumentText = stringsFound[0];
+                        if (stringsFound.length === 1 && stringsFound[0].closed && !nonWhitespaceEncounteredOutsideString) {
+                            const found = stringsFound[0];
+                            if (found.isFString && hasFStringInterpolation(found.text)) {
+                                isStringLiteral = false;
+                                isInterpolatedFString = true;
+                            } else {
+                                argumentText = found.text;
                                 isStringLiteral = true;
+                                isRawString = found.isRaw;
+                                patternSpan = found.patternSpan;
+                                literalSpan = found.literalSpan;
+                                quoteDelimiter = found.quoteDelimiter;
+                                stringPrefix = found.prefix;
+                            }
+                        } else if (stringsFound.length === 1 && stringsFound[0].closed) {
+                            const found = stringsFound[0];
+                            const stripOutsideComments = (segment: string): string =>
+                                segment.replace(/#[^\n]*/g, '').trim();
+                            const beforeLiteral = stripOutsideComments(
+                                content.substring(argStartIndex, found.literalStartOffset)
+                            );
+                            const afterLiteral = stripOutsideComments(
+                                content.substring(found.literalEndOffset, argEndIndex)
+                            );
+                            const beforeMatchesReCompile = /^re\.compile\s*\($/i.test(beforeLiteral);
+                            const afterReMatch = /^(?:,\s*(?:flags\s*=\s*)?([a-zA-Z0-9_.|\s]+))?\s*,?\s*\)(?:\s*,)?$/.exec(afterLiteral);
+
+                            if (beforeMatchesReCompile && afterReMatch) {
+                                if (found.isFString && hasFStringInterpolation(found.text)) {
+                                    isStringLiteral = false;
+                                    isInterpolatedFString = true;
+                                } else {
+                                    argumentText = found.text;
+                                    isStringLiteral = true;
+                                    isRawString = found.isRaw;
+                                    patternSpan = found.patternSpan;
+                                    literalSpan = found.literalSpan;
+                                    quoteDelimiter = found.quoteDelimiter;
+                                    stringPrefix = found.prefix;
+                                    const rawFlagExpr = afterReMatch[1]?.trim();
+                                    if (rawFlagExpr) {
+                                        let parsedFlags = '';
+                                        if (/\bre\.(?:IGNORECASE|I)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 'i';
+                                        }
+                                        if (/\bre\.(?:MULTILINE|M)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 'm';
+                                        }
+                                        if (/\bre\.(?:DOTALL|S)\b/.test(rawFlagExpr)) {
+                                            parsedFlags += 's';
+                                        }
+                                        reFlags = parsedFlags;
+                                    }
+                                }
                             }
                         }
 
@@ -212,12 +381,20 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
                             type: matchType,
                             argumentText: argumentText,
                             isStringLiteral: isStringLiteral,
+                            isRawString,
+                            ...(isInterpolatedFString ? { isInterpolatedFString: true } : {}),
                             startLine,
                             startCol,
                             endLine: line,
                             endCol: col,
+                            ...(patternSpan ? { patternSpan } : {}),
+                            ...(literalSpan ? { literalSpan } : {}),
+                            ...(quoteDelimiter ? { quoteDelimiter } : {}),
+                            ...(stringPrefix !== undefined ? { stringPrefix } : {}),
                             rawArg,
-                            matcherHint: currentMatcher
+                            matcherHint: currentMatcher,
+                            customMatcherName: currentCustomMatcherName,
+                            reFlags
                         });
                         continue;
                     }
@@ -231,7 +408,10 @@ export function parsePythonDecorators(content: string): TokenizedDecorator[] {
         }
     }
 
-    return decorators;
+    return {
+        decorators,
+        activeMatcher: currentMatcher ?? 'parse'
+    };
 
     function skipStringLiteral() {
         const quoteChar = content[i];

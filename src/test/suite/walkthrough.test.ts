@@ -65,6 +65,42 @@ suite('Walkthrough Manifest Tests', () => {
             });
         });
     });
+
+    test('Every markdown file in assets/walkthrough/ must be linked in package.json contributes.walkthroughs', () => {
+        const walkthroughDir = path.join(workspaceRoot, 'assets', 'walkthrough');
+        const diskFiles = fs.readdirSync(walkthroughDir)
+            .filter(f => f.endsWith('.md'))
+            .map(f => `assets/walkthrough/${f}`)
+            .sort();
+
+        const manifestFiles = new Set<string>();
+        packageJson.contributes.walkthroughs.forEach((walkthrough: any) => {
+            walkthrough.steps.forEach((step: any) => {
+                if (step.media?.markdown) {
+                    manifestFiles.add(step.media.markdown.replace(/\\/g, '/'));
+                }
+            });
+        });
+
+        const orphaned = diskFiles.filter(f => !manifestFiles.has(f));
+        assert.deepStrictEqual(
+            orphaned,
+            [],
+            `Orphaned walkthrough files not referenced in package.json: ${orphaned.join(', ')}`
+        );
+    });
+
+    test('scripts/verify-vsix.js dynamically validates all walkthrough media files declared in package.json', () => {
+        const { getManifestWalkthroughFiles } = require(path.join(workspaceRoot, 'scripts', 'verify-vsix.js'));
+        const walkthroughDir = path.join(workspaceRoot, 'assets', 'walkthrough');
+        const expected = fs.readdirSync(walkthroughDir)
+            .filter(f => f.endsWith('.md'))
+            .map(f => `extension/assets/walkthrough/${f}`)
+            .sort();
+
+        const derived = getManifestWalkthroughFiles(packageJson);
+        assert.deepStrictEqual(derived, expected, 'verify-vsix.js must validate every walkthrough markdown file 1:1 with package.json');
+    });
 });
 
 import * as sinon from 'sinon';

@@ -1,0 +1,338 @@
+import * as vscode from 'vscode';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+import {
+    ExecutionError,
+    ExecutionRun,
+    ExecutionSelectionState,
+    InspectorUiState,
+    ScenarioOutlineResultsView,
+    ScenarioSourceFreshness,
+    assessHistoricalSourceFreshness,
+    cleanErrorMessageForDisplay,
+    computeExecutionCounts,
+    computeRunAnalytics,
+    computeRunDurationMs,
+    extractExceptionType,
+    extractStackTraceLocations,
+    getExecutableLeafScenarios,
+    isTerminalRunStatus,
+    normalizeCanonicalComparisonUri,
+    stripAnsi
+} from '../models';
+import { ExecutionResultStore } from '../store';
+import { isAllowedOpenFileUri } from '../../webview/security';
+import { ResourceIdentity } from '../../utils/resourceIdentity';
+import { resolvePathUnderWorkspaceUri } from '../../utils/remoteEnvironment';
+import {
+    InspectorErrorView,
+    InspectorRunDetail,
+    InspectorRunSummary,
+    InspectorSnapshot,
+    InspectorStackLink
+} from './types';
+
+function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: string | vscode.Uri): InspectorErrorView | undefined {
+    if (!err) {
+        return undefined;
+    }
+    const cleanMsg = stripAnsi(err.message);
+    const cleanStack = err.stackTrace ? stripAnsi(err.stackTrace) : undefined;
+    const rawLocations = [
+        ...extractStackTraceLocations(cleanMsg),
+        ...(cleanStack ? extractStackTraceLocations(cleanStack) : [])
+    ];
+    const stackLinks: InspectorStackLink[] = [];
+    const seen = new Set<string>();
+    const isRemoteRoot = workspaceRoot instanceof vscode.Uri && workspaceRoot.scheme !== 'file';
+    const workspaceRootFsPath = typeof workspaceRoot === 'string'
+        ? workspaceRoot
+        : (workspaceRoot && workspaceRoot.scheme === 'file' ? workspaceRoot.fsPath : undefined);
+    for (const loc of rawLocations) {
+        try {
+            const isWinAbs = /^[A-Za-z]:[\\/]/.test(loc.filePath);
+            const isAbs = isWinAbs || path.isAbsolute(loc.filePath) || loc.filePath.startsWith('/');
+            const resolvedPath = isAbs
+                ? loc.filePath
+                : (workspaceRootFsPath
+                    ? path.resolve(workspaceRootFsPath, loc.filePath)
+                    : (isRemoteRoot
+                        ? path.posix.resolve(workspaceRoot.path || '/', loc.filePath.replace(/\\/g, '/'))
+                        : loc.filePath));
+            if (!isAbs && !isRemoteRoot && !path.isAbsolute(resolvedPath)) {
+                continue;
+            }
+            const uri = resolvePathUnderWorkspaceUri(loc.filePath, workspaceRoot);
+            if (!uri || !isAllowedOpenFileUri(uri)) {
+                continue;
+            }
+            const key = `${uri}:${loc.line}`;
+            if (seen.has(key)) {
+                continue;
+            }
+            seen.add(key);
+            stackLinks.push({
+                filePath: resolvedPath,
+                uri,
+                line: loc.line,
+                displayPath: resolvedPath.split(/[\\/]/).pop() || path.basename(resolvedPath)
+            });
+        } catch {
+            // Skip invalid path references
+        }
+    }
+    const safeExplicitLocation = err.location && isAllowedOpenFileUri(err.location.uri)
+        ? err.location
+        : undefined;
+    const inferredLocation = safeExplicitLocation || (stackLinks.length > 0
+        ? { uri: stackLinks[0].uri, line: stackLinks[0].line, displayPath: stackLinks[0].displayPath }
+        : undefined);
+    const inferredExceptionType = err.exceptionType || extractExceptionType(cleanMsg) || (cleanStack ? extractExceptionType(cleanStack) : undefined);
+    return {
+        ...err,
+        message: cleanErrorMessageForDisplay(cleanMsg),
+        stackTrace: cleanStack,
+        exceptionType: inferredExceptionType,
+        location: inferredLocation,
+        stackLinks
+    };
+}
+
+/**
+ * Resolves and normalizes an `ExecutionSelectionState` against a concrete run's
+ * executable leaf scenarios so full snapshots and incremental `selection_patch`
+ * messages always agree on `runId`, `scenarioId`, `exampleId`, and `stepId`.
+ */
+export function resolveSelectionForRun(
+    selection: ExecutionSelectionState,
+    run?: Pick<ExecutionRun, 'id' | 'scenarios'>
+): ExecutionSelectionState {
+    const resolvedSelection: ExecutionSelectionState = {
+        ...selection,
+        runId: run?.id
+    };
+    if (run && resolvedSelection.scenarioId) {
+        const leafScenarios = getExecutableLeafScenarios(run);
+        const matchedSc = leafScenarios.find(
+            s => s.id === resolvedSelection.scenarioId || s.exampleId === resolvedSelection.scenarioId
+        );
+        if (!matchedSc) {
+            resolvedSelection.scenarioId = undefined;
+            resolvedSelection.exampleId = undefined;
+            resolvedSelection.stepId = undefined;
+        } else {
+            resolvedSelection.scenarioId = matchedSc.id;
+            resolvedSelection.exampleId = matchedSc.exampleId;
+            if (resolvedSelection.stepId && !matchedSc.steps.some(st => st.id === resolvedSelection.stepId)) {
+                resolvedSelection.stepId = undefined;
+            }
+        }
+    } else if (!run) {
+        resolvedSelection.scenarioId = undefined;
+        resolvedSelection.exampleId = undefined;
+        resolvedSelection.stepId = undefined;
+    }
+    return resolvedSelection;
+}
+
+/**
+ * Projects the framework-independent `ExecutionResultStore` into a clean,
+ * serializable snapshot consumed by the Execution Inspector webview.
+ */
+export function buildInspectorSnapshot(
+    store: ExecutionResultStore,
+    compareRunId?: string,
+    isExecutionSidebarVisible: boolean = true,
+    uiState?: InspectorUiState,
+    nowMs: number = Date.now()
+): InspectorSnapshot {
+    const allRuns = store.getAllRuns();
+    const latestId = allRuns[0]?.id;
+    const selectedRun = store.getSelectedRun();
+    const selection = store.getSelection();
+
+    const runs: InspectorRunSummary[] = allRuns.map((run) => {
+        const isActive = !isTerminalRunStatus(run.status);
+        return {
+            id: run.id,
+            sequenceNumber: run.sequenceNumber,
+            name: run.name,
+            framework: run.framework,
+            mode: run.mode,
+            workspaceId: run.workspaceId,
+            workspaceName: run.workspaceName,
+            status: run.status,
+            isActive,
+            isHistorical: !isActive && run.id !== latestId,
+            startTime: run.startTime,
+            endTime: run.endTime,
+            durationMs: computeRunDurationMs(run, nowMs),
+            counts: computeExecutionCounts(run)
+        };
+    });
+
+    let selectedRunDetail: InspectorRunDetail | undefined;
+    if (selectedRun) {
+        const isActive = !isTerminalRunStatus(selectedRun.status);
+        const leafScenarios = getExecutableLeafScenarios(selectedRun);
+        // Read-only freshness probe of recorded source files: never mutates stored historical
+        // metadata and never re-parses edited files to reconstruct past results.
+        const sourceFreshnessByUri: Record<string, ScenarioSourceFreshness> = {};
+        let hasStaleSources = false;
+        let hasDeletedSources = false;
+        for (const sc of leafScenarios) {
+            if (!sc.featureUri) {
+                continue;
+            }
+            const parsedUri = isAllowedOpenFileUri(sc.featureUri);
+            const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
+            if (!canonicalKey || sourceFreshnessByUri[canonicalKey]) {
+                continue;
+            }
+            const recordedSnap =
+                selectedRun.sourceSnapshots?.[canonicalKey] ??
+                (parsedUri ? selectedRun.sourceSnapshots?.[ResourceIdentity.getCanonicalUriString(parsedUri)] : undefined);
+            let liveProbe: { exists: boolean; contentHash?: string } | undefined;
+            if (parsedUri && parsedUri.scheme === 'file') {
+                try {
+                    const docCanonical = ResourceIdentity.getCanonicalUriString(parsedUri);
+                    const openDoc = vscode.workspace.textDocuments.find(
+                        d => ResourceIdentity.getCanonicalUriString(d.uri) === docCanonical
+                    );
+                    if (openDoc && openDoc.isDirty) {
+                        liveProbe = {
+                            exists: true,
+                            contentHash: crypto.createHash('sha256').update(openDoc.getText(), 'utf8').digest('hex')
+                        };
+                    } else {
+                        try {
+                            const rawBuf = fs.readFileSync(parsedUri.fsPath);
+                            liveProbe = {
+                                exists: true,
+                                contentHash: crypto.createHash('sha256').update(rawBuf).digest('hex')
+                            };
+                        } catch (readErr: unknown) {
+                            const errCode = (readErr as { code?: string } | null)?.code;
+                            liveProbe = (errCode === 'ENOENT' || errCode === 'ENOTDIR')
+                                ? { exists: false }
+                                : undefined;
+                        }
+                    }
+                } catch {
+                    liveProbe = undefined;
+                }
+            }
+            const freshness = assessHistoricalSourceFreshness(sc.featureUri, recordedSnap, liveProbe);
+            sourceFreshnessByUri[canonicalKey] = freshness;
+            if (freshness.state === 'modified') {
+                hasStaleSources = true;
+            } else if (freshness.state === 'deleted') {
+                hasDeletedSources = true;
+            }
+        }
+
+        let workspaceRoot: vscode.Uri | undefined;
+        if (selectedRun.workspaceId && /^(?:file|vscode-remote):/i.test(selectedRun.workspaceId)) {
+            try {
+                workspaceRoot = vscode.Uri.parse(selectedRun.workspaceId);
+            } catch {
+                workspaceRoot = undefined;
+            }
+        }
+        const deletedCanonicalUris = new Set<string>();
+        for (const [k, freshness] of Object.entries(sourceFreshnessByUri)) {
+            if (freshness.state === 'deleted') {
+                deletedCanonicalUris.add(k);
+            }
+        }
+        const analytics = computeRunAnalytics(selectedRun, {
+            allRuns,
+            compareRunId,
+            nowMs,
+            topN: 6,
+            deletedCanonicalUris,
+            outlineOptions: {
+                isWorkspaceTrusted: vscode.workspace.isTrusted,
+                sourceFreshnessByUri
+            }
+        });
+        let compactOutlineByScenarioId: Record<string, ScenarioOutlineResultsView> | undefined;
+        if (analytics.outlineTotalRows > 0 && analytics.outlineTotalRows <= 50) {
+            compactOutlineByScenarioId = analytics.outlineResultsByScenarioId;
+        } else if (selection.scenarioId && analytics.outlineKeyByScenarioId[selection.scenarioId]) {
+            const key = analytics.outlineKeyByScenarioId[selection.scenarioId];
+            if (analytics.outlineResultsByKey[key]) {
+                compactOutlineByScenarioId = { [selection.scenarioId]: analytics.outlineResultsByKey[key] };
+            }
+        }
+
+        selectedRunDetail = {
+            id: selectedRun.id,
+            sequenceNumber: selectedRun.sequenceNumber,
+            name: selectedRun.name,
+            framework: selectedRun.framework,
+            mode: selectedRun.mode,
+            workspaceId: selectedRun.workspaceId,
+            workspaceName: selectedRun.workspaceName,
+            status: selectedRun.status,
+            isActive,
+            isHistorical: !isActive && selectedRun.id !== latestId,
+            hasStaleSources,
+            hasDeletedSources,
+            capabilities: { ...selectedRun.capabilities },
+            availability: analytics.availability,
+            fingerprint: selectedRun.fingerprint,
+            startTime: selectedRun.startTime,
+            endTime: selectedRun.endTime,
+            durationMs: analytics.durationMs,
+            counts: analytics.counts,
+            performance: analytics.performance,
+            cumulativeStepCosts: analytics.cumulativeStepCosts,
+            featureBreakdown: analytics.featureBreakdown,
+            tagBreakdown: analytics.tagBreakdown,
+            failureClusters: analytics.failureClusters,
+            comparisonDelta: analytics.comparisonDelta,
+            comparableRuns: analytics.comparableRuns,
+            outlineResultsByKey: Object.keys(analytics.outlineResultsByKey).length > 0 ? analytics.outlineResultsByKey : undefined,
+            outlineKeyByScenarioId: Object.keys(analytics.outlineKeyByScenarioId).length > 0 ? analytics.outlineKeyByScenarioId : undefined,
+            outlineResultsByScenarioId: compactOutlineByScenarioId,
+            scenarios: leafScenarios.map(sc => {
+                const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
+                const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
+                    ? sourceFreshnessByUri[canonicalKey]
+                    : { state: 'unknown' as const, reason: 'Source file identity was not recorded for this execution.' };
+                return {
+                    ...sc,
+                    sourceFreshness,
+                    steps: sc.steps.map(st => ({
+                        ...st,
+                        output: st.output ? stripAnsi(st.output) : undefined,
+                        error: enrichErrorForView(st.error, workspaceRoot)
+                    })),
+                    error: enrichErrorForView(sc.error, workspaceRoot),
+                    output: stripAnsi(sc.output)
+                };
+            }),
+            output: stripAnsi(selectedRun.output),
+            outputTruncated: selectedRun.outputTruncated,
+            outputOmittedChars: selectedRun.outputOmittedChars,
+            memoryTrimmed: selectedRun.memoryTrimmed,
+            processError: enrichErrorForView(selectedRun.processError, workspaceRoot),
+            lateDiagnostics: selectedRun.lateDiagnostics ? [...selectedRun.lateDiagnostics] : undefined
+        };
+    }
+
+    const resolvedSelection = resolveSelectionForRun(selection, selectedRun);
+
+    return {
+        runs,
+        selectedRun: selectedRunDetail,
+        selection: resolvedSelection,
+        uiState: uiState ? { ...uiState } : undefined,
+        memoryBudget: store.getMemoryBudgetSnapshot(),
+        isWorkspaceTrusted: vscode.workspace.isTrusted,
+        hasWorkspaceFolders: Boolean(vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0),
+        isExecutionSidebarVisible
+    };
+}

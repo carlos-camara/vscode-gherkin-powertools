@@ -2,6 +2,84 @@ import * as vscode from 'vscode';
 import { GherkinFormattingEditProvider } from '../formatter';
 import { ConfigurationService } from '../configuration';
 import { astRepository } from '../ast';
+import { logger } from '../logger';
+
+/**
+ * Sample Gherkin feature opened on demand by the Execution Inspector walkthrough.
+ * Designed to preview Scenario and Scenario Outline Examples structure without
+ * writing workspace files, executing tests, or forcing the Inspector panel open.
+ */
+export const EXECUTION_INSPECTOR_SAMPLE_FEATURE = [
+    '# Execution Inspector Walkthrough Sample (read-only untitled preview)',
+    '# Save into a workspace folder (for example, features/checkout_inspector_demo.feature)',
+    '# alongside Python Behave step definitions when you are ready to run tests from Testing.',
+    '',
+    'Feature: Checkout Pricing Walkthrough Sample',
+    '  Verify cart totals and tier discounts before inspecting results in Execution Inspector.',
+    '',
+    '  @smoke',
+    '  Scenario: Apply standard shipping to an order',
+    '    Given a cart with subtotal 50 EUR',
+    '    When standard shipping is calculated',
+    '    Then the order total should be 55 EUR',
+    '',
+    '  @regression',
+    '  Scenario Outline: Apply loyalty discount by customer tier',
+    '    Given a "<tier>" customer with cart subtotal <subtotal> <currency>',
+    '    When checkout pricing is evaluated',
+    '    Then the final total should be <expected> <currency>',
+    '',
+    '    Examples: Standard currencies',
+    '      | tier     | subtotal | currency | expected |',
+    '      | standard | 100      | EUR      | 100      |',
+    '      | silver   | 100      | EUR      | 95       |',
+    '      | gold     | 100      | USD      | 90       |',
+    ''
+].join('\n');
+
+/**
+ * Companion minimal Python Behave step definitions matching EXECUTION_INSPECTOR_SAMPLE_FEATURE.
+ */
+export const EXECUTION_INSPECTOR_SAMPLE_STEPS = [
+    'from behave import given, when, then',
+    '',
+    '@given("a cart with subtotal {subtotal:d} EUR")',
+    'def step_cart_subtotal(context, subtotal):',
+    '    context.subtotal = subtotal',
+    '',
+    '@when("standard shipping is calculated")',
+    'def step_standard_shipping(context):',
+    '    context.total = context.subtotal + 5',
+    '',
+    '@then("the order total should be {expected:d} EUR")',
+    'def step_order_total(context, expected):',
+    '    assert context.total == expected',
+    ''
+].join('\n');
+
+/**
+ * Opens an untitled read-only sample `.feature` document beside the active editor/walkthrough.
+ * Guarantees zero automatic test execution, zero filesystem writes, and zero forced panel opening.
+ */
+export async function openExecutionInspectorSampleFeature(): Promise<vscode.TextEditor | undefined> {
+    try {
+        const document = await vscode.workspace.openTextDocument({
+            content: EXECUTION_INSPECTOR_SAMPLE_FEATURE,
+            language: 'feature'
+        });
+        return await vscode.window.showTextDocument(document, {
+            preview: false,
+            viewColumn: vscode.ViewColumn.Beside
+        });
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn(`Failed to open Execution Inspector sample feature: ${message}`);
+        void vscode.window.showWarningMessage(
+            `Could not open the sample feature preview: ${message}`
+        );
+        return undefined;
+    }
+}
 
 /**
  * Registers commands specific to interactive walkthroughs and demos.
@@ -16,6 +94,10 @@ export function registerWalkthroughCommands(
     configService: ConfigurationService
 ): vscode.Disposable[] {
     return [
+        vscode.commands.registerCommand('gherkinPowerTools.execution.openSampleFeature', async () => {
+            return openExecutionInspectorSampleFeature();
+        }),
+
         vscode.commands.registerCommand('gherkinPowerTools.format', async () => {
             let editor = vscode.window.activeTextEditor;
             if (!editor || editor.document.languageId !== 'feature') {

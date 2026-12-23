@@ -1,3 +1,6 @@
+# Extension runtime is bundled by esbuild into dist/extension.js (only external is 'vscode')
+node_modules/**
+
 out/**
 .vscode/**
 .vscode-test/**
@@ -14,12 +17,46 @@ package-lock.json
 coverage/**
 .nyc_output/**
 
+# Exclude hidden files, credentials, and OS metadata
+.env
+.env.*
+**/.env
+**/.env.*
+.npmrc
+.pypirc
+.editorconfig
+.DS_Store
+**/.DS_Store
+Thumbs.db
+**/Thumbs.db
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+.gherkin-powertoolsrc.json
+.gherkin-pt-suppressions.json
+
+# Exclude private fixtures, release artifacts, logs, and internal tooling
+**/*.feature
+features/**
+test-fixtures/**
+private/**
+checksums.txt
+provenance.json
+release_notes.md
+smoke-test-report.json
+skip_upload.marker
+*.log
+*.tgz
+
 # Ignore heavy documentation and media assets to keep VSIX minimal
 docs/**
 assets/*.webp
 assets/*.mp4
 assets/*.gif
 assets/*.webm
+assets/execution-inspector-*.png
 .github/**
 mkdocs.yml
 site/**
@@ -32,8 +69,11 @@ esbuild.js
 venv/**
 vsix-validation-report.md
 dist-cli/**
+dist/cli.js
 scripts/**
+security/**
 **/__pycache__/**
 **/*.pyc
+**/*.pyo
 .markdownlint.json
 assets/cli_sarif_export.jpg

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import * as vscode from 'vscode';
-import * as path from 'path';
 import * as fs from 'fs';
 
 // Core engines shared with the VS Code extension
@@ -11,55 +10,122 @@ import { featureDiscoveryService } from '../featureDiscovery';
 import { WorkspaceGraph } from '../graph';
 import { AntiPatternEngine } from '../antiPatternEngine';
 import { calculateHealthMetrics } from '../statistics';
+import type { ProjectHealthMetrics } from '../healthMetricsTypes';
 import { GherkinFormattingEditProvider } from '../formatter';
 import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from '../configuration';
+import { resolveNodeProjectConfig } from '../projectConfigResolution';
 import { SuppressionEngine } from '../suppressions';
 import {
     applySuppressionsToAntiPatterns,
     formatAntiPatternsAsMarkdown,
     formatAntiPatternsAsSarif,
     shouldFailForSeverity,
-    CliFailLevel
+    toPositiveSarifLine
 } from './sarif';
+import {
+    CliValidationError,
+    formatCliError,
+    sanitizeAntiPatternsForReport,
+    sanitizeCliText,
+    toSafeReportArtifactPath,
+    validateAnalyzeFormat,
+    validateFailOnLevel,
+    validateFormatTargetPath,
+    validateOutputFilePath,
+    writeFileAtomically
+} from './security';
 import pkg from '../../package.json';
 
 class NodeConfigurationLoader implements ConfigurationLoader {
     async load(workspaceFolder: vscode.WorkspaceFolder | undefined): Promise<ProjectConfiguration | null> {
         if (!workspaceFolder) return null;
-
-        try {
-            const configPath = path.join(workspaceFolder.uri.fsPath, '.gherkin-powertoolsrc.json');
-            if (!fs.existsSync(configPath)) {
-                return null;
-            }
-
-            const content = await fs.promises.readFile(configPath, 'utf8');
-            let parsed = null;
-            try {
-                parsed = JSON.parse(content);
-            } catch {
-                // Return content anyway for diagnostics
-            }
-
-            return {
-                content,
-                parsed,
-                uri: vscode.Uri.file(configPath)
-            };
-        } catch {
-            return null;
-        }
+        return resolveNodeProjectConfig(workspaceFolder.uri.fsPath);
     }
 }
 
-const CLI_VERSION: string = (pkg as { version?: string }).version || '1.8.7';
+const CLI_VERSION: string = (pkg as { version?: string }).version || '1.8.9';
 
 const program = new Command();
 
 program
     .name('gherkin-pt')
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
-    .version(CLI_VERSION);
+    .version(CLI_VERSION)
+    .configureOutput({
+        writeErr: (str: string) => process.stderr.write(sanitizeCliText(str, true))
+    })
+    .exitOverride();
+
+function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
+    const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
+    if (status.category !== 'ok' && status.category !== 'not_found') {
+        console.error(`[Warning] Project configuration (${status.category}): ${sanitizeCliText(status.message || status.code || 'using defaults')}`);
+    }
+}
+
+function sanitizeStepNodeForReport(node: ProjectHealthMetrics['undefinedSteps'][number], workspaceRoot: string) {
+    return {
+        ...node,
+        id: sanitizeCliText(node.id),
+        uri: toSafeReportArtifactPath(node.uri, workspaceRoot),
+        text: sanitizeCliText(node.text)
+    };
+}
+
+function sanitizeStepDefNodeForReport(def: ProjectHealthMetrics['stepAnalysis']['unusedSteps'][number]['stepDef'], workspaceRoot: string) {
+    return {
+        ...def,
+        id: sanitizeCliText(def.id),
+        uri: toSafeReportArtifactPath(def.uri, workspaceRoot),
+        pattern: sanitizeCliText(def.pattern)
+    };
+}
+
+function sanitizeMetricsForReport(metrics: ProjectHealthMetrics, workspaceRoot: string): ProjectHealthMetrics {
+    return {
+        ...metrics,
+        largestFeatures: metrics.largestFeatures.map(f => ({
+            ...f,
+            name: sanitizeCliText(f.name),
+            uri: toSafeReportArtifactPath(f.uri, workspaceRoot)
+        })),
+        largestScenarios: metrics.largestScenarios.map(s => ({
+            ...s,
+            name: sanitizeCliText(s.name),
+            uri: toSafeReportArtifactPath(s.uri, workspaceRoot)
+        })),
+        undefinedSteps: metrics.undefinedSteps.map(u => sanitizeStepNodeForReport(u, workspaceRoot)),
+        tagFrequencies: metrics.tagFrequencies.map(t => ({
+            ...t,
+            name: sanitizeCliText(t.name),
+            files: t.files.map(f => toSafeReportArtifactPath(f, workspaceRoot))
+        })),
+        parseErrors: metrics.parseErrors.map(p => ({
+            ...p,
+            uri: toSafeReportArtifactPath(p.uri, workspaceRoot),
+            errors: Array.isArray(p.errors)
+                ? p.errors.map(e => (typeof e === 'string' ? sanitizeCliText(e) : e && typeof e === 'object' && typeof e.message === 'string' ? { ...e, message: sanitizeCliText(e.message) } : e))
+                : p.errors
+        })),
+        stepAnalysis: {
+            ...metrics.stepAnalysis,
+            unusedSteps: metrics.stepAnalysis.unusedSteps.map(u => ({
+                ...u,
+                stepDef: sanitizeStepDefNodeForReport(u.stepDef, workspaceRoot)
+            })),
+            duplicatedSteps: metrics.stepAnalysis.duplicatedSteps.map(d => ({
+                ...d,
+                pattern: sanitizeCliText(d.pattern),
+                stepDefs: d.stepDefs.map(def => sanitizeStepDefNodeForReport(def, workspaceRoot))
+            })),
+            ambiguousSteps: metrics.stepAnalysis.ambiguousSteps.map(a => ({
+                ...a,
+                step: sanitizeStepNodeForReport(a.step, workspaceRoot),
+                matchingDefs: a.matchingDefs.map(def => sanitizeStepDefNodeForReport(def, workspaceRoot))
+            }))
+        }
+    };
+}
 
 async function initializeEngines(silent: boolean = false) {
     if (!silent) {
@@ -69,6 +135,7 @@ async function initializeEngines(silent: boolean = false) {
     const configLoader = new NodeConfigurationLoader();
     const configService = new ConfigurationService(diagCollection, configLoader);
     await configService.initialize();
+    warnCliConfigStatus(configService, process.cwd());
 
     discoveryService.configService = configService;
     featureDiscoveryService.configService = configService;
@@ -81,34 +148,33 @@ async function initializeEngines(silent: boolean = false) {
     return { graph, symbolCache, tagCache, configService };
 }
 
+function handleCliError(prefix: string, err: unknown): never {
+    console.error(formatCliError(prefix, err));
+    const exitCode = err instanceof CliValidationError ? err.exitCode : 1;
+    process.exit(exitCode);
+}
+
 program.command('analyze')
     .alias('health')
     .description('Analyze the workspace and report actionable BDD anti-patterns')
     .option('--json', 'Shortcut for --format json')
-    .option('-f, --format <format>', 'Output format: text, json, sarif, markdown', 'text')
+    .option('-f, --format <format>', 'Output format: text, json, sarif, markdown')
     .option('--fail-on <severity>', 'Minimum severity that causes exit code 1: error, warning, info, hint, none', 'error')
+    .option('-o, --output <file>', 'Write report safely to a file inside the workspace (atomic write)')
+    .option('--force', 'Allow overwriting an existing --output file (never overwrites symlinks or directories)')
     .option('--no-suppressions', 'Ignore .gherkin-pt-suppressions.json and report all findings')
     .action(async (options) => {
         try {
-            const format = options.json ? 'json' : String(options.format || 'text').toLowerCase();
-            const failOn = String(options.failOn || 'error').toLowerCase() as CliFailLevel;
+            const workspaceRoot = process.cwd();
+            const format = validateAnalyzeFormat(options.format, Boolean(options.json));
+            const failOn = validateFailOnLevel(options.failOn);
+            const outputPath = options.output !== undefined
+                ? validateOutputFilePath(options.output, workspaceRoot, { force: Boolean(options.force) })
+                : undefined;
 
-            const validFormats = ['text', 'json', 'sarif', 'markdown'];
-            if (!validFormats.includes(format)) {
-                console.error(`[Error] Invalid --format "${format}". Allowed values: ${validFormats.join(', ')}.`);
-                process.exit(2);
-            }
-
-            const validFailLevels: CliFailLevel[] = ['error', 'warning', 'info', 'hint', 'none'];
-            if (!validFailLevels.includes(failOn)) {
-                console.error(`[Error] Invalid --fail-on "${failOn}". Allowed values: ${validFailLevels.join(', ')}.`);
-                process.exit(2);
-            }
-
-            const silent = format === 'json' || format === 'sarif';
+            const silent = format === 'json' || format === 'sarif' || Boolean(outputPath);
 
             const { graph, symbolCache, configService } = await initializeEngines(silent);
-            const workspaceRoot = process.cwd();
             const config = configService.getConfiguration(vscode.Uri.file(workspaceRoot));
 
             const metrics = await calculateHealthMetrics(graph, symbolCache);
@@ -121,39 +187,45 @@ program.command('analyze')
             }
 
             const shouldFail = shouldFailForSeverity(antiPatterns, failOn);
+            const safeAntiPatterns = sanitizeAntiPatternsForReport(antiPatterns, workspaceRoot);
 
+            let renderedOutput: string;
             if (format === 'json') {
-                console.log(JSON.stringify(antiPatterns, null, 2));
-                process.exit(shouldFail ? 1 : 0);
+                renderedOutput = JSON.stringify(safeAntiPatterns, null, 2);
             } else if (format === 'sarif') {
                 const sarif = formatAntiPatternsAsSarif(antiPatterns, CLI_VERSION, workspaceRoot);
-                console.log(JSON.stringify(sarif, null, 2));
-                process.exit(shouldFail ? 1 : 0);
+                renderedOutput = JSON.stringify(sarif, null, 2);
             } else if (format === 'markdown') {
-                console.log(formatAntiPatternsAsMarkdown(antiPatterns, metrics, workspaceRoot));
-                process.exit(shouldFail ? 1 : 0);
+                renderedOutput = formatAntiPatternsAsMarkdown(antiPatterns, metrics, workspaceRoot);
             } else {
-                console.log(`\nFound ${antiPatterns.length} anti-pattern(s):\n`);
-                antiPatterns.forEach(r => {
-                    console.log(`[${r.severity.toUpperCase()}] ${r.title} (${r.category})`);
-                    console.log(`  Rule: ${r.id}`);
-                    console.log(`  What: ${r.explanation}`);
-                    console.log(`  Why:  ${r.rationale}`);
-                    console.log(`  Fix:  ${r.suggestedFix}`);
+                const lines: string[] = [];
+                lines.push(`\nFound ${safeAntiPatterns.length} anti-pattern(s):\n`);
+                safeAntiPatterns.forEach(r => {
+                    lines.push(`[${r.severity.toUpperCase()}] ${r.title} (${r.category})`);
+                    lines.push(`  Rule: ${r.id}`);
+                    lines.push(`  What: ${r.explanation}`);
+                    lines.push(`  Why:  ${r.rationale}`);
+                    lines.push(`  Fix:  ${r.suggestedFix}`);
                     if (r.affectedItems && r.affectedItems.length > 0) {
-                        console.log(`  Where:`);
-                        r.affectedItems.forEach(i => console.log(`   - ${i.label} (${i.uri}:${(i.line || 0) + 1})`));
+                        lines.push(`  Where:`);
+                        r.affectedItems.forEach(i => lines.push(`   - ${i.label} (${i.uri}:${toPositiveSarifLine(i.line)})`));
                     } else if (r.affectedFiles && r.affectedFiles.length > 0) {
-                        console.log(`  Where:`);
-                        r.affectedFiles.forEach(f => console.log(`   - ${f}`));
+                        lines.push(`  Where:`);
+                        r.affectedFiles.forEach(f => lines.push(`   - ${f}`));
                     }
-                    console.log('');
+                    lines.push('');
                 });
-                process.exit(shouldFail ? 1 : 0);
+                renderedOutput = lines.join('\n');
             }
-        } catch (e: any) {
-            console.error('[Error] Analysis failed:', e.message || e);
-            process.exit(1);
+
+            if (outputPath) {
+                writeFileAtomically(outputPath, `${renderedOutput}\n`);
+            } else {
+                console.log(renderedOutput);
+            }
+            process.exit(shouldFail ? 1 : 0);
+        } catch (e: unknown) {
+            handleCliError('Analysis failed', e);
         }
     });
 
@@ -161,30 +233,46 @@ program.command('stats')
     .alias('report')
     .description('Calculate workspace statistics and project health metrics')
     .option('--json', 'Output results in JSON format')
+    .option('-o, --output <file>', 'Write report safely to a file inside the workspace (atomic write)')
+    .option('--force', 'Allow overwriting an existing --output file (never overwrites symlinks or directories)')
     .action(async (options) => {
         try {
-            const { graph, symbolCache } = await initializeEngines(Boolean(options.json));
-            const metrics = await calculateHealthMetrics(graph, symbolCache);
+            const workspaceRoot = process.cwd();
+            const outputPath = options.output !== undefined
+                ? validateOutputFilePath(options.output, workspaceRoot, { force: Boolean(options.force) })
+                : undefined;
 
+            const { graph, symbolCache } = await initializeEngines(Boolean(options.json) || Boolean(outputPath));
+            const rawMetrics = await calculateHealthMetrics(graph, symbolCache);
+            const metrics = sanitizeMetricsForReport(rawMetrics, workspaceRoot);
+
+            let renderedOutput: string;
             if (options.json) {
-                console.log(JSON.stringify(metrics, null, 2));
+                renderedOutput = JSON.stringify(metrics, null, 2);
             } else {
-                console.log('\n--- Gherkin Project Stats ---');
-                console.log(`Files:          ${metrics.totalFiles}`);
-                console.log(`Features:       ${metrics.totalFeatures}`);
-                console.log(`Scenarios:      ${metrics.totalScenarios}`);
-                console.log(`Steps:          ${metrics.totalSteps}`);
-                console.log(`Tags:           ${metrics.totalTags}`);
-                console.log(`Avg Scenario:   ${metrics.averageScenarioLength.toFixed(1)} steps`);
-                console.log('');
-                console.log('--- Health Scores ---');
-                console.log(`Overall Health: ${metrics.scores.health}/100`);
-                console.log(`Maintainability:${metrics.scores.maintainability}/100`);
-                console.log(`Complexity:     ${metrics.scores.complexity}/100`);
+                renderedOutput = [
+                    '\n--- Gherkin Project Stats ---',
+                    `Files:          ${metrics.totalFiles}`,
+                    `Features:       ${metrics.totalFeatures}`,
+                    `Scenarios:      ${metrics.totalScenarios}`,
+                    `Steps:          ${metrics.totalSteps}`,
+                    `Tags:           ${metrics.totalTags}`,
+                    `Avg Scenario:   ${metrics.averageScenarioLength.toFixed(1)} steps`,
+                    '',
+                    '--- Health Scores ---',
+                    `Overall Health: ${metrics.scores.health}/100`,
+                    `Maintainability:${metrics.scores.maintainability}/100`,
+                    `Complexity:     ${metrics.scores.complexity}/100`
+                ].join('\n');
             }
-        } catch (e: any) {
-            console.error('[Error] Stats generation failed:', e.message || e);
-            process.exit(1);
+
+            if (outputPath) {
+                writeFileAtomically(outputPath, `${renderedOutput}\n`);
+            } else {
+                console.log(renderedOutput);
+            }
+        } catch (e: unknown) {
+            handleCliError('Stats generation failed', e);
         }
     });
 
@@ -194,20 +282,35 @@ program.command('format')
     .option('--check', 'Only check if files are formatted, do not write changes (returns exit code 1 if unformatted)')
     .action(async (files: string[], options) => {
         try {
+            const workspaceRoot = process.cwd();
+            const checkOnly = Boolean(options.check);
+
+            // Validate ALL explicit file paths before initializing engines or modifying any file
+            let targetFiles: vscode.Uri[] = [];
+            if (files.length > 0) {
+                const validatedPaths = files.map(f => validateFormatTargetPath(f, workspaceRoot, checkOnly));
+                targetFiles = Array.from(new Set(validatedPaths)).map(p => vscode.Uri.file(p));
+            }
+
             const diagCollection = vscode.languages.createDiagnosticCollection('gherkin-pt');
             const configLoader = new NodeConfigurationLoader();
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
+            warnCliConfigStatus(configService, workspaceRoot);
             const formatter = new GherkinFormattingEditProvider(configService);
 
-            let targetFiles: vscode.Uri[] = [];
-
-            if (files.length > 0) {
-                targetFiles = files.map(f => vscode.Uri.file(path.resolve(f)));
-            } else {
+            if (files.length === 0) {
                 console.log('[Info] Searching for feature files...');
                 featureDiscoveryService.configService = configService;
-                targetFiles = await featureDiscoveryService.getFeatureFiles();
+                const discovered = await featureDiscoveryService.getFeatureFiles();
+                targetFiles = discovered.filter(uri => {
+                    try {
+                        const stat = fs.lstatSync(uri.fsPath);
+                        return stat.isFile() && !stat.isSymbolicLink();
+                    } catch {
+                        return false;
+                    }
+                });
             }
 
             console.log(`[Info] Formatting ${targetFiles.length} file(s)...`);
@@ -220,18 +323,18 @@ program.command('format')
                 const edits = await formatter.provideDocumentFormattingEdits(doc as any, {} as any, tokenSource.token);
 
                 if (edits && edits.length > 0) {
-                    if (options.check) {
-                        console.log(`[Check] ${uri.fsPath} needs formatting.`);
+                    if (checkOnly) {
+                        console.log(`[Check] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)} needs formatting.`);
                         unformattedCount++;
                     } else {
                         const newText = edits[0].newText;
-                        await vscode.workspace.fs.writeFile(uri, Buffer.from(newText, 'utf8'));
-                        console.log(`[Formatted] ${uri.fsPath}`);
+                        writeFileAtomically(uri.fsPath, newText);
+                        console.log(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
                     }
                 }
             }
 
-            if (options.check) {
+            if (checkOnly) {
                 if (unformattedCount > 0) {
                     console.error(`\n[Error] ${unformattedCount} file(s) are not formatted properly.`);
                     process.exit(1);
@@ -241,10 +344,24 @@ program.command('format')
             } else {
                 console.log('\n[Ok] Formatting complete.');
             }
-        } catch (e: any) {
-            console.error('[Error] Format failed:', e.message || e);
-            process.exit(1);
+        } catch (e: unknown) {
+            handleCliError('Format failed', e);
         }
     });
 
-program.parse(process.argv);
+try {
+    program.parse(process.argv);
+} catch (err: unknown) {
+    const cmdErr = err as { code?: string; exitCode?: number };
+    if (
+        cmdErr?.exitCode === 0 ||
+        cmdErr?.code === 'commander.helpDisplayed' ||
+        cmdErr?.code === 'commander.version'
+    ) {
+        process.exit(0);
+    }
+    if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
+        process.exit(2);
+    }
+    handleCliError('CLI execution failed', err);
+}

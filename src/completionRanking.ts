@@ -1,6 +1,11 @@
 
-import { StepDefinition } from './cache';
+import * as vscode from 'vscode';
+import { StepDefinition, StepMatcherType } from './cache';
+import { unescapePythonStringLiteral } from './stepMatcher';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { safeRegexTest } from './utils/safeRegex';
+import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import { WorkspaceGraph, StepDefNode, ScenarioNode } from './graph';
 
 export interface RankingContext {
     semanticType: 'given' | 'when' | 'then' | 'step';
@@ -8,8 +13,6 @@ export interface RankingContext {
     currentTags: string[];
     currentFeatureStepTexts: string[];
 }
-
-import { WorkspaceGraph, StepDefNode, ScenarioNode } from './graph';
 
 export enum TextMatchQuality {
     EXACT = 5,
@@ -35,7 +38,50 @@ export interface RankingScore {
     tieBreaker: string;
 }
 
-import * as vscode from 'vscode';
+function extractLeadingStaticLiteral(pattern: string, matcherType: StepMatcherType | undefined): string {
+    if (matcherType === 're') {
+        const unanchored = pattern.replace(/^\^/, '');
+        let out = '';
+        for (let i = 0; i < unanchored.length; i++) {
+            const ch = unanchored[i];
+            if (ch === '\\') {
+                const next = unanchored[i + 1];
+                if (!next || /[dDwWsSbB0-9]/.test(next)) {
+                    break;
+                }
+                out += next;
+                i++;
+                continue;
+            }
+            if ('([.*+?|'.includes(ch)) {
+                break;
+            }
+            out += ch;
+        }
+        return out;
+    }
+
+    let out = '';
+    for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '{') {
+            if (pattern[i + 1] === '{') {
+                out += '{';
+                i++;
+                continue;
+            }
+            break;
+        }
+        if (ch === '}' && pattern[i + 1] === '}') {
+            out += '}';
+            i++;
+            continue;
+        }
+        out += ch;
+    }
+    return out;
+}
+
 export class CompletionRankingService {
     private recentlyUsed: string[] = [];
     private readonly MAX_RECENT = 20;
@@ -97,29 +143,50 @@ export class CompletionRankingService {
         return text.trim().toLowerCase().replace(/\s+/g, ' ');
     }
 
-    private calculateTextMatch(typedText: string, pattern: string): TextMatchQuality {
+    private calculateTextMatch(typedText: string, def: StepDefinition, effectivePattern: string): TextMatchQuality {
         if (!typedText) return TextMatchQuality.UNRELATED;
 
         const normTyped = this.normalizeText(typedText);
-        const normPattern = this.normalizeText(pattern);
+        if (!normTyped) return TextMatchQuality.UNRELATED;
+        const normPattern = this.normalizeText(effectivePattern);
 
+        // 1. Exact literal match
         if (normTyped === normPattern) {
             return TextMatchQuality.EXACT;
         }
 
+        // 2. Exact parameterized / regex match (bounded via safeRegexTest)
+        if (def.evaluable !== false && def.matcherType !== 'custom' && def.regex) {
+            const matched = safeRegexTest(def.regex, typedText.trim(), {
+                requiredLiterals: def.requiredLiterals,
+                unboundedWildcardCount: def.unboundedWildcardCount,
+                caseInsensitive: def.regex.ignoreCase
+            }).matched;
+            if (matched) {
+                return TextMatchQuality.EXACT;
+            }
+        }
+
+        // 3. Literal prefix match (token boundary vs mid-word prefix)
         if (normPattern.startsWith(normTyped)) {
-            // Check if it's a token boundary or just a substring prefix
-            // If the next character in pattern after the match is a space or end of string, it's a token prefix
-            // Otherwise it's an exact prefix but maybe mid-word.
-            // Actually, EXACT_PREFIX could mean it starts with it precisely. TOKEN_PREFIX could mean partial word.
-            // Let's simplify:
             if (normPattern.charAt(normTyped.length) === ' ' || normPattern.charAt(normTyped.length) === '') {
                 return TextMatchQuality.EXACT_PREFIX;
             }
             return TextMatchQuality.TOKEN_PREFIX;
         }
 
-        // Partial means it contains the text but not as a prefix
+        // 4. Parameterized leading literal prefix match (e.g., typing "user alice" against "user {name} logs in")
+        if (def.evaluable !== false && def.matcherType !== 'custom') {
+            const rawPrefix = extractLeadingStaticLiteral(effectivePattern, def.matcherType);
+            const normPrefix = this.normalizeText(rawPrefix);
+            if (normPrefix.length > 0 && rawPrefix.length < effectivePattern.length) {
+                if (normTyped.startsWith(normPrefix + ' ') || (!/\s$/.test(rawPrefix) && normTyped.startsWith(normPrefix))) {
+                    return TextMatchQuality.TOKEN_PREFIX;
+                }
+            }
+        }
+
+        // 5. Partial substring match
         if (normPattern.includes(normTyped)) {
             return TextMatchQuality.PARTIAL;
         }
@@ -129,9 +196,10 @@ export class CompletionRankingService {
 
     public scoreItem(def: StepDefinition, context: RankingContext): RankingScore {
         const pattern = def.rawPattern;
+        const effectivePattern = unescapePythonStringLiteral(pattern, def.isRawString ?? true);
 
         // Tier 1 - Textual Match
-        const textMatch = this.calculateTextMatch(context.typedText, pattern);
+        const textMatch = this.calculateTextMatch(context.typedText, def, effectivePattern);
 
         // Tier 2 - Semantic Category Match
         let semanticMatch = SemanticMatchQuality.INCOMPATIBLE;
@@ -142,24 +210,33 @@ export class CompletionRankingService {
         }
 
         // Tier 3 - Matcher Quality
-        // E.g., plaintext > simple regex > complex regex
-        // We'll give higher points to simple strings.
-        // A simple proxy is whether it has regex groups or not.
+        // Plain text (2) > parse/cfparse (1) > regex / custom / unsupported (0)
         let matcherQuality = 0;
-        if (!pattern.includes('{') && !pattern.includes('(')) {
-            matcherQuality = 2; // Plain text
-        } else if (pattern.includes('{')) {
-            matcherQuality = 1; // Parse expressions
+        if (def.evaluable === false || def.matcherType === 'custom' || def.matcherType === 're') {
+            matcherQuality = 0;
         } else {
-            matcherQuality = 0; // Raw regex
+            const unescapedBraces = effectivePattern.replace(/\{\{|\}\}/g, '');
+            if (!unescapedBraces.includes('{') && !effectivePattern.includes('(')) {
+                matcherQuality = 2; // Plain text
+            } else if (unescapedBraces.includes('{')) {
+                matcherQuality = 1; // Parse / cfparse expression
+            } else {
+                matcherQuality = 0; // Raw regex
+            }
         }
 
-        // Tier 4 - Local Project Context
+        // Tier 4 - Local Project Context (bounded via safeRegexTest)
         let localContext = 0;
         let isUsedInFeature = false;
-        if (def.regex) {
+        if (def.evaluable !== false && def.regex) {
             for (const text of context.currentFeatureStepTexts) {
-                if (def.regex.test(text)) {
+                if (
+                    safeRegexTest(def.regex, text, {
+                        requiredLiterals: def.requiredLiterals,
+                        unboundedWildcardCount: def.unboundedWildcardCount,
+                        caseInsensitive: def.regex.ignoreCase
+                    }).matched
+                ) {
                     isUsedInFeature = true;
                     break;
                 }
@@ -168,11 +245,10 @@ export class CompletionRankingService {
         if (isUsedInFeature) {
             localContext = 2; // High relevance if already used in this feature
         } else {
-            // Check folder? For now we just use current feature
             localContext = 0;
         }
 
-        // Tier 5 - Learned Signals (Recent Use, Global Frequency, Tag Affinity)
+        // Tier 5 - Learned Signals (Recent Use, Project-Scoped Frequency, Tag Affinity)
         let historicalUsage = 0;
         let tagAffinity = 0;
         
@@ -187,12 +263,23 @@ export class CompletionRankingService {
         const defNode = this.workspaceGraph.currentGeneration.getNode(defId) as StepDefNode | undefined;
 
         if (defNode) {
-            historicalUsage += Math.min(10, defNode.usages.length * 2);
+            const isAllowedUsage = createWorkspaceScopePredicate(def.uri);
+            const scopedUsageIds = isAllowedUsage
+                ? defNode.usages.filter(usageId => {
+                    const usageNode = this.workspaceGraph.currentGeneration.getNode(usageId) as { uri?: string } | undefined;
+                    if (!usageNode?.uri) {
+                        return true;
+                    }
+                    return isAllowedUsage(vscode.Uri.parse(usageNode.uri));
+                })
+                : defNode.usages;
+
+            historicalUsage += Math.min(10, scopedUsageIds.length * 2);
 
             if (context.currentTags.length > 0) {
                 let currentTagAffinity = 0;
                 const activeTagsSet = new Set(context.currentTags);
-                for (const usageId of defNode.usages) {
+                for (const usageId of scopedUsageIds) {
                     let currentId: string | undefined = usageId;
                     while (currentId) {
                         const node = this.workspaceGraph.currentGeneration.getNode(currentId);

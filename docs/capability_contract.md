@@ -31,5 +31,14 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 | **Severity Gates & Exit Codes** | 🔵 CLI Only | Configurable `--fail-on error\|warning\|info\|hint\|none` exit codes for CI pipelines. |
 | **Structured CI Exports** | 🔵 CLI Only | Export findings in `--format json`, **SARIF 2.1.0** (`--format sarif`), or **Markdown** (`--format markdown`). |
 
+## Framework-Independent Execution Contract (`ExecutionAdapter`)
+
+The Execution Inspector, native sidebar TreeViews, and `GherkinTestController` consume framework-independent `NormalizedExecutionEvent` streams and `ExecutionCapabilities` flags (`src/executionInspector/adapter.ts`, `src/executionInspector/core.ts`) without Behave-specific assumptions:
+
+- **Minimal Supported Contract (`scenarioStatus: true` only):** An adapter declaring only `scenarioStatus: true` (with steps, timings, logs, source navigation, debugging, structured diffs, and outline granularity disabled) still renders accurate pass/fail counts, explicit `Limited` notices, and accurate Markdown summaries.
+  Timeline displays a `Step-level timeline unsupported` banner, disables debug and navigation actions cleanly, and never fabricates `0ms` durations or leaks Behave wording.
+- **Progressive Capability Degradation:** Missing step timings (`stepDurations: false`, `stepTimestamps: false`) suppress waterfall duration bars and bottleneck claims; `debugging: false` blocks debug execution at both `GherkinTestController` and webview message boundaries; and partial or truncated streams finalize all active scenarios and steps deterministically.
+
 ## Conformance Testing
 The shared engine is validated automatically by `src/test/suite/conformance.test.ts`, which runs the exact same test fixtures against the VS Code Extension APIs and the compiled CLI binary, asserting that the outcomes (counts, anti-patterns detected) match perfectly.
+Framework-independent execution adapter contracts (minimal capabilities, untimed steps, non-debug runners, partial event streams, and adapter failures) are validated by `src/test/suite/executionContracts.test.ts` and `src/test/suite/frameworkIndependentExecutionContracts.test.ts`.

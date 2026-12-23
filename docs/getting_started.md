@@ -14,7 +14,19 @@ The fastest way to install is via the VS Code Marketplace:
 4. Click **Install**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install.gif" alt="Installation from the VS Code Marketplace" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install.gif" alt="Installation from the VS Code Marketplace" width="680" />
+</div>
+
+### Offline or Manual VSIX Installation
+
+If you are working in an air-gapped environment, testing a release candidate, or pinning an exact version from [GitHub Releases](https://github.com/carlos-camara/vscode-gherkin-powertools/releases):
+
+1. Download the `.vsix` package from the release assets.
+2. Open the **Extensions** panel (<kbd>Ctrl+Shift+X</kbd> / <kbd>Cmd+Shift+X</kbd>), click the `...` (**Views and More Actions**) menu in the top-right corner, and choose **Install from VSIX...**.
+3. Select the downloaded `.vsix` file (or run `code --install-extension gherkin-powertools-<version>.vsix` from a terminal).
+
+<div align="center">
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/install-vsix.gif" alt="Manual installation from a VSIX package" width="680" />
 </div>
 
 ---
@@ -40,12 +52,12 @@ Try out both live table alignment and the AST-powered document formatter:
 - Or open the Command Palette and type **Format Document**.
 - Or right-click in the editor and select **Gherkin PowerTools > Format Gherkin Document**.
 
-!!! note
-    The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
-    If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
+> [!NOTE]
+> The formatter silently skips invalid documents when triggered automatically (e.g., Format on Save) so your typing flow is not interrupted.
+> If you explicitly request formatting (via shortcut or Command Palette) on an invalid document, you will see a non-intrusive notification explaining why it could not format.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/formatter.gif" alt="Formatter - full document alignment" width="680" />
 </div>
 
 ---
@@ -56,8 +68,8 @@ Write an invalid keyword, or leave out a colon `:` after `Scenario`. The real-ti
 Place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/linter.gif" alt="Linter - flags structural errors as you type" width="600" height="340" />
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/linter.gif" alt="Linter - flags structural errors as you type" width="680" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/auto-corrections.gif" alt="Quick Fix - correct keyword typos with one keypress" width="680" />
 </div>
 
 ---
@@ -93,29 +105,37 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 
 ---
 
-!!! warning "Workspace Folder Required"
-    To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
-    Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
+> [!WARNING]
+> **Workspace Folder Required:** To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+> Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
 On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="680" />
 </div>
 
 To generate your first Python step, write an undefined step in your `.feature` file, press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS), and select **Create empty step definition**.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/create-step.gif" alt="Quick Fix - generate a Python stub for an undefined step" width="680" />
 </div>
 
 You can also view the exact **Blast Radius** of your step definitions via interactive CodeLenses that appear directly above your Python functions, showing exactly how many scenarios will be impacted by a change.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/impact-analysis.gif" alt="Impact Analysis - Blast Radius CodeLens" width="680" />
 </div>
 
+### First Run: What to Expect
+
+- **No folder opened:** The **Gherkin Execution** sidebar shows an **Open Folder** welcome view; single loose `.feature` files still get formatting, highlighting, folding, and linting.
+- **Fresh workspace before your first run:** Opening the **Gherkin Execution** sidebar or **Open Execution Inspector** displays an explicit **No Execution Yet** empty state with **Open Testing View** and **Diagnose Workspace** actions rather than a blank panel.
+- **Without Python or Behave installed:** Formatting, linting, syntax highlighting, semantic folding, Outline, Gherkin Health Dashboard, and the standalone CLI all work immediately with zero Python requirement.
+- **Guided Execution Inspector onboarding:** Open **Welcome: Open Walkthrough...** and choose **Gherkin PowerTools: Execution Inspector** to preview a read-only sample `.feature` and walk through native Testing, Overview, Timeline, Failures, and capability limits without running tests automatically or forcing panels open.
+
 To run your tests, simply open the **Testing** panel in the VS Code sidebar. The extension automatically detects your Scenarios and lets you run, debug, and visually track them in real-time.
+To monitor live progress, interactive execution maps, step timelines, and clustered failures, click the **Gherkin Execution** icon in the Activity Bar ([Gherkin Execution Inspector](run_and_debug.md#gherkin-execution-inspector)).
 
 ---
 
@@ -126,11 +146,11 @@ Built-in shortcuts inside `.feature` editors also include <kbd>Alt+Shift+H</kbd>
 
 This opens an interactive quick-pick menu that groups all the extension's capabilities (formatting, running tests, diagnosing workspace, viewing statistics) into one unified searchable list.
 
-**Editor Context Menus:** You can also access many of these features quickly by right-clicking anywhere in a `.feature` file to open the **Gherkin PowerTools** submenu (which includes **Format Gherkin Document**, **Diagnose Workspace**, and **Show Gherkin Health**).
+**Editor Context Menus:** You can also access many of these features quickly by right-clicking anywhere in a `.feature` file to open the **Gherkin PowerTools** submenu (which includes **Format Gherkin Document**, **Open Execution Inspector**, **Diagnose Workspace**, and **Show Gherkin Health**).
 Additionally, if you right-click directly on a valid Gherkin step, a dynamic **Rename Step** option will appear within the **Gherkin PowerTools** submenu, allowing you to instantly rename the step across your entire workspace.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/command-center.gif" alt="Command Center" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/command-center.gif" alt="Command Center" width="680" />
 </div>
 
 ---
@@ -140,7 +160,7 @@ Additionally, if you right-click directly on a valid Gherkin step, a dynamic **R
 Gherkin PowerTools includes a powerful CLI (`@carlos-camara/gherkin-pt`) that brings the Workspace Intelligence Engine directly to your terminal or CI/CD pipelines.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="680" />
 </div>
 
 Run diagnostics, extract metrics, and enforce formatting headless:

@@ -1,0 +1,196 @@
+import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const reliabilityModule = require('../../../scripts/audit-ci-reliability.js');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const reproModule = require('../../../scripts/verify-reproducible-build.js');
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const AUDIT_SCRIPT = path.join(REPO_ROOT, 'scripts', 'audit-ci-reliability.js');
+const WORKFLOWS_DIR = path.join(REPO_ROOT, '.github', 'workflows');
+
+interface ReliabilityViolation {
+    file: string;
+    code: string;
+    job?: string;
+    step?: string;
+    message: string;
+}
+
+function runReliabilityCli(args: string[] = []): cp.SpawnSyncReturns<string> {
+    const nodeExec = reproModule.resolveNodeExecutable();
+    return cp.spawnSync(nodeExec, [AUDIT_SCRIPT, ...args], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    });
+}
+
+suite('GitHub Actions Reliability Audit Suite', () => {
+    const tempDirs: string[] = [];
+
+    function makeTempDir(prefix: string): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        tempDirs.push(dir);
+        return dir;
+    }
+
+    teardown(() => {
+        while (tempDirs.length > 0) {
+            const dir = tempDirs.pop()!;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('Normal success case: all live repository workflows pass reliability audit and CLI exits 0', () => {
+        const result = reliabilityModule.auditAllWorkflowsReliability(REPO_ROOT);
+        assert.strictEqual(
+            result.passed,
+            true,
+            `Expected all repository workflows to pass CI reliability audit, got: ${JSON.stringify(result.violations)}`
+        );
+        assert.ok(result.scannedCount >= 7, `Expected >=7 workflow files scanned, got ${result.scannedCount}`);
+
+        const cli = runReliabilityCli();
+        assert.strictEqual(cli.status, 0, `CI reliability CLI failed: ${cli.stderr}`);
+        assert.match(cli.stdout, /\[CI Reliability\] PASS:/);
+    });
+
+    test('Concurrent PRs: isolates distinct PRs, cancels stale runs on same PR, and preserves main/release/pages runs', () => {
+        const testWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'test.yml'), 'utf8');
+        const sim = reliabilityModule.simulateConcurrencyEvaluation(testWorkflow, [
+            { eventName: 'pull_request', prNumber: 101, ref: 'refs/pull/101/merge', workflow: 'Run Tests' },
+            { eventName: 'pull_request', prNumber: 102, ref: 'refs/pull/102/merge', workflow: 'Run Tests' },
+            { eventName: 'pull_request', prNumber: 101, ref: 'refs/pull/101/merge', workflow: 'Run Tests' },
+            { eventName: 'push', ref: 'refs/heads/main', workflow: 'Run Tests' }
+        ]);
+
+        // PR #101 and PR #102 must never collide
+        assert.notStrictEqual(sim[0].group, sim[1].group, 'Distinct concurrent PRs must have isolated concurrency groups');
+        // Second push to PR #101 shares group with first push and cancels stale run
+        assert.strictEqual(sim[0].group, sim[2].group, 'Repeated pushes to same PR must share concurrency group');
+        assert.strictEqual(sim[0].cancelInProgress, true);
+        assert.strictEqual(sim[2].cancelInProgress, true);
+        // Main push must never cancel in-progress main validation
+        assert.strictEqual(sim[3].cancelInProgress, false, 'Main push runs must not cancel in-progress runs');
+
+        // Deployment workflows must never cancel in progress
+        for (const deployFile of ['release.yml', 'pages.yml']) {
+            const deployContent = fs.readFileSync(path.join(WORKFLOWS_DIR, deployFile), 'utf8');
+            const deploySim = reliabilityModule.simulateConcurrencyEvaluation(deployContent, [
+                { eventName: 'workflow_dispatch', ref: 'refs/heads/main', workflow: deployFile }
+            ]);
+            assert.strictEqual(deploySim[0].cancelInProgress, false, `${deployFile} must keep cancel-in-progress: false`);
+        }
+
+        // Static PR concurrency group and unsafe main cancellation must be rejected
+        const collidingPrYaml = testWorkflow.replace(
+            'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}',
+            'group: global-ci-lock'
+        );
+        const collisionRes = reliabilityModule.auditWorkflowReliability(collidingPrYaml, 'test.yml');
+        assert.strictEqual(collisionRes.passed, false);
+        assert.ok(collisionRes.violations.some((v: ReliabilityViolation) => v.code === 'CONCURRENT_PR_COLLISION'));
+
+        const unsafeMainCancel = testWorkflow.replace(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            'cancel-in-progress: true'
+        );
+        const pushCancelRes = reliabilityModule.auditWorkflowReliability(unsafeMainCancel, 'test.yml');
+        assert.strictEqual(pushCancelRes.passed, false);
+        assert.ok(pushCancelRes.violations.some((v: ReliabilityViolation) => v.code === 'UNSAFE_PUSH_CANCEL'));
+
+        const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
+        const unsafePagesCancel = pagesYaml.replace('cancel-in-progress: false', 'cancel-in-progress: true');
+        const pagesRes = reliabilityModule.auditWorkflowReliability(unsafePagesCancel, 'pages.yml');
+        assert.strictEqual(pagesRes.passed, false);
+        assert.ok(pagesRes.violations.some((v: ReliabilityViolation) => v.code === 'UNSAFE_DEPLOY_CANCEL'));
+    });
+
+    test('Canceled job: rejects bare always() on result publishers while allowing !cancelled() && (success() || failure())', () => {
+        const testWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'test.yml'), 'utf8');
+        const pollutedOnCancel = testWorkflow.replace(
+            /!cancelled\(\) &&\r?\n\s*\(success\(\) \|\| failure\(\)\) &&/,
+            'always() &&'
+        );
+
+        const res = reliabilityModule.auditWorkflowReliability(pollutedOnCancel, 'test.yml');
+        assert.strictEqual(res.passed, false);
+        assert.ok(
+            res.violations.some((v: ReliabilityViolation) => v.code === 'CANCELED_JOB_RESULT_POLLUTION'),
+            `Expected CANCELED_JOB_RESULT_POLLUTION, got: ${JSON.stringify(res.violations)}`
+        );
+    });
+
+    test('Cache miss & stale cache: enforces .vscode-test.js in cache key and rejects fallback restore-keys', () => {
+        const e2eWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'e2e.yml'), 'utf8');
+
+        // Missing .vscode-test.js in cache key
+        const staleKeyYaml = e2eWorkflow.replace(
+            "hashFiles('package-lock.json', '.vscode-test.js')",
+            "hashFiles('package-lock.json')"
+        );
+        const staleKeyRes = reliabilityModule.auditWorkflowReliability(staleKeyYaml, 'e2e.yml');
+        assert.strictEqual(staleKeyRes.passed, false);
+        assert.ok(staleKeyRes.violations.some((v: ReliabilityViolation) => v.code === 'STALE_VSCODE_TEST_CACHE'));
+
+        // Adding fallback restore-keys risks stale cache restoration on cache miss
+        const withRestoreKeys = e2eWorkflow.replace(
+            "              hashFiles('package-lock.json', '.vscode-test.js')\n            }}",
+            "              hashFiles('package-lock.json', '.vscode-test.js')\n            }}\n          restore-keys: |\n            ${{ runner.os }}-${{ runner.arch }}-vscode-test-"
+        ).replace(
+            "              hashFiles('package-lock.json', '.vscode-test.js')\r\n            }}",
+            "              hashFiles('package-lock.json', '.vscode-test.js')\r\n            }}\r\n          restore-keys: |\r\n            ${{ runner.os }}-${{ runner.arch }}-vscode-test-"
+        );
+        const restoreKeysRes = reliabilityModule.auditWorkflowReliability(withRestoreKeys, 'e2e.yml');
+        assert.strictEqual(restoreKeysRes.passed, false);
+        assert.ok(restoreKeysRes.violations.some((v: ReliabilityViolation) => v.code === 'STALE_CACHE_RESTORE_KEYS'));
+    });
+
+    test('Stale artifacts, failure propagation & failure paths: rejects untraceable artifacts, suppressed failures, and malformed YAML cleanly', () => {
+        const releaseWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'release.yml'), 'utf8');
+
+        // 1. Static non-traceable artifact name and mismatched download name
+        const untraceableRelease = releaseWorkflow.replace(
+            'name: release-candidate-${{ github.sha }}',
+            'name: release-candidate'
+        );
+        const artRes = reliabilityModule.auditWorkflowReliability(untraceableRelease, 'release.yml');
+        assert.strictEqual(artRes.passed, false);
+        assert.ok(artRes.violations.some((v: ReliabilityViolation) => v.code === 'NON_TRACEABLE_RELEASE_ARTIFACT'));
+        assert.ok(artRes.violations.some((v: ReliabilityViolation) => v.code === 'MISMATCHED_RELEASE_ARTIFACT_NAME'));
+
+        // 2. Matrix fail-fast: true and continue-on-error: true
+        const testWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'test.yml'), 'utf8');
+        const brokenMatrix = testWorkflow
+            .replace('fail-fast: false', 'fail-fast: true')
+            .replace('run: npm test', 'continue-on-error: true\n        run: npm test || true');
+        const matrixRes = reliabilityModule.auditWorkflowReliability(brokenMatrix, 'test.yml');
+        assert.strictEqual(matrixRes.passed, false);
+        assert.ok(matrixRes.violations.some((v: ReliabilityViolation) => v.code === 'MATRIX_FAIL_FAST_ENABLED'));
+        assert.ok(matrixRes.violations.some((v: ReliabilityViolation) => v.code === 'SUPPRESSED_STEP_FAILURE'));
+        assert.ok(matrixRes.violations.some((v: ReliabilityViolation) => v.code === 'IGNORED_STEP_FAILURE'));
+
+        // 3. Nondeterministic npm install & unpinned pip install
+        const docsWorkflow = fs.readFileSync(path.join(WORKFLOWS_DIR, 'docs.yml'), 'utf8');
+        const unpinnedDocs = docsWorkflow.replace('pip install mkdocs-material==9.5.17', 'pip install mkdocs-material');
+        const docsRes = reliabilityModule.auditWorkflowReliability(unpinnedDocs, 'docs.yml');
+        assert.strictEqual(docsRes.passed, false);
+        assert.ok(docsRes.violations.some((v: ReliabilityViolation) => v.code === 'UNPINNED_PIP_INSTALL'));
+
+        // 4. Failure paths: malformed YAML and missing workflow directory leave zero side effects
+        const badYamlRes = reliabilityModule.auditWorkflowReliability('jobs:\n  test: [unclosed', 'broken.yml');
+        assert.strictEqual(badYamlRes.passed, false);
+        assert.ok(badYamlRes.violations.some((v: ReliabilityViolation) => v.code === 'YAML_PARSE_ERROR'));
+
+        const emptyRepoDir = makeTempDir('gpt-ci-reliability-empty-');
+        const cliMissing = runReliabilityCli(['--root', emptyRepoDir]);
+        assert.strictEqual(cliMissing.status, 1);
+        assert.match(cliMissing.stderr, /\[MISSING_WORKFLOWS_DIR\]/);
+        assert.deepStrictEqual(fs.readdirSync(emptyRepoDir), [], 'Failed audit must not create files');
+    });
+});

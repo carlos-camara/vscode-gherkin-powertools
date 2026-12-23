@@ -24,4 +24,4 @@ Get a data-driven view of your BDD test suite health, architecture, and maintain
 
 The Gherkin Health Dashboard gives QA leads and project managers a living snapshot of test quality and technical debt without running a single test. The Anti-pattern Engine intelligently analyzes your workspace to find oversized scenarios, duplicate regex patterns, and unused Python step definitions.
 
-> **Interactive Navigation:** Every metric and anti-pattern in the dashboard is clickable and will instantly open the file and scroll to the exact line in your VS Code editor.
+> **Interactive Filtering & Navigation:** Filter anti-patterns live by severity or search (`/` to focus, `Escape` to clear), click any **Top Tag** to filter matching items, click the `🛡️ Suppressed` header badge to open `.gherkin-pt-suppressions.json`, or click any affected file or line badge (`L20`) to jump directly to the exact line in your VS Code editor.

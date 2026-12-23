@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { isWorkspaceTrusted, WorkspaceTrustRequiredError } from './utils/workspaceTrust';
 
 export interface Suppression {
     ruleId: string;
@@ -55,50 +57,43 @@ export class SuppressionEngine {
 
     private toRelative(uriString: string): string {
         if (!this.workspaceRoot) return uriString;
-        
-        let fsPath = uriString;
+
+        const rootUri = vscode.Uri.file(this.workspaceRoot);
+        const rel = ResourceIdentity.getRelativePath(uriString, rootUri);
+        if (rel !== undefined) {
+            return rel;
+        }
         if (uriString.startsWith('file://')) {
             try {
-                fsPath = vscode.Uri.parse(uriString).fsPath;
-            } catch (e) {
+                return vscode.Uri.parse(uriString).fsPath;
+            } catch {
                 // ignore
             }
         }
-        
-        let matchPath = fsPath;
-        let matchRoot = this.workspaceRoot;
-        
-        if (process.platform === 'win32' || process.platform === 'darwin') {
-            matchPath = matchPath.toLowerCase();
-            matchRoot = matchRoot.toLowerCase();
-        }
-        
-        // If the path is inside workspaceRoot, make it relative
-        if (matchPath.startsWith(matchRoot)) {
-            const rel = fsPath.substring(this.workspaceRoot.length);
-            const cleanRel = rel.startsWith(path.sep) || rel.startsWith('/') ? rel.substring(1) : rel;
-            // Always use forward slashes for cross-platform compatibility in config files
-            return cleanRel.replace(/\\/g, '/');
-        }
-        return fsPath;
+        return uriString;
     }
 
     public isSuppressed(ruleId: string, uri: vscode.Uri | string, scopeType?: string, scopeValue?: string): boolean {
         const uriString = typeof uri === 'string' ? uri : uri.toString();
         const relativeUri = this.toRelative(uriString);
+        const caseSensitive = ResourceIdentity.isCaseSensitive(uri);
 
         return this.suppressions.some(supp => {
             if (supp.ruleId !== ruleId) {
                 return false;
             }
-            
-            // Check URI
+
+            // Check URI respecting filesystem/remote case sensitivity (no blanket lowercase)
             if (supp.uri && supp.uri !== '*') {
                 let matchesUri = false;
-                if (process.platform === 'win32' || process.platform === 'darwin') {
-                    matchesUri = supp.uri.toLowerCase() === relativeUri.toLowerCase() || supp.uri.toLowerCase() === uriString.toLowerCase();
+                if (ResourceIdentity.areEqual(supp.uri, uriString)) {
+                    matchesUri = true;
+                } else if (!caseSensitive) {
+                    const normSupp = supp.uri.replace(/\\/g, '/').toLowerCase();
+                    matchesUri = normSupp === relativeUri.toLowerCase() || normSupp === uriString.toLowerCase();
                 } else {
-                    matchesUri = supp.uri === relativeUri || supp.uri === uriString;
+                    const normSupp = supp.uri.replace(/\\/g, '/');
+                    matchesUri = normSupp === relativeUri || supp.uri === uriString;
                 }
                 if (!matchesUri) return false;
             }
@@ -118,6 +113,9 @@ export class SuppressionEngine {
     }
 
     public addSuppression(suppression: Suppression) {
+        if (!isWorkspaceTrusted()) {
+            throw new WorkspaceTrustRequiredError('suppression');
+        }
         if (suppression.uri) {
             suppression.uri = this.toRelative(suppression.uri);
         }

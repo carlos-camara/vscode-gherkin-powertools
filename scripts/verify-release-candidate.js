@@ -2,6 +2,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
+const {
+    collectToolchainVersions,
+    computeCanonicalContentDigest,
+    readZipEntries,
+    readZipEntryText
+} = require('./verify-reproducible-build');
 
 const workspaceRoot = path.join(__dirname, '..');
 const packageJsonPath = path.join(workspaceRoot, 'package.json');
@@ -22,10 +28,11 @@ if (!fs.existsSync(vsixPath)) {
     process.exit(1);
 }
 
-// 3. Verify VSIX Manifest Version
+// 3. Verify VSIX Manifest Version (pure Node.js ZIP reader, cross-platform without external unzip binary)
+let vsixEntries = [];
 try {
-    // A VSIX is a zip archive. Extract extension/package.json to stdout.
-    const vsixManifestStr = execSync(`unzip -p "${vsixPath}" extension/package.json`, { encoding: 'utf8' });
+    vsixEntries = readZipEntries(vsixPath);
+    const vsixManifestStr = readZipEntryText(vsixPath, 'extension/package.json');
     const vsixManifest = JSON.parse(vsixManifestStr);
     if (vsixManifest.version !== version) {
         console.error(`❌ VSIX Manifest version mismatch! Expected ${version}, found ${vsixManifest.version}.`);
@@ -37,27 +44,48 @@ try {
     process.exit(1);
 }
 
-// 4. Extract Changelog Entry
+// 4. Extract Changelog Entry (and enforce single heading + GitHub Releases 125k char limit)
 const changelog = fs.readFileSync(changelogPath, 'utf8');
-const lines = changelog.split('\n');
+const lines = changelog.split(/\r?\n/);
 let capturing = false;
+let matchCount = 0;
 let notes = [];
 for (const line of lines) {
     if (line.startsWith(`## [${version}]`)) {
-        capturing = true;
+        matchCount++;
+        if (matchCount === 1) {
+            capturing = true;
+            continue;
+        }
+        capturing = false;
         continue;
     }
-    if (capturing && line.startsWith('## [')) break;
+    if (capturing && line.startsWith('## [')) {
+        capturing = false;
+        continue;
+    }
     if (capturing) notes.push(line);
 }
 
-if (notes.length === 0) {
+if (matchCount === 0 || notes.join('\n').trim().length === 0) {
     console.error(`❌ Changelog mismatch: No entry found in CHANGELOG.md for version [${version}].`);
     process.exit(1);
 }
+if (matchCount > 1) {
+    console.error(`❌ Changelog error: Duplicate version header found in CHANGELOG.md for [${version}].`);
+    process.exit(1);
+}
 
-fs.writeFileSync(path.join(workspaceRoot, 'release_notes.md'), notes.join('\n').trim());
-console.log(`✅ Changelog entry extracted.`);
+const extractedReleaseNotes = notes.join('\n').trim();
+if (extractedReleaseNotes.length > 120000) {
+    console.error(
+        `❌ Release notes for [${version}] are ${extractedReleaseNotes.length} characters, exceeding GitHub Releases' safe 120,000-character limit.`
+    );
+    process.exit(1);
+}
+
+fs.writeFileSync(path.join(workspaceRoot, 'release_notes.md'), extractedReleaseNotes);
+console.log(`✅ Changelog entry extracted (${extractedReleaseNotes.length} chars).`);
 
 // 5. Get source commit
 const commitSha = (process.env.GITHUB_SHA || execSync('git rev-parse HEAD', { encoding: 'utf8' })).trim();
@@ -110,14 +138,18 @@ const checksumContent = `${sha256}  ${vsixFilename}\n`;
 fs.writeFileSync(path.join(workspaceRoot, 'checksums.txt'), checksumContent);
 console.log(`✅ checksums.txt written successfully.`);
 
-// 9. Write Provenance Data
+// 9. Write Provenance Data (including canonical payload digest & toolchain versions)
+const contentDigest = computeCanonicalContentDigest(vsixEntries);
+const toolchain = collectToolchainVersions(workspaceRoot);
 const provenance = {
     version: version,
     tag: tag,
     vsixName: vsixFilename,
     sha256: sha256,
-    commit: commitSha
+    contentDigest: contentDigest,
+    commit: commitSha,
+    toolchain: toolchain
 };
 
 fs.writeFileSync(path.join(workspaceRoot, 'provenance.json'), JSON.stringify(provenance, null, 2));
-console.log(`✅ provenance.json written successfully.`);
+console.log(`✅ provenance.json written successfully (contentDigest=${contentDigest}).`);

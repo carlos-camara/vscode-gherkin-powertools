@@ -1,12 +1,73 @@
 import * as vscode from 'vscode';
-import { SymbolCache, interpolateOutlineStepText } from './cache';
+import { SymbolCache, resolveOutlineStepWithMatcher } from './cache';
 import { dialectService } from './dialect';
 import { astRepository } from './ast';
 import type { Step } from '@cucumber/messages';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { WorkspaceGraph } from './graph';
-import { RuleDiagnostic, diagnosticRegistry } from './rules';
+import { RuleDiagnostic, RULES_REGISTRY, diagnosticRegistry, getRuleSeverity, resolveRuleOverride } from './rules';
+import { SuppressionEngine } from './suppressions';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
+import { logger } from './logger';
+import {
+    buildFeatureUncertainStepMessage,
+    describeUnsupportedMatcher
+} from './unsupportedMatcherDiagnostics';
+
+const COMMON_PROSE_WORDS = new Set([
+    // English articles, prepositions, pronouns, conjunctions, and common prose plurals
+    'the', 'an', 'in', 'as', 'so', 'at', 'on', 'to', 'of', 'or', 'if', 'is', 'it', 'we', 'be', 'by', 'no', 'for',
+    'all', 'are', 'can', 'may', 'per', 'via', 'this', 'that', 'with', 'from', 'into', 'where', 'while', 'what',
+    'rules', 'features', 'backgrounds', 'steps', 'users', 'system',
+    // Spanish common prose words (excludes exact Gherkin keywords like 'y', 'e', 'dado', 'cuando', 'entonces', 'pero')
+    'en', 'un', 'el', 'la', 'de', 'es', 'si', 'se', 'al', 'lo', 'su', 'ya', 'por', 'con', 'los', 'las', 'del',
+    'una', 'para', 'como', 'esta', 'este', 'reglas',
+    // French common prose words (excludes exact Gherkin keywords like 'et', 'soit', 'quand', 'alors', 'mais')
+    'le', 'les', 'des', 'une', 'du', 'au', 'ou', 'ce', 'ne', 'dans', 'pour', 'avec', 'sur', 'par',
+    // German common prose words (excludes exact Gherkin keywords like 'und', 'aber', 'wenn', 'dann')
+    'da', 'zu', 'am', 'im', 'ab', 'er', 'sie', 'wir', 'der', 'die', 'das', 'ein', 'eine', 'den', 'dem', 'des',
+    'mit', 'von', 'auf', 'aus', 'regeln'
+]);
+
+const PROSE_FOLLOWING_WORDS = new Set([
+    'is', 'are', 'was', 'were', 'has', 'have', 'can', 'may', 'will', 'should', 'must', 'of', 'for', 'about',
+    'on', 'in', 'to', 'with', 'details', 'information', 'notes', 'context', 'overview', 'usage', 'behavior',
+    'behaviour', 'description', 'es', 'son', 'de', 'del', 'para', 'sobre', 'en', 'est', 'sont', 'pour', 'ist', 'sind', 'für'
+]);
+
+function startsWithWholeKeyword(normalizedTrimmed: string, kwLower: string): boolean {
+    if (!kwLower) {
+        return false;
+    }
+    if (kwLower.endsWith("'")) {
+        return normalizedTrimmed.startsWith(kwLower);
+    }
+    if (!normalizedTrimmed.startsWith(kwLower)) {
+        return false;
+    }
+    if (normalizedTrimmed.length === kwLower.length) {
+        return true;
+    }
+    const nextChar = normalizedTrimmed[kwLower.length];
+    return nextChar === ' ' || nextChar === '\t' || nextChar === ':';
+}
+
+function looksLikeNarrativeBlockProse(trimmed: string, kwLower: string): boolean {
+    if (trimmed.length <= kwLower.length) {
+        return false;
+    }
+    const remainder = trimmed.slice(kwLower.length).trim();
+    if (!remainder || remainder.startsWith(':')) {
+        return false;
+    }
+    if (/[.!?]$/.test(remainder)) {
+        return true;
+    }
+    const nextWord = remainder.split(/\s+/)[0]?.toLowerCase() ?? '';
+    return PROSE_FOLLOWING_WORDS.has(nextWord);
+}
 
 type InvalidationReason =
     | { type: 'documentOpened', document: vscode.TextDocument }
@@ -28,7 +89,11 @@ export class GherkinLinter {
     private diagnosticCollection: vscode.DiagnosticCollection;
     private symbolCache: SymbolCache;
     private pendingRequests: Map<string, { timer?: NodeJS.Timeout, requestId: number }> = new Map();
+    private latestRequestIdByUri: Map<string, number> = new Map();
+    private latestVersionByUri: Map<string, number> = new Map();
+    private activeCancellationByUri: Map<string, vscode.CancellationTokenSource> = new Map();
     private nextRequestId: number = 0;
+    private globalGeneration: number = 0;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private workspaceGraph?: WorkspaceGraph;
@@ -36,6 +101,7 @@ export class GherkinLinter {
     private invalidationQueue: Map<string, InvalidationReason> = new Map();
     private flushDebounceTimer?: NodeJS.Timeout;
     private isFlushing = false;
+    private suppressionEnginesByRoot: Map<string, SuppressionEngine> = new Map();
 
     constructor(symbolCache: SymbolCache, private configService: ConfigurationService) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin');
@@ -54,7 +120,32 @@ export class GherkinLinter {
                 this.immediateInvalidation({ type: 'documentOpened', document: e.document });
             } else if (e.type === 'textDocumentChanged') {
                 this.queueInvalidation({ type: 'documentChanged', document: e.event.document });
+            } else if (e.type === 'featureFileDeleted') {
+                this.clearUri(e.uri);
+            } else if (e.type === 'filesCreated') {
+                if (e.hasStepFiles) {
+                    const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                    this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+                }
+            } else if (e.type === 'filesDeleted') {
+                for (const uri of e.files) {
+                    this.clearUnderRoot(uri);
+                }
+                const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+            } else if (e.type === 'filesRenamed') {
+                for (const { oldUri, newUri } of e.files) {
+                    this.clearUnderRoot(oldUri);
+                    this.clearUnderRoot(newUri);
+                }
+                const affected = vscode.workspace.textDocuments.map(d => d.uri);
+                this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+            } else if (e.type === 'textDocumentClosed') {
+                this.clearUri(e.document.uri);
             } else if (e.type === 'diagnosticsConfigChanged' || e.type === 'suppressionsChanged') {
+                if (e.type === 'suppressionsChanged') {
+                    this.suppressionEnginesByRoot.clear();
+                }
                 this.queueInvalidation({ type: 'configurationChanged', affectsLinter: true });
             } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
                 let affected: vscode.Uri[] | undefined = undefined;
@@ -69,93 +160,196 @@ export class GherkinLinter {
         });
     }
 
+    private cancelInFlightForUri(canonicalUri: string): void {
+        const active = this.activeCancellationByUri.get(canonicalUri);
+        if (active) {
+            this.activeCancellationByUri.delete(canonicalUri);
+            active.cancel();
+            active.dispose();
+        }
+    }
+
+    private cancelAllInFlight(): void {
+        for (const [key, cts] of Array.from(this.activeCancellationByUri.entries())) {
+            this.activeCancellationByUri.delete(key);
+            cts.cancel();
+            cts.dispose();
+        }
+    }
+
+    private bumpGlobalGeneration(): number {
+        this.globalGeneration++;
+        this.cancelAllInFlight();
+        return this.globalGeneration;
+    }
+
+    private deleteDiagnosticsByCanonical(uri: vscode.Uri, canonicalUri: string): void {
+        const urisToDelete: vscode.Uri[] = [];
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(existingUri => {
+                    if (ResourceIdentity.areEqual(existingUri, canonicalUri)) {
+                        urisToDelete.push(existingUri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
+            }
+        }
+        for (const existingUri of urisToDelete) {
+            this.diagnosticCollection.delete(existingUri);
+        }
+        this.diagnosticCollection.delete(uri);
+        for (const key of Array.from(diagnosticRegistry.keys())) {
+            if (ResourceIdentity.areEqual(key, canonicalUri)) {
+                diagnosticRegistry.delete(key);
+            }
+        }
+    }
+
     private queueInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-            this.invalidationQueue.set(reason.document.uri.toString(), reason);
+            if (reason.document.languageId !== 'feature' && reason.document.languageId !== 'gherkin') {
+                return;
+            }
+            const canonicalUri = ResourceIdentity.getCanonicalUriString(reason.document.uri);
+            // Immediately supersede and cancel any slower in-flight analysis for this URI
+            // so stale results cannot publish during the debounce window.
+            this.cancelInFlightForUri(canonicalUri);
+            this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+            if (reason.type === 'documentOpened') {
+                if (typeof reason.document.version === 'number') {
+                    this.latestVersionByUri.set(canonicalUri, reason.document.version);
+                } else {
+                    this.latestVersionByUri.delete(canonicalUri);
+                }
+            } else if (typeof reason.document.version === 'number') {
+                const prevVersion = this.latestVersionByUri.get(canonicalUri) ?? -Infinity;
+                if (reason.document.version > prevVersion) {
+                    this.latestVersionByUri.set(canonicalUri, reason.document.version);
+                }
+            }
+            const config = this.configService.getConfiguration(reason.document.uri);
+            if (!config.linter.enabled) {
+                this.clear(reason.document);
+                return;
+            }
+            this.invalidationQueue.set(canonicalUri, reason);
         } else if (reason.type === 'configurationChanged') {
+            this.bumpGlobalGeneration();
             this.invalidationQueue.set(`config:global`, reason);
         } else if (reason.type === 'stepDefinitionsUpdated') {
+            this.bumpGlobalGeneration();
             this.invalidationQueue.set('stepDefs', reason);
         }
 
         if (this.flushDebounceTimer) {
             clearTimeout(this.flushDebounceTimer);
         }
-        this.flushDebounceTimer = setTimeout(() => this.flush(), 250);
+        this.flushDebounceTimer = setTimeout(() => {
+            this.flushDebounceTimer = undefined;
+            void this.flush();
+        }, 250);
     }
 
     private immediateInvalidation(reason: InvalidationReason) {
+        if (this.disposed) {
+            return;
+        }
         this.queueInvalidation(reason);
-        if (this.flushDebounceTimer) clearTimeout(this.flushDebounceTimer);
-        this.flush();
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        void this.flush();
     }
 
     private async flush(): Promise<LinterMetrics | undefined> {
-        if (this.isFlushing || this.invalidationQueue.size === 0) return;
+        if (this.disposed || this.isFlushing || this.invalidationQueue.size === 0) return;
         this.isFlushing = true;
         const startTime = Date.now();
+        let metrics: LinterMetrics;
 
-        const reasons = Array.from(this.invalidationQueue.values());
-        this.invalidationQueue.clear();
+        try {
+            const reasons = Array.from(this.invalidationQueue.values());
+            this.invalidationQueue.clear();
 
-        let candidates = new Map<string, vscode.TextDocument>();
-        let globalConfigChanged = false;
-        let stepDefsChanged = false;
+            let candidates = new Map<string, vscode.TextDocument>();
+            let globalConfigChanged = false;
+            let stepDefsChanged = false;
 
-        for (const reason of reasons) {
-            if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
-                candidates.set(reason.document.uri.toString(), reason.document);
-            } else if (reason.type === 'configurationChanged') {
-                globalConfigChanged = true;
-            } else if (reason.type === 'stepDefinitionsUpdated') {
-                stepDefsChanged = true;
-            }
-        }
-
-        if (globalConfigChanged || stepDefsChanged) {
-            // Add all open feature documents as candidates
-            vscode.workspace.textDocuments.forEach(doc => {
-                if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
-                    candidates.set(doc.uri.toString(), doc);
+            for (const reason of reasons) {
+                if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
+                    candidates.set(ResourceIdentity.getCanonicalUriString(reason.document.uri), reason.document);
+                } else if (reason.type === 'configurationChanged') {
+                    globalConfigChanged = true;
+                } else if (reason.type === 'stepDefinitionsUpdated') {
+                    stepDefsChanged = true;
                 }
-            });
-        }
-
-        const metrics: LinterMetrics = {
-            candidateDocs: candidates.size,
-            lintedDocs: 0,
-            skippedDocs: 0,
-            elapsedTimeMs: 0
-        };
-
-        // Limit concurrency to 5
-        const limit = 5;
-        const activePromises = new Set<Promise<void>>();
-
-        for (const doc of candidates.values()) {
-            const config = this.configService.getConfiguration(doc.uri);
-            if (!config.linter.enabled) {
-                this.clear(doc);
-                metrics.skippedDocs++;
-                continue;
             }
 
-            const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
-                metrics.lintedDocs++;
-            }).finally(() => {
-                activePromises.delete(p);
-            });
-            activePromises.add(p);
+            if (globalConfigChanged || stepDefsChanged) {
+                // Add all open feature documents as candidates
+                vscode.workspace.textDocuments.forEach(doc => {
+                    if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
+                        candidates.set(ResourceIdentity.getCanonicalUriString(doc.uri), doc);
+                    }
+                });
+            }
 
-            if (activePromises.size >= limit) {
-                await Promise.race(activePromises);
+            metrics = {
+                candidateDocs: candidates.size,
+                lintedDocs: 0,
+                skippedDocs: 0,
+                elapsedTimeMs: 0
+            };
+
+            // Limit concurrency to 5
+            const limit = 5;
+            const activePromises = new Set<Promise<void>>();
+
+            for (const doc of candidates.values()) {
+                if (this.disposed) {
+                    break;
+                }
+                if (doc.isClosed) {
+                    metrics.skippedDocs++;
+                    continue;
+                }
+                const config = this.configService.getConfiguration(doc.uri);
+                if (!config.linter.enabled) {
+                    this.clear(doc);
+                    metrics.skippedDocs++;
+                    continue;
+                }
+
+                const p = this.lint(doc, ++this.nextRequestId, doc.version).then(() => {
+                    metrics.lintedDocs++;
+                }).catch(err => {
+                    metrics.skippedDocs++;
+                    logger.error(`GherkinLinter: Error linting ${doc.uri.toString()}:`, err);
+                }).finally(() => {
+                    activePromises.delete(p);
+                });
+                activePromises.add(p);
+
+                if (activePromises.size >= limit) {
+                    await Promise.race(activePromises);
+                }
+            }
+
+            await Promise.all(activePromises);
+            metrics.elapsedTimeMs = Date.now() - startTime;
+        } finally {
+            this.isFlushing = false;
+            // Drain any invalidations that arrived while this flush was running so the final state is never lost
+            if (!this.disposed && this.invalidationQueue.size > 0 && !this.flushDebounceTimer) {
+                void this.flush();
             }
         }
-
-        await Promise.all(activePromises);
-
-        metrics.elapsedTimeMs = Date.now() - startTime;
-        this.isFlushing = false;
 
         // Output metrics for observability
         process.stdout.write(`\n--- LINTER FLUSH METRICS: candidates=${metrics.candidateDocs}, linted=${metrics.lintedDocs}, skipped=${metrics.skippedDocs}, time=${metrics.elapsedTimeMs}ms ---\n`);
@@ -175,10 +369,33 @@ export class GherkinLinter {
      * @param document The VS Code text document to lint.
      * @param requestId The execution request ID to track stale runs.
      * @param version The document version at the time of the request.
+     * @param isExplicitCommand Whether invoked explicitly by a user command.
+     * @param cancellationToken Optional external cancellation token.
      */
-    public async lint(document: vscode.TextDocument, requestId: number = ++this.nextRequestId, version: number = document.version, isExplicitCommand: boolean = false) {
+    public async lint(
+        document: vscode.TextDocument,
+        requestId: number = ++this.nextRequestId,
+        version: number = document.version,
+        isExplicitCommand: boolean = false,
+        cancellationToken?: vscode.CancellationToken
+    ) {
+        if (this.disposed || document.isClosed || cancellationToken?.isCancellationRequested) {
+            return;
+        }
         if (document.languageId !== 'feature' && document.languageId !== 'gherkin') {
             return;
+        }
+
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        const prevLatest = this.latestRequestIdByUri.get(canonicalUri) ?? 0;
+        if (requestId < prevLatest) {
+            return;
+        }
+        if (typeof version === 'number') {
+            const latestSeenVersion = this.latestVersionByUri.get(canonicalUri);
+            if (latestSeenVersion !== undefined && version < latestSeenVersion) {
+                return;
+            }
         }
 
         const config = this.configService.getConfiguration(document.uri);
@@ -190,14 +407,66 @@ export class GherkinLinter {
             return;
         }
 
-        const dialect = dialectService.getDialect(document);
-        const { document: gherkinDocument, errors } = await astRepository.getAST(document);
+        if (typeof document.version === 'number' && document.version !== version) {
+            return;
+        }
+
+        this.latestRequestIdByUri.set(canonicalUri, requestId);
+        if (typeof version === 'number') {
+            this.latestVersionByUri.set(canonicalUri, version);
+        }
+
+        // Cancel any older in-flight lint execution for this URI
+        this.cancelInFlightForUri(canonicalUri);
+        const runCts = new vscode.CancellationTokenSource();
+        this.activeCancellationByUri.set(canonicalUri, runCts);
+
+        const startGlobalGen = this.globalGeneration;
+        const startSymbolCacheGen = this.symbolCache.getGeneration();
+
+        const isStale = (): boolean => {
+            if (
+                this.disposed ||
+                document.isClosed ||
+                runCts.token.isCancellationRequested ||
+                cancellationToken?.isCancellationRequested ||
+                document.version !== version ||
+                this.globalGeneration !== startGlobalGen ||
+                this.latestRequestIdByUri.get(canonicalUri) !== requestId
+            ) {
+                return true;
+            }
+            if (typeof version === 'number') {
+                const latestSeenVersion = this.latestVersionByUri.get(canonicalUri);
+                if (latestSeenVersion !== undefined && latestSeenVersion > version) {
+                    return true;
+                }
+            }
+            const pending = this.pendingRequests.get(document.uri.toString());
+            if (pending && pending.requestId !== requestId) {
+                return true;
+            }
+            return false;
+        };
+
+        try {
+            if (isStale()) {
+                return;
+            }
+
+            const dialect = dialectService.getDialect(document);
+            const { document: gherkinDocument, errors } = await astRepository.getAST(document);
+
+            if (isStale()) {
+                return;
+            }
 
         if (errors && errors.length > 0) {
             // Error handling below
         }
 
         const diagnostics: vscode.Diagnostic[] = [];
+        const { allLines: docStringLines, bodyLines: docStringBodyLines } = this.collectDocStringLines(document);
         let hasFatalSyntaxError = false;
 
         for (const error of errors) {
@@ -234,11 +503,18 @@ export class GherkinLinter {
                             isLocallyValid = true;
                         } else if (sKeywords.some(kw => gotText.startsWith(kw + ' ') || gotText === kw)) {
                             isLocallyValid = true;
-                        } else if (gotText.trim().startsWith('|') || gotText.trim().startsWith('"""') || gotText.trim().startsWith("'''") || gotText.trim().startsWith('@') || gotText.trim().startsWith('#')) {
+                        } else if (
+                            gotText.trim().startsWith('|') ||
+                            gotText.trim().startsWith('"""') ||
+                            gotText.trim().startsWith("'''") ||
+                            gotText.trim().startsWith('```') ||
+                            gotText.trim().startsWith('@') ||
+                            gotText.trim().startsWith('#')
+                        ) {
                             isLocallyValid = true;
                         }
 
-                        if (hasFatalSyntaxError && isLocallyValid) {
+                        if (hasFatalSyntaxError && (isLocallyValid || docStringBodyLines.has(lineIndex))) {
                             continue;
                         }
 
@@ -262,7 +538,7 @@ export class GherkinLinter {
                                 const scenarioKeyword = dialect?.scenario?.[0] || 'Scenario';
                                 message = `'${startsWithBlockKeyword}:' is not allowed in this context. Did you mean '${scenarioKeyword}:'?`;
                                 suggestedEdit = scenarioKeyword + ':';
-                                const firstNonWhitespace = lineText.search(/\\S/);
+                                const firstNonWhitespace = lineText.search(/\S/);
                                 startChar = firstNonWhitespace !== -1 ? firstNonWhitespace : 0;
                                 endChar = startChar + startsWithBlockKeyword.length + 1; // Cover the colon too
                             } else {
@@ -280,28 +556,30 @@ export class GherkinLinter {
 
                             let prefixMatch = '';
 
-                            for (const kw of validKeywords) {
-                                const normalizedKw = kw.toLowerCase();
+                            if (!COMMON_PROSE_WORDS.has(normalizedFirst)) {
+                                for (const kw of validKeywords) {
+                                    const normalizedKw = kw.toLowerCase();
 
-                                // Direct prefix match (e.g. 'whe' -> 'When', 'give' -> 'Given')
-                                if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
-                                    if (!prefixMatch || kw.length < prefixMatch.length) {
-                                        prefixMatch = kw;
+                                    // Direct prefix match (e.g. 'whe' -> 'When', 'give' -> 'Given')
+                                    if (normalizedFirst.length >= 3 && normalizedKw.startsWith(normalizedFirst)) {
+                                        if (!prefixMatch || kw.length < prefixMatch.length) {
+                                            prefixMatch = kw;
+                                        }
                                     }
-                                }
 
-                                // Typo match (e.g. 'Givn' -> 'Given')
-                                const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
-                                // Allow up to 2 typos for longer words, 1 typo for medium words, 0 for short words
-                                const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
-                                if (dist < lowestDistance && dist <= threshold) {
-                                    lowestDistance = dist;
-                                    bestMatch = kw;
-                                } else if (dist === lowestDistance && dist <= threshold) {
-                                    const currentLenDiff = Math.abs(normalizedFirst.length - bestMatch.length);
-                                    const newLenDiff = Math.abs(normalizedFirst.length - normalizedKw.length);
-                                    if (newLenDiff < currentLenDiff) {
+                                    // Typo match (e.g. 'Givn' -> 'Given')
+                                    const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
+                                    // Allow up to 2 typos for longer words, 1 typo for medium words, 0 for short words
+                                    const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
+                                    if (dist < lowestDistance && dist <= threshold) {
+                                        lowestDistance = dist;
                                         bestMatch = kw;
+                                    } else if (dist === lowestDistance && dist <= threshold) {
+                                        const currentLenDiff = Math.abs(normalizedFirst.length - bestMatch.length);
+                                        const newLenDiff = Math.abs(normalizedFirst.length - normalizedKw.length);
+                                        if (newLenDiff < currentLenDiff) {
+                                            bestMatch = kw;
+                                        }
                                     }
                                 }
                             }
@@ -407,27 +685,39 @@ export class GherkinLinter {
 
             const blockKeywords = dialectService.getBlockKeywords(dialect);
 
-            this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+            this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'feature');
             if (gherkinDocument.feature.children) {
                 for (const child of gherkinDocument.feature.children) {
+                    if (isStale()) {
+                        return;
+                    }
                     if (child.rule) {
-                        this.checkDescription(child.rule, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                        this.checkDescription(child.rule, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'rule');
                         if (child.rule.children) {
                             for (const ruleChild of child.rule.children) {
+                                if (isStale()) {
+                                    return;
+                                }
                                 const ruleScenario = ruleChild.scenario || ruleChild.background;
                                 if (ruleScenario) {
-                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario);
+                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario, isStale);
+                                    if (isStale()) {
+                                        return;
+                                    }
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
-                                    this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                                    this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');
                                 }
                             }
                         }
                     } else {
                         const scenario = child.scenario || child.background;
                         if (scenario) {
-                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario);
+                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario, isStale);
+                            if (isStale()) {
+                                return;
+                            }
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
-                            this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect);
+                            this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');
                         }
                     }
                 }
@@ -436,50 +726,68 @@ export class GherkinLinter {
             // If the document failed to parse (e.g. because of a syntax error like 'Whe'),
             // the AST is null and we can't detect scenario-with-examples via AST.
             // Let's do a fallback text scan just for this specific semantic error.
-            this.fallbackCheckScenarioExamples(document, diagnostics, dialect);
+            this.fallbackCheckScenarioExamples(document, diagnostics, dialect, docStringLines);
         }
 
-        // Always run the fallback misspelled keyword check because Gherkin's forgiving parser
-        // often swallows misspelled keywords (like 'Whn') into scenario descriptions without throwing a parse error.
-        this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect);
+        // Only run the document-wide fallback keyword scanner when parsing failed or produced errors;
+        // for cleanly parsed documents, checkDescription already validates description lines with node context.
+        if (!gherkinDocument?.feature || errors.length > 0) {
+            this.fallbackCheckMisspelledKeywords(document, diagnostics, dialect, docStringLines);
+        }
 
-        // Before publishing, verify we are still the most recent request for this document,
-        // and the document hasn't been modified or closed during our async parse.
-        if (document.isClosed || document.version !== version) {
-            process.stdout.write(`\n--- LINTER ABORT: version mismatch or closed. doc=${document.uri.toString()} ---\n`);
+        // Before publishing, verify we are still the most recent request/generation/version
+        // and the document has not been modified, closed, deleted, cancelled, or superseded.
+        if (isStale()) {
+            process.stdout.write(`\n--- LINTER ABORT: stale or cancelled analysis. doc=${document.uri.toString()} ---\n`);
             return;
         }
 
-        const uriStr = document.uri.toString();
-        const pending = this.pendingRequests.get(uriStr);
-        if (pending && pending.requestId !== requestId) {
-            process.stdout.write(`\n--- LINTER ABORT: pending request mismatch. doc=${document.uri.toString()} ---\n`);
+        // If SymbolCache changed while this lint pass was in flight, discard outdated step
+        // diagnostics and schedule one converging re-check instead of flashing stale results.
+        if (this.symbolCache.getGeneration() !== startSymbolCacheGen) {
+            if (!this.disposed && !document.isClosed) {
+                this.queueInvalidation({ type: 'documentChanged', document });
+            }
             return;
         }
+
+        const suppressionEngine = this.getSuppressionEngineForUri(document.uri);
         let finalDiagnostics: vscode.Diagnostic[] = [];
 
         for (const d of diagnostics) {
             const ruleCode = d.code as string;
 
-            // syntax-error is always an error, cannot be disabled
+            // syntax-error is always an error, cannot be disabled or suppressed
             if (ruleCode === 'syntax-error') {
                 finalDiagnostics.push(d);
                 continue;
             }
 
-            const severityStr = config.rules[ruleCode];
-            if (severityStr === 'off') {
+            const rawRuleConfig = resolveRuleOverride(config.rules, ruleCode);
+            const effectiveSeverity =
+                getRuleSeverity(rawRuleConfig) ??
+                RULES_REGISTRY[ruleCode]?.defaultSeverity;
+
+            if (effectiveSeverity === 'off') {
                 continue;
             }
-
-            if (severityStr === 'warning') {
+            if (effectiveSeverity === 'warning') {
                 d.severity = vscode.DiagnosticSeverity.Warning;
-            } else if (severityStr === 'info') {
+            } else if (effectiveSeverity === 'info') {
                 d.severity = vscode.DiagnosticSeverity.Information;
-            } else if (severityStr === 'hint') {
+            } else if (effectiveSeverity === 'hint') {
                 d.severity = vscode.DiagnosticSeverity.Hint;
-            } else {
+            } else if (effectiveSeverity === 'error') {
                 d.severity = vscode.DiagnosticSeverity.Error;
+            }
+
+            if (suppressionEngine) {
+                const payload = d instanceof RuleDiagnostic ? d.actionPayload : undefined;
+                const scopeType = payload?.scopeType ?? (payload?.stepText ? 'step' : undefined);
+                const scopeValue = payload?.scopeValue ?? payload?.stepText;
+                if (suppressionEngine.isSuppressed(ruleCode, document.uri, scopeType, scopeValue)) {
+                    continue;
+                }
             }
 
             finalDiagnostics.push(d);
@@ -487,9 +795,45 @@ export class GherkinLinter {
 
         diagnosticRegistry.set(document.uri.toString(), finalDiagnostics as RuleDiagnostic[]);
         this.diagnosticCollection.set(document.uri, finalDiagnostics);
+        } finally {
+            if (this.activeCancellationByUri.get(canonicalUri) === runCts) {
+                this.activeCancellationByUri.delete(canonicalUri);
+            }
+            runCts.dispose();
+        }
     }
 
-    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private collectDocStringLines(document: vscode.TextDocument): { allLines: Set<number>; bodyLines: Set<number> } {
+        const allLines = new Set<number>();
+        const bodyLines = new Set<number>();
+        let openDelimiter: '"""' | "'''" | '```' | null = null;
+
+        for (let i = 0; i < document.lineCount; i++) {
+            const trimmed = document.lineAt(i).text.trim();
+            if (openDelimiter === null) {
+                if (trimmed.startsWith('"""')) {
+                    openDelimiter = '"""';
+                    allLines.add(i);
+                } else if (trimmed.startsWith('```')) {
+                    openDelimiter = '```';
+                    allLines.add(i);
+                } else if (trimmed.startsWith("'''")) {
+                    openDelimiter = "'''";
+                    allLines.add(i);
+                }
+            } else if (trimmed === openDelimiter) {
+                allLines.add(i);
+                openDelimiter = null;
+            } else {
+                allLines.add(i);
+                bodyLines.add(i);
+            }
+        }
+
+        return { allLines, bodyLines };
+    }
+
+    private fallbackCheckScenarioExamples(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
         let currentScenarioLine = -1;
         let currentScenarioStartChar = -1;
 
@@ -499,6 +843,7 @@ export class GherkinLinter {
         const otherBlockKeywords = [...dialect.feature, ...dialect.background, ...dialect.rule].map((k: string) => k.trim());
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
 
@@ -522,7 +867,7 @@ export class GherkinLinter {
                 if (currentScenarioLine !== -1) {
                     const matchKeyword = scenarioKeywords.find((k: string) => document.lineAt(currentScenarioLine).text.trim().startsWith(k + ':')) || scenarioKeywords[0] || 'Scenario';
                     const examplesKeyword = examplesKeywords.find((k: string) => trimmed.startsWith(k + ':')) || examplesKeywords[0] || 'Examples';
-                    const outlineKeyword = scenarioOutlineKeywords[0] || 'Scenario Outline';
+                    const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
                     const range = new vscode.Range(
                         currentScenarioLine,
@@ -535,7 +880,8 @@ export class GherkinLinter {
                         `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                         vscode.DiagnosticSeverity.Error,
                         'scenario-with-examples',
-                        document.version
+                        document.version,
+                        { replacementText: outlineKeyword }
                     );
                     diagnostic.source = 'Gherkin Semantic';
                     diagnostics.push(diagnostic);
@@ -546,48 +892,49 @@ export class GherkinLinter {
         }
     }
 
-    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any) {
+    private fallbackCheckMisspelledKeywords(document: vscode.TextDocument, diagnostics: vscode.Diagnostic[], dialect: any, docStringLines: Set<number>) {
+        const rawStepKeywords = dialectService.getStepKeywords(dialect);
         const expectedKeywords = [...dialect.given, ...dialect.when, ...dialect.then, ...dialect.and, ...dialect.but, ...dialect.examples, ...dialect.scenario, ...dialect.scenarioOutline, ...dialect.background, ...dialect.feature, ...dialect.rule].map((k: string) => k.trim());
         const blockKeywords = dialectService.getBlockKeywords(dialect);
-        let insideDocString = false;
-        let docStringDelimiter = '';
 
         for (let i = 0; i < document.lineCount; i++) {
+            if (docStringLines.has(i)) continue;
             const line = document.lineAt(i).text;
             const trimmed = line.trim();
             if (!trimmed || trimmed.startsWith('#')) continue;
-
-            if (trimmed.startsWith('"""') || trimmed.startsWith("'''")) {
-                const delimiter = trimmed.startsWith('"""') ? '"""' : "'''";
-                if (!insideDocString) {
-                    insideDocString = true;
-                    docStringDelimiter = delimiter;
-                } else if (trimmed.startsWith(docStringDelimiter)) {
-                    insideDocString = false;
-                }
-                continue;
-            }
-
-            if (insideDocString) continue;
 
             if (trimmed.startsWith('|') || trimmed.startsWith('@')) continue;
 
             const firstWord = trimmed.split(/\s+/)[0];
 
+            // Match single-word, multi-word (e.g. "Dado que ", "Gegeben sei ", "Esquema del escenario:"),
+            // and elided/apostrophe keywords (e.g. French "Lorsqu'", "Et qu'") from the active dialect.
+            const matchesBlockKeyword = blockKeywords.some(k => trimmed.startsWith(k + ':'));
+            const matchesStepKeyword = rawStepKeywords.some(k => {
+                if (k.endsWith("'") || k.endsWith(' ')) {
+                    return trimmed.startsWith(k);
+                }
+                return trimmed === k || trimmed.startsWith(k + ' ');
+            });
+
             // If it already exactly matches a valid keyword (with or without colon for blocks), it's either correct or will be flagged by syntax parser.
-            if (expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
+            if (matchesBlockKeyword || matchesStepKeyword || expectedKeywords.includes(firstWord) || expectedKeywords.some((k: string) => firstWord === k + ':')) {
+                continue;
+            }
+
+            const normalizedFirst = firstWord.toLowerCase();
+            const normalizedTrimmed = trimmed.toLowerCase();
+            if (COMMON_PROSE_WORDS.has(normalizedFirst)) {
                 continue;
             }
 
             let bestMatch = '';
             let lowestDistance = 999;
-            const normalizedFirst = firstWord.toLowerCase();
-            const normalizedTrimmed = trimmed.toLowerCase();
 
             const sortedKeywords = [...expectedKeywords].sort((a, b) => b.length - a.length);
 
             for (const kw of sortedKeywords) {
-                if (normalizedTrimmed.startsWith(kw.toLowerCase())) {
+                if (startsWithWholeKeyword(normalizedTrimmed, kw.toLowerCase())) {
                     bestMatch = kw;
                     break;
                 }
@@ -597,7 +944,7 @@ export class GherkinLinter {
                 let prefixMatch = '';
                 for (const kw of sortedKeywords) {
                     const normalizedKw = kw.toLowerCase();
-                    if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
+                    if (normalizedFirst.length >= 3 && normalizedKw.startsWith(normalizedFirst)) {
                         if (!prefixMatch || kw.length < prefixMatch.length) {
                             prefixMatch = kw;
                         }
@@ -632,7 +979,7 @@ export class GherkinLinter {
                 let message = '';
                 let suggestedEdit = '';
 
-                const isExactMatch = normalizedTrimmed.startsWith(bestMatch.toLowerCase());
+                const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
 
                 if (isExactMatch || normalizedFirst === bestMatch.toLowerCase()) {
                     if (isBlockKeyword) {
@@ -699,7 +1046,15 @@ export class GherkinLinter {
         }
     }
 
-    private checkDescription(node: any, diagnostics: vscode.Diagnostic[], document: vscode.TextDocument, expectedKeywords: string[], blockKeywords: string[], dialect: any) {
+    private checkDescription(
+        node: any,
+        diagnostics: vscode.Diagnostic[],
+        document: vscode.TextDocument,
+        expectedKeywords: string[],
+        blockKeywords: string[],
+        dialect: any,
+        nodeKind: 'feature' | 'rule' | 'scenario' = 'scenario'
+    ) {
         if (!node || !node.description) return;
 
         const descLines = node.description.split('\n');
@@ -722,30 +1077,32 @@ export class GherkinLinter {
                 }
 
                 const firstWord = trimmed.split(/\s+/)[0];
-
-                let bestMatch = '';
-                let lowestDistance = 999;
                 const normalizedFirst = firstWord.toLowerCase();
                 const normalizedTrimmed = trimmed.toLowerCase();
 
-                const sortedKeywords = [...expectedKeywords].sort((a, b) => b.length - a.length);
+                if (COMMON_PROSE_WORDS.has(normalizedFirst)) {
+                    currentLineIdx++;
+                    continue;
+                }
+
+                let bestMatch = '';
+                let lowestDistance = 999;
+
+                const candidateKeywords = (nodeKind === 'feature' || nodeKind === 'rule')
+                    ? blockKeywords
+                    : expectedKeywords;
+                const sortedKeywords = [...candidateKeywords].sort((a, b) => b.length - a.length);
 
                 for (const kw of sortedKeywords) {
-                    if (normalizedTrimmed.startsWith(kw.toLowerCase())) {
+                    if (startsWithWholeKeyword(normalizedTrimmed, kw.toLowerCase())) {
                         bestMatch = kw;
                         break;
                     }
                 }
 
                 if (!bestMatch) {
-                    let prefixMatch = '';
                     for (const kw of sortedKeywords) {
                         const normalizedKw = kw.toLowerCase();
-                        if (normalizedFirst.length >= 2 && normalizedKw.startsWith(normalizedFirst)) {
-                            if (!prefixMatch || kw.length < prefixMatch.length) {
-                                prefixMatch = kw;
-                            }
-                        }
                         const dist = getLevenshteinDistance(normalizedFirst, normalizedKw);
                         const threshold = normalizedKw.length <= 3 ? 0 : (normalizedKw.length <= 5 ? 1 : 2);
                         if (dist < lowestDistance && dist <= threshold) {
@@ -771,8 +1128,17 @@ export class GherkinLinter {
                     let message = `Misspelled or incomplete keyword: '${firstWord}'. Did you mean '${bestMatch}'?`;
                     let suggestedEdit = bestMatch;
 
-                    const isExactMatch = normalizedTrimmed.startsWith(bestMatch.toLowerCase());
+                    const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
                     const isBlockKeyword = blockKeywords.includes(bestMatch);
+
+                    if (
+                        isBlockKeyword &&
+                        (nodeKind === 'feature' || nodeKind === 'rule') &&
+                        looksLikeNarrativeBlockProse(trimmed, bestMatch.toLowerCase())
+                    ) {
+                        currentLineIdx++;
+                        continue;
+                    }
 
                     if (isExactMatch || normalizedFirst === bestMatch.toLowerCase()) {
                         if (isBlockKeyword) {
@@ -863,7 +1229,7 @@ export class GherkinLinter {
 
             const matchKeyword = scenario.keyword.trim();
             const examplesKeyword = examplesKeywords[0] || 'Examples';
-            const outlineKeyword = dialect.scenarioOutline[0]?.trim() || 'Scenario Outline';
+            const outlineKeyword = dialectService.getPrimaryBlockKeyword(dialect, 'scenarioOutline');
 
             const range = new vscode.Range(lineIndex, startChar, lineIndex, endChar);
             const diagnostic = new RuleDiagnostic(
@@ -871,7 +1237,8 @@ export class GherkinLinter {
                 `A '${matchKeyword}' cannot have '${examplesKeyword}'. Use '${outlineKeyword}' instead.`,
                 vscode.DiagnosticSeverity.Error,
                 'scenario-with-examples',
-                document.version
+                document.version,
+                { replacementText: outlineKeyword }
             );
             diagnostic.source = 'Gherkin Semantic';
             diagnostics.push(diagnostic);
@@ -1085,43 +1452,100 @@ export class GherkinLinter {
         steps: readonly Step[],
         diagnostics: vscode.Diagnostic[],
         document: vscode.TextDocument,
-        scenario?: any
+        scenario?: any,
+        isStale?: () => boolean
     ) {
-        if (this.symbolCache.state !== 'ready') {
+        const cacheState = this.symbolCache.state;
+        if (cacheState !== 'ready' && cacheState !== 'failed') {
             return;
         }
+        const isCacheIncomplete = cacheState === 'failed';
         let currentContext: 'given' | 'when' | 'then' | 'step' = 'step';
         const dialect = dialectService.getDialect(document);
 
         for (const step of steps) {
+            if (isStale?.()) {
+                return;
+            }
             const stepText = step.text.trim();
-            const matchText = interpolateOutlineStepText(stepText, scenario);
             const keyword = step.keyword ? step.keyword.trim() : '';
 
             currentContext = dialectService.resolveKeywordSemanticType(keyword, dialect, currentContext);
             const semanticType = currentContext;
 
-            const defs = await this.symbolCache.getStepDefinitions(matchText, semanticType);
-            if (defs.length !== 1) {
+            if (isCacheIncomplete) {
                 const lineIndex = Math.max(0, step.location.line - 1);
                 const lineText = document.lineAt(lineIndex).text;
-
-                // Highlight just the step text (after the keyword)
                 let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
-
-                // Adjust start character to skip keyword and following space if possible
                 const textIndex = lineText.indexOf(stepText, startChar);
                 if (textIndex !== -1) {
                     startChar = textIndex;
                 }
-
                 const endChar = startChar + stepText.length;
                 const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    buildFeatureUncertainStepMessage({
+                        stepText,
+                        unsupportedDefs: [],
+                        incompleteCacheAnalysis: true
+                    }),
+                    vscode.DiagnosticSeverity.Information,
+                    'unsupported-step-matcher',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+                continue;
+            }
 
+            const resolution = await resolveOutlineStepWithMatcher(
+                stepText,
+                semanticType,
+                (rendered, sem) => this.symbolCache.getStepDefinitions(rendered, sem, document.uri),
+                scenario
+            );
+            if (isStale?.()) {
+                return;
+            }
+
+            const lineIndex = Math.max(0, step.location.line - 1);
+            const lineText = document.lineAt(lineIndex).text;
+
+            // Highlight just the step text (after the keyword)
+            let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+            const textIndex = lineText.indexOf(stepText, startChar);
+            if (textIndex !== -1) {
+                startChar = textIndex;
+            }
+            const endChar = startChar + stepText.length;
+            const range = new vscode.Range(lineIndex, startChar, lineIndex, Math.max(startChar + 1, endChar));
+
+            const unsupportedInScope = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+                ? await this.symbolCache.getUnsupportedStepDefinitions(semanticType, document.uri)
+                : [];
+            if (isStale?.()) {
+                return;
+            }
+
+            const buildUnsupportedRelatedInfo = () =>
+                unsupportedInScope.slice(0, 5).map(def => {
+                    const diagnosis = describeUnsupportedMatcher(def);
+                    return new vscode.DiagnosticRelatedInformation(
+                        new vscode.Location(def.uri, def.decoratorRange),
+                        `@${def.type} (${diagnosis.shortLabel}): ${diagnosis.explanation}`
+                    );
+                });
+
+            if (resolution.rowOutcomes.length === 0) {
+                const defs = resolution.uniqueDefinitions;
                 if (defs.length === 0) {
                     let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     if (semanticType !== 'step') {
-                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(matchText, 'step');
+                        const anyTypeDefs = await this.symbolCache.getStepDefinitions(stepText, 'step', document.uri);
+                        if (isStale?.()) {
+                            return;
+                        }
                         matchingOtherTypes = Array.from(
                             new Set(
                                 anyTypeDefs
@@ -1130,10 +1554,112 @@ export class GherkinLinter {
                             )
                         );
                     }
+                    if (unsupportedInScope.length > 0 || isCacheIncomplete) {
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            buildFeatureUncertainStepMessage({
+                                stepText,
+                                unsupportedDefs: unsupportedInScope,
+                                matchingOtherTypes,
+                                incompleteCacheAnalysis: isCacheIncomplete
+                            }),
+                            vscode.DiagnosticSeverity.Information,
+                            'unsupported-step-matcher',
+                            document.version
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        if (unsupportedInScope.length > 0) {
+                            diagnostic.relatedInformation = buildUnsupportedRelatedInfo();
+                        }
+                        diagnostics.push(diagnostic);
+                    } else {
+                        const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                        const message = matchingOtherTypes.length > 0
+                            ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                            : `⚠️ Undefined step: "${stepText}"`;
+                        const diagnostic = new RuleDiagnostic(
+                            range,
+                            message,
+                            vscode.DiagnosticSeverity.Warning,
+                            'undefined-step',
+                            document.version,
+                            {
+                                stepText,
+                                stepKeyword: keyword,
+                                ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                            }
+                        );
+                        diagnostic.source = 'Gherkin Definition';
+                        diagnostics.push(diagnostic);
+                    }
+                } else if (defs.length > 1) {
+                    const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        `⚠️ Ambiguous step: matches multiple definitions (${patterns})`,
+                        vscode.DiagnosticSeverity.Warning,
+                        'ambiguous-step',
+                        document.version
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    diagnostics.push(diagnostic);
+                }
+                continue;
+            }
+
+            // Scenario Outline with expanded Examples rows: preserve row-level outcomes across all blocks
+            const evaluatedCount = resolution.expansion.evaluatedRowCount;
+            if (resolution.unresolvedRowCount > 0) {
+                const firstUnresolved = resolution.rowOutcomes.find(o => o.status === 'unresolved');
+                const sampleText = firstUnresolved?.renderedText ?? stepText;
+                const sampleLine = firstUnresolved?.row.line;
+                let matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                if (semanticType !== 'step' && firstUnresolved) {
+                    const anyTypeDefs = await this.symbolCache.getStepDefinitions(firstUnresolved.renderedText, 'step', document.uri);
+                    if (isStale?.()) {
+                        return;
+                    }
+                    matchingOtherTypes = Array.from(
+                        new Set(
+                            anyTypeDefs
+                                .map(d => d.type)
+                                .filter((t): t is 'given' | 'when' | 'then' => t !== 'step' && t !== semanticType)
+                        )
+                    );
+                }
+                const locationHint = sampleLine ? `line ${sampleLine}: ` : '';
+                if (unsupportedInScope.length > 0 || isCacheIncomplete) {
+                    const diagnostic = new RuleDiagnostic(
+                        range,
+                        buildFeatureUncertainStepMessage({
+                            stepText,
+                            unsupportedDefs: unsupportedInScope,
+                            matchingOtherTypes,
+                            incompleteCacheAnalysis: isCacheIncomplete,
+                            outlineSummary: {
+                                unresolvedRowCount: resolution.unresolvedRowCount,
+                                evaluatedRowCount: evaluatedCount,
+                                sampleText,
+                                sampleLine
+                            }
+                        }),
+                        vscode.DiagnosticSeverity.Information,
+                        'unsupported-step-matcher',
+                        document.version
+                    );
+                    diagnostic.source = 'Gherkin Definition';
+                    if (unsupportedInScope.length > 0) {
+                        diagnostic.relatedInformation = buildUnsupportedRelatedInfo();
+                    }
+                    diagnostics.push(diagnostic);
+                } else {
                     const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const rowSummary = resolution.unresolvedRowCount === evaluatedCount
+                        ? `all ${evaluatedCount} Examples row${evaluatedCount === 1 ? '' : 's'} unresolved`
+                        : `${resolution.unresolvedRowCount} of ${evaluatedCount} Examples rows unresolved`;
                     const message = matchingOtherTypes.length > 0
-                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}): "${stepText}"`
-                        : `⚠️ Undefined step: "${stepText}"`;
+                        ? `⚠️ Undefined '${keyword}' step (defined as ${definedAs}) — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`
+                        : `⚠️ Undefined step — ${rowSummary} (e.g. ${locationHint}"${sampleText}")`;
                     const diagnostic = new RuleDiagnostic(
                         range,
                         message,
@@ -1147,20 +1673,36 @@ export class GherkinLinter {
                         }
                     );
                     diagnostic.source = 'Gherkin Definition';
-
-                    diagnostics.push(diagnostic);
-                } else if (defs.length > 1) {
-                    const patterns = defs.map(d => `'${d.rawPattern}'`).join(', ');
-                    const diagnostic = new RuleDiagnostic(
-                        range,
-                        `⚠️ Ambiguous step: matches multiple definitions (${patterns})`,
-                        vscode.DiagnosticSeverity.Warning,
-                        'ambiguous-step',
-                        document.version
-                    );
-                    diagnostic.source = 'Gherkin Definition';
                     diagnostics.push(diagnostic);
                 }
+            }
+
+            if (resolution.ambiguousRowCount > 0) {
+                const firstAmbiguous = resolution.rowOutcomes.find(o => o.status === 'ambiguous');
+                const patterns = (firstAmbiguous?.definitions ?? []).map(d => `'${d.rawPattern}'`).join(', ');
+                const sampleLine = firstAmbiguous?.row.line;
+                const locationHint = sampleLine ? ` (e.g. line ${sampleLine}: "${firstAmbiguous?.renderedText}")` : '';
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `⚠️ Ambiguous step — ${resolution.ambiguousRowCount} of ${evaluatedCount} Examples rows match multiple definitions (${patterns})${locationHint}`,
+                    vscode.DiagnosticSeverity.Warning,
+                    'ambiguous-step',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
+            }
+
+            if (resolution.expansion.isIncomplete) {
+                const diagnostic = new RuleDiagnostic(
+                    range,
+                    `ℹ️ Outline step analysis bounded: evaluated ${resolution.expansion.evaluatedRowCount} of ${resolution.expansion.totalRowCount} Examples rows (${resolution.expansion.skippedRowCount} skipped).`,
+                    vscode.DiagnosticSeverity.Information,
+                    'incomplete-outline-analysis',
+                    document.version
+                );
+                diagnostic.source = 'Gherkin Definition';
+                diagnostics.push(diagnostic);
             }
         }
     }
@@ -1169,28 +1711,149 @@ export class GherkinLinter {
      * Clears diagnostics for a specific document.
      */
     public clear(document: vscode.TextDocument) {
+        if (this.disposed) {
+            return;
+        }
         const uriStr = document.uri.toString();
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(document.uri);
+        this.cancelInFlightForUri(canonicalUri);
         this.invalidationQueue.delete(uriStr);
+        this.invalidationQueue.delete(canonicalUri);
         const pending = this.pendingRequests.get(uriStr);
         if (pending?.timer) {
             clearTimeout(pending.timer);
         }
         this.pendingRequests.delete(uriStr);
-        diagnosticRegistry.delete(document.uri.toString());
-        this.diagnosticCollection.delete(document.uri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.latestVersionByUri.delete(canonicalUri);
+        this.deleteDiagnosticsByCanonical(document.uri, canonicalUri);
+    }
+
+    public clearUri(uri: vscode.Uri) {
+        if (this.disposed) {
+            return;
+        }
+        const uriStr = uri.toString();
+        const canonicalUri = ResourceIdentity.getCanonicalUriString(uri);
+        this.cancelInFlightForUri(canonicalUri);
+        this.latestRequestIdByUri.set(canonicalUri, ++this.nextRequestId);
+        this.latestVersionByUri.delete(canonicalUri);
+        this.invalidationQueue.delete(uriStr);
+        this.invalidationQueue.delete(canonicalUri);
+        for (const [key, pending] of Array.from(this.pendingRequests.entries())) {
+            if (key === uriStr || ResourceIdentity.areEqual(key, canonicalUri)) {
+                if (pending.timer) {
+                    clearTimeout(pending.timer);
+                }
+                this.pendingRequests.delete(key);
+            }
+        }
+        this.deleteDiagnosticsByCanonical(uri, canonicalUri);
     }
 
     /**
-     * Disposes the diagnostic collection.
+     * Clears diagnostics, pending requests, and invalidation queue entries for all URIs
+     * matching or residing under `rootUri` (for directory renames/deletes and folder removal).
+     */
+    public clearUnderRoot(rootUri: vscode.Uri) {
+        if (this.disposed) {
+            return;
+        }
+        const canonicalRoot = ResourceIdentity.getCanonicalUriString(rootUri);
+        for (const key of Array.from(this.activeCancellationByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.cancelInFlightForUri(key);
+            }
+        }
+        this.latestRequestIdByUri.set(canonicalRoot, ++this.nextRequestId);
+        for (const key of Array.from(this.latestRequestIdByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.latestRequestIdByUri.set(key, ++this.nextRequestId);
+            }
+        }
+        for (const key of Array.from(this.latestVersionByUri.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.latestVersionByUri.delete(key);
+            }
+        }
+        for (const key of Array.from(this.invalidationQueue.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.invalidationQueue.delete(key);
+            }
+        }
+        for (const [key, pending] of Array.from(this.pendingRequests.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                if (pending.timer) {
+                    clearTimeout(pending.timer);
+                }
+                this.pendingRequests.delete(key);
+            }
+        }
+        for (const key of Array.from(diagnosticRegistry.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                diagnosticRegistry.delete(key);
+            }
+        }
+        const urisToDelete: vscode.Uri[] = [];
+        if (typeof this.diagnosticCollection.forEach === 'function') {
+            try {
+                this.diagnosticCollection.forEach(uri => {
+                    if (ResourceIdentity.isUriUnderRoot(uri, canonicalRoot)) {
+                        urisToDelete.push(uri);
+                    }
+                });
+            } catch {
+                // Fallback for minimal test mocks whose forEach is unimplemented
+            }
+        }
+        for (const uri of urisToDelete) {
+            this.diagnosticCollection.delete(uri);
+        }
+        this.diagnosticCollection.delete(rootUri);
+    }
+
+    private getSuppressionEngineForUri(uri: vscode.Uri): SuppressionEngine | undefined {
+        const rootUri = resolveWorkspaceRootForUri(uri);
+        if (!rootUri || rootUri.scheme !== 'file') {
+            return undefined;
+        }
+        const key = ResourceIdentity.getCanonicalUriString(rootUri);
+        let engine = this.suppressionEnginesByRoot.get(key);
+        if (!engine) {
+            engine = new SuppressionEngine(rootUri.fsPath);
+            this.suppressionEnginesByRoot.set(key, engine);
+        }
+        return engine;
+    }
+
+    private disposed = false;
+
+    /**
+     * Idempotently disposes timers, event subscriptions, diagnostic registry entries,
+     * and the VS Code DiagnosticCollection.
      */
     public dispose() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.bumpGlobalGeneration();
+        if (this.flushDebounceTimer) {
+            clearTimeout(this.flushDebounceTimer);
+            this.flushDebounceTimer = undefined;
+        }
+        this.invalidationQueue.clear();
         for (const [_, pending] of this.pendingRequests) {
             if (pending.timer) {
                 clearTimeout(pending.timer);
             }
         }
         this.pendingRequests.clear();
+        this.latestRequestIdByUri.clear();
+        this.latestVersionByUri.clear();
+        this.suppressionEnginesByRoot.clear();
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         diagnosticRegistry.clear();
         this.diagnosticCollection.clear();
         this.diagnosticCollection.dispose();

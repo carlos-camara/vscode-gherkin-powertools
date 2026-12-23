@@ -10,9 +10,9 @@ The Analytics Dashboard analyzes your workspace in real-time leveraging the in-m
 
 It generates deep heuristics and scores, including:
 
-- **Overall Health Score**: A unified metric indicating the general state of your test suite.
-- **Maintainability Score**: Penalized by technical debt such as unused step definitions, duplicated patterns, and undefined steps in feature files. The dashboard uses progressive disclosure to show exactly how each metric penalizes the overall score.
-- **Complexity Score**: An inverse metric tracking the verbosity of your suite (e.g. overly long scenarios, massive feature files). You can expand the score card to see the precise breakdown of complexity penalties.
+- **Overall Health Score**: A unified metric indicating the general state of your test suite, paired with a compact **Workspace Overview Stats** KPI strip right underneath for at-a-glance workspace totals.
+- **Maintainability Score**: Penalized by technical debt such as unused step definitions, duplicated patterns, and undefined steps in feature files. Expand **View Formula** on the score card to inspect how each metric penalizes the overall score.
+- **Complexity Score**: An inverse metric tracking the verbosity of your suite (e.g. overly long scenarios, massive feature files). Expand **View Formula** on the score card to see the exact breakdown of complexity penalties.
 - **Technical Debt Breakdown**: Immediate access to unused steps, duplicated steps, ambiguous steps, and undefined steps flagged by the Anti-pattern Engine.
   The engine uses semantic context tracking to accurately resolve `And` and `But` steps.
   It also smartly extracts the core regex pattern, ignoring execution keywords (Given/When/Then). The structural identity model uses nested object structures to safely index complex regular expressions containing colons or unicode, ensuring that step definitions reused across different contexts are not falsely flagged as corrupted or duplicated.
@@ -22,7 +22,7 @@ It generates deep heuristics and scores, including:
   - **Duplicated**, **Unused**, and **Ambiguous** Python step definitions, plus **Undefined** and **Ambiguous** `.feature` steps
   - **Excessive Tags**
   - **Inconsistent Formatting** (trailing whitespace on step lines)
-- **Architecture Insights**: Rankings of the top 10 largest features and scenarios by step count, and top 10 most frequent tags.
+- **Architecture Insights**: Rankings of the top 10 largest features and scenarios by step count, and top 10 most frequent tags (click any tag to filter related items directly).
 
 ```mermaid
 flowchart LR
@@ -33,7 +33,7 @@ flowchart LR
     Dash --> Hist["MetricsHistory (branch-isolated workspaceState)"]
 ```
 
-**Interactive Navigation**: Every metric in the dashboard is clickable. Clicking on an oversized scenario, a duplicated step, or an unused step definition will instantly open the file and scroll to the exact line in your VS Code editor.
+**Interactive Filtering & Navigation**: Filter anti-patterns live by severity chips (with synchronized counts) or text search (press <kbd>/</kbd> to focus search, <kbd>Escape</kbd> or the inline `×` button to clear, or **Clear Filters** to reset all filters). Every metric, affected file, and line badge (`L20`) in the dashboard is clickable and opens the target file at the exact line in VS Code.
 
 **Real-Time Editor Diagnostics**: Beyond the dashboard, the Anti-pattern Engine integrates directly with VS Code's problems view.
 When enabled, it underlines rule violations (like Duplicated Steps or Oversized Scenarios) directly in your `.feature` and `.py` files.
@@ -42,7 +42,7 @@ Note that Ambiguous Steps, Undefined Steps, and Syntax Errors are handled instan
 
 To prevent Quick Fixes from applying edits to stale code (e.g. if you continue typing before clicking the lightbulb), Gherkin PowerTools strictly guards its diagnostics using an internal `diagnosticRegistry` and document version validation. This isolates machine-readable diagnostic data from human-readable error messages.
 
-**Important:** This dashboard provides *static source analysis*. It does **not** provide runtime test execution results, code coverage, pass/fail rates, or act as an Allure replacement.
+**Important:** This dashboard provides *static source analysis* of your `.feature` and Python step files. For live runtime test execution results, pass rates, step timelines, and failure inspection, use the dedicated **Gherkin Execution Inspector** ([Run & Debug Guide](run_and_debug.md#gherkin-execution-inspector)).
 
 ---
 
@@ -52,18 +52,22 @@ The Anti-pattern Detection Engine's behavior can be customized in your workspace
 
 ### Rule Severity & Threshold Configuration
 
-You can configure rule severities in your VS Code settings or `.gherkin-powertoolsrc.json` using severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`), or pass custom thresholds via a `params` object in VS Code settings:
+You can configure rule severities and thresholds identically in your VS Code settings or `.gherkin-powertoolsrc.json` using either severity strings (`"error"`, `"warning"`, `"info"`, `"hint"`, `"off"`) or threshold objects (`maxSteps`, `maxTags`, `maxFeatureTags`, `maxScenarioTags`). These rules apply uniformly across the Editor, Health Dashboard, and standalone CLI:
 
 ```json
 "gherkinPowerTools.antiPatterns.enabled": true,
 "gherkinPowerTools.rules": {
     "oversized-scenario": {
         "severity": "warning",
-        "params": { "maxSteps": 20 }
+        "maxSteps": 20
     },
     "oversized-feature": {
         "severity": "info",
-        "params": { "maxSteps": 100 }
+        "maxSteps": 100
+    },
+    "excessive-tags": {
+        "severity": "info",
+        "maxTags": 8
     },
     "duplicated-steps": "error",
     "ambiguous-step": "error"
@@ -83,7 +87,7 @@ If a heuristic anti-pattern finding (such as an oversized scenario or a specific
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in an external structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 
-The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header will display a shield badge indicating the number of active suppressions. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
+The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header displays a clickable shield badge (`🛡️ N Suppressed`) showing the number of active suppressions—click it to open `.gherkin-pt-suppressions.json` directly in VS Code. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
 
 ---
 
@@ -97,10 +101,11 @@ To generate the dashboard:
 A Webview panel will open in VS Code displaying the generated HTML report. The dashboard is designed with a strict modern aesthetic, ensuring a premium, responsive, and minimalist native feel.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Gherkin Health Dashboard - showing maintainability, complexity, and tech debt metrics" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/dashboard.gif" alt="Gherkin Health Dashboard - showing maintainability, complexity, and tech debt metrics" width="680" />
 </div>
 
-> **Note**: The legacy "Analyze Step Definitions" command has been fully replaced by the unified Gherkin Health Dashboard.
+> [!NOTE]
+> The legacy "Analyze Step Definitions" command has been fully replaced by the unified Gherkin Health Dashboard.
 
 ---
 
@@ -113,10 +118,11 @@ Each time you generate the dashboard, a lightweight snapshot is recorded. The da
 - **Delta Indicators**: Quick visual cues (e.g., `+5% ↑` / `-5% ↓`) showing improvements or regressions compared to the previous dashboard run.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/historical-trends.gif" alt="Historical Trends tracking technical debt over time" width="680" />
 </div>
 
-> **Privacy & Offline First**: All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
+> [!IMPORTANT]
+> **Privacy & Offline First:** All historical data is strictly stored locally on your machine using VS Code's `workspaceState`. The dashboard renders charts using a locally vendored copy of Chart.js under a strict nonce Content Security Policy, working 100% offline with zero external network requests.
 
 This feature is enabled by default and retains the last 30 snapshots (configurable).
 
@@ -144,7 +150,7 @@ Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calcula
 This helps you understand the "blast radius" of executing a specific tag before you push code to CI.
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-tags.gif" alt="Hover on a tag - shows the number of scenarios it affects across the workspace" width="600" height="340" />
+  <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/hover-tags.gif" alt="Hover on a tag - shows the number of scenarios it affects across the workspace" width="680" />
 </div>
 
 ---
@@ -152,6 +158,7 @@ This helps you understand the "blast radius" of executing a specific tag before 
 ## Performance
 
 - The dashboard relies on the internal `WorkspaceGraph` and `SymbolCache`, which parse all `.feature` and Python step files upon workspace load.
-- Thanks to the graph architecture, dashboard generation is `O(1)` after initial indexing and loads instantaneously, even on enterprise repositories.
+- Feature sizing and tag-file aggregation run in linear `O(F + S)` time over the graph generation, and overlapping refreshes use a monotonic request guard so stale or failed background calculations never overwrite newer dashboard state.
 - Excluded folders (like `node_modules` or `.venv`) are appropriately ignored during the initial index to maintain performance.
-- To guarantee UI responsiveness in massive workspaces, the Webview employs strict DOM node limits. Rendering of affected items in technical debt lists is capped (e.g., maximum 30 files, 50 items per file). When limits are hit, the dashboard safely displays a "Show more" interactive button or an ellipsis, protecting the VS Code Extension Host from memory exhaustion.
+- To guarantee UI responsiveness in massive workspaces, the Webview enforces strict DOM and inline-payload bounds: anti-pattern lists cap rendered groups at 30 files and 50 items per file (with interactive "Show more" expansion), tag leaderboards cap inline data to the top 200 tags, and raw `ProjectHealthMetrics` / `AntiPattern[]` blobs are not serialized into inline scripts.
+- Static quality analytics remain strictly isolated from runtime test execution state (`ExecutionResultStore` and the Execution Inspector): refreshing the dashboard never mutates active runs, and runtime pass/fail outcomes never alter static health scores.

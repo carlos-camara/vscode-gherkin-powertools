@@ -2,12 +2,18 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { astRepository } from './ast';
 import { featureDiscoveryService } from './featureDiscovery';
-import { SymbolCache, interpolateOutlineStepText } from './cache';
+import {
+    SymbolCache,
+    expandOutlineStepCombinations
+} from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveLineTokenRange } from './utils/sourceNavigation';
 import { logger } from './logger';
 import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
 import { parseExecuteSteps } from './tokenizer';
+
+import type { EffectiveStepOrigin } from './scenarioExpansion';
 
 type NodeType = 'Feature' | 'Rule' | 'Background' | 'Scenario' | 'Step' | 'Example' | 'Tag' | 'StepDefinition' | 'PythonFile';
 
@@ -18,14 +24,76 @@ interface GraphNode {
     readonly line: number;
 }
 
-export interface FeatureNode extends GraphNode { readonly type: 'Feature'; children: string[]; tags: string[]; readonly name: string; }
-interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; }
+export interface FeatureNode extends GraphNode { readonly type: 'Feature'; children: string[]; tags: string[]; readonly name: string; backgroundId?: string; }
+export interface RuleNode extends GraphNode { readonly type: 'Rule'; children: string[]; tags: string[]; readonly parent: string; readonly name: string; backgroundId?: string; }
 export interface ScenarioNode extends GraphNode { readonly type: 'Scenario'; steps: string[]; examples: string[]; tags: string[]; readonly parent: string; readonly name: string; }
 export interface BackgroundNode extends GraphNode { readonly type: 'Background'; steps: string[]; readonly parent: string; }
-export interface StepNode extends GraphNode { readonly type: 'Step'; readonly text: string; readonly resolvedText?: string; readonly definitionId?: string; readonly ambiguousCandidates?: string[]; readonly parent: string; readonly keyword: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; }
-interface ExampleNode extends GraphNode { readonly type: 'Example'; tags: string[]; readonly parent: string; readonly name: string; }
+
+export interface EffectiveGraphStep {
+    readonly step: StepNode;
+    readonly origin: EffectiveStepOrigin;
+    readonly inherited: boolean;
+}
+export interface StepOutlineCombinationSummary {
+    readonly renderedText: string;
+    readonly missingPlaceholders: readonly string[];
+    readonly rowCount: number;
+    readonly rowLines?: readonly number[];
+}
+
+export interface StepOutlineExpansionSummary {
+    readonly totalRowCount: number;
+    readonly evaluatedRowCount: number;
+    readonly skippedRowCount: number;
+    readonly isIncomplete: boolean;
+    readonly missingPlaceholderRowCount: number;
+    readonly unresolvedRowCount: number;
+    readonly ambiguousRowCount: number;
+}
+
+export interface StepNode extends GraphNode {
+    readonly type: 'Step';
+    readonly text: string;
+    readonly column?: number;
+    readonly endColumn?: number;
+    readonly resolvedText?: string;
+    readonly resolvedTexts?: readonly string[];
+    readonly outlineCombinations?: readonly StepOutlineCombinationSummary[];
+    readonly outlineExpansion?: StepOutlineExpansionSummary;
+    readonly definitionId?: string;
+    readonly definitionIds?: readonly string[];
+    readonly outlineRowLinesByDef?: Readonly<Record<string, readonly number[]>>;
+    readonly ambiguousCandidates?: string[];
+    readonly unsupportedCandidates?: string[];
+    readonly resolutionStatus?: 'resolved' | 'ambiguous' | 'undefined' | 'unsupported';
+    readonly parent: string;
+    readonly keyword: string;
+    readonly semanticType?: 'given' | 'when' | 'then' | 'step';
+}
+export interface ExampleNode extends GraphNode {
+    readonly type: 'Example';
+    tags: string[];
+    readonly parent: string;
+    readonly name: string;
+    readonly rowLines?: readonly number[];
+    readonly rowCount?: number;
+}
 export interface TagNode extends GraphNode { readonly type: 'Tag'; readonly name: string; targets: string[]; }
-export interface StepDefNode extends GraphNode { readonly type: 'StepDefinition'; readonly pattern: string; readonly matcherType: string; readonly semanticType?: 'given' | 'when' | 'then' | 'step'; readonly pythonFile: string; usages: string[]; }
+export interface StepDefNode extends GraphNode {
+    readonly type: 'StepDefinition';
+    readonly pattern: string;
+    readonly matcherType: string;
+    readonly semanticType?: 'given' | 'when' | 'then' | 'step';
+    readonly evaluable?: boolean;
+    readonly unsupportedReason?: string;
+    readonly compilationError?: string;
+    readonly customMatcherName?: string;
+    readonly opaqueCustomTypes?: readonly string[];
+    readonly isRawString?: boolean;
+    readonly isInterpolatedFString?: boolean;
+    readonly pythonFile: string;
+    usages: string[];
+}
 interface PythonFileNode extends GraphNode { readonly type: 'PythonFile'; definitions: string[]; }
 
 export class WorkspaceGraphGeneration {
@@ -57,10 +125,82 @@ export class WorkspaceGraphGeneration {
         return this.nodes.get(stepNode.definitionId) as StepDefNode | undefined;
     }
 
+    public getAllReferences(stepId: string): StepDefNode[] {
+        const stepNode = this.nodes.get(stepId) as StepNode | undefined;
+        if (!stepNode) return [];
+        const ids = stepNode.definitionIds && stepNode.definitionIds.length > 0
+            ? stepNode.definitionIds
+            : (stepNode.definitionId ? [stepNode.definitionId] : []);
+        const defs: StepDefNode[] = [];
+        const seen = new Set<string>();
+        for (const id of ids) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const node = this.nodes.get(id) as StepDefNode | undefined;
+            if (node) defs.push(node);
+        }
+        return defs;
+    }
+
     public getImpactedScenarios(tagId: string): ScenarioNode[] {
         const tagNode = this.nodes.get(tagId.startsWith('Tag:') ? tagId : `Tag:${tagId}`) as TagNode | undefined;
         if (!tagNode) return [];
         return tagNode.targets.map(id => this.nodes.get(id) as ScenarioNode).filter(n => !!n);
+    }
+
+    /**
+     * Returns the effective execution step sequence for a Scenario in Gherkin/Behave order:
+     * Feature Background (if any) -> enclosing Rule Background (if any) -> authored Scenario steps.
+     * Distinguishes inherited Background steps from authored Scenario steps via `origin` and `inherited`.
+     */
+    public getEffectiveScenarioSteps(scenarioId: string): EffectiveGraphStep[] {
+        const scNode = this.nodes.get(scenarioId);
+        if (!scNode || scNode.type !== 'Scenario') {
+            return [];
+        }
+        const scenario = scNode as ScenarioNode;
+        const parentNode = this.nodes.get(scenario.parent);
+
+        let featureNode: FeatureNode | undefined;
+        let ruleNode: RuleNode | undefined;
+
+        if (parentNode?.type === 'Rule') {
+            ruleNode = parentNode as RuleNode;
+            const grandParent = this.nodes.get(ruleNode.parent);
+            if (grandParent?.type === 'Feature') {
+                featureNode = grandParent as FeatureNode;
+            }
+        } else if (parentNode?.type === 'Feature') {
+            featureNode = parentNode as FeatureNode;
+        }
+
+        const effective: EffectiveGraphStep[] = [];
+        const appendBackgroundSteps = (container: FeatureNode | RuleNode | undefined, origin: 'feature_background' | 'rule_background') => {
+            if (!container) return;
+            const bgId = container.backgroundId
+                ?? container.children.find(childId => this.nodes.get(childId)?.type === 'Background');
+            if (!bgId) return;
+            const bgNode = this.nodes.get(bgId);
+            if (!bgNode || bgNode.type !== 'Background') return;
+            for (const stepId of (bgNode as BackgroundNode).steps) {
+                const st = this.nodes.get(stepId);
+                if (st && st.type === 'Step') {
+                    effective.push({ step: st as StepNode, origin, inherited: true });
+                }
+            }
+        };
+
+        appendBackgroundSteps(featureNode, 'feature_background');
+        appendBackgroundSteps(ruleNode, 'rule_background');
+
+        for (const stepId of scenario.steps) {
+            const st = this.nodes.get(stepId);
+            if (st && st.type === 'Step') {
+                effective.push({ step: st as StepNode, origin: 'scenario', inherited: false });
+            }
+        }
+
+        return effective;
     }
 
     public getDuplicateImplementations(): StepDefNode[][] {
@@ -127,7 +267,9 @@ class GraphTransaction {
             if (cloned.examples) cloned.examples = [...cloned.examples];
             if (cloned.steps) cloned.steps = [...cloned.steps];
             if (cloned.definitions) cloned.definitions = [...cloned.definitions];
+            if (cloned.definitionIds) cloned.definitionIds = [...cloned.definitionIds];
             if (cloned.ambiguousCandidates) cloned.ambiguousCandidates = [...cloned.ambiguousCandidates];
+            if (cloned.unsupportedCandidates) cloned.unsupportedCandidates = [...cloned.unsupportedCandidates];
 
             this.nodes.set(id, cloned as T);
             this.modified.add(id);
@@ -193,6 +335,7 @@ export class WorkspaceGraph {
 
     private eventBusDisposable?: vscode.Disposable;
     private symbolCache: SymbolCache;
+    private readonly dialectService = new DialectService();
 
     constructor(symbolCache: SymbolCache) {
         this.symbolCache = symbolCache;
@@ -228,9 +371,13 @@ export class WorkspaceGraph {
     }
 
     private isInitialized = false;
+    private disposed = false;
 
     private initPromise: Promise<void> | null = null;
-    public async initialize(): Promise<void> {
+    public async initialize(token?: vscode.CancellationToken): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
         if (this.isInitialized || this.initPromise) {
             return this.initPromise || Promise.resolve();
         }
@@ -238,17 +385,93 @@ export class WorkspaceGraph {
         this.initPromise = (async () => {
             try {
                 const allDefs = await this.symbolCache.getAllStepDefinitions();
-                const pythonUris = new Set(allDefs.map(d => d.uri.toString()));
-                for (const uriStr of pythonUris) {
-                    await this.indexPythonFile(vscode.Uri.parse(uriStr));
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
+
+                // Group step definitions by canonical URI once (O(D)) instead of filtering per file (O(F * D))
+                const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
+                for (const def of allDefs) {
+                    const key = this.getCanonicalUri(def.uri);
+                    let bucket = defsByUri.get(key);
+                    if (!bucket) {
+                        bucket = { uri: def.uri, defs: [] };
+                        defsByUri.set(key, bucket);
+                    }
+                    bucket.defs.push(def);
                 }
 
                 const featureUris = await featureDiscoveryService.getFeatureFiles();
-                for (const uri of featureUris) {
-                    await this.indexFeatureFile(uri);
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
                 }
-                this.isInitialized = true;
+
+                // Fast path for non-Gherkin / empty workspaces: skip transaction cloning altogether
+                if (defsByUri.size === 0 && featureUris.length === 0) {
+                    this.isInitialized = true;
+                    return;
+                }
+
+                // Build initial generation in a single batched transaction (O(V) instead of O(F * V) map clones)
+                // while yielding periodically to keep extension-host event-loop lag responsive.
+                const previousMutex = this.commitMutex;
+                let resolveMutex: () => void;
+                this.commitMutex = new Promise(r => resolveMutex = r);
+                await previousMutex;
+
+                try {
+                    const tx = new GraphTransaction(this.currentGeneration);
+
+                    let processedCount = 0;
+                    for (const [uriStr, entry] of defsByUri.entries()) {
+                        if (this.disposed || token?.isCancellationRequested) {
+                            return;
+                        }
+                        try {
+                            const content = await this.readTextFile(entry.uri, uriStr);
+                            this.applyPythonFileToTx(tx, uriStr, entry.defs, content);
+                        } catch (err) {
+                            logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
+                        }
+                        if (++processedCount % 15 === 0) {
+                            await new Promise(r => setImmediate(r));
+                        }
+                    }
+
+                    for (const uri of featureUris) {
+                        if (this.disposed || token?.isCancellationRequested) {
+                            return;
+                        }
+                        const uriStr = this.getCanonicalUri(uri);
+                        try {
+                            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+                            const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
+                            const parseResult = await astRepository.getAST({ uri, version: openDoc ? openDoc.version : 0, getText: () => content });
+                            await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
+                        } catch (err) {
+                            logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
+                        }
+                        if (++processedCount % 15 === 0) {
+                            await new Promise(r => setImmediate(r));
+                        }
+                    }
+
+                    // Resolve any steps from execute_steps() blocks in one final pass
+                    if (tx.unresolvedSteps.size > 0) {
+                        await this.resolveImpactedStepsTx(tx);
+                    }
+
+                    if (!this.disposed && !token?.isCancellationRequested) {
+                        this.currentGeneration = tx.commit();
+                        this.isInitialized = true;
+                    }
+                } finally {
+                    resolveMutex!();
+                }
             } catch (err) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
                 logger.error(`WorkspaceGraph: Error during initialization`, err);
                 throw err;
             } finally {
@@ -259,6 +482,15 @@ export class WorkspaceGraph {
         return this.initPromise;
     }
 
+    private async readTextFile(uri: vscode.Uri, uriStr: string): Promise<string> {
+        const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+        if (openDoc) {
+            return openDoc.getText();
+        }
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        return new TextDecoder('utf8').decode(bytes);
+    }
+
     public async executeTransaction(reqId: number, uriStr: string, buildFn: (tx: GraphTransaction) => Promise<void>) {
         const previousMutex = this.commitMutex;
         let resolveMutex: () => void;
@@ -267,12 +499,251 @@ export class WorkspaceGraph {
         await previousMutex;
 
         try {
-            if (this.updateRequests.get(uriStr) !== reqId) {
-                return; // Obsolete request
+            if (this.disposed || this.updateRequests.get(uriStr) !== reqId) {
+                return; // Obsolete request or disposed
             }
             const tx = new GraphTransaction(this.currentGeneration);
             await buildFn(tx);
-            this.currentGeneration = tx.commit();
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
+        } finally {
+            resolveMutex!();
+        }
+    }
+
+    private removeSubtreeNodesTx(tx: GraphTransaction, rootUri: vscode.Uri | string): boolean {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        const matchingUris = new Set<string>();
+        for (const uriStr of tx.uriToNodes.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                matchingUris.add(uriStr);
+            }
+        }
+        for (const uriStr of tx.parseErrors.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                matchingUris.add(uriStr);
+            }
+        }
+
+        let removedPython = false;
+        for (const uriStr of matchingUris) {
+            const nodeIds = tx.uriToNodes.get(uriStr);
+            if (nodeIds) {
+                for (const id of nodeIds) {
+                    const node = tx.nodes.get(id);
+                    if (node && (node.type === 'PythonFile' || node.type === 'StepDefinition')) {
+                        removedPython = true;
+                        break;
+                    }
+                }
+            }
+            if (!removedPython && uriStr.toLowerCase().endsWith('.py')) {
+                removedPython = true;
+            }
+            this.removeNodesByUriTx(tx, uriStr);
+            tx.parseErrors.delete(uriStr);
+        }
+        return removedPython;
+    }
+
+    private bumpSubtreeRequests(rootUri: vscode.Uri | string): void {
+        const canonicalRoot = this.getCanonicalUri(rootUri);
+        this.updateRequests.set(canonicalRoot, (this.updateRequests.get(canonicalRoot) || 0) + 1);
+        for (const uriStr of this.currentGeneration.uriToNodes.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                this.updateRequests.set(uriStr, (this.updateRequests.get(uriStr) || 0) + 1);
+            }
+        }
+        for (const uriStr of this.updateRequests.keys()) {
+            if (ResourceIdentity.isUriUnderRoot(uriStr, canonicalRoot)) {
+                this.updateRequests.set(uriStr, (this.updateRequests.get(uriStr) || 0) + 1);
+            }
+        }
+    }
+
+    /**
+     * Atomically removes all nodes and parse errors under one or more file/directory roots
+     * and re-resolves dependent feature steps if any step definitions were removed.
+     */
+    public async removeSubtrees(
+        rootUris: ReadonlyArray<vscode.Uri>,
+        options?: { stepDefinitionsChanged?: boolean }
+    ): Promise<void> {
+        if (this.disposed || rootUris.length === 0) {
+            return;
+        }
+        for (const rootUri of rootUris) {
+            this.bumpSubtreeRequests(rootUri);
+        }
+
+        const previousMutex = this.commitMutex;
+        let resolveMutex: () => void;
+        this.commitMutex = new Promise(r => resolveMutex = r);
+        await previousMutex;
+
+        try {
+            if (this.disposed) {
+                return;
+            }
+            const tx = new GraphTransaction(this.currentGeneration);
+            let removedPython = Boolean(options?.stepDefinitionsChanged);
+            for (const rootUri of rootUris) {
+                if (this.removeSubtreeNodesTx(tx, rootUri) || rootUri.path.toLowerCase().endsWith('.py')) {
+                    removedPython = true;
+                }
+            }
+            if (removedPython) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
+        } finally {
+            resolveMutex!();
+        }
+    }
+
+    public async removeWorkspaceFolder(folderUri: vscode.Uri): Promise<void> {
+        await this.removeSubtrees([folderUri]);
+    }
+
+    /**
+     * Atomically updates the graph for file/directory renames (or batch creations) inside a
+     * single GraphTransaction: removes all stale nodes under `oldRoots`, indexes newly
+     * eligible step and feature files, and re-resolves impacted steps without exposing an
+     * intermediate ghost or duplicate-definition generation.
+     */
+    public async applyFileRenames(params: {
+        oldRoots: ReadonlyArray<vscode.Uri>;
+        newFeatureUris: ReadonlyArray<vscode.Uri>;
+        newStepUris: ReadonlyArray<vscode.Uri>;
+        stepDefinitionsChanged?: boolean;
+    }): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        if (params.oldRoots.length === 0 && params.newFeatureUris.length === 0 && params.newStepUris.length === 0) {
+            return;
+        }
+
+        for (const oldRoot of params.oldRoots) {
+            this.bumpSubtreeRequests(oldRoot);
+        }
+        const expectedStepReqs = new Map<string, number>();
+        for (const uri of params.newStepUris) {
+            const key = this.getCanonicalUri(uri);
+            const next = (this.updateRequests.get(key) || 0) + 1;
+            this.updateRequests.set(key, next);
+            expectedStepReqs.set(key, next);
+        }
+        const expectedFeatureReqs = new Map<string, number>();
+        for (const uri of params.newFeatureUris) {
+            const key = this.getCanonicalUri(uri);
+            const next = (this.updateRequests.get(key) || 0) + 1;
+            this.updateRequests.set(key, next);
+            expectedFeatureReqs.set(key, next);
+        }
+
+        const previousMutex = this.commitMutex;
+        let resolveMutex: () => void;
+        this.commitMutex = new Promise(r => resolveMutex = r);
+        await previousMutex;
+
+        try {
+            if (this.disposed) {
+                return;
+            }
+            const tx = new GraphTransaction(this.currentGeneration);
+            let stepDefinitionsTouched = Boolean(params.stepDefinitionsChanged);
+
+            for (const oldRoot of params.oldRoots) {
+                if (this.removeSubtreeNodesTx(tx, oldRoot) || oldRoot.path.toLowerCase().endsWith('.py')) {
+                    stepDefinitionsTouched = true;
+                }
+            }
+
+            if (params.newStepUris.length > 0) {
+                const allDefs = await this.symbolCache.getAllStepDefinitions();
+                if (this.disposed) {
+                    return;
+                }
+                const defsByUri = new Map<string, typeof allDefs>();
+                for (const def of allDefs) {
+                    const key = this.getCanonicalUri(def.uri);
+                    let list = defsByUri.get(key);
+                    if (!list) {
+                        list = [];
+                        defsByUri.set(key, list);
+                    }
+                    list.push(def);
+                }
+
+                for (const uri of params.newStepUris) {
+                    const uriStr = this.getCanonicalUri(uri);
+                    if (this.updateRequests.get(uriStr) !== expectedStepReqs.get(uriStr)) {
+                        continue;
+                    }
+                    const fileDefs = defsByUri.get(uriStr) || [];
+                    if (fileDefs.length === 0) {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                        stepDefinitionsTouched = true;
+                        continue;
+                    }
+                    try {
+                        const content = await this.readTextFile(uri, uriStr);
+                        if (this.disposed || this.updateRequests.get(uriStr) !== expectedStepReqs.get(uriStr)) {
+                            continue;
+                        }
+                        this.applyPythonFileToTx(tx, uriStr, fileDefs, content);
+                        stepDefinitionsTouched = true;
+                    } catch (err) {
+                        logger.error(`WorkspaceGraph: Error indexing renamed step file ${uriStr}`, err);
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                        stepDefinitionsTouched = true;
+                    }
+                }
+            }
+
+            if (params.newFeatureUris.length > 0) {
+                await this.symbolCache.ensureInitialized();
+                for (const uri of params.newFeatureUris) {
+                    if (this.disposed) {
+                        return;
+                    }
+                    const uriStr = this.getCanonicalUri(uri);
+                    if (this.updateRequests.get(uriStr) !== expectedFeatureReqs.get(uriStr)) {
+                        continue;
+                    }
+                    try {
+                        const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+                        const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
+                        const parseResult = await astRepository.getAST({
+                            uri,
+                            version: openDoc ? openDoc.version : 0,
+                            getText: () => content
+                        });
+                        if (this.disposed || this.updateRequests.get(uriStr) !== expectedFeatureReqs.get(uriStr)) {
+                            continue;
+                        }
+                        await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
+                    } catch (err) {
+                        logger.error(`WorkspaceGraph: Error indexing renamed feature file ${uriStr}`, err);
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                    }
+                }
+            }
+
+            if (stepDefinitionsTouched) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
+
+            if (!this.disposed) {
+                this.currentGeneration = tx.commit();
+            }
         } finally {
             resolveMutex!();
         }
@@ -284,6 +755,9 @@ export class WorkspaceGraph {
         await this.executeTransaction(reqId, uriStr, async (tx) => {
             this.removeNodesByUriTx(tx, uriStr);
             tx.parseErrors.delete(uriStr);
+            if (uriStr.toLowerCase().endsWith('.py')) {
+                await this.resolveImpactedStepsTx(tx, true);
+            }
         });
     }
 
@@ -353,7 +827,7 @@ export class WorkspaceGraph {
 
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uriStr);
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
@@ -362,172 +836,234 @@ export class WorkspaceGraph {
             }
 
             const parseResult = await astRepository.getAST({ uri, version: openDoc ? openDoc.version : 0, getText: () => content });
-            const docAST = parseResult.document;
 
             if (this.updateRequests.get(uriStr) !== reqId) return;
 
             await this.executeTransaction(reqId, uriStr, async (tx) => {
-                this.removeNodesByUriTx(tx, uriStr);
-
-                // Store parse errors
-                if (parseResult.errors && parseResult.errors.length > 0) {
-                    tx.parseErrors.set(uriStr, parseResult.errors);
-                } else {
-                    tx.parseErrors.delete(uriStr);
-                }
-
-                if (!docAST || !docAST.feature) return;
                 await this.symbolCache.ensureInitialized();
-
-                const featureAST = docAST.feature;
-
-                const processTags = (tags: readonly Tag[] | undefined): string[] => {
-                    if (!tags) return [];
-                    const tagNames = tags.map(t => t.name);
-                    tagNames.forEach(t => {
-                        let tagNode = tx.nodes.get(`Tag:${t}`) as TagNode;
-                        if (!tagNode) {
-                            tagNode = { id: `Tag:${t}`, type: 'Tag', uri: '', line: 0, name: t, targets: [] };
-                            tx.setNode(tagNode);
-                        }
-                    });
-                    return tagNames;
-                };
-
-                const featureId = `${uriStr}:${featureAST.location.line}`;
-                const featureTags = processTags(featureAST.tags);
-                const featureNode: FeatureNode = {
-                    id: featureId, type: 'Feature', uri: uriStr, line: featureAST.location.line,
-                    children: [], tags: featureTags, name: featureAST.name
-                };
-
-                const dialectService = new DialectService();
-                const dialect = dialectService.detectDialect(content);
-
-                const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
-                    let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
-                    if (!steps) return [];
-                    const stepIds: string[] = [];
-                    for (const step of steps) {
-                        const stepId = `${uriStr}:${step.location.line}`;
-                        const kw = step.keyword ? step.keyword.trim() : '';
-                        currentSemanticType = dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
-                        const resolved = interpolateOutlineStepText(step.text, scenario);
-
-                        const stepNode: StepNode = {
-                            id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
-                            text: step.text,
-                            resolvedText: resolved !== step.text ? resolved : undefined,
-                            parent: parentId, keyword: step.keyword,
-                            semanticType: currentSemanticType
-                        };
-                        tx.setNode(stepNode);
-                        stepIds.push(stepId);
-
-                        await this.resolveStepDefinitionTx(tx, stepNode);
-                    }
-                    return stepIds;
-                };
-
-                if (featureAST.children) {
-                    for (const child of featureAST.children) {
-                        if (child.background) {
-                            const bgId = `${uriStr}:${child.background.location.line}`;
-                            const bgNode: BackgroundNode = {
-                                id: bgId, type: 'Background', uri: uriStr, line: child.background.location.line,
-                                steps: await traverseSteps(child.background.steps, bgId), parent: featureId
-                            };
-                            tx.setNode(bgNode);
-                            featureNode.children.push(bgId);
-                        } else if (child.scenario) {
-                            const sc = child.scenario;
-                            const scId = `${uriStr}:${sc.location.line}`;
-                            const scTags = processTags(sc.tags);
-                            const scNode: ScenarioNode = {
-                                id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
-                            };
-
-                            if (sc.examples) {
-                                for (const ex of sc.examples) {
-                                    const exId = `${uriStr}:${ex.location.line}`;
-                                    const exTags = processTags(ex.tags);
-                                    const exNode: ExampleNode = {
-                                        id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                        tags: exTags, parent: scId, name: ex.name
-                                    };
-                                    tx.setNode(exNode);
-                                    scNode.examples.push(exId);
-                                }
-                            }
-                            tx.setNode(scNode);
-                            featureNode.children.push(scId);
-
-                            const inheritedTags = [...new Set([...featureTags, ...scTags])];
-                            inheritedTags.forEach(t => {
-                                const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                            });
-                        } else if (child.rule) {
-                            const r = child.rule;
-                            const rId = `${uriStr}:${r.location.line}`;
-                            const rTags = processTags(r.tags);
-                            const rNode: RuleNode = {
-                                id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
-                                children: [], tags: rTags, parent: featureId, name: r.name
-                            };
-
-                            if (r.children) {
-                                for (const rChild of r.children) {
-                                    if (rChild.background) {
-                                        const bgId = `${uriStr}:${rChild.background.location.line}`;
-                                        const bgNode: BackgroundNode = {
-                                            id: bgId, type: 'Background', uri: uriStr, line: rChild.background.location.line,
-                                            steps: await traverseSteps(rChild.background.steps, bgId), parent: rId
-                                        };
-                                        tx.setNode(bgNode);
-                                        rNode.children.push(bgId);
-                                    } else if (rChild.scenario) {
-                                        const sc = rChild.scenario;
-                                        const scId = `${uriStr}:${sc.location.line}`;
-                                        const scTags = processTags(sc.tags);
-                                        const scNode: ScenarioNode = {
-                                            id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                            steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
-                                        };
-                                        if (sc.examples) {
-                                            for (const ex of sc.examples) {
-                                                const exId = `${uriStr}:${ex.location.line}`;
-                                                const exTags = processTags(ex.tags);
-                                                const exNode: ExampleNode = {
-                                                    id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                                    tags: exTags, parent: scId, name: ex.name
-                                                };
-                                                tx.setNode(exNode);
-                                                scNode.examples.push(exId);
-                                            }
-                                        }
-                                        tx.setNode(scNode);
-                                        rNode.children.push(scId);
-
-                                        const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
-                                        inheritedTags.forEach(t => {
-                                            const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                            if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                                        });
-                                    }
-                                }
-                            }
-                            tx.setNode(rNode);
-                            featureNode.children.push(rId);
-                        }
-                    }
-                }
-                tx.setNode(featureNode);
+                await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
             });
-        } catch (err) {
+        } catch (err: any) {
+            if (this.updateRequests.get(uriStr) === reqId) {
+                const msg = typeof err?.message === 'string' ? err.message : '';
+                if (err?.code === 'ENOENT' || err?.code === 'FileNotFound' || /ENOENT|FileNotFound|does not exist/i.test(msg)) {
+                    await this.executeTransaction(reqId, uriStr, async (tx) => {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                    });
+                    return;
+                }
+            }
             logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
         }
+    }
+
+    private async applyFeatureFileToTx(
+        tx: GraphTransaction,
+        uriStr: string,
+        content: string,
+        parseResult: { document?: any; errors?: readonly any[] }
+    ): Promise<void> {
+        this.removeNodesByUriTx(tx, uriStr);
+
+        // Store parse errors
+        if (parseResult.errors && parseResult.errors.length > 0) {
+            tx.parseErrors.set(uriStr, parseResult.errors);
+        } else {
+            tx.parseErrors.delete(uriStr);
+        }
+
+        const docAST = parseResult.document;
+        if (!docAST || !docAST.feature) return;
+
+        const featureAST = docAST.feature;
+
+        const processTags = (tags: readonly Tag[] | undefined): string[] => {
+            if (!tags) return [];
+            const tagNames = tags.map(t => t.name);
+            tagNames.forEach(t => {
+                let tagNode = tx.nodes.get(`Tag:${t}`) as TagNode;
+                if (!tagNode) {
+                    tagNode = { id: `Tag:${t}`, type: 'Tag', uri: '', line: 0, name: t, targets: [] };
+                    tx.setNode(tagNode);
+                }
+            });
+            return tagNames;
+        };
+
+        const featureId = `${uriStr}:${featureAST.location.line}`;
+        const featureTags = processTags(featureAST.tags);
+        const featureNode: FeatureNode = {
+            id: featureId, type: 'Feature', uri: uriStr, line: featureAST.location.line,
+            children: [], tags: featureTags, name: featureAST.name
+        };
+
+        const dialect = this.dialectService.detectDialect(content);
+        const contentLines = content.split(/\r?\n/);
+
+        const traverseSteps = async (steps: readonly Step[] | undefined, parentId: string, scenario?: any): Promise<string[]> => {
+            let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
+            if (!steps) return [];
+            const stepIds: string[] = [];
+            for (const step of steps) {
+                const stepId = `${uriStr}:${step.location.line}`;
+                const kw = step.keyword ? step.keyword.trim() : '';
+                currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+                const zeroLine = Math.max(0, step.location.line - 1);
+                const lineText = contentLines[zeroLine] ?? '';
+                const stepRange = resolveLineTokenRange(lineText, zeroLine, step.text, step.location.column);
+                const expansion = expandOutlineStepCombinations(step.text, scenario);
+                const outlineCombinations: StepOutlineCombinationSummary[] | undefined =
+                    expansion.isOutlineStep && expansion.uniqueCombinations.length > 0
+                        ? expansion.uniqueCombinations.map(c => ({
+                              renderedText: c.renderedText,
+                              missingPlaceholders: c.missingPlaceholders,
+                              rowCount: c.rows.length,
+                              rowLines: c.rows.map(r => r.line).filter((l): l is number => typeof l === 'number')
+                          }))
+                        : undefined;
+                const firstCompleteCombo = expansion.uniqueCombinations.find(c => c.missingPlaceholders.length === 0)
+                    ?? expansion.uniqueCombinations[0];
+                const resolved = firstCompleteCombo?.renderedText ?? step.text;
+                const resolvedTexts = outlineCombinations
+                    ? outlineCombinations.filter(c => c.missingPlaceholders.length === 0).map(c => c.renderedText)
+                    : undefined;
+
+                const stepNode: StepNode = {
+                    id: stepId, type: 'Step', uri: uriStr, line: step.location.line,
+                    text: step.text,
+                    column: stepRange.start.character,
+                    endColumn: stepRange.end.character,
+                    resolvedText: resolved !== step.text ? resolved : undefined,
+                    resolvedTexts: resolvedTexts && resolvedTexts.length > 0 ? resolvedTexts : undefined,
+                    outlineCombinations,
+                    outlineExpansion: expansion.isOutlineStep && expansion.totalRowCount > 0
+                        ? {
+                              totalRowCount: expansion.totalRowCount,
+                              evaluatedRowCount: expansion.evaluatedRowCount,
+                              skippedRowCount: expansion.skippedRowCount,
+                              isIncomplete: expansion.isIncomplete,
+                              missingPlaceholderRowCount: 0,
+                              unresolvedRowCount: 0,
+                              ambiguousRowCount: 0
+                          }
+                        : undefined,
+                    parent: parentId, keyword: step.keyword,
+                    semanticType: currentSemanticType
+                };
+                tx.setNode(stepNode);
+                stepIds.push(stepId);
+
+                await this.resolveStepDefinitionTx(tx, stepNode);
+            }
+            return stepIds;
+        };
+
+        if (featureAST.children) {
+            for (const child of featureAST.children) {
+                if (child.background) {
+                    const bgId = `${uriStr}:${child.background.location.line}`;
+                    const bgNode: BackgroundNode = {
+                        id: bgId, type: 'Background', uri: uriStr, line: child.background.location.line,
+                        steps: await traverseSteps(child.background.steps, bgId), parent: featureId
+                    };
+                    tx.setNode(bgNode);
+                    featureNode.backgroundId = bgId;
+                    featureNode.children.push(bgId);
+                } else if (child.scenario) {
+                    const sc = child.scenario;
+                    const scId = `${uriStr}:${sc.location.line}`;
+                    const scTags = processTags(sc.tags);
+                    const scNode: ScenarioNode = {
+                        id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
+                        steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
+                    };
+
+                    if (sc.examples) {
+                        for (const ex of sc.examples) {
+                            const exId = `${uriStr}:${ex.location.line}`;
+                            const exTags = processTags(ex.tags);
+                            const rowLines = (ex.tableBody || [])
+                                .map((row: any) => row?.location?.line)
+                                .filter((l: unknown): l is number => typeof l === 'number');
+                            const exNode: ExampleNode = {
+                                id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
+                                tags: exTags, parent: scId, name: ex.name,
+                                rowLines, rowCount: rowLines.length
+                            };
+                            tx.setNode(exNode);
+                            scNode.examples.push(exId);
+                        }
+                    }
+                    tx.setNode(scNode);
+                    featureNode.children.push(scId);
+
+                    const inheritedTags = [...new Set([...featureTags, ...scTags])];
+                    inheritedTags.forEach(t => {
+                        const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                        if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
+                    });
+                } else if (child.rule) {
+                    const r = child.rule;
+                    const rId = `${uriStr}:${r.location.line}`;
+                    const rTags = processTags(r.tags);
+                    const rNode: RuleNode = {
+                        id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
+                        children: [], tags: rTags, parent: featureId, name: r.name
+                    };
+
+                    if (r.children) {
+                        for (const rChild of r.children) {
+                            if (rChild.background) {
+                                const bgId = `${uriStr}:${rChild.background.location.line}`;
+                                const bgNode: BackgroundNode = {
+                                    id: bgId, type: 'Background', uri: uriStr, line: rChild.background.location.line,
+                                    steps: await traverseSteps(rChild.background.steps, bgId), parent: rId
+                                };
+                                tx.setNode(bgNode);
+                                rNode.backgroundId = bgId;
+                                rNode.children.push(bgId);
+                            } else if (rChild.scenario) {
+                                const sc = rChild.scenario;
+                                const scId = `${uriStr}:${sc.location.line}`;
+                                const scTags = processTags(sc.tags);
+                                const scNode: ScenarioNode = {
+                                    id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
+                                    steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
+                                };
+                                if (sc.examples) {
+                                    for (const ex of sc.examples) {
+                                        const exId = `${uriStr}:${ex.location.line}`;
+                                        const exTags = processTags(ex.tags);
+                                        const rowLines = (ex.tableBody || [])
+                                            .map((row: any) => row?.location?.line)
+                                            .filter((l: unknown): l is number => typeof l === 'number');
+                                        const exNode: ExampleNode = {
+                                            id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
+                                            tags: exTags, parent: scId, name: ex.name,
+                                            rowLines, rowCount: rowLines.length
+                                        };
+                                        tx.setNode(exNode);
+                                        scNode.examples.push(exId);
+                                    }
+                                }
+                                tx.setNode(scNode);
+                                rNode.children.push(scId);
+
+                                const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
+                                inheritedTags.forEach(t => {
+                                    const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                                    if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
+                                });
+                            }
+                        }
+                    }
+                    tx.setNode(rNode);
+                    featureNode.children.push(rId);
+                }
+            }
+        }
+        tx.setNode(featureNode);
     }
 
     private async indexPythonFile(uri: vscode.Uri) {
@@ -536,16 +1072,23 @@ export class WorkspaceGraph {
         this.updateRequests.set(uriStr, reqId);
 
         const allDefs = await this.symbolCache.getAllStepDefinitions();
+        if (this.updateRequests.get(uriStr) !== reqId) {
+            return;
+        }
         const fileDefs = allDefs.filter(d => this.getCanonicalUri(d.uri) === uriStr);
 
         if (fileDefs.length === 0) {
-            await this.removeFileAsync(uriStr);
+            await this.executeTransaction(reqId, uriStr, async (tx) => {
+                this.removeNodesByUriTx(tx, uriStr);
+                tx.parseErrors.delete(uriStr);
+                await this.resolveImpactedStepsTx(tx, true);
+            });
             return;
         }
 
         try {
             let content = '';
-            const openDoc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uri.toString());
+            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
             if (openDoc) {
                 content = openDoc.getText();
             } else {
@@ -556,56 +1099,130 @@ export class WorkspaceGraph {
             if (this.updateRequests.get(uriStr) !== reqId) return;
 
             await this.executeTransaction(reqId, uriStr, async (tx) => {
-                this.removeNodesByUriTx(tx, uriStr);
-
-                const pyFileNode: PythonFileNode = {
-                    id: uriStr, type: 'PythonFile', uri: uriStr, line: 0, definitions: []
-                };
-
-                for (const def of fileDefs) {
-                    const defId = `${uriStr}:${def.decoratorRange.start.line}`;
-                    const defNode: StepDefNode = {
-                        id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
-                        pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type, pythonFile: uriStr, usages: []
-                    };
-                    tx.setNode(defNode);
-                    pyFileNode.definitions.push(defId);
+                this.applyPythonFileToTx(tx, uriStr, fileDefs, content);
+                await this.resolveImpactedStepsTx(tx, true);
+            });
+        } catch (err: any) {
+            if (this.updateRequests.get(uriStr) === reqId) {
+                const msg = typeof err?.message === 'string' ? err.message : '';
+                if (err?.code === 'ENOENT' || err?.code === 'FileNotFound' || /ENOENT|FileNotFound|does not exist/i.test(msg)) {
+                    await this.executeTransaction(reqId, uriStr, async (tx) => {
+                        this.removeNodesByUriTx(tx, uriStr);
+                        tx.parseErrors.delete(uriStr);
+                        await this.resolveImpactedStepsTx(tx, true);
+                    });
+                    return;
                 }
+            }
+            logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
+        }
+    }
 
-                const executeSteps = parseExecuteSteps(content);
-                const dialectService = new DialectService();
-                const dialect = dialectService.detectDialect(content);
+    private applyPythonFileToTx(
+        tx: GraphTransaction,
+        uriStr: string,
+        fileDefs: Awaited<ReturnType<SymbolCache['getAllStepDefinitions']>>,
+        content: string
+    ): void {
+        this.removeNodesByUriTx(tx, uriStr);
 
-                for (const exStepBlock of executeSteps) {
-                    let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
-                    for (const exStep of exStepBlock) {
-                        const stepId = `${uriStr}:execute_steps:${exStep.line}:${Math.random().toString(36).substr(2, 5)}`;
-                        const kw = exStep.keyword;
-                        currentSemanticType = dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+        const pyFileNode: PythonFileNode = {
+            id: uriStr, type: 'PythonFile', uri: uriStr, line: 0, definitions: []
+        };
 
-                        let parentDefId = uriStr;
-                        for (const def of fileDefs) {
-                            if (def.functionRange && exStep.line >= def.functionRange.start.line && exStep.line <= def.functionRange.end.line) {
-                                parentDefId = `${uriStr}:${def.decoratorRange.start.line}`;
-                                break;
-                            }
+        for (const def of fileDefs) {
+            const defId = `${uriStr}:${def.decoratorRange.start.line}`;
+            const defNode: StepDefNode = {
+                id: defId, type: 'StepDefinition', uri: uriStr, line: def.decoratorRange.start.line,
+                pattern: def.rawPattern, matcherType: def.matcherType, semanticType: def.type,
+                evaluable: def.evaluable, unsupportedReason: def.unsupportedReason,
+                compilationError: def.compilationError,
+                customMatcherName: def.customMatcherName,
+                opaqueCustomTypes: def.opaqueCustomTypes ? [...def.opaqueCustomTypes] : undefined,
+                isRawString: def.isRawString,
+                isInterpolatedFString: def.isInterpolatedFString,
+                pythonFile: uriStr, usages: []
+            };
+            tx.setNode(defNode);
+            pyFileNode.definitions.push(defId);
+        }
+
+        const executeSteps = parseExecuteSteps(content);
+        if (executeSteps.length > 0) {
+            const dialect = this.dialectService.detectDialect(content);
+            const contentLines = content.split(/\r?\n/);
+
+            const findEnclosingStepDefId = (zeroBasedStepLine: number): string => {
+                // First locate the `execute_steps(` call line at or above `zeroBasedStepLine`
+                let callLine = Math.min(Math.max(0, zeroBasedStepLine), contentLines.length - 1);
+                for (let l = callLine; l >= Math.max(0, callLine - 60); l--) {
+                    if (contentLines[l].includes('execute_steps')) {
+                        callLine = l;
+                        break;
+                    }
+                }
+                const callIndentMatch = contentLines[callLine]?.match(/^(\s*)/);
+                const callIndent = callIndentMatch ? callIndentMatch[1].length : 0;
+
+                // Walk upwards across nested control blocks (if/for/with/try) to find the enclosing Python `def`
+                let enclosingDefLine: number | undefined;
+                let minIndent = callIndent;
+                for (let l = callLine - 1; l >= 0; l--) {
+                    const lineText = contentLines[l];
+                    const trimmed = lineText.trim();
+                    if (!trimmed || trimmed.startsWith('#')) {
+                        continue;
+                    }
+                    const indentMatch = lineText.match(/^(\s*)/);
+                    const indent = indentMatch ? indentMatch[1].length : 0;
+                    if (indent < minIndent) {
+                        minIndent = indent;
+                        if (/^(?:async\s+)?def\s+[a-zA-Z0-9_]+\s*\(/.test(trimmed)) {
+                            enclosingDefLine = l;
+                            break;
                         }
-
-                        const stepNode: StepNode = {
-                            id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
-                            text: exStep.text, parent: parentDefId, keyword: kw,
-                            semanticType: currentSemanticType
-                        };
-                        tx.setNode(stepNode);
+                        if (indent === 0) {
+                            break;
+                        }
                     }
                 }
 
-                tx.setNode(pyFileNode);
-                await this.resolveImpactedStepsTx(tx);
-            });
-        } catch (err) {
-            logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
+                if (enclosingDefLine !== undefined) {
+                    const matchedDef = fileDefs.find(
+                        d => d.functionRange && d.functionRange.start.line === enclosingDefLine
+                    );
+                    if (matchedDef) {
+                        return `${uriStr}:${matchedDef.decoratorRange.start.line}`;
+                    }
+                }
+                return uriStr;
+            };
+
+            for (const exStepBlock of executeSteps) {
+                let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
+                for (const exStep of exStepBlock) {
+                    const stepId = `${uriStr}:execute_steps:${exStep.line}:${Math.random().toString(36).substr(2, 5)}`;
+                    const kw = exStep.keyword;
+                    currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
+
+                    const parentDefId = findEnclosingStepDefId(exStep.line);
+                    const exLineText = contentLines[Math.max(0, exStep.line)] ?? '';
+                    const exRange = resolveLineTokenRange(exLineText, Math.max(0, exStep.line), exStep.text);
+
+                    const stepNode: StepNode = {
+                        id: stepId, type: 'Step', uri: uriStr, line: exStep.line,
+                        text: exStep.text,
+                        column: exRange.start.character,
+                        endColumn: exRange.end.character,
+                        parent: parentDefId, keyword: kw,
+                        semanticType: currentSemanticType
+                    };
+                    tx.setNode(stepNode);
+                }
+            }
         }
+
+        tx.setNode(pyFileNode);
     }
 
     private removeNodesByUriTx(tx: GraphTransaction, uriStr: string) {
@@ -620,31 +1237,41 @@ export class WorkspaceGraph {
             if (node) {
                 if (node.type === 'Scenario') {
                     const scNode = node as ScenarioNode;
-                    scNode.tags.forEach(t => {
+                    const tagsToClean = new Set<string>(Array.isArray(scNode.tags) ? scNode.tags : []);
+                    const parentNode = tx.nodes.get(scNode.parent);
+                    if (parentNode?.type === 'Rule') {
+                        ((parentNode as RuleNode).tags || []).forEach(t => tagsToClean.add(t));
+                        const grandParent = tx.nodes.get((parentNode as RuleNode).parent);
+                        if (grandParent?.type === 'Feature') {
+                            ((grandParent as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
+                        }
+                    } else if (parentNode?.type === 'Feature') {
+                        ((parentNode as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
+                    }
+                    tagsToClean.forEach(t => {
                         const tagNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                        if (tagNode) {
+                        if (tagNode && tagNode.targets.includes(id)) {
                             tagNode.targets = tagNode.targets.filter(tId => tId !== id);
-                            tx.setNode(tagNode);
+                            if (tagNode.targets.length === 0) {
+                                tx.deleteNode(tagNode.id);
+                            } else {
+                                tx.setNode(tagNode);
+                            }
                         }
                     });
                 }
                 if (node.type === 'Step') {
                     const stNode = node as StepNode;
-                    if (stNode.definitionId) {
-                        const defNode = tx.getNodeForMutation<StepDefNode>(stNode.definitionId);
+                    const linkedDefIds = new Set<string>();
+                    if (stNode.definitionId) linkedDefIds.add(stNode.definitionId);
+                    if (stNode.definitionIds) stNode.definitionIds.forEach(dId => linkedDefIds.add(dId));
+                    if (stNode.ambiguousCandidates) stNode.ambiguousCandidates.forEach(cId => linkedDefIds.add(cId));
+                    for (const linkedId of linkedDefIds) {
+                        const defNode = tx.getNodeForMutation<StepDefNode>(linkedId);
                         if (defNode) {
                             defNode.usages = defNode.usages.filter(uId => uId !== id);
                             tx.setNode(defNode);
                         }
-                    }
-                    if (stNode.ambiguousCandidates) {
-                        stNode.ambiguousCandidates.forEach(candId => {
-                            const defNode = tx.getNodeForMutation<StepDefNode>(candId);
-                            if (defNode) {
-                                defNode.usages = defNode.usages.filter(uId => uId !== id);
-                                tx.setNode(defNode);
-                            }
-                        });
                     }
                 }
                 if (node.type === 'StepDefinition') {
@@ -653,6 +1280,9 @@ export class WorkspaceGraph {
                         const stepMut = tx.getNodeForMutation<StepNode>(stepId);
                         if (stepMut) {
                             (stepMut as any).definitionId = undefined;
+                            (stepMut as any).definitionIds = undefined;
+                            (stepMut as any).outlineRowLinesByDef = undefined;
+                            (stepMut as any).ambiguousCandidates = undefined;
                             tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepId)
                         }
                     });
@@ -662,9 +1292,143 @@ export class WorkspaceGraph {
         toDelete.forEach(id => tx.deleteNode(id));
     }
 
+    private detachStepUsagesTx(tx: GraphTransaction, stepNode: StepNode): void {
+        const linkedDefIds = new Set<string>();
+        if (stepNode.definitionId) linkedDefIds.add(stepNode.definitionId);
+        if (stepNode.definitionIds) stepNode.definitionIds.forEach(dId => linkedDefIds.add(dId));
+        if (stepNode.ambiguousCandidates) stepNode.ambiguousCandidates.forEach(cId => linkedDefIds.add(cId));
+        for (const linkedId of linkedDefIds) {
+            const defNode = tx.getNodeForMutation<StepDefNode>(linkedId);
+            if (defNode && defNode.usages.includes(stepNode.id)) {
+                defNode.usages = defNode.usages.filter(uId => uId !== stepNode.id);
+                tx.setNode(defNode);
+            }
+        }
+    }
+
     private async resolveStepDefinitionTx(tx: GraphTransaction, stepNode: StepNode) {
         if (!stepNode.text) return;
-        const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType);
+
+        // Clear any previous definition usage edges before recomputing resolution
+        this.detachStepUsagesTx(tx, stepNode);
+
+        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType)
+            : [];
+        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
+
+        // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
+        const stepScopeUri = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
+            ? vscode.Uri.parse(stepNode.uri)
+            : undefined;
+        if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
+            const resolvedDefIds: string[] = [];
+            const seenResolvedIds = new Set<string>();
+            const ambiguousDefIds: string[] = [];
+            const seenAmbiguousIds = new Set<string>();
+            const allLinkedDefIds = new Set<string>();
+            const rowLinesByDef = new Map<string, Set<number>>();
+            const recordDefRows = (defId: string, rowLines?: readonly number[]) => {
+                if (!rowLines || rowLines.length === 0) return;
+                let set = rowLinesByDef.get(defId);
+                if (!set) {
+                    set = new Set<number>();
+                    rowLinesByDef.set(defId, set);
+                }
+                for (const l of rowLines) {
+                    set.add(l);
+                }
+            };
+            let unresolvedRowCount = 0;
+            let ambiguousRowCount = 0;
+            let missingPlaceholderRowCount = 0;
+
+            for (const combo of stepNode.outlineCombinations) {
+                if (combo.missingPlaceholders.length > 0) {
+                    missingPlaceholderRowCount += combo.rowCount;
+                    continue;
+                }
+                const defs = await this.symbolCache.getStepDefinitions(combo.renderedText, stepNode.semanticType, stepScopeUri);
+                if (defs.length === 1) {
+                    const def = defs[0];
+                    const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
+                    allLinkedDefIds.add(defId);
+                    recordDefRows(defId, combo.rowLines);
+                    if (!seenResolvedIds.has(defId)) {
+                        seenResolvedIds.add(defId);
+                        resolvedDefIds.push(defId);
+                    }
+                } else if (defs.length > 1) {
+                    ambiguousRowCount += combo.rowCount;
+                    for (const def of defs) {
+                        const defId = `${this.getCanonicalUri(def.uri)}:${def.decoratorRange.start.line}`;
+                        allLinkedDefIds.add(defId);
+                        recordDefRows(defId, combo.rowLines);
+                        if (!seenAmbiguousIds.has(defId)) {
+                            seenAmbiguousIds.add(defId);
+                            ambiguousDefIds.push(defId);
+                        }
+                    }
+                } else {
+                    unresolvedRowCount += combo.rowCount;
+                }
+            }
+
+            const outlineRowLinesByDef: Record<string, readonly number[]> | undefined =
+                rowLinesByDef.size > 0
+                    ? Object.fromEntries(
+                          Array.from(rowLinesByDef.entries()).map(([k, set]) => [
+                              k,
+                              Array.from(set).sort((a, b) => a - b)
+                          ])
+                      )
+                    : undefined;
+
+            const allRowsUnambiguouslyResolved =
+                unresolvedRowCount === 0 &&
+                missingPlaceholderRowCount === 0 &&
+                ambiguousRowCount === 0 &&
+                resolvedDefIds.length > 0;
+
+            const resolutionStatus: StepNode['resolutionStatus'] = allRowsUnambiguouslyResolved
+                ? 'resolved'
+                : ambiguousRowCount > 0
+                  ? 'ambiguous'
+                  : unresolvedRowCount > 0 && unsupportedIds.length > 0
+                    ? 'unsupported'
+                    : 'undefined';
+
+            const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
+            if (stepMut) {
+                (stepMut as any).definitionId = allRowsUnambiguouslyResolved ? resolvedDefIds[0] : undefined;
+                (stepMut as any).definitionIds = resolvedDefIds.length > 0 ? resolvedDefIds : undefined;
+                (stepMut as any).outlineRowLinesByDef = outlineRowLinesByDef;
+                (stepMut as any).ambiguousCandidates = ambiguousDefIds.length > 0 ? ambiguousDefIds : undefined;
+                (stepMut as any).unsupportedCandidates =
+                    resolutionStatus === 'unsupported' ? unsupportedIds : undefined;
+                (stepMut as any).resolutionStatus = resolutionStatus;
+                if (stepMut.outlineExpansion) {
+                    (stepMut as any).outlineExpansion = {
+                        ...stepMut.outlineExpansion,
+                        missingPlaceholderRowCount,
+                        unresolvedRowCount,
+                        ambiguousRowCount
+                    };
+                }
+                tx.setNode(stepMut);
+            }
+
+            for (const defId of allLinkedDefIds) {
+                const defNode = tx.getNodeForMutation<StepDefNode>(defId);
+                if (defNode && !defNode.usages.includes(stepNode.id)) {
+                    defNode.usages.push(stepNode.id);
+                    tx.setNode(defNode);
+                }
+            }
+            return;
+        }
+
+        const defs = await this.symbolCache.getStepDefinitions(stepNode.resolvedText || stepNode.text, stepNode.semanticType, stepScopeUri);
         
         if (defs.length === 1) {
             const def = defs[0];
@@ -674,7 +1438,10 @@ export class WorkspaceGraph {
             const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
             if (stepMut) {
                 (stepMut as any).definitionId = defId;
+                (stepMut as any).definitionIds = [defId];
                 (stepMut as any).ambiguousCandidates = undefined;
+                (stepMut as any).unsupportedCandidates = undefined;
+                (stepMut as any).resolutionStatus = 'resolved';
                 tx.setNode(stepMut); // Triggers unresolvedSteps.delete(stepNode.id)
             }
 
@@ -687,7 +1454,10 @@ export class WorkspaceGraph {
             const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
             if (stepMut) {
                 (stepMut as any).definitionId = undefined;
+                (stepMut as any).definitionIds = undefined;
                 (stepMut as any).ambiguousCandidates = defs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
+                (stepMut as any).unsupportedCandidates = undefined;
+                (stepMut as any).resolutionStatus = 'ambiguous';
                 tx.setNode(stepMut); // Triggers unresolvedSteps.add(stepNode.id)
             }
             
@@ -700,12 +1470,25 @@ export class WorkspaceGraph {
                     tx.setNode(defNode);
                 }
             }
+        } else {
+            const stepMut = tx.getNodeForMutation<StepNode>(stepNode.id);
+            if (stepMut) {
+                (stepMut as any).definitionId = undefined;
+                (stepMut as any).definitionIds = undefined;
+                (stepMut as any).ambiguousCandidates = undefined;
+                (stepMut as any).unsupportedCandidates = unsupportedIds.length > 0 ? unsupportedIds : undefined;
+                (stepMut as any).resolutionStatus = unsupportedIds.length > 0 ? 'unsupported' : 'undefined';
+                tx.setNode(stepMut);
+            }
         }
     }
 
-    private async resolveImpactedStepsTx(tx: GraphTransaction) {
-        // Only resolve steps that are currently unresolved
-        const stepIds = Array.from(tx.unresolvedSteps);
+    private async resolveImpactedStepsTx(tx: GraphTransaction, includeResolved: boolean = false) {
+        const stepIds = includeResolved
+            ? Array.from(tx.nodes.values())
+                  .filter((n): n is StepNode => n.type === 'Step')
+                  .map(n => n.id)
+            : Array.from(tx.unresolvedSteps);
         for (const id of stepIds) {
             const step = tx.nodes.get(id) as StepNode;
             if (step) {
@@ -715,7 +1498,9 @@ export class WorkspaceGraph {
     }
 
     public dispose() {
+        this.disposed = true;
         this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
         this.currentGeneration = new WorkspaceGraphGeneration(this.currentGeneration.version + 1, new Map(), new Map(), new Set());
     }
 }

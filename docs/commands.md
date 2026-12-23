@@ -9,7 +9,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: None from the Command Palette (default keyboard shortcut applies when an active `.feature` editor has focus: `editorLangId == feature`).
 - **Input**: None.
-- **Result**: Opens a unified QuickPick menu giving access to formatting, statistics, running tests, debugging, and workspace diagnostics.
+- **Result**: Opens a unified QuickPick menu giving access to formatting, Execution Inspector, statistics, running tests, debugging, and workspace diagnostics.
 - **Default shortcut**: <kbd>Alt+Shift+G</kbd> (<kbd>Option+Shift+G</kbd> on macOS) in `.feature` files.
 
 ---
@@ -52,6 +52,16 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Result**: Formats the active Gherkin document according to your configuration profile (selection formatting uses VS Code's built-in **Format Selection** command via the registered range provider).
 - **Related setting**: `gherkinPowerTools.profile`, `gherkinPowerTools.indentation.steps`, etc.
 - **Default shortcut**: Depends on VS Code's `editor.action.formatDocument` (e.g., <kbd>Shift+Alt+F</kbd>).
+
+---
+
+## Show Indexing Status
+- **Identifier**: `gherkinPowerTools.showIndexingStatus`
+- **Where it appears**: Command Palette, Command Center, and status bar item (while indexing or when a background service is degraded).
+- **Required context**: None.
+- **Input**: None.
+- **Result**: Opens a QuickPick showing truthful background indexing readiness (number of ready, active, and failed capabilities without fabricated percentages), offers **Retry Failed Services** only when retryable failures exist, and links to **Diagnose Workspace** and extension output logs.
+- **Default shortcut**: None.
 
 ---
 
@@ -168,10 +178,10 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Edit Behave args & Run
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
-- **Where it appears**: Testing Sidebar (Title Menu).
+- **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
 - **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
-- **Result**: Prompts whether to save the arguments to workspace settings (**Save to Workspace**, updating `gherkinPowerTools.behave.additionalArguments`) or apply them for subsequent runs in the current session (**Just for this session**). Does not automatically trigger a test run.
+- **Result**: Prompts to save non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` (**Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
 - **Related setting**: `gherkinPowerTools.behave.additionalArguments`
 - **Default shortcut**: None.
 
@@ -221,3 +231,44 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
 - **Titles**: `Edit Feature...` / `Edit Scenario...`
 - **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.
+
+---
+
+## Gherkin Execution Inspector Commands
+
+These commands control the dedicated **Gherkin Execution** Activity Bar sidebar and the shared **Gherkin Execution Inspector** editor panel.
+
+### Open Execution Inspector
+- **Identifier**: `gherkinPowerTools.execution.openInspector`
+- **Where it appears**: Command Palette, Command Center, `.feature` Editor Context Menu (`Gherkin PowerTools` submenu), Gherkin Execution sidebar toolbar, native Testing sidebar toolbar.
+- **Result**: Opens or reveals the shared **Gherkin Execution Inspector** editor tab without starting a test execution.
+
+### Inspect Latest Execution
+- **Identifier**: `gherkinPowerTools.execution.inspectLatest`
+- **Where it appears**: Command Palette, Current Execution view toolbar.
+- **Result**: Selects the latest active or completed run and opens the Overview tab.
+
+### Inspect Test Execution
+- **Identifier**: `gherkinPowerTools.execution.inspectTestItem`
+- **Where it appears**: Native Testing view item context menu (`test/item/context`; hidden from Command Palette).
+- **Result**: Opens the shared Execution Inspector directly on the selected scenario or Scenario Outline example row (opening Failures if failed, or Timeline otherwise).
+
+### Show Execution Overview / Timeline / Failures / Output
+- **Identifiers**: `gherkinPowerTools.execution.showOverview`, `gherkinPowerTools.execution.showTimeline`, `gherkinPowerTools.execution.showFailures`, `gherkinPowerTools.execution.showOutput`
+- **Where it appears**: Command Palette, Execution Analysis sidebar view.
+- **Result**: Opens or switches the shared Execution Inspector directly to the corresponding tab or opens the Execution Output drawer.
+
+### Clear Recent Executions
+- **Identifier**: `gherkinPowerTools.execution.clearHistory`
+- **Where it appears**: Command Palette, Recent Executions view toolbar.
+- **Result**: Clears completed runs from in-memory history without removing or interrupting active executions.
+
+### Refresh Execution Views
+- **Identifier**: `gherkinPowerTools.execution.refreshSidebar`
+- **Where it appears**: Command Palette, Current Execution & Recent Executions view toolbars.
+- **Result**: Immediately refreshes all Gherkin Execution sidebar views.
+
+### Open Execution Inspector Sample Feature
+- **Identifier**: `gherkinPowerTools.execution.openSampleFeature`
+- **Where it appears**: Execution Inspector Walkthrough and Command Palette.
+- **Result**: Opens a read-only untitled sample `.feature` file with a Scenario and a `Scenario Outline` `Examples:` table beside the active editor without writing files to disk, starting test execution, or opening the Execution Inspector panel.

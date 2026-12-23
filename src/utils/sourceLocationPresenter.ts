@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { escapeMarkdownText, isAllowedOpenFileUri } from '../webview/security';
 
 export class SourceLocationPresenter {
     /**
@@ -35,16 +36,25 @@ export class SourceLocationPresenter {
     }
 
     /**
-     * Creates a markdown link for clickable navigation.
+     * Creates a markdown link for clickable navigation when the URI uses an
+     * allowlisted safe source scheme; otherwise returns escaped inert text.
      */
     static formatMarkdownLink(uri: vscode.Uri, line?: number, label?: string): string {
         const displayLabel = label || this.formatShort(uri);
-        // Ensure URI toString doesn't encode fragments if we append them manually
-        let linkUri = uri.toString();
-        if (line !== undefined) {
-            linkUri = linkUri.includes('#') ? linkUri : `${linkUri}#${line}`;
+        const rawUri = uri.toString();
+        if (!isAllowedOpenFileUri(rawUri)) {
+            return escapeMarkdownText(displayLabel);
         }
-        return `[${displayLabel}](${linkUri})`;
+        const safeLabel = displayLabel
+            .replace(/\\/g, '\\\\')
+            .replace(/([[\]])/g, '\\$1');
+        // Ensure URI toString doesn't encode fragments if we append them manually
+        let linkUri = rawUri.replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, '%20');
+        if (line !== undefined && Number.isFinite(line) && line >= 0) {
+            const safeLine = Math.floor(line);
+            linkUri = linkUri.includes('#') ? linkUri : `${linkUri}#${safeLine}`;
+        }
+        return `[${safeLabel}](${linkUri})`;
     }
 
     private static shortenOutOfWorkspacePath(uri: vscode.Uri): string {

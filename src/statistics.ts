@@ -1,86 +1,363 @@
+import * as fs from 'fs';
 import * as vscode from 'vscode';
-import * as crypto from 'crypto';
+import { logger } from './logger';
 import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
-import { StepAnalyzer, StepAnalysisResult } from './stepAnalyzer';
+import { ResourceIdentity } from './utils/resourceIdentity';
+import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
+import { getWorkspaceTrustMessage, isWorkspaceTrusted, promptWorkspaceTrustWarning } from './utils/workspaceTrust';
+import { StepAnalyzer } from './stepAnalyzer';
 import { AntiPattern, AntiPatternEngine } from './antiPatternEngine';
+import { ConfigurationService } from './configuration';
+import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
+import { ProjectHealthMetrics } from './healthMetricsTypes';
+import {
+    assertValidWebviewNonce,
+    buildWebviewCsp,
+    escapeHtml,
+    escapeHtmlAttribute,
+    generateWebviewNonce,
+    isAllowedLocalWebviewAssetUri,
+    isAllowedOpenFileUri,
+    safeJsonForInlineScript,
+    sanitizeCssClassToken,
+    sanitizeCssPercentage,
+    sanitizeNonNegativeInt
+} from './webview/security';
+import { getSharedStatusStateStyles, getSharedWebviewThemeStyles } from './webview/themeTokens';
+import { getCurrentWorkspaceStateSignature } from './webview/statePersistence';
+import {
+    HEALTH_DASHBOARD_PROTOCOL_VERSION,
+    validateHealthDashboardMessage
+} from './webview/healthDashboardMessaging';
 
-export function escapeHtml(unsafe: string) {
-    return unsafe
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
+export { ProjectHealthMetrics } from './healthMetricsTypes';
+export { escapeHtml, isAllowedOpenFileUri, safeJsonForInlineScript } from './webview/security';
+
+let currentPanel: vscode.WebviewPanel | undefined;
+let currentPanelMessageDisposable: vscode.Disposable | undefined;
+let currentPanelDisposed = true;
+let currentDashboardRenderRequestId = 0;
+
+/**
+ * Returns whether the Project Health Dashboard panel is currently open and active.
+ */
+export function isProjectHealthDashboardOpen(): boolean {
+    return Boolean(currentPanel && !currentPanelDisposed);
 }
 
 /**
- * Safely serializes arbitrary JSON for embedding inside an inline `<script>` block,
- * preventing `</script>` breakout and HTML entity / line-separator injection.
+ * Idempotently disposes the Project Health Dashboard panel and its message listener
+ * during extension deactivation so no panel or closure is retained.
  */
-export function safeJsonForInlineScript(value: unknown): string {
-    return JSON.stringify(value)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
+export function disposeProjectHealthDashboard(): void {
+    const panel = currentPanel;
+    currentDashboardRenderRequestId++;
+    currentPanelDisposed = true;
+    currentPanel = undefined;
+    currentPanelMessageDisposable?.dispose();
+    currentPanelMessageDisposable = undefined;
+    try {
+        panel?.dispose();
+    } catch {
+        // Ignore already-disposed panel errors
+    }
 }
 
-export interface ProjectHealthMetrics {
-    totalFiles: number;
-    totalFeatures: number;
-    totalScenarios: number;
-    totalBackgrounds: number;
-    totalSteps: number;
-    totalTags: number;
+export interface HealthDashboardMessageHostDeps {
+    metrics: ProjectHealthMetrics;
+    symbolCache: SymbolCache;
+    isPanelActive: () => boolean;
+    openFile?: (uri: vscode.Uri, line?: number) => Promise<void>;
+    probeTarget?: (uri: vscode.Uri) => Promise<NavigationProbeResult>;
+    batchCreateSteps?: (steps: StepNode[], documentUri?: vscode.Uri) => Promise<vscode.Uri | undefined>;
+    executeCommand?: (command: string) => Thenable<unknown>;
+    isWorkspaceTrusted?: () => boolean;
+    enforceSourceScope?: boolean;
+    workspaceFolders?: readonly vscode.WorkspaceFolder[];
+}
 
-    averageScenarioLength: number;
-    averageBackgroundLength: number;
+/**
+ * Verifies that a Project Health Dashboard `openFile` URI belongs either to an open
+ * workspace folder, an open editor document, or a resource reported in the current
+ * dashboard metrics snapshot so forged webview messages cannot open arbitrary host files.
+ */
+export function isAllowedDashboardSourceUri(
+    uri: vscode.Uri,
+    metrics?: ProjectHealthMetrics,
+    workspaceFolders: readonly vscode.WorkspaceFolder[] | undefined = vscode.workspace.workspaceFolders
+): boolean {
+    if (workspaceFolders && workspaceFolders.some(folder => ResourceIdentity.isUriUnderRoot(uri, folder.uri))) {
+        return true;
+    }
+    if (vscode.workspace.textDocuments.some(d => !d.isClosed && ResourceIdentity.areEqual(d.uri, uri))) {
+        return true;
+    }
+    if (!metrics) {
+        return false;
+    }
+    const matchesAny = (candidates?: readonly (string | vscode.Uri)[]): boolean =>
+        Boolean(candidates?.some(c => ResourceIdentity.areEqual(c, uri)));
 
-    largestFeatures: { uri: string; name: string; size: number }[];
-    largestScenarios: { uri: string; line: number; name: string; size: number }[];
+    if (matchesAny(metrics.largestFeatures?.map(f => f.uri))) return true;
+    if (matchesAny(metrics.largestScenarios?.map(s => s.uri))) return true;
+    if (matchesAny(metrics.undefinedSteps?.map(s => s.uri))) return true;
+    if (matchesAny(metrics.parseErrors?.map(p => p.uri))) return true;
+    if (metrics.tagFrequencies?.some(t => matchesAny(t.files))) return true;
+    if (metrics.stepAnalysis) {
+        if (matchesAny(metrics.stepAnalysis.unusedSteps?.map(s => s.stepDef.uri))) return true;
+        if (metrics.stepAnalysis.duplicatedSteps?.some(g => matchesAny(g.stepDefs?.map(d => d.uri)))) return true;
+        if (metrics.stepAnalysis.ambiguousSteps?.some(a =>
+            ResourceIdentity.areEqual(a.step.uri, uri) || matchesAny(a.matchingDefs?.map(d => d.uri))
+        )) {
+            return true;
+        }
+    }
+    return false;
+}
 
-    undefinedSteps: StepNode[];
-    tagFrequencies: { name: string; count: number; files: string[] }[];
+/**
+ * Strictly validates and dispatches messages from the Project Health Dashboard
+ * webview. Rejects malformed payloads, unknown commands/rules, invalid URI schemes,
+ * and late messages targeting a disposed panel without side effects.
+ */
+export async function handleHealthDashboardMessage(
+    raw: unknown,
+    deps: HealthDashboardMessageHostDeps
+): Promise<boolean> {
+    if (!deps.isPanelActive()) {
+        return false;
+    }
+    const msg = validateHealthDashboardMessage(raw, {
+        validateUri: (rawUri) => isAllowedOpenFileUri(rawUri)?.toString()
+    });
+    if (!msg) {
+        return false;
+    }
 
-    stepAnalysis: StepAnalysisResult;
-    parseErrors: { uri: string; errors: any[] }[];
+    switch (msg.command) {
+        case 'openFile': {
+            try {
+                const uri = isAllowedOpenFileUri(msg.uri);
+                if (!uri || !deps.isPanelActive()) {
+                    return false;
+                }
+                const shouldEnforceScope = deps.enforceSourceScope === true || !deps.openFile;
+                if (shouldEnforceScope && !isAllowedDashboardSourceUri(uri, deps.metrics, deps.workspaceFolders)) {
+                    vscode.window.showWarningMessage(
+                        `Cannot open source outside the current workspace or health report (${getUriBaseName(uri)}).`
+                    );
+                    return false;
+                }
+                if (deps.probeTarget) {
+                    const probe = await deps.probeTarget(uri);
+                    if (!probe.exists) {
+                        vscode.window.showWarningMessage(
+                            `Source file no longer exists or cannot be read (${getUriBaseName(uri)}).`
+                        );
+                        return false;
+                    }
+                }
+                if (deps.openFile) {
+                    await deps.openFile(uri, msg.line);
+                    return true;
+                }
+                if (!deps.probeTarget) {
+                    const probe = await probeNavigationTarget(uri);
+                    if (!probe.exists) {
+                        vscode.window.showWarningMessage(
+                            `Source file no longer exists or cannot be read (${getUriBaseName(uri)}).`
+                        );
+                        return false;
+                    }
+                }
+                const doc = await vscode.workspace.openTextDocument(uri);
+                if (!deps.isPanelActive()) {
+                    return false;
+                }
+                const editor = await vscode.window.showTextDocument(doc, { preview: false });
+                const maxLine = Math.max(0, doc.lineCount - 1);
+                const zeroBasedLine = typeof msg.line === 'number' && msg.line > 0
+                    ? Math.min(maxLine, msg.line - 1)
+                    : 0;
+                const range = new vscode.Range(zeroBasedLine, 0, zeroBasedLine, 0);
+                editor.selection = new vscode.Selection(range.start, range.end);
+                editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+                return true;
+            } catch (e) {
+                vscode.window.showErrorMessage(`Could not open file: ${e}`);
+                return false;
+            }
+        }
 
-    scores: {
-        complexity: number;
-        maintainability: number;
-        health: number;
-        maintainabilityPenalties: { unused: number, duplicate: number, undefined: number };
-        complexityPenalties: { scenarioLength: number, largestScenario: number, backgroundLength: number, largestFeature: number };
+        case 'autoFix': {
+            const trusted = deps.isWorkspaceTrusted ? deps.isWorkspaceTrusted() : isWorkspaceTrusted();
+            if (!trusted) {
+                promptWorkspaceTrustWarning(getWorkspaceTrustMessage('step_generation'));
+                return false;
+            }
+            if (msg.ruleId === 'undefined-steps') {
+                if (deps.metrics.undefinedSteps && deps.metrics.undefinedSteps.length > 0) {
+                    let stepsToFix = deps.metrics.undefinedSteps;
+                    if (msg.uri) {
+                        const targetUri = isAllowedOpenFileUri(msg.uri);
+                        if (!targetUri) {
+                            return false;
+                        }
+                        stepsToFix = deps.metrics.undefinedSteps.filter(s =>
+                            ResourceIdentity.areEqual(s.uri, targetUri) &&
+                            (typeof msg.line !== 'number' || s.line === msg.line)
+                        );
+                        if (stepsToFix.length === 0) {
+                            vscode.window.showErrorMessage(`Could not find step to fix at ${msg.uri}${typeof msg.line === 'number' ? `:${msg.line}` : ''}`);
+                            return false;
+                        }
+                    } else if (typeof msg.line === 'number') {
+                        return false;
+                    }
+                    const createSteps = deps.batchCreateSteps ?? batchCreateStepDefinitions;
+                    const scopeDocUri = msg.uri ? isAllowedOpenFileUri(msg.uri) : undefined;
+                    const targetUri = await createSteps(stepsToFix, scopeDocUri);
+                    if (targetUri && deps.isPanelActive()) {
+                        await deps.symbolCache.updateFile(targetUri);
+                        const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+                        await exec('gherkinPowerTools.showGherkinHealth');
+                    }
+                    return true;
+                }
+                vscode.window.showInformationMessage('No undefined steps to fix.');
+                return false;
+            }
+            return false;
+        }
+
+        case 'refresh': {
+            const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
+            await exec('gherkinPowerTools.showGherkinHealth');
+            return true;
+        }
+    }
+}
+
+export function formatRelativeTime(dateStr: string, now: number = Date.now()): string {
+    const parsed = new Date(dateStr).getTime();
+    if (Number.isNaN(parsed)) {
+        return 'last analysis';
+    }
+    const diff = Math.max(0, now - parsed);
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+    if (days === 0) {
+        const hours = Math.floor(diff / (1000 * 60 * 60));
+        if (hours === 0) {
+            const mins = Math.floor(diff / (1000 * 60));
+            return mins <= 1 ? 'a moment ago' : `${mins} min ago`;
+        }
+        return `${hours}h ago`;
+    }
+    if (days === 1) return 'yesterday';
+    if (days < 7) return `${days} days ago`;
+    if (days < 14) return 'last week';
+    const weeks = Math.floor(days / 7);
+    if (weeks < 4) return `${weeks} weeks ago`;
+    const months = Math.floor(days / 30);
+    return months <= 1 ? 'last month' : `${months} months ago`;
+}
+
+export function resolveDashboardRules(
+    configService?: ConfigurationService,
+    uri?: vscode.Uri
+): Record<string, RuleConfigValue> {
+    if (configService) {
+        return configService.getConfiguration(uri).rules;
+    }
+
+    const merged: Record<string, RuleConfigValue> = {};
+    const applyRules = (raw: Record<string, unknown> | undefined) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return;
+        }
+        for (const [key, value] of Object.entries(raw)) {
+            if (RULES_REGISTRY[key]) {
+                const validation = validateRuleConfigValue(key, value);
+                if (validation.valid && validation.normalized !== undefined) {
+                    merged[key] = validation.normalized;
+                }
+            }
+        }
     };
+
+    const legacyConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', uri);
+    const legacyInspect = typeof legacyConfig.inspect === 'function'
+        ? legacyConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const legacyRaw = legacyInspect
+        ? (legacyInspect.workspaceFolderValue ?? legacyInspect.workspaceValue ?? legacyInspect.globalValue)
+        : legacyConfig.get<Record<string, unknown>>('rules');
+    applyRules(legacyRaw);
+
+    const unifiedConfig = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
+    const unifiedInspect = typeof unifiedConfig.inspect === 'function'
+        ? unifiedConfig.inspect<Record<string, unknown>>('rules')
+        : undefined;
+    const unifiedRaw = unifiedInspect
+        ? (unifiedInspect.workspaceFolderValue ?? unifiedInspect.workspaceValue ?? unifiedInspect.globalValue)
+        : unifiedConfig.get<Record<string, unknown>>('rules');
+    applyRules(unifiedRaw);
+
+    return merged;
 }
 
-let currentPanel: vscode.WebviewPanel | undefined;
-
-const ALLOWED_OPEN_FILE_SCHEMES = new Set(['file', 'untitled', 'vscode-remote', 'vscode-vfs']);
-
-export function isAllowedOpenFileUri(rawUri: string): vscode.Uri | undefined {
-    if (typeof rawUri !== 'string' || rawUri.trim().length === 0) {
+/**
+ * Resolves the webview URI for the bundled `assets/vendor/chart.umd.min.js` script,
+ * verifying readability on local `file:` installs so a missing asset degrades cleanly
+ * instead of rendering a broken `<script src>` tag.
+ */
+export async function resolveBundledChartJsUri(
+    extensionUri: vscode.Uri | undefined,
+    webview: Pick<vscode.Webview, 'asWebviewUri'> | undefined
+): Promise<string | undefined> {
+    if (!extensionUri || !webview || typeof webview.asWebviewUri !== 'function') {
         return undefined;
     }
-    const uri = vscode.Uri.parse(rawUri);
-    if (!ALLOWED_OPEN_FILE_SCHEMES.has(uri.scheme.toLowerCase())) {
-        return undefined;
+    const chartUri = vscode.Uri.joinPath(extensionUri, 'assets', 'vendor', 'chart.umd.min.js');
+    if (chartUri.scheme === 'file') {
+        let extensionRootExists = false;
+        try {
+            await fs.promises.access(extensionUri.fsPath, fs.constants.R_OK);
+            extensionRootExists = true;
+        } catch {
+            extensionRootExists = false;
+        }
+        if (extensionRootExists) {
+            try {
+                await fs.promises.access(chartUri.fsPath, fs.constants.R_OK);
+            } catch {
+                logger.warn(
+                    `Bundled Chart.js asset is missing or unreadable at "${chartUri.fsPath}". Rendering Health Dashboard without chart script.`
+                );
+                return undefined;
+            }
+        }
     }
-    return uri;
+    return webview.asWebviewUri(chartUri).toString();
 }
 
-export async function showProjectHealthDashboard(context: vscode.ExtensionContext, graph: WorkspaceGraph, symbolCache: SymbolCache) {
+export async function showProjectHealthDashboard(
+    context: vscode.ExtensionContext,
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    configService?: ConfigurationService
+) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
-    if (currentPanel) {
+    if (currentPanel && !currentPanelDisposed) {
         currentPanel.reveal(vscode.ViewColumn.One);
     } else {
-        currentPanel = vscode.window.createWebviewPanel(
+        currentPanelDisposed = false;
+        const createdPanel = vscode.window.createWebviewPanel(
             'gherkinHealthDashboard',
             'Gherkin Health',
             vscode.ViewColumn.One,
@@ -90,30 +367,41 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
                 localResourceRoots: vendorDir ? [vendorDir] : []
             }
         );
-        currentPanel.onDidDispose(() => {
-            currentPanel = undefined;
+        currentPanel = createdPanel;
+        createdPanel.onDidDispose(() => {
+            if (currentPanel === createdPanel) {
+                currentDashboardRenderRequestId++;
+                currentPanelDisposed = true;
+                currentPanel = undefined;
+            }
+            currentPanelMessageDisposable?.dispose();
+            currentPanelMessageDisposable = undefined;
         });
     }
 
     const panel = currentPanel;
+    const requestId = ++currentDashboardRenderRequestId;
+    const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
+    const isCurrentRequest = () => isPanelActive() && requestId === currentDashboardRenderRequestId;
 
     panel.webview.html = getLoadingHtml();
 
     try {
-        const { metrics, recommendations, snapshots, suppressedCount } = await vscode.window.withProgress({
+        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri } = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "Calculating Gherkin Health & Anti-patterns",
             cancellable: false
         }, async () => {
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache);
-            const engine = new AntiPatternEngine();
-            const rawConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns').get('rules') || {};
-            const ruleConfig = rawConfig as Record<string, string>;
-            const recommendations = engine.generateAntiPatterns(graph, metrics, ruleConfig);
-
             const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
+            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
+            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
+
+            const engine = new AntiPatternEngine();
+            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
+            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+
             const suppressionEngine = new SuppressionEngine(workspaceRoot);
             const suppressedCount = suppressionEngine.getSuppressedCount();
 
@@ -135,70 +423,35 @@ export async function showProjectHealthDashboard(context: vscode.ExtensionContex
 
             const history = new MetricsHistory(context);
             const snapshots = history.addSnapshot(metrics);
+            const suppressionsUri = workspaceUri
+                ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
+                : undefined;
 
-            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount };
+            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri };
         });
 
-        const version = context.extension.packageJSON?.version || '1.8.7';
-        const chartJsSrc = vendorDir && typeof panel.webview.asWebviewUri === 'function'
-            ? panel.webview.asWebviewUri(vscode.Uri.joinPath(vendorDir, 'chart.umd.min.js')).toString()
-            : undefined;
-        const cspSource = panel.webview.cspSource || '';
-        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource });
+        if (!isCurrentRequest()) {
+            return;
+        }
 
-        panel.webview.onDidReceiveMessage(async message => {
-            if (!message || typeof message !== 'object') {
-                return;
-            }
-            if (message.command === 'openFile') {
-                try {
-                    const uri = isAllowedOpenFileUri(message.uri);
-                    if (!uri) {
-                        return;
-                    }
-                    const doc = await vscode.workspace.openTextDocument(uri);
-                    const editor = await vscode.window.showTextDocument(doc, { preview: false });
-                    const line = typeof message.line === 'number' && message.line > 0 ? message.line - 1 : 0;
-                    const range = new vscode.Range(line, 0, line, 0);
-                    editor.selection = new vscode.Selection(range.start, range.end);
-                    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-                } catch (e) {
-                    vscode.window.showErrorMessage(`Could not open file: ${e}`);
-                }
-            } else if (message.command === 'autoFix') {
-                if (!vscode.workspace.isTrusted) {
-                    vscode.window.showWarningMessage("Execution disabled in untrusted workspace.", "Manage Workspace Trust").then(res => {
-                        if (res === "Manage Workspace Trust") {
-                            vscode.commands.executeCommand("workbench.trust.manage");
-                        }
-                    });
-                    return;
-                }
-                if (message.ruleId === 'undefined-steps') {
-                    if (metrics.undefinedSteps && metrics.undefinedSteps.length > 0) {
-                        let stepsToFix = metrics.undefinedSteps;
-                        if (message.uri && typeof message.line === 'number') {
-                            stepsToFix = metrics.undefinedSteps.filter(s => s.uri.toString() === message.uri && s.line === message.line);
-                            if (stepsToFix.length === 0) {
-                                vscode.window.showErrorMessage(`Could not find step to fix at ${message.uri}:${message.line}`);
-                            }
-                        }
-                        const targetUri = await batchCreateStepDefinitions(stepsToFix);
-                        if (targetUri) {
-                            await symbolCache.updateFile(targetUri);
-                            vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-                        }
-                    } else {
-                        vscode.window.showInformationMessage('No undefined steps to fix.');
-                    }
-                }
-            } else if (message.command === 'refresh') {
-                vscode.commands.executeCommand('gherkinPowerTools.showGherkinHealth');
-            }
+        const version = context.extension?.packageJSON?.version || '1.8.9';
+        const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
+        const cspSource = panel.webview.cspSource || '';
+        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource, suppressionsUri });
+
+        currentPanelMessageDisposable?.dispose();
+        currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
+            await handleHealthDashboardMessage(message, {
+                metrics,
+                symbolCache,
+                isPanelActive: isCurrentRequest
+            });
         });
     } catch (error) {
-        const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
-        panel.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none';"></head><body><h1>Error generating dashboard</h1><pre>${safeErr}</pre></body></html>`;
+        if (!isCurrentRequest()) {
+            return;
+        }
+        panel.webview.html = getDashboardErrorHtml(error);
     }
 }
 
@@ -224,18 +477,44 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
         .slice(0, 10)
         .map(s => ({ uri: s.uri, line: s.line, name: s.name, size: s.steps.length }));
 
-    const featureSizes = features.map(f => {
-        const fSteps = steps.filter(s => s.uri === f.uri);
-        return { uri: f.uri, name: f.name, size: fSteps.length };
-    });
+    const stepCountByUri = new Map<string, number>();
+    for (const step of steps) {
+        stepCountByUri.set(step.uri, (stepCountByUri.get(step.uri) ?? 0) + 1);
+    }
+    const featureSizes = features.map(f => ({
+        uri: f.uri,
+        name: f.name,
+        size: stepCountByUri.get(f.uri) ?? 0,
+        line: f.line
+    }));
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
-    const undefinedSteps = steps.filter(s => !s.definitionId);
+    const undefinedSteps = steps.filter(
+        s =>
+            !s.definitionId &&
+            !(s.ambiguousCandidates && s.ambiguousCandidates.length > 1) &&
+            s.resolutionStatus !== 'ambiguous' &&
+            s.resolutionStatus !== 'unsupported'
+    );
 
+    const scenarioUriById = new Map<string, string>();
+    for (const sc of scenarios) {
+        if (sc.id && sc.uri) {
+            scenarioUriById.set(sc.id, sc.uri);
+        }
+    }
     const tagFrequencies = tags.map(t => ({
         name: t.name,
         count: t.targets.length,
         files: Array.from(new Set(t.targets.map(id => {
+            const directUri = scenarioUriById.get(id);
+            if (directUri) {
+                return directUri;
+            }
+            if (id.includes('://')) {
+                const lastColon = id.lastIndexOf(':');
+                return lastColon > id.indexOf('://') + 2 ? id.slice(0, lastColon) : id;
+            }
             const parts = id.split(':');
             return parts.length >= 2 ? parts[1] : '';
         }).filter(p => p !== '')))
@@ -299,13 +578,41 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     };
 }
 
-export function getLoadingHtml() {
-    return `<!DOCTYPE html><html><body style="padding:20px;font-family:sans-serif;"><h2>Analyzing Project Health...</h2><p>Scanning project...</p></body></html>`;
+export function getLoadingHtml(options?: { nonce?: string }): string {
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        allowScripts: false,
+        allowInlineStyles: false,
+        allowDataImages: false
+    });
+    const styles = getSharedStatusStateStyles();
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health</title><style nonce="${nonce}">${styles}</style></head><body><main class="gpt-state-shell" role="status" aria-live="polite"><h2>Analyzing Project Health...</h2><p>Scanning project...</p></main></body></html>`;
+}
+
+export function getDashboardErrorHtml(error: unknown, options?: { nonce?: string }): string {
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        allowScripts: false,
+        allowInlineStyles: false,
+        allowDataImages: false
+    });
+    const safeErr = escapeHtml(error instanceof Error ? (error.stack || error.message) : String(error));
+    const styles = getSharedStatusStateStyles();
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta http-equiv="Content-Security-Policy" content="${csp}"><title>Gherkin Health Error</title><style nonce="${nonce}">${styles}</style></head><body><main class="gpt-state-shell" role="alert"><h1>Error generating dashboard</h1><pre class="gpt-state-error-pre">${safeErr}</pre></main></body></html>`;
 }
 
 export interface DashboardRenderOptions {
     chartJsSrc?: string;
     cspSource?: string;
+    nonce?: string;
+    workspaceSignature?: string;
+    suppressionsUri?: string;
 }
 
 export function getDashboardHtml(
@@ -316,52 +623,61 @@ export function getDashboardHtml(
     suppressedCount: number = 0,
     options?: DashboardRenderOptions
 ): string {
-    const nonce = crypto.randomBytes(16).toString('base64');
-    const cspSource = options?.cspSource ? `${options.cspSource} ` : '';
-    const chartJsTag = options?.chartJsSrc
+    const workspaceSignature = options?.workspaceSignature ?? getCurrentWorkspaceStateSignature();
+    const nonce = options && Object.prototype.hasOwnProperty.call(options, 'nonce')
+        ? assertValidWebviewNonce(options.nonce)
+        : generateWebviewNonce();
+    const csp = buildWebviewCsp({
+        nonce,
+        cspSource: options?.cspSource,
+        allowScripts: true,
+        allowInlineStyles: true,
+        allowDataImages: true
+    });
+    const chartJsTag = options?.chartJsSrc && isAllowedLocalWebviewAssetUri(options.chartJsSrc, options.cspSource)
         ? `<script nonce="${nonce}" src="${escapeHtml(options.chartJsSrc)}"></script>`
         : '';
 
     const renderLink = (uri: string, line: number, text: string) => {
-        return `<a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="${line}">${escapeHtml(text)}</a>`;
+        const safeText = escapeHtml(text);
+        if (!isAllowedOpenFileUri(uri)) {
+            return `<span class="file-link-inert">${safeText}</span>`;
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}">${safeText}</a>`;
     };
 
+    const renderOpenFileIconLink = (uri: string, line: number, opacity: string) => {
+        if (!isAllowedOpenFileUri(uri)) {
+            return '';
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" style="opacity: ${opacity}; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Go to line ${safeLine}" aria-label="Open file at line ${safeLine}"><span aria-hidden="true">↗</span></a>`;
+    };
 
+    const renderAutoFixIconLink = (ruleId: string, uri: string, line: number) => {
+        if (!isAllowedOpenFileUri(uri)) {
+            return '';
+        }
+        const safeLine = sanitizeNonNegativeInt(line, 0);
+        return `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(ruleId)}" data-uri="${escapeHtmlAttribute(uri)}" data-line="${safeLine}" title="Fix this step automatically" aria-label="Fix step automatically at line ${safeLine}"><span aria-hidden="true">🛠️</span></a>`;
+    };
 
     const prevSnapshot = snapshots.length > 1 ? snapshots[snapshots.length - 2] : undefined;
-
-    const timeAgo = (dateStr: string) => {
-        const diff = Date.now() - new Date(dateStr).getTime();
-        const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-        if (days === 0) {
-            const hours = Math.floor(diff / (1000 * 60 * 60));
-            if (hours === 0) {
-                const mins = Math.floor(diff / (1000 * 60));
-                return mins <= 1 ? 'hace un momento' : `hace ${mins} min`;
-            }
-            return `hace ${hours}h`;
-        }
-        if (days === 1) return 'ayer';
-        if (days < 7) return `hace ${days} días`;
-        if (days < 14) return 'la semana pasada';
-        const weeks = Math.floor(days / 7);
-        if (weeks < 4) return `hace ${weeks} semanas`;
-        return `el mes pasado`;
-    };
 
     const renderDelta = (current: number, previous: number | undefined, timestamp?: string, inverse = false) => {
         if (previous === undefined) return '';
         const diff = current - previous;
-        if (diff === 0) return '<div style="font-size: 14px; opacity: 0.5; margin-top: 4px; font-weight: normal; letter-spacing: normal;">= Sin cambios</div>';
+        if (diff === 0) return '<div class="delta-neutral">= No change</div>';
 
-        let isGood = inverse ? diff < 0 : diff > 0;
-        const color = isGood ? '#10b981' : '#ef4444';
+        const isGood = inverse ? diff < 0 : diff > 0;
+        const deltaClass = isGood ? 'delta-good' : 'delta-bad';
         const arrow = diff > 0 ? '↑' : '↓';
-        const agoText = timestamp ? timeAgo(timestamp) : 'el último análisis';
+        const agoText = timestamp ? formatRelativeTime(timestamp) : 'last analysis';
 
-        return `<div style="font-size: 14px; margin-top: 4px; font-weight: 500; letter-spacing: normal; display: flex; align-items: center; justify-content: center; gap: 6px;">
-            <span style="color: ${color}; background: ${color}15; padding: 2px 8px; border-radius: 12px; font-weight: 700; border: 1px solid ${color}30;">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
-            <span style="opacity: 0.8; color: var(--vscode-descriptionForeground);">desde ${agoText}</span>
+        return `<div class="delta-row">
+            <span class="delta-pill ${deltaClass}">${diff > 0 ? '+' : ''}${diff}% ${arrow}</span>
+            <span class="delta-since">since ${escapeHtml(agoText)}</span>
         </div>`;
     };
 
@@ -370,9 +686,12 @@ export function getDashboardHtml(
         if (rec.affectedItems) rec.affectedItems.forEach(i => allFiles.add(i.uri));
         if (rec.affectedFiles) rec.affectedFiles.forEach(f => allFiles.add(f));
     });
-    const uniqueFiles = Array.from(allFiles).map(f => {
-        const uri = vscode.Uri.parse(f);
-        return { uri: f, basename: SourceLocationPresenter.formatShort(uri) };
+    const uniqueFiles = Array.from(allFiles).flatMap(f => {
+        const parsed = isAllowedOpenFileUri(f);
+        if (!parsed) {
+            return [];
+        }
+        return [{ uri: f, basename: SourceLocationPresenter.formatShort(parsed) }];
     }).sort((a, b) => a.basename.localeCompare(b.basename));
 
     return `<!DOCTYPE html>
@@ -380,24 +699,26 @@ export function getDashboardHtml(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource}data:;">
+    <meta http-equiv="Content-Security-Policy" content="${csp}">
     ${chartJsTag}
     <title>Gherkin Health</title>
-    <style>
+    <style nonce="${nonce}">
+        ${getSharedWebviewThemeStyles()}
+
         :root {
-            --radius-xl: 20px;
-            --radius-lg: 16px;
-            --radius-md: 10px;
-            --spacing: 32px;
-            --glass-border: rgba(128, 128, 128, 0.15);
-            --glass-border-light: rgba(255, 255, 255, 0.1);
-            --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.05);
-            --shadow-lg: 0 10px 40px rgba(0, 0, 0, 0.12);
-            --apple-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            --text-primary: var(--vscode-foreground);
-            --text-secondary: var(--vscode-descriptionForeground);
-            --bg-base: var(--vscode-editor-background);
-            --bg-surface: var(--vscode-editorWidget-background);
+            --radius-xl: var(--gpt-radius-xl);
+            --radius-lg: var(--gpt-radius-lg);
+            --radius-md: var(--gpt-radius-md);
+            --spacing: var(--gpt-space-6);
+            --glass-border: var(--gpt-border);
+            --glass-border-light: var(--gpt-border-strong);
+            --shadow-sm: var(--gpt-shadow-sm);
+            --shadow-lg: var(--gpt-shadow-lg);
+            --apple-font: var(--gpt-font-family);
+            --text-primary: var(--gpt-fg);
+            --text-secondary: var(--gpt-muted);
+            --bg-base: var(--gpt-bg);
+            --bg-surface: var(--gpt-surface);
         }
 
         @keyframes fadeInUp {
@@ -406,35 +727,80 @@ export function getDashboardHtml(
         }
 
         body {
-            font-family: var(--apple-font);
-            padding: 40px 32px;
+            font-family: var(--gpt-font-family);
+            font-size: var(--gpt-font-size);
+            padding: 28px 28px;
             color: var(--text-primary);
             margin: 0 auto;
-            line-height: 1.4;
-            max-width: 1000px;
+            line-height: var(--gpt-line-height);
+            max-width: 1040px;
             background-color: var(--bg-base);
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
+            overflow-x: hidden;
         }
 
         .header {
-            margin-bottom: 48px;
-            display: flex; justify-content: space-between; align-items: baseline;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+            margin-bottom: 24px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px 16px;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards;
         }
         .header h1 {
             margin: 0;
-            font-size: 3rem;
+            font-size: clamp(1.5rem, 2.5vw, 2rem);
             font-weight: 700;
-            letter-spacing: -0.03em;
+            letter-spacing: -0.025em;
             color: var(--text-primary);
         }
+        .header-controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 500;
+            line-height: 1.3;
+            background: rgba(128, 128, 128, 0.1);
+            border: 1px solid var(--glass-border);
+            color: var(--text-secondary);
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
         .header .badge {
-            font-size: 13px; padding: 4px 12px; background: rgba(128,128,128,0.1); border-radius: 12px; font-weight: 500;
+            font-size: 13px;
+            padding: 4px 12px;
+            background: var(--gpt-btn2-bg);
+            border: 1px solid var(--glass-border);
+            border-radius: 12px;
+            font-weight: 500;
+            color: var(--text-primary);
+        }
+        .badge-suppressed {
+            background: color-mix(in srgb, var(--gpt-status-warning) 18%, var(--bg-base));
+            border: 1px solid color-mix(in srgb, var(--gpt-status-warning) 45%, var(--glass-border));
+            color: var(--gpt-status-warning);
+            padding: 5px 12px;
+            font-size: 12px;
+            font-family: inherit;
+            cursor: pointer;
+            transition: background 0.15s var(--gpt-ease);
+        }
+        .badge-suppressed:hover {
+            background: color-mix(in srgb, var(--gpt-status-warning) 28%, var(--bg-base));
         }
 
         .refresh-btn {
-            background: rgba(128,128,128,0.05);
+            background: var(--gpt-btn2-bg);
             border: 1px solid var(--glass-border);
             color: var(--text-primary);
             width: 32px;
@@ -444,46 +810,145 @@ export function getDashboardHtml(
             align-items: center;
             justify-content: center;
             cursor: pointer;
-            transition: all 0.2s ease;
+            transition: background 0.2s var(--gpt-ease), transform 0.2s var(--gpt-ease);
         }
 
         .refresh-btn:hover {
-            background: rgba(128,128,128,0.12);
+            background: var(--gpt-btn2-hover);
             transform: scale(1.05);
         }
 
         .search-container {
-            position: relative;
-            margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.05s;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 16px;
         }
-
+        .search-input-wrap {
+            position: relative;
+            flex: 1 1 260px;
+            min-width: 200px;
+        }
         .spotlight-search {
             width: 100%;
-            padding: 16px 20px;
-            font-size: 1.2rem;
-            font-family: var(--apple-font);
-            border: 1px solid var(--glass-border);
-            border-radius: var(--radius-lg);
-            background: rgba(128,128,128,0.03);
-            color: var(--text-primary);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), var(--shadow-sm);
-            outline: none;
-            transition: all 0.2s ease;
+            padding: 10px 36px 10px 14px;
+            font-size: 0.95rem;
+            font-family: var(--gpt-font-family);
+            border: 1px solid var(--gpt-input-border);
+            border-radius: var(--radius-md);
+            background: var(--gpt-input-bg);
+            color: var(--gpt-input-fg);
+            box-shadow: var(--shadow-sm);
+            transition: border-color 0.2s var(--gpt-ease), background 0.2s var(--gpt-ease), box-shadow 0.2s var(--gpt-ease);
             box-sizing: border-box;
-            -webkit-backdrop-filter: blur(20px);
-            backdrop-filter: blur(20px);
+        }
+        .search-clear-btn {
+            position: absolute;
+            right: 8px;
+            top: 50%;
+            transform: translateY(-50%);
+            width: 20px;
+            height: 20px;
+            border-radius: 999px;
+            border: none;
+            background: color-mix(in srgb, var(--gpt-fg) 14%, transparent);
+            color: var(--gpt-fg);
+            font-size: 13px;
+            line-height: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            padding: 0;
+        }
+        .search-clear-btn:hover {
+            background: color-mix(in srgb, var(--gpt-fg) 24%, transparent);
+        }
+        .filter-file-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            flex: 0 1 auto;
+        }
+        .filter-file-select {
+            background: var(--vscode-dropdown-background);
+            color: var(--vscode-dropdown-foreground);
+            border: 1px solid var(--vscode-dropdown-border);
+            padding: 9px 10px;
+            border-radius: var(--radius-md);
+            font-family: inherit;
+            font-size: 0.9rem;
+            cursor: pointer;
+            max-width: 240px;
+        }
+        .filter-reset-btn {
+            background: var(--gpt-btn2-bg, rgba(128, 128, 128, 0.16));
+            color: var(--gpt-fg);
+            border: 1px solid var(--glass-border);
+            border-radius: var(--radius-md);
+            padding: 8px 12px;
+            font-family: inherit;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .filter-reset-btn:hover {
+            background: var(--gpt-btn2-hover, rgba(128, 128, 128, 0.26));
+        }
+        .score-details {
+            margin-top: 12px;
+            width: 100%;
+            text-align: left;
+            background: rgba(128, 128, 128, 0.05);
+            border: 1px solid transparent;
+            font-size: 12.5px;
+            border-radius: 8px;
+            padding: 6px 10px;
+            box-sizing: border-box;
+        }
+        .score-details:hover {
+            border-color: var(--glass-border);
+        }
+        .score-details > summary {
+            font-weight: 500;
+            font-size: 12px;
+            color: var(--text-secondary);
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            cursor: pointer;
+        }
+        .score-details > summary::-webkit-details-marker { display: none; }
+        .score-details > summary::before {
+            content: '▸';
+            font-size: 11px;
+            transition: transform 0.15s ease;
+        }
+        .score-details[open] > summary::before {
+            transform: rotate(90deg);
+        }
+        .score-details-body {
+            margin-top: 8px;
+            color: var(--text-secondary);
+            line-height: 1.6;
         }
 
         .spotlight-search::placeholder {
             color: var(--text-secondary);
-            opacity: 0.8;
+            opacity: 0.85;
         }
 
-        .spotlight-search:focus {
+        .spotlight-search:focus,
+        .spotlight-search:focus-visible {
             background: var(--bg-surface);
-            border-color: var(--vscode-focusBorder, rgba(0,122,255,0.5));
-            box-shadow: 0 0 0 3px rgba(0,122,255,0.15), var(--shadow-lg);
+            border-color: var(--gpt-focus);
+            outline: 2px solid var(--gpt-focus);
+            outline-offset: 2px;
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--gpt-focus) 25%, transparent), var(--shadow-lg);
         }
 
         /* Card Base Styles */
@@ -492,9 +957,10 @@ export function getDashboardHtml(
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
             box-shadow: var(--shadow-sm);
-            transition: all 0.3s ease;
+            transition: transform 0.25s var(--gpt-ease), box-shadow 0.25s var(--gpt-ease);
             position: relative;
             overflow: hidden;
+            min-width: 0;
         }
         .premium-card:hover {
             transform: translateY(-2px);
@@ -504,10 +970,10 @@ export function getDashboardHtml(
         /* Scores Grid */
         .scores-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-            gap: 20px;
-            margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.1s;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+            gap: 18px;
+            margin-bottom: 32px;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.1s;
         }
 
         .score-card {
@@ -515,10 +981,53 @@ export function getDashboardHtml(
             padding: 32px 24px;
             text-align: center;
             display: flex; flex-direction: column; justify-content: center; align-items: center;
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             -webkit-backdrop-filter: blur(20px);
             backdrop-filter: blur(20px);
+            min-width: 0;
+        }
+
+        .delta-neutral {
+            font-size: 13px;
+            color: var(--text-secondary);
+            margin-top: 4px;
+            font-weight: normal;
+            letter-spacing: normal;
+        }
+        .delta-row {
+            font-size: 13px;
+            margin-top: 4px;
+            font-weight: 500;
+            letter-spacing: normal;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+        }
+        .delta-pill {
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-weight: 700;
+            border: 1px solid var(--glass-border);
+        }
+        .delta-pill.delta-good {
+            color: var(--gpt-status-passed);
+            background: color-mix(in srgb, var(--gpt-status-passed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-passed) 34%, transparent);
+        }
+        .delta-pill.delta-bad {
+            color: var(--gpt-status-failed);
+            background: color-mix(in srgb, var(--gpt-status-failed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-failed) 34%, transparent);
+        }
+        .delta-since {
+            color: var(--text-secondary);
+        }
+        .status-perfect {
+            color: var(--gpt-status-passed);
+            font-weight: 600;
         }
 
         .score-value {
@@ -541,10 +1050,10 @@ export function getDashboardHtml(
         }
 
         h2.section-title {
-            font-size: 1.8rem;
+            font-size: 1.35rem;
             font-weight: 700;
             letter-spacing: -0.02em;
-            margin: 64px 0 20px 0;
+            margin: 36px 0 12px 0;
             border: none;
             padding: 0;
             color: var(--text-primary);
@@ -554,10 +1063,10 @@ export function getDashboardHtml(
         /* Charts Grid */
         .charts-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
             gap: 24px;
             margin-bottom: 64px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.2s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.2s;
         }
         .chart-card {
             padding: 32px;
@@ -568,6 +1077,7 @@ export function getDashboardHtml(
             background: var(--bg-surface);
             border-radius: var(--radius-lg);
             border: 1px solid var(--glass-border);
+            min-width: 0;
         }
         .chart-card h3 {
             margin-top: 0;
@@ -586,49 +1096,92 @@ export function getDashboardHtml(
         /* Anti-Patterns Grid */
         .rec-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
             gap: 24px;
             margin-bottom: 48px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.25s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.25s;
         }
 
         .rec-card {
             padding: 24px;
             display: flex;
             flex-direction: column;
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
+            min-width: 0;
         }
         .rec-header {
-            display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 8px;
+            margin-bottom: 16px;
         }
-        .rec-title { margin: 0; font-size: 1.3rem; font-weight: 600; letter-spacing: -0.01em; }
+        .rec-title { margin: 0; font-size: 1.2rem; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
         .severity-badge {
-            padding: 2px 10px; border-radius: 10px; font-size: 0.75em; font-weight: 600; letter-spacing: 0.3px; text-transform: uppercase;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 10px;
+            border-radius: 10px;
+            font-size: 0.75em;
+            font-weight: 600;
+            letter-spacing: 0.3px;
+            text-transform: uppercase;
+            border: 1px solid transparent;
         }
-        .severity-error { background: rgba(255, 59, 48, 0.1); color: #ff3b30; }
-        .severity-warning { background: rgba(255, 149, 0, 0.1); color: #ff9500; }
-        .severity-info { background: rgba(0, 122, 255, 0.1); color: #007aff; }
-        .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; }
+        .severity-error {
+            background: color-mix(in srgb, var(--gpt-status-failed) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-failed) 34%, transparent);
+            border-style: solid;
+            color: var(--gpt-status-failed);
+        }
+        .severity-warning {
+            background: color-mix(in srgb, var(--gpt-status-warning) 16%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-warning) 36%, transparent);
+            border-style: dashed;
+            color: var(--gpt-status-warning);
+        }
+        .severity-info {
+            background: color-mix(in srgb, var(--gpt-status-info) 14%, transparent);
+            border-color: color-mix(in srgb, var(--gpt-status-info) 34%, transparent);
+            border-style: dotted;
+            color: var(--gpt-status-info);
+        }
+        .rec-explanation { margin: 0 0 20px 0; color: var(--text-secondary); flex-grow: 1; font-size: 0.95rem; overflow-wrap: anywhere; word-break: break-word; }
         .rec-fix {
-            background-color: rgba(128, 128, 128, 0.04);
-            border-left: 3px solid var(--vscode-textLink-foreground);
+            background-color: var(--gpt-code-bg);
+            border-left: 3px solid var(--gpt-link);
             padding: 12px 16px;
             border-radius: 6px;
             margin-bottom: 20px;
             font-size: 0.9em;
             line-height: 1.4;
+            overflow-wrap: anywhere;
+            word-break: break-word;
         }
-        .rec-affected { font-size: 0.9em; }
+        .rec-affected { font-size: 0.9em; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
         .rec-affected ul { margin: 8px 0 0 0; padding-left: 20px; }
+        .inner-item {
+            min-width: 0;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            padding: 5px 6px;
+            border-radius: 6px;
+            transition: background 0.12s ease;
+        }
+        .inner-item:hover {
+            background: var(--gpt-hover);
+        }
 
         /* Metrics Grid */
         .metrics-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
             gap: 20px;
-            animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.3s;
+            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.3s;
         }
 
         .metric-panel {
@@ -637,17 +1190,23 @@ export function getDashboardHtml(
             border-radius: var(--radius-lg);
             overflow: hidden;
             padding: 0;
+            min-width: 0;
         }
         .metric-header {
+            width: 100%;
+            border: none;
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
             padding: 16px 20px;
             font-size: 1.05rem;
             font-weight: 600;
-            display: flex; justify-content: space-between; align-items: center;
+            display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
             cursor: pointer; user-select: none;
             background: transparent;
-            transition: background 0.2s ease;
+            transition: background 0.2s var(--gpt-ease);
         }
-        .metric-header:hover { background: rgba(128,128,128,0.03); }
+        .metric-header:hover { background: var(--gpt-hover); }
         .metric-header .icon-title { display: flex; align-items: center; gap: 12px; }
         .chevron-icon {
             transition: transform 0.2s ease;
@@ -679,6 +1238,23 @@ export function getDashboardHtml(
             border-bottom: 1px solid var(--glass-border);
         }
         .leaderboard-item:last-child { border-bottom: none; }
+        .leaderboard-item-btn {
+            width: 100%;
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid var(--glass-border);
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
+            cursor: pointer;
+            border-radius: 6px;
+            padding: 10px 6px;
+            transition: background 0.15s var(--gpt-ease);
+        }
+        .leaderboard-item-btn:hover {
+            background: var(--gpt-hover);
+        }
+        .leaderboard-item-btn:last-child { border-bottom: none; }
         .leaderboard-rank {
             font-size: 0.9rem; font-weight: 600; width: 24px; height: 24px;
             background: rgba(128,128,128,0.08); border-radius: 6px;
@@ -698,50 +1274,52 @@ export function getDashboardHtml(
         .list-item { padding: 10px 12px; border-bottom: 1px solid var(--glass-border); display: flex; justify-content: space-between; align-items: center; }
         .list-item:last-child { border-bottom: none; }
 
-        /* Bento Box Grid */
+        /* Compact Overview Stats Strip */
         .bento-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-            gap: 16px;
-            margin-bottom: 32px;
+            grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+            gap: 12px;
+            margin-top: -14px;
+            margin-bottom: 28px;
         }
         .bento-card {
-            background: rgba(128,128,128,0.03);
+            background: var(--bg-surface);
             border: 1px solid var(--glass-border);
-            border-radius: var(--radius-lg);
-            padding: 20px;
+            border-radius: var(--radius-md);
+            padding: 14px 16px;
             display: flex;
             flex-direction: column;
-            justify-content: flex-end;
+            justify-content: center;
             position: relative;
             overflow: hidden;
-            transition: all 0.2s ease;
-            aspect-ratio: 1;
+            transition: background 0.2s ease, border-color 0.2s ease;
+            min-height: 72px;
         }
         .bento-card:hover {
-            background: rgba(128,128,128,0.05);
+            background: var(--gpt-hover);
         }
         .bento-value {
-            font-size: 2.8rem;
+            font-size: 1.75rem;
             font-weight: 700;
-            letter-spacing: -0.03em;
-            line-height: 1;
-            margin-bottom: 6px;
+            letter-spacing: -0.02em;
+            line-height: 1.1;
+            margin-bottom: 4px;
             color: var(--text-primary);
+            font-variant-numeric: tabular-nums;
             z-index: 1;
         }
         .bento-label {
-            font-size: 0.9rem;
+            font-size: 0.8rem;
             font-weight: 500;
             color: var(--text-secondary);
             z-index: 1;
         }
         .bento-icon {
             position: absolute;
-            right: -10px;
-            bottom: -15px;
-            font-size: 5rem;
-            opacity: 0.04;
+            right: 8px;
+            bottom: 4px;
+            font-size: 2.2rem;
+            opacity: 0.08;
             z-index: 0;
             pointer-events: none;
             line-height: 1;
@@ -764,7 +1342,7 @@ export function getDashboardHtml(
             margin-top: 12px;
         }
         summary {
-            font-weight: 500; cursor: pointer; outline: none; user-select: none;
+            font-weight: 500; cursor: pointer; user-select: none;
             color: var(--vscode-textLink-foreground);
         }
         details > ul { margin-top: 12px; margin-bottom: 4px; padding-left: 20px; }
@@ -801,46 +1379,250 @@ export function getDashboardHtml(
 
         .load-more-btn {
             background: none; border: none;
-            color: var(--vscode-textLink-foreground);
+            color: var(--gpt-link);
             cursor: pointer; font-size: 12px; padding: 4px 0;
             margin-top: 8px; margin-left: 16px; font-weight: 500;
         }
         .load-more-btn:hover { text-decoration: underline; }
         .fix-btn { font-size: 1.1em; cursor: pointer; opacity: 0.7; transition: opacity 0.2s; }
         .fix-btn:hover { opacity: 1; }
+
+        /* High-contrast adaptations for Dashboard */
+        body.vscode-high-contrast .premium-card,
+        body.vscode-high-contrast-light .premium-card,
+        body.vscode-high-contrast .score-card,
+        body.vscode-high-contrast-light .score-card,
+        body.vscode-high-contrast .rec-card,
+        body.vscode-high-contrast-light .rec-card,
+        body.vscode-high-contrast .metric-panel,
+        body.vscode-high-contrast-light .metric-panel,
+        body.vscode-high-contrast .bento-card,
+        body.vscode-high-contrast-light .bento-card,
+        body.vscode-high-contrast .severity-badge,
+        body.vscode-high-contrast-light .severity-badge,
+        body.vscode-high-contrast .delta-pill,
+        body.vscode-high-contrast-light .delta-pill,
+        body.vscode-high-contrast .spotlight-search,
+        body.vscode-high-contrast-light .spotlight-search,
+        body.vscode-high-contrast .refresh-btn,
+        body.vscode-high-contrast-light .refresh-btn {
+            border-color: var(--vscode-contrastBorder, currentColor);
+            box-shadow: none;
+        }
+
+        /* Narrow-panel responsive layout */
+        @media (max-width: 720px) {
+            body {
+                padding: 24px 16px;
+            }
+            .header {
+                margin-bottom: 24px;
+            }
+            .search-container {
+                margin-bottom: 24px;
+            }
+            h2.section-title {
+                margin: 36px 0 16px 0;
+                font-size: 1.4rem;
+            }
+            .chart-card {
+                padding: 20px;
+            }
+        }
+        @media (max-width: 480px) {
+            body {
+                padding: 16px 12px;
+            }
+            .score-card {
+                padding: 20px 16px;
+            }
+            .score-value {
+                font-size: 44px;
+            }
+            .rec-card {
+                padding: 16px;
+            }
+            .scores-grid,
+            .charts-grid,
+            .rec-grid,
+            .metrics-grid {
+                grid-template-columns: 1fr;
+                gap: 14px;
+            }
+            .bento-grid {
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+                gap: 10px;
+            }
+            .bento-card {
+                aspect-ratio: auto;
+                padding: 14px;
+            }
+            .bento-value {
+                font-size: 2rem;
+            }
+        }
     </style>
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
+        const DASHBOARD_STATE_VERSION = 1;
+        const DASHBOARD_WORKSPACE_SIGNATURE = ${safeJsonForInlineScript(workspaceSignature)};
 
-        // Auto-scroll details elements when they open
+        function persistDashboardViewState() {
+            try {
+                if (!vscode || typeof vscode.setState !== 'function') return;
+                const expandedPanels = [];
+                document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
+                    if (btn.getAttribute('aria-expanded') === 'true') {
+                        const ctrl = btn.getAttribute('aria-controls');
+                        if (ctrl) expandedPanels.push(ctrl);
+                    }
+                });
+                let activeFilterType = '';
+                const pressedBadge = document.querySelector('.anti-pattern-badge[aria-pressed="true"]');
+                if (pressedBadge) {
+                    activeFilterType = pressedBadge.getAttribute('data-type') || '';
+                }
+                vscode.setState({
+                    version: DASHBOARD_STATE_VERSION,
+                    workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
+                    expandedPanels,
+                    activeFilterType
+                });
+            } catch {
+                // Non-fatal state persistence
+            }
+        }
+
+        function restoreDashboardViewState() {
+            try {
+                if (!vscode || typeof vscode.getState !== 'function') return;
+                const saved = vscode.getState();
+                if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
+                    if (typeof vscode.setState === 'function') {
+                        vscode.setState(undefined);
+                    }
+                    return;
+                }
+                if (Array.isArray(saved.expandedPanels)) {
+                    const allowedIds = new Set(saved.expandedPanels.filter(id => typeof id === 'string'));
+                    document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
+                        const ctrl = btn.getAttribute('aria-controls');
+                        const panel = btn.closest('.metric-panel');
+                        if (ctrl && panel && allowedIds.has(ctrl)) {
+                            panel.classList.add('expanded');
+                            btn.setAttribute('aria-expanded', 'true');
+                        }
+                    });
+                }
+                if (typeof saved.activeFilterType === 'string' && saved.activeFilterType.length > 0) {
+                    const matchingBadge = Array.from(document.querySelectorAll('.anti-pattern-badge'))
+                        .find(b => b.getAttribute('data-type') === saved.activeFilterType);
+                    if (matchingBadge) {
+                        filterByType(saved.activeFilterType, matchingBadge);
+                    }
+                }
+            } catch {
+                // Ignore corrupted persisted state safely
+            }
+        }
+
+        function getDashboardScrollBehavior() {
+            try {
+                return (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+            } catch {
+                return 'auto';
+            }
+        }
+
+        let lastDashboardAnnouncement = '';
+        let lastDashboardAnnouncementTs = 0;
+        function announceDashboardStatus(rawMessage) {
+            try {
+                const region = document.getElementById('dashboard-live-region');
+                if (!region || typeof rawMessage !== 'string') return;
+                const cleaned = rawMessage.replace(/[\\x00-\\x1F\\x7F]+/g, ' ').replace(/\\s+/g, ' ').trim();
+                if (!cleaned) return;
+                const nowTs = Date.now();
+                if (cleaned === lastDashboardAnnouncement && (nowTs - lastDashboardAnnouncementTs) < 1000) return;
+                if ((nowTs - lastDashboardAnnouncementTs) < 250) return;
+                lastDashboardAnnouncement = cleaned;
+                lastDashboardAnnouncementTs = nowTs;
+                region.textContent = cleaned;
+            } catch {
+                // Non-fatal assistive announcement
+            }
+        }
+
+        // Auto-scroll details elements when they open (honoring prefers-reduced-motion)
         document.querySelectorAll('details').forEach(detail => {
             detail.addEventListener('toggle', (e) => {
                 if (detail.open) {
                     setTimeout(() => {
-                        detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        detail.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
                     }, 50);
                 }
             });
         });
 
-        function refreshDashboard() { vscode.postMessage({ command: 'refresh' }); }
-        function openFile(uri, line) { vscode.postMessage({ command: 'openFile', uri, line }); }
-        function autoFix(ruleId, uri, line) { vscode.postMessage({ command: 'autoFix', ruleId, uri, line }); }
+        const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        function isSafeDashboardUri(rawUri) {
+            if (typeof rawUri !== 'string') return false;
+            const trimmed = rawUri.trim();
+            if (!trimmed || trimmed.length > 2048 || /[\\x00-\\x1F\\x7F]/.test(trimmed)) return false;
+            if (!/^(?:file|untitled|vscode-remote|vscode-vfs):/i.test(trimmed)) return false;
+            if (/(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)/.test(trimmed) || /(?:^|[\\\\/]|%2f|%5c)(?:\\.%2e|%2e\\.|%2e%2e)(?:[\\\\/]|%2f|%5c|$)/i.test(trimmed)) return false;
+            const lower = trimmed.toLowerCase();
+            if (!lower.startsWith('untitled:')) {
+                const afterScheme = trimmed.slice(trimmed.indexOf(':') + 1);
+                if (!afterScheme || afterScheme === '/' || afterScheme === '//' || afterScheme === '///') return false;
+            }
+            return true;
+        }
+        function postDashboardMessage(msg) {
+            vscode.postMessage(Object.assign({ protocolVersion: DASHBOARD_PROTOCOL_VERSION }, msg));
+        }
+        function refreshDashboard() { postDashboardMessage({ command: 'refresh' }); }
+        function openFile(uri, line) {
+            if (!isSafeDashboardUri(uri)) return;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            postDashboardMessage({ command: 'openFile', uri, line: safeLine });
+        }
+        function autoFix(ruleId, uri, line) {
+            if (uri !== undefined && !isSafeDashboardUri(uri)) return;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : undefined;
+            postDashboardMessage({ command: 'autoFix', ruleId, uri, line: safeLine });
+        }
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
             const featureFilter = document.getElementById('feature-filter');
             const uri = featureFilter ? featureFilter.value : '';
+            const clearSearchBtn = document.getElementById('search-clear-btn');
+            const clearAllBtn = document.getElementById('clear-all-filters-btn');
+            if (clearSearchBtn) { clearSearchBtn.style.display = query.length > 0 ? 'inline-flex' : 'none'; }
+            if (clearAllBtn) { clearAllBtn.style.display = (query.length > 0 || uri.length > 0) ? 'inline-flex' : 'none'; }
 
             const cards = document.querySelectorAll('.rec-card');
-            const hideOnSearch = document.querySelectorAll('.hide-on-search');
 
             if (query.length > 0) {
-                hideOnSearch.forEach(el => el.style.display = 'none');
                 document.querySelectorAll('.inner-item').forEach(el => el.style.display = 'flex');
                 document.querySelectorAll('.load-more-inner-btn').forEach(el => el.style.display = 'none');
             } else {
-                hideOnSearch.forEach(el => el.style.display = '');
+                document.querySelectorAll('.inner-items-container').forEach(container => {
+                    const innerItems = Array.from(container.querySelectorAll('.inner-item'));
+                    const limit = parseInt(container.getAttribute('data-visible') || '10', 10);
+                    innerItems.forEach((el, idx) => { el.style.display = idx < limit ? 'flex' : 'none'; });
+                    const moreBtn = container.nextElementSibling;
+                    if (moreBtn && moreBtn.classList.contains('load-more-inner-btn')) {
+                        const hidden = innerItems.length - limit;
+                        if (hidden > 0) {
+                            moreBtn.textContent = 'Show more (' + hidden + ' hidden)';
+                            moreBtn.style.display = '';
+                        } else {
+                            moreBtn.style.display = 'none';
+                        }
+                    }
+                });
             }
 
             let isTagSearch = query.startsWith('@');
@@ -857,10 +1639,11 @@ export function getDashboardHtml(
                 }
                 renderTopTags(null);
             } else {
-                renderTopTags(null); // Do not filter top tags by text query
+                renderTopTags(null);
             }
 
             const typeCounts = {};
+            let visibleCardCount = 0;
 
             cards.forEach(card => {
                 const title = card.querySelector('.rec-title').textContent.toLowerCase();
@@ -873,6 +1656,7 @@ export function getDashboardHtml(
 
                 if (containers.length > 0) {
                     containers.forEach(container => {
+                        if (container.classList.contains('inner-items-container')) { return; }
                         const items = Array.from(container.querySelectorAll('.filterable-item'));
                         let matchCount = 0;
                         let itemTotal = 0;
@@ -960,6 +1744,7 @@ export function getDashboardHtml(
                 }
 
                 if (card.style.display !== 'none') {
+                    visibleCardCount++;
                     const cardType = card.getAttribute('data-type');
                     if (cardType) {
                         typeCounts[cardType] = (typeCounts[cardType] || 0) + totalCardItems;
@@ -967,13 +1752,38 @@ export function getDashboardHtml(
                 }
             });
 
+            const apHeader = document.getElementById('antipatterns-header');
+            if (apHeader && typeof recommendationCount === 'number') {
+                const isAnyFilter = query.length > 0 || uri.length > 0;
+                apHeader.textContent = isAnyFilter
+                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + recommendationCount + ')')
+                    : ('Actionable Anti-patterns (' + recommendationCount + ')');
+            }
+            const emptyFilterEl = document.getElementById('rec-empty-filter-state');
+            if (emptyFilterEl) {
+                emptyFilterEl.style.display = (cards.length > 0 && visibleCardCount === 0) ? '' : 'none';
+            }
+
             document.querySelectorAll('.anti-pattern-badge').forEach(badge => {
                 const type = badge.getAttribute('data-type');
                 const countSpan = badge.querySelector('.badge-count');
                 if (type && countSpan) {
                     const newCount = typeCounts[type] || 0;
                     countSpan.textContent = newCount;
-                    if (newCount === 0) {
+                    const isPressed = query.length > 0 && query === type.toLowerCase();
+                    badge.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+                    if (isPressed) {
+                        badge.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
+                        badge.style.border = '1px solid transparent';
+                        badge.style.background = 'var(--vscode-button-background)';
+                        badge.style.color = 'var(--vscode-button-foreground)';
+                    } else {
+                        badge.style.boxShadow = '';
+                        badge.style.border = '1px solid var(--glass-border)';
+                        badge.style.background = 'rgba(128,128,128,0.15)';
+                        badge.style.color = '';
+                    }
+                    if (newCount === 0 && !isPressed) {
                         badge.style.display = 'none';
                     } else {
                         badge.style.display = 'inline-flex';
@@ -984,72 +1794,124 @@ export function getDashboardHtml(
 
         function filterFeatures(uri) { applyFilters(); }
 
-        const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies)};
-
-        function escapeClientHtml(str) {
-            return String(str)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#039;');
-        }
+        const tagsData = ${safeJsonForInlineScript(metrics.tagFrequencies.slice(0, 200))};
 
         function renderTopTags(fileFilter) {
             const container = document.getElementById('tags-leaderboard-container');
             if (!container) return;
 
-            let filteredTags = tagsData;
+            let filteredTags = Array.isArray(tagsData) ? tagsData : [];
             if (fileFilter && fileFilter.length > 0) {
                 const lowerFilter = fileFilter.toLowerCase();
-                filteredTags = tagsData.filter(t => t.files.some(f => f.toLowerCase().includes(lowerFilter)));
+                filteredTags = filteredTags.filter(t => Array.isArray(t.files) && t.files.some(f => String(f).toLowerCase().includes(lowerFilter)));
             }
 
-            filteredTags = [...filteredTags].sort((a, b) => b.count - a.count).slice(0, 10);
+            filteredTags = [...filteredTags]
+                .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
+                .slice(0, 10);
+
+            container.textContent = '';
 
             if (filteredTags.length === 0) {
-                container.innerHTML = '<div class="empty-state"><span class="emoji">🎉</span><span>No tags match.</span></div>';
+                const empty = document.createElement('div');
+                empty.className = 'empty-state';
+                const emoji = document.createElement('span');
+                emoji.className = 'emoji';
+                emoji.textContent = '🎉';
+                const label = document.createElement('span');
+                label.textContent = 'No tags match.';
+                empty.appendChild(emoji);
+                empty.appendChild(label);
+                container.appendChild(empty);
                 return;
             }
 
-            const max = Math.max(...filteredTags.map(t => t.count), 1);
+            const max = Math.max(...filteredTags.map(t => (typeof t.count === 'number' && Number.isFinite(t.count) ? t.count : 0)), 1);
 
-            container.innerHTML = filteredTags.map((t, i) => {
-                const rank = (i + 1) + '.';
-                const barWidth = (t.count / max) * 100;
-                const safeTagName = escapeClientHtml(t.name);
+            filteredTags.forEach((t, i) => {
+                const safeCount = typeof t.count === 'number' && Number.isFinite(t.count) && t.count >= 0 ? Math.floor(t.count) : 0;
+                const barWidth = Math.max(0, Math.min(100, (safeCount / max) * 100));
+                const tagNameStr = t && t.name !== undefined && t.name !== null ? String(t.name) : '';
 
-                return '<div class="leaderboard-item">' +
-                    '<div class="leaderboard-rank">' + rank + '</div>' +
-                    '<div class="leaderboard-content">' +
-                        '<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px;">' +
-                            '<span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">' + safeTagName + '</span>' +
-                            '<span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: inherit; border: none; padding: 0;">' + t.count + ' usages</span>' +
-                        '</div>' +
-                        '<div class="leaderboard-bar" style="width: ' + barWidth + '%; background: linear-gradient(90deg, #34c759, #30d158);"></div>' +
-                    '</div>' +
-                '</div>';
-            }).join('');
+                const item = document.createElement('button');
+                item.className = 'leaderboard-item leaderboard-item-btn';
+                if (typeof item.setAttribute === 'function') {
+                    item.setAttribute('type', 'button');
+                    item.setAttribute('data-action', 'filter-tag');
+                    item.setAttribute('data-tag', tagNameStr);
+                    item.setAttribute('title', 'Filter anti-patterns by ' + tagNameStr);
+                }
+
+                const rankEl = document.createElement('div');
+                rankEl.className = 'leaderboard-rank';
+                rankEl.textContent = (i + 1) + '.';
+
+                const contentEl = document.createElement('div');
+                contentEl.className = 'leaderboard-content';
+
+                const rowEl = document.createElement('div');
+                rowEl.style.display = 'flex';
+                rowEl.style.justifyContent = 'space-between';
+                rowEl.style.alignItems = 'center';
+                rowEl.style.marginBottom = '4px';
+                rowEl.style.gap = '8px';
+
+                const nameEl = document.createElement('span');
+                nameEl.style.flex = '1';
+                nameEl.style.minWidth = '0';
+                nameEl.style.whiteSpace = 'nowrap';
+                nameEl.style.overflow = 'hidden';
+                nameEl.style.textOverflow = 'ellipsis';
+                nameEl.style.fontWeight = '500';
+                nameEl.textContent = tagNameStr;
+
+                const countEl = document.createElement('span');
+                countEl.className = 'badge';
+                countEl.style.flexShrink = '0';
+                countEl.style.whiteSpace = 'nowrap';
+                countEl.style.background = 'transparent';
+                countEl.style.color = 'inherit';
+                countEl.style.border = 'none';
+                countEl.style.padding = '0';
+                countEl.textContent = safeCount + ' usages';
+
+                rowEl.appendChild(nameEl);
+                rowEl.appendChild(countEl);
+
+                const barEl = document.createElement('div');
+                barEl.className = 'leaderboard-bar';
+                barEl.style.width = barWidth + '%';
+                barEl.style.background = 'var(--gpt-status-passed)';
+
+                contentEl.appendChild(rowEl);
+                contentEl.appendChild(barEl);
+                item.appendChild(rankEl);
+                item.appendChild(contentEl);
+                container.appendChild(item);
+            });
         }
 
         function filterByTag(tagName) {
-            const input = document.querySelector('.spotlight-search');
+            const input = document.getElementById('search-input');
             if (input) {
-                const searchContainer = document.querySelector('.search-container');
-                const scrollBefore = searchContainer ? searchContainer.getBoundingClientRect().top : 0;
-
-                if (input.value === tagName) {
-                    input.value = ''; // Toggle off
-                } else {
-                    input.value = tagName; // Toggle on
-                }
+                const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
+                input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
                 applyFilters();
-
-                if (searchContainer) {
-                    const scrollAfter = searchContainer.getBoundingClientRect().top;
-                    window.scrollBy(0, scrollAfter - scrollBefore);
+                persistDashboardViewState();
+                const apHeader = document.getElementById('antipatterns-header');
+                if (apHeader && typeof apHeader.scrollIntoView === 'function') {
+                    apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
                 }
             }
+        }
+        function clearAllDashboardFilters() {
+            const searchInput = document.getElementById('search-input');
+            const featureFilter = document.getElementById('feature-filter');
+            if (searchInput) { searchInput.value = ''; }
+            if (featureFilter) { featureFilter.value = ''; }
+            applyFilters();
+            persistDashboardViewState();
+            announceDashboardStatus('Cleared all dashboard filters');
         }
         function showMoreItems(btn) {
             const container = btn.previousElementSibling;
@@ -1103,29 +1965,35 @@ export function getDashboardHtml(
             if (searchInput.value === type) {
                 searchInput.value = '';
                 applyFilters();
+                el.setAttribute('aria-pressed', 'false');
                 el.style.boxShadow = '';
                 el.style.border = '1px solid var(--glass-border)';
                 el.style.background = 'rgba(128,128,128,0.15)';
                 el.style.color = '';
+                announceDashboardStatus('Cleared anti-pattern filter');
             } else {
                 searchInput.value = type;
                 applyFilters();
                 document.querySelectorAll('.anti-pattern-badge').forEach(b => {
+                    b.setAttribute('aria-pressed', 'false');
                     b.style.boxShadow = '';
                     b.style.border = '1px solid var(--glass-border)';
                     b.style.background = 'rgba(128,128,128,0.15)';
                     b.style.color = '';
                 });
+                el.setAttribute('aria-pressed', 'true');
                 el.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
                 el.style.border = '1px solid transparent';
                 el.style.background = 'var(--vscode-button-background)';
                 el.style.color = 'var(--vscode-button-foreground)';
+                announceDashboardStatus('Filtered by ' + type);
             }
 
             if (searchContainer) {
                 const scrollAfter = searchContainer.getBoundingClientRect().top;
                 window.scrollBy(0, scrollAfter - scrollBefore);
             }
+            persistDashboardViewState();
         }
 
         function filterDashboard(query) { applyFilters(); }
@@ -1141,6 +2009,26 @@ export function getDashboardHtml(
             if (featureFilter) {
                 featureFilter.addEventListener('change', (e) => filterFeatures(e.target.value));
             }
+
+            document.addEventListener('keydown', (e) => {
+                if (!searchInput) return;
+                const activeTag = document.activeElement && document.activeElement.tagName
+                    ? document.activeElement.tagName.toLowerCase()
+                    : '';
+                const isTyping = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
+                if (e.key === '/' && !isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const container = searchInput.closest('.search-container');
+                    if (container && container.style.display === 'none') return;
+                    e.preventDefault();
+                    searchInput.focus();
+                    if (typeof searchInput.select === 'function') { searchInput.select(); }
+                } else if (e.key === 'Escape' && document.activeElement === searchInput && searchInput.value.length > 0) {
+                    e.preventDefault();
+                    searchInput.value = '';
+                    applyFilters();
+                    persistDashboardViewState();
+                }
+            });
 
             document.addEventListener('click', (e) => {
                 const target = e.target && e.target.closest ? e.target.closest('[data-action]') : null;
@@ -1159,6 +2047,22 @@ export function getDashboardHtml(
                     e.preventDefault();
                     const type = target.getAttribute('data-type') || '';
                     filterByType(type, target);
+                } else if (action === 'filter-tag') {
+                    e.preventDefault();
+                    const tag = target.getAttribute('data-tag') || '';
+                    if (tag) { filterByTag(tag); }
+                } else if (action === 'clear-search') {
+                    e.preventDefault();
+                    const searchInput = document.getElementById('search-input');
+                    if (searchInput) {
+                        searchInput.value = '';
+                        searchInput.focus();
+                    }
+                    applyFilters();
+                    persistDashboardViewState();
+                } else if (action === 'clear-filters') {
+                    e.preventDefault();
+                    clearAllDashboardFilters();
                 } else if (action === 'auto-fix') {
                     e.preventDefault();
                     const ruleId = target.getAttribute('data-rule-id') || '';
@@ -1184,23 +2088,26 @@ export function getDashboardHtml(
     </script>
 </head>
 <body>
-    <div class="header">
+    <a href="#dashboard-main" class="gpt-skip-link">Skip to main content</a>
+    <div id="dashboard-live-region" class="gpt-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <header class="header">
         <h1>Gherkin Health</h1>
-        <div style="display: flex; align-items: center; gap: 12px;">
-            ${suppressedCount > 0 ? `<span class="badge" style="background:var(--vscode-charts-yellow); color:#000; padding: 6px 14px; font-size:12px; cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>` : ''}
-            <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <div class="header-controls">
+            ${suppressedCount > 0
+                ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
+                    ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
+                    : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`)
+                : ''}
+            <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard" aria-label="Refresh Dashboard">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-9.21l5.67-5.67"/>
                 </svg>
             </button>
-            <span class="badge" style="font-size: 14px; padding: 6px 14px;">v${version}</span>
+            <span class="badge" style="font-size: 14px; padding: 6px 14px;">v${escapeHtml(version)}</span>
         </div>
-    </div>
+    </header>
 
-    <div class="search-container">
-        <input type="text" id="search-input" class="spotlight-search" placeholder="🔍 Search features, files, or anti-patterns...">
-    </div>
-
+    <main id="dashboard-main" tabindex="-1">
     <div class="hide-on-search">
         <div class="scores-grid">
         <div class="score-card premium-card health">
@@ -1209,6 +2116,13 @@ export function getDashboardHtml(
                 ${metrics.scores.health}%
             </div>
             ${renderDelta(metrics.scores.health, prevSnapshot?.health, prevSnapshot?.timestamp)}
+            <details class="score-details">
+                <summary>View Formula</summary>
+                <div class="score-details-body">
+                    <div>60% Maintainability: <strong>${metrics.scores.maintainability}%</strong></div>
+                    <div>40% Simplicity: <strong>${100 - metrics.scores.complexity}%</strong></div>
+                </div>
+            </details>
         </div>
         <div class="score-card premium-card maintain">
             <div class="score-label">Maintainability</div>
@@ -1216,13 +2130,13 @@ export function getDashboardHtml(
                 ${metrics.scores.maintainability}%
             </div>
             ${renderDelta(metrics.scores.maintainability, prevSnapshot?.maintainability, prevSnapshot?.timestamp)}
-            <details style="margin-top: 12px; text-align: left; background: rgba(128,128,128,0.05); border: none; font-size: 13px; border-radius: 8px;">
-                <summary style="font-weight: 500; font-size: 12px; color: var(--text-secondary); list-style: none; text-align: center;">View Penalties</summary>
-                <div style="margin-top: 8px; color: var(--text-secondary); line-height: 1.6;">
+            <details class="score-details">
+                <summary>View Penalties</summary>
+                <div class="score-details-body">
                     ${metrics.scores.maintainabilityPenalties.unused > 0 ? `<div>- Unused Steps: <strong>-${metrics.scores.maintainabilityPenalties.unused}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.duplicate > 0 ? `<div>- Duplicate Steps: <strong>-${metrics.scores.maintainabilityPenalties.duplicate}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.undefined > 0 ? `<div>- Undefined Steps: <strong>-${metrics.scores.maintainabilityPenalties.undefined}</strong></div>` : ''}
-                    ${metrics.scores.maintainability === 100 ? `<div style="color: #10b981;">Perfect Maintainability</div>` : ''}
+                    ${metrics.scores.maintainability === 100 ? `<div class="status-perfect">Perfect Maintainability</div>` : ''}
                 </div>
             </details>
         </div>
@@ -1232,31 +2146,80 @@ export function getDashboardHtml(
                 ${metrics.scores.complexity}%
             </div>
             ${renderDelta(metrics.scores.complexity, prevSnapshot?.complexity, prevSnapshot?.timestamp, true)}
-            <details style="margin-top: 12px; text-align: left; background: rgba(128,128,128,0.05); border: none; font-size: 13px; border-radius: 8px;">
-                <summary style="font-weight: 500; font-size: 12px; color: var(--text-secondary); list-style: none; text-align: center;">View Contributors</summary>
-                <div style="margin-top: 8px; color: var(--text-secondary); line-height: 1.6;">
+            <details class="score-details">
+                <summary>View Contributors</summary>
+                <div class="score-details-body">
                     ${metrics.scores.complexityPenalties.scenarioLength > 0 ? `<div>+ Avg Scenario Length: <strong>+${metrics.scores.complexityPenalties.scenarioLength}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.largestScenario > 0 ? `<div>+ Largest Scenario: <strong>+${metrics.scores.complexityPenalties.largestScenario}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.backgroundLength > 0 ? `<div>+ Avg Background: <strong>+${metrics.scores.complexityPenalties.backgroundLength}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.largestFeature > 0 ? `<div>+ Largest Feature: <strong>+${metrics.scores.complexityPenalties.largestFeature}</strong></div>` : ''}
-                    ${metrics.scores.complexity === 0 ? `<div style="color: #10b981;">Perfectly Simple</div>` : ''}
+                    ${metrics.scores.complexity === 0 ? `<div class="status-perfect">Perfectly Simple</div>` : ''}
                 </div>
             </details>
         </div>
     </div>
 
+    <div class="bento-grid" aria-label="Workspace overview stats">
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalFeatures}</div>
+            <div class="bento-label">Features</div>
+            <div class="bento-icon" aria-hidden="true">📚</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalScenarios}</div>
+            <div class="bento-label">Scenarios</div>
+            <div class="bento-icon" aria-hidden="true">🎬</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalSteps}</div>
+            <div class="bento-label">Total Steps</div>
+            <div class="bento-icon" aria-hidden="true">👣</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.stepAnalysis.totalStepDefs}</div>
+            <div class="bento-label">Step Definitions</div>
+            <div class="bento-icon" aria-hidden="true">🧩</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.averageScenarioLength.toFixed(1)}</div>
+            <div class="bento-label">Avg. Scenario Length</div>
+            <div class="bento-icon" aria-hidden="true">📏</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalTags}</div>
+            <div class="bento-label">Tags Used</div>
+            <div class="bento-icon" aria-hidden="true">🏷️</div>
+        </div>
+    </div>
 
     ${snapshots.length > 1 ? `
     <h2 class="section-title">Historical Trends</h2>
     <div class="premium-card" style="padding: 32px; margin-bottom: 60px;">
-        <canvas id="trendsChart" width="1000" height="250"></canvas>
+        <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
     </div>
     ` : ''}
 
-    ${recommendations.length > 0 ? `
     </div> <!-- end hide-on-search -->
+    ${recommendations.length > 0 ? `
     <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns</h2>
     <p style="color: var(--vscode-descriptionForeground); margin-bottom: 16px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
+
+    <div class="search-container" role="search">
+        <div class="search-input-wrap">
+            <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
+            <button type="button" id="search-clear-btn" class="search-clear-btn" data-action="clear-search" aria-label="Clear search" title="Clear search" style="display: none;">×</button>
+        </div>
+        ${uniqueFiles.length > 0 ? `
+        <div class="filter-file-wrap">
+            <label for="feature-filter" style="font-weight: 600; font-size: 0.9rem; white-space: nowrap;">File:</label>
+            <select id="feature-filter" class="filter-file-select">
+                <option value="">All Files (${uniqueFiles.length})</option>
+                ${uniqueFiles.map(f => `<option value="${escapeHtml(f.uri)}">${escapeHtml(f.basename)}</option>`).join('')}
+            </select>
+        </div>
+        ` : ''}
+        <button type="button" id="clear-all-filters-btn" class="filter-reset-btn" data-action="clear-filters" style="display: none;">Clear Filters</button>
+    </div>
 
     <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.45s;">
         ${(() => {
@@ -1280,39 +2243,31 @@ export function getDashboardHtml(
             };
             return Object.entries(aggregated).map(([type, count]) => {
                 const emoji = emojis[type] || '⚠️';
-                return `<span class="anti-pattern-badge" data-action="filter-type" data-type="${escapeHtml(type)}" style="cursor: pointer; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
-                    <span>${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
-                </span>`;
+                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}" style="cursor: pointer; color: inherit; font-family: inherit; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                    <span aria-hidden="true">${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
+                </button>`;
             }).join('');
         })()}
     </div>
-
-    ${uniqueFiles.length > 0 ? `
-    <div style="margin-bottom: 20px; animation: fadeInUp 0.6s ease-out forwards 0.5s;">
-        <label for="feature-filter" style="font-weight: 600; margin-right: 8px;">Filter by File:</label>
-        <select id="feature-filter" style="background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); padding: 4px 8px; border-radius: 4px; font-family: inherit; outline: none; cursor: pointer;">
-            <option value="">All Files</option>
-            ${uniqueFiles.map(f => `<option value="${escapeHtml(f.uri)}">${escapeHtml(f.basename)}</option>`).join('')}
-        </select>
-    </div>
-    ` : ''}
 
     <div class="rec-grid">
         ${recommendations.map(rec => {
             const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
             const originalCount = (rec.affectedItems && rec.affectedItems.length) || (rec.affectedFiles && rec.affectedFiles.length) || 1;
+            const severityToken = sanitizeCssClassToken(rec.severity, 'info');
+            const severitySymbol = severityToken === 'error' ? '✗' : (severityToken === 'warning' ? '⚠' : 'ℹ');
             return `
-            <div class="premium-card rec-card" data-type="${escapeHtml(type)}">
+            <div class="premium-card rec-card" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
-                    <span class="severity-badge severity-${rec.severity}">${rec.severity}</span>
+                    <span class="severity-badge severity-${severityToken}" aria-label="Severity: ${escapeHtmlAttribute(String(rec.severity ?? 'info'))}"><span aria-hidden="true">${severitySymbol}</span><span>${escapeHtml(String(rec.severity ?? ''))}</span></span>
                 </div>
-                <p class="rec-explanation" data-original-text="${escapeHtml(rec.explanation)}" data-original-count="${originalCount}">${escapeHtml(rec.explanation)}</p>
+                <p class="rec-explanation" data-original-text="${escapeHtmlAttribute(rec.explanation)}" data-original-count="${sanitizeNonNegativeInt(originalCount, 1)}">${escapeHtml(rec.explanation)}</p>
                 <div class="rec-fix">
                     <strong>Suggested Fix:</strong> ${escapeHtml(rec.suggestedFix)}
                     ${rec.id === 'undefined-steps' ? `
                     <div style="margin-top: 12px;">
-                        <button type="button" data-action="auto-fix" data-rule-id="${escapeHtml(rec.id)}" style="background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-family: var(--vscode-font-family); font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+                        <button type="button" data-action="auto-fix" data-rule-id="${escapeHtmlAttribute(rec.id)}" style="background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-family: var(--vscode-font-family); font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
                             <span style="font-size: 14px;">🛠️</span> Fix all automatically
                         </button>
                     </div>
@@ -1339,38 +2294,44 @@ export function getDashboardHtml(
                                     const items = grouped[uri];
                                     const renderedItems = items.slice(0, MAX_ITEMS);
                                     return `
-                                    <div data-file="${escapeHtml(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''} margin-bottom: 12px; background: rgba(128,128,128,0.04); border: 1px solid var(--glass-border); border-radius: 8px; padding: 12px;">
+                                    <div data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''} margin-bottom: 12px; background: rgba(128,128,128,0.04); border: 1px solid var(--glass-border); border-radius: 8px; padding: 12px;">
                                         <div style="font-weight: 600; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;">
                                             <div>
                                                 <span style="opacity: 0.8; margin-right: 6px;">📁</span>
-                                                <a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="0">${escapeHtml(uri.split('/').pop() || uri)}</a>
+                                                ${renderLink(uri, 0, uri.split('/').pop() || uri)}
                                             </div>
-                                            <span class="badge" style="background: transparent; border: 1px solid var(--vscode-badge-background); color: var(--vscode-foreground);">${items.length} items</span>
+                                            <span class="badge">${items.length} ${items.length === 1 ? 'item' : 'items'}</span>
                                         </div>
-                                        <div class="inner-items-container" data-visible="10" style="padding-left: 28px; display: flex; flex-direction: column; gap: 6px;">
-                                            ${renderedItems.map((item: any, j: number) => `
-                                                <div class="inner-item" style="display: ${j >= 10 ? 'none' : 'flex'}; gap: 8px; font-size: 0.95em; align-items: flex-start;">
-                                                    <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 35px;">L${item.line || 0}</span>
+                                        <div class="inner-items-container" data-visible="10" style="padding-left: 6px; display: flex; flex-direction: column; gap: 4px;">
+                                            ${renderedItems.map((item: any, j: number) => {
+                                                const itemLine = sanitizeNonNegativeInt(item.line, 0);
+                                                return `
+                                                <div class="inner-item" style="display: ${j >= 10 ? 'none' : 'flex'}; gap: 8px; font-size: 0.92em; align-items: flex-start;">
+                                                    <span style="font-variant-numeric: tabular-nums; min-width: 34px; flex-shrink: 0;">${renderLink(uri, itemLine, `L${itemLine}`)}</span>
                                                     <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">
                                                         ${escapeHtml(item.label)}
                                                         ${item.description ? `<div style="font-size: 0.9em; opacity: 0.8; margin-top: 6px; margin-bottom: 4px; padding-left: 8px; border-left: 2px solid var(--vscode-focusBorder); line-height: 1.4;">${escapeHtml(item.description).replace(/\\n/g, '<br>')}
                                                             ${item.subItems && item.subItems.length > 0 ? `
                                                                 <div style="margin-top: 6px; display: flex; flex-direction: column; gap: 4px;">
-                                                                    ${item.subItems.map((sub: any) => `
+                                                                    ${item.subItems.map((sub: any) => {
+                                                                        const subLine = sanitizeNonNegativeInt(sub.line, 0);
+                                                                        return `
                                                                         <div style="display: flex; gap: 8px; font-size: 1em; align-items: center; width: 100%;">
-                                                                            <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 30px;">L${sub.line || 0}</span>
-                                                                            <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">${escapeHtml(sub.label)} <span style="opacity: 0.6; font-size: 0.9em;">(${escapeHtml(sub.uri.split('/').pop() || sub.uri)})</span></span>
-                                                                            <a href="#" style="opacity: 0.5; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtml(sub.uri)}" data-line="${sub.line || 0}" title="Go to line">↗</a>
+                                                                            <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 30px;">L${subLine}</span>
+                                                                            <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">${escapeHtml(sub.label)} <span style="opacity: 0.6; font-size: 0.9em;">(${escapeHtml(String(sub.uri ?? '').split('/').pop() || String(sub.uri ?? ''))})</span></span>
+                                                                            ${renderOpenFileIconLink(sub.uri, subLine, '0.5')}
                                                                         </div>
-                                                                    `).join('')}
+                                                                        `;
+                                                                    }).join('')}
                                                                 </div>
                                                             ` : ''}
                                                         </div>` : ''}
                                                     </span>
-                                                    ${rec.id === 'undefined-steps' ? `<a href="#" style="opacity: 0.8; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="auto-fix" data-rule-id="${escapeHtml(rec.id)}" data-uri="${escapeHtml(uri)}" data-line="${item.line || 0}" title="Fix this step automatically">🛠️</a>` : ''}
-                                                    <a href="#" style="opacity: 0.7; text-decoration: none; padding-left: 10px; font-size: 1.25em;" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="${item.line || 0}" title="Go to line">↗</a>
+                                                    ${rec.id === 'undefined-steps' ? renderAutoFixIconLink(rec.id, uri, itemLine) : ''}
+                                                    ${renderOpenFileIconLink(uri, itemLine, '0.7')}
                                                 </div>
-                                            `).join('')}
+                                                `;
+                                            }).join('')}
                                         </div>
                                         ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
                                         ${items.length > MAX_ITEMS ? `<div style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
@@ -1388,24 +2349,32 @@ export function getDashboardHtml(
                     <strong>Affected Files:</strong>
                     <details>
                         <summary class="rec-summary">Show all <span class="summary-count">${rec.affectedFiles.length}</span> files</summary>
-                        <ul data-visible="10" data-files-list="true">
-                            ${(() => {
-                                const MAX_FILES = 30;
-                                const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
-                                return renderedFiles.map((uri, i) => `
-                                    <li data-file="${escapeHtml(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}"><a href="#" class="file-link" data-action="open-file" data-uri="${escapeHtml(uri)}" data-line="0">${escapeHtml(uri.split('/').pop() || uri)}</a></li>
+                        ${(() => {
+                            const MAX_FILES = 30;
+                            const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
+                            return `<ul data-visible="10" data-files-list="true">` +
+                                renderedFiles.map((uri, i) => `
+                                    <li data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}">${renderLink(uri, 0, uri.split('/').pop() || uri)}</li>
                                 `).join('') +
+                                `</ul>` +
                                 (renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} hidden)</button>` : '') +
                                 (rec.affectedFiles.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
-                            })()}
-                        </ul>
+                        })()}
                     </details>
                 </div>` : ''}
             </div>
         `;
         }).join('')}
     </div>
+    <div id="rec-empty-filter-state" class="premium-card" style="display: none; text-align: center; padding: 32px; margin-bottom: 48px;">
+        <div style="font-weight: 600; font-size: 1.05rem; margin-bottom: 6px;">No anti-patterns match the current filter</div>
+        <p style="color: var(--vscode-descriptionForeground); margin: 0 0 14px 0;">Try adjusting your search text, tag, or file filter.</p>
+        <button type="button" class="filter-reset-btn" data-action="clear-filters">Clear Filters</button>
+    </div>
     ` : `
+    <div class="search-container" role="search" style="display: none;">
+        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
+    </div>
     <h3 id="antipatterns-header" style="margin-bottom: 20px; font-weight: 500;">Actionable Anti-patterns</h3>
     <div class="rec-grid">
         <div class="rec-card" style="text-align: center; grid-column: 1 / -1; padding: 40px;">
@@ -1417,20 +2386,18 @@ export function getDashboardHtml(
     `}
 
     <div class="hide-on-search">
-    <h2 class="section-title">Technical Debt & Quality</h2>
-    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Detailed metrics on potential issues and codebase complexity.</p>
-
-    <h2 class="section-title">Architecture & Size</h2>
+    <h2 class="section-title">Architecture &amp; Size</h2>
+    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 20px;">Largest scenarios, features, and most frequent tags across your workspace. Click any tag to filter anti-patterns.</p>
     <div class="metrics-grid">
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>🐘</span> <span>Largest Scenarios</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-scenarios">
+                <span class="icon-title"><span aria-hidden="true">🐘</span> <span>Largest Scenarios</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-scenarios" class="metric-body">
                 ${(() => {
                     if (!metrics.largestScenarios.length) return '<div class="empty-state"><span class="emoji">🎉</span><span>No scenarios found.</span></div>';
                     const max = Math.max(...metrics.largestScenarios.map(s => s.size), 1);
@@ -1444,9 +2411,9 @@ export function getDashboardHtml(
                                     <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">
                                         ${renderLink(s.uri, s.line, s.name || 'Unnamed')}
                                     </span>
-                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${s.size} steps</span>
+                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${sanitizeNonNegativeInt(s.size, 0)} steps</span>
                                 </div>
-                                <div class="leaderboard-bar" style="width: ${(s.size / max) * 100}%;"></div>
+                                <div class="leaderboard-bar" style="width: ${sanitizeCssPercentage((s.size / max) * 100, 0, 100)}%;"></div>
                             </div>
                         </div>`;
                     }).join('');
@@ -1455,14 +2422,14 @@ export function getDashboardHtml(
         </div>
 
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>📚</span> <span>Largest Features</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-features">
+                <span class="icon-title"><span aria-hidden="true">📚</span> <span>Largest Features</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-features" class="metric-body">
                 ${(() => {
                     if (!metrics.largestFeatures.length) return '<div class="empty-state"><span class="emoji">🎉</span><span>No features found.</span></div>';
                     const max = Math.max(...metrics.largestFeatures.map(f => f.size), 1);
@@ -1476,9 +2443,9 @@ export function getDashboardHtml(
                                     <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;">
                                         ${renderLink(f.uri, 0, f.name || 'Unnamed')}
                                     </span>
-                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${f.size} steps</span>
+                                    <span class="badge" style="flex-shrink: 0; white-space: nowrap; background: transparent; color: var(--vscode-foreground); border: none; padding: 0;">${sanitizeNonNegativeInt(f.size, 0)} steps</span>
                                 </div>
-                                <div class="leaderboard-bar" style="width: ${(f.size / max) * 100}%;"></div>
+                                <div class="leaderboard-bar" style="width: ${sanitizeCssPercentage((f.size / max) * 100, 0, 100)}%;"></div>
                             </div>
                         </div>`;
                     }).join('');
@@ -1487,14 +2454,14 @@ export function getDashboardHtml(
         </div>
 
         <div class="metric-panel">
-            <div class="metric-header">
-                <div class="icon-title"><span>🏷️</span> <span>Top Tags</span></div>
-                <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-tags">
+                <span class="icon-title"><span aria-hidden="true">🏷️</span> <span>Top Tags</span></span>
+                <span style="display: flex; align-items: center; gap: 12px;">
                     <span class="badge">Top 10</span>
-                    <span class="chevron-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
-                </div>
-            </div>
-            <div class="metric-body">
+                    <span class="chevron-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></span>
+                </span>
+            </button>
+            <div id="metric-body-tags" class="metric-body">
                 <div id="tags-leaderboard-container">
                     <!-- Rendered by JS -->
                 </div>
@@ -1502,91 +2469,134 @@ export function getDashboardHtml(
         </div>
     </div>
 
-    <h2 class="section-title">Overview Stats</h2>
-    <div class="bento-grid">
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalFeatures}</div>
-            <div class="bento-label">Features</div>
-            <div class="bento-icon">📚</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalScenarios}</div>
-            <div class="bento-label">Scenarios</div>
-            <div class="bento-icon">🎬</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalSteps}</div>
-            <div class="bento-label">Total Steps</div>
-            <div class="bento-icon">👣</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.stepAnalysis.totalStepDefs}</div>
-            <div class="bento-label">Step Definitions</div>
-            <div class="bento-icon">🧩</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.averageScenarioLength.toFixed(1)}</div>
-            <div class="bento-label">Avg. Scenario Length</div>
-            <div class="bento-icon">📏</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalTags}</div>
-            <div class="bento-label">Tags Used</div>
-            <div class="bento-icon">🏷️</div>
-        </div>
-    </div>
-
-
-
-    </div>
     </div> <!-- end second hide-on-search -->
+    </main>
 
     <script nonce="${nonce}">
         const snapshots = ${safeJsonForInlineScript(snapshots)};
-        const recs = ${safeJsonForInlineScript(recommendations)};
-        const metrics = ${safeJsonForInlineScript(metrics)};
+        const recommendationCount = ${recommendations.length};
 
         const header = document.getElementById('antipatterns-header');
-        if (header) header.textContent = \`Actionable Anti-patterns (\${recs.length})\`;
+        if (header) header.textContent = \`Actionable Anti-patterns (\${recommendationCount})\`;
 
-        const style = getComputedStyle(document.body);
-        const textColor = style.getPropertyValue('--vscode-foreground') || '#cccccc';
-        const gridColor = style.getPropertyValue('--vscode-editorWidget-border') || 'rgba(128,128,128,0.2)';
+        function readToken(name, fallback) {
+            try {
+                const bodyVal = document.body ? (getComputedStyle(document.body).getPropertyValue(name) || '').trim() : '';
+                if (bodyVal) return bodyVal;
+                const rootVal = document.documentElement ? (getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim() : '';
+                return rootVal || fallback;
+            } catch {
+                return fallback;
+            }
+        }
+
+        function resolveDashboardChartPalette() {
+            return {
+                textColor: readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor')),
+                gridColor: readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)')),
+                fontFamily: readToken('--gpt-font-family', 'sans-serif'),
+                passedColor: readToken('--gpt-status-passed', '#2da44e'),
+                warningColor: readToken('--gpt-status-errored', '#d97706'),
+                failedColor: readToken('--gpt-status-failed', '#cf222e')
+            };
+        }
+
+        let trendsChart = null;
+        function applyDashboardThemeToCharts() {
+            if (typeof Chart === 'undefined') return;
+            try {
+                const palette = resolveDashboardChartPalette();
+                Chart.defaults.color = palette.textColor;
+                if (Chart.defaults.font) {
+                    Chart.defaults.font.family = palette.fontFamily;
+                }
+                if (trendsChart) {
+                    const seriesColors = [palette.passedColor, palette.warningColor, palette.failedColor];
+                    if (trendsChart.data && Array.isArray(trendsChart.data.datasets)) {
+                        trendsChart.data.datasets.forEach((ds, idx) => {
+                            if (seriesColors[idx]) {
+                                ds.borderColor = seriesColors[idx];
+                            }
+                        });
+                    }
+                    if (trendsChart.options && trendsChart.options.scales) {
+                        if (trendsChart.options.scales.x) {
+                            if (trendsChart.options.scales.x.grid) trendsChart.options.scales.x.grid.color = palette.gridColor;
+                            if (trendsChart.options.scales.x.ticks) trendsChart.options.scales.x.ticks.color = palette.textColor;
+                        }
+                        if (trendsChart.options.scales.y) {
+                            if (trendsChart.options.scales.y.grid) trendsChart.options.scales.y.grid.color = palette.gridColor;
+                            if (trendsChart.options.scales.y.ticks) trendsChart.options.scales.y.ticks.color = palette.textColor;
+                        }
+                    }
+                    if (trendsChart.options && trendsChart.options.plugins && trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
+                        trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                    }
+                    trendsChart.update('none');
+                }
+            } catch {
+                // Keep previously rendered chart intact if theme refresh fails
+            }
+        }
 
         if (typeof Chart !== 'undefined') {
-            Chart.defaults.color = textColor;
-            Chart.defaults.font.family = style.getPropertyValue('--apple-font') || 'sans-serif';
+            const initialPalette = resolveDashboardChartPalette();
+            Chart.defaults.color = initialPalette.textColor;
+            if (Chart.defaults.font) {
+                Chart.defaults.font.family = initialPalette.fontFamily;
+            }
 
             // 3. Historical Trends (if available)
-            const trendsCtx = document.getElementById('trendsChart')?.getContext('2d');
+            const trendsCanvas = document.getElementById('trendsChart');
+            const trendsCtx = trendsCanvas && typeof trendsCanvas.getContext === 'function' ? trendsCanvas.getContext('2d') : null;
             if (trendsCtx && snapshots.length > 1) {
                 const labels = snapshots.map(s => {
                     const d = new Date(s.timestamp);
                     return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
                 });
-                const pointStyles = snapshots.map((s, i) => i === 0 ? 'circle' : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 'rectRot' : 'circle'));
-                const pointRadii = snapshots.map((s, i) => i === 0 ? 3 : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 6 : 3));
-                new Chart(trendsCtx, {
+                const buildPointStyles = (baseStyle) => snapshots.map((s, i) => i === 0 ? baseStyle : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 'rectRot' : baseStyle));
+                const pointRadii = snapshots.map((s, i) => i === 0 ? 3.5 : (s.metricsAlgorithmVersion !== snapshots[i-1].metricsAlgorithmVersion ? 6 : 3.5));
+                trendsChart = new Chart(trendsCtx, {
                     type: 'line',
                     data: {
                         labels,
                         datasets: [
-                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: '#30d158', backgroundColor: 'rgba(48, 209, 88, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: '#ff9f0a', backgroundColor: 'rgba(255, 159, 10, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
-                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: '#ff453a', backgroundColor: 'rgba(255, 69, 58, 0.1)', fill: true, pointStyle: pointStyles, pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
+                            { label: 'Health', data: snapshots.map(s => s.health), borderColor: initialPalette.passedColor, backgroundColor: 'transparent', fill: false, borderDash: [], pointStyle: buildPointStyles('circle'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Maintainability', data: snapshots.map(s => s.maintainability), borderColor: initialPalette.warningColor, backgroundColor: 'transparent', fill: false, borderDash: [6, 3], pointStyle: buildPointStyles('triangle'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 },
+                            { label: 'Complexity', data: snapshots.map(s => s.complexity), borderColor: initialPalette.failedColor, backgroundColor: 'transparent', fill: false, borderDash: [2, 2], pointStyle: buildPointStyles('rect'), pointRadius: pointRadii, borderWidth: 3, tension: 0.4 }
                         ]
                     },
                     options: {
                         responsive: true, maintainAspectRatio: false,
                         scales: {
-                            x: { grid: { color: gridColor, display: false } },
-                            y: { min: 0, max: 100, grid: { color: gridColor, borderDash: [5, 5] } }
+                            x: { grid: { color: initialPalette.gridColor, display: false }, ticks: { color: initialPalette.textColor } },
+                            y: { min: 0, max: 100, grid: { color: initialPalette.gridColor, borderDash: [5, 5] }, ticks: { color: initialPalette.textColor } }
                         },
-                        plugins: { legend: { labels: { color: textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
+                        plugins: { legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
                         interaction: { mode: 'index', intersect: false }
                     }
                 });
             }
+        }
+
+        // Keep Chart.js theme colors synchronized when VS Code switches themes live
+        let themeMutationObserver = null;
+        if (typeof MutationObserver !== 'undefined' && document.body) {
+            themeMutationObserver = new MutationObserver(() => {
+                applyDashboardThemeToCharts();
+            });
+            themeMutationObserver.observe(document.body, {
+                attributes: true,
+                attributeFilter: ['class', 'data-vscode-theme-kind', 'style']
+            });
+            const disconnectThemeObserver = () => {
+                if (themeMutationObserver) {
+                    themeMutationObserver.disconnect();
+                    themeMutationObserver = null;
+                }
+            };
+            window.addEventListener('pagehide', disconnectThemeObserver);
+            window.addEventListener('beforeunload', disconnectThemeObserver);
         }
 
         document.querySelectorAll('.metric-header').forEach(el => {
@@ -1594,10 +2604,16 @@ export function getDashboardHtml(
                 const panel = this.closest('.metric-panel');
                 if (panel) {
                     panel.classList.toggle('expanded');
-                    if (panel.classList.contains('expanded')) {
+                    const isExpanded = panel.classList.contains('expanded');
+                    this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                    if (typeof persistDashboardViewState === 'function') {
+                        persistDashboardViewState();
+                    }
+                    if (isExpanded) {
+                        const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
                         setTimeout(() => {
-                            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                        }, 400); // Wait for the 0.4s CSS transition
+                            panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                        }, delay);
                     }
                 }
             });
@@ -1607,13 +2623,16 @@ export function getDashboardHtml(
             el.addEventListener('toggle', function() {
                 if (this.open) {
                     setTimeout(() => {
-                        this.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
                     }, 50);
                 }
             });
         });
 
         filterFeatures('');
+        if (typeof restoreDashboardViewState === 'function') {
+            restoreDashboardViewState();
+        }
     </script>
 </body>
 </html>`;

@@ -230,11 +230,13 @@ Some stray text without docstrings
         const doc = createMockDocument(text, 'file:///stray-text.feature');
         await linter.lint(doc);
 
-        // As long as it parses and does not throw, the linter shouldn't crash.
-        // It might not generate a diagnostic if checkDescription ignores it or handles it silently.
-        vscode.languages.getDiagnostics(doc.uri);
-        // It's a semantic warning if the linter implements it, but at least we cover the checkDescription branch
-        assert.ok(true);
+        const diagnostics = vscode.languages.getDiagnostics(doc.uri);
+        assert.ok(Array.isArray(diagnostics), 'Linter must produce a diagnostics array for Feature narrative text');
+        assert.strictEqual(
+            diagnostics.some(d => d.code === 'syntax-error'),
+            false,
+            'Valid Feature description prose must not produce a syntax-error diagnostic'
+        );
     });
 
     test('Misspelled block keyword in description generates specific missing colon diagnostic', async () => {
@@ -663,5 +665,37 @@ Feature: Semantic Boundary
                 delete (vscode.workspace as any).textDocuments;
             }
         }
+    });
+
+    test('Fallback scanner skips backtick DocStrings and enforces strict closing delimiters', async () => {
+        // Intentional missing colon on Feature forces AST syntax error so fallback scanners run
+        const text = [
+            'Feature Missing Colon',
+            '  Scenario: Embedded backtick markdown',
+            '    Given a markdown payload:',
+            '      ```markdown',
+            '      Givn lookalike inside backtick docstring',
+            '      Examples: should not trigger scenario-with-examples',
+            '      ```ts',
+            '      Scenrio after nested fence inside docstring',
+            '      ```',
+            '    And a triple-quote payload:',
+            '      """',
+            '      """not-a-closing-fence',
+            '      Givn after non-closing triple-quote line',
+            '      """'
+        ].join('\n');
+
+        const doc = createMockDocument(text, 'file:///fallback-backtick-docstring.feature');
+        await linter.lint(doc);
+
+        const diagnostics = vscode.languages.getDiagnostics(doc.uri);
+        const insideBacktickDiags = diagnostics.filter(d => d.range.start.line >= 3 && d.range.start.line <= 8);
+        const insideQuoteDiags = diagnostics.filter(d => d.range.start.line >= 10 && d.range.start.line <= 13);
+        const scenarioExamplesDiags = diagnostics.filter(d => d.code === 'scenario-with-examples');
+
+        assert.strictEqual(insideBacktickDiags.length, 0, `Unexpected diagnostics inside \`\`\` DocString: ${insideBacktickDiags.map(d => `${d.range.start.line}:${d.message}`).join('; ')}`);
+        assert.strictEqual(insideQuoteDiags.length, 0, `Unexpected diagnostics inside """ DocString: ${insideQuoteDiags.map(d => `${d.range.start.line}:${d.message}`).join('; ')}`);
+        assert.strictEqual(scenarioExamplesDiags.length, 0, 'Examples: inside a DocString must not trigger scenario-with-examples');
     });
 });

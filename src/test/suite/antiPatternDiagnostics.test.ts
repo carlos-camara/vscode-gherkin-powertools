@@ -77,25 +77,65 @@ suite('AntiPatternDiagnosticsManager Test Suite', function() {
     });
 
     test('Runs analysis on textDocumentOpened after debounce', async () => {
-        // Trigger event
+        let calls = 0;
+        (manager as any).engine.generateAntiPatterns = () => {
+            calls++;
+            return [
+                {
+                    id: 'debounced-pattern',
+                    title: 'Debounced Pattern',
+                    explanation: 'Detected after debounce',
+                    suggestedFix: 'Fix',
+                    severity: 'warning',
+                    affectedFiles: ['file:///test.feature']
+                }
+            ];
+        };
+
         const mockDoc = { uri: vscode.Uri.parse('file:///test.feature') } as unknown as vscode.TextDocument;
         eventBus.publish({ type: 'textDocumentOpened', document: mockDoc });
 
-        // Wait for debounce (500ms in implementation) + some buffer
-        await new Promise(resolve => setTimeout(resolve, 600));
+        const deadline = Date.now() + 1200;
+        while (calls === 0 && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
 
-        assert.ok(mockCollection);
+        assert.strictEqual(calls, 1, 'Expected debounced analysis to invoke generateAntiPatterns once');
+        const published = mockCollection.get(vscode.Uri.parse('file:///test.feature'));
+        assert.strictEqual(published?.length, 1, 'Expected debounced diagnostic to be published');
     });
 
-    test('Handles errors from generateAntiPatterns gracefully', async () => {
-        (manager as any).engine.generateAntiPatterns = () => { throw new Error('Engine crash'); };
+    test('Handles errors from generateAntiPatterns gracefully and recovers on subsequent run', async () => {
+        let attempts = 0;
+        (manager as any).engine.generateAntiPatterns = () => {
+            attempts++;
+            throw new Error('Engine crash');
+        };
 
         const mockDoc = { uri: vscode.Uri.parse('file:///test.feature') } as unknown as vscode.TextDocument;
         eventBus.publish({ type: 'textDocumentOpened', document: mockDoc });
 
-        // Should not throw unhandled exception
-        await new Promise(resolve => setTimeout(resolve, 600));
-        assert.ok(true);
+        const deadline = Date.now() + 1200;
+        while (attempts === 0 && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+
+        assert.strictEqual(attempts, 1, 'Expected crashing analysis attempt to run once');
+        assert.strictEqual(mockCollection.items.size, 0, 'Crashing analysis must not publish corrupt diagnostics');
+
+        // Verify recovery: subsequent valid run succeeds cleanly
+        (manager as any).engine.generateAntiPatterns = () => [
+            {
+                id: 'recovered-pattern',
+                title: 'Recovered Pattern',
+                explanation: 'Recovered',
+                suggestedFix: 'Fix',
+                severity: 'info',
+                affectedFiles: ['file:///recovered.feature']
+            }
+        ];
+        await (manager as any).runAnalysis();
+        assert.strictEqual(mockCollection.get(vscode.Uri.parse('file:///recovered.feature'))?.length, 1);
     });
 
     test('Maps severities correctly and handles affectedItems and affectedFiles', async () => {
@@ -187,14 +227,64 @@ suite('AntiPatternDiagnosticsManager Test Suite', function() {
         assert.strictEqual(diags5[0].code, 'default-severity');
     });
 
-    test('Dispose cancels pending timeout', () => {
-        const mockDoc = { uri: vscode.Uri.parse('file:///test.feature') } as unknown as vscode.TextDocument;
-        eventBus.publish({ type: 'textDocumentOpened', document: mockDoc });
+    test('Dispose cancels pending timeout', async () => {
+        let calledAfterDispose = 0;
+        (manager as any).engine.generateAntiPatterns = () => {
+            calledAfterDispose++;
+            return [];
+        };
 
-        // Timeout is set but we dispose immediately
+        // featureFileChanged schedules a debounced timeout (unlike textDocumentOpened which runs immediately)
+        eventBus.publish({ type: 'featureFileChanged', uri: vscode.Uri.parse('file:///test.feature') });
+        assert.ok((manager as any).timeout !== undefined, 'Expected pending debounce timeout before dispose');
+
+        // Timeout is set and dispose cancels it cleanly before it fires
         manager.dispose();
 
-        // There's no easy assert, but coverage will show lines 135-139 are hit
-        assert.ok(true);
+        assert.strictEqual((manager as any).timeout, undefined, 'Dispose must clear pending debounce timeout');
+        assert.strictEqual((manager as any).disposed, true, 'Dispose must mark manager as disposed');
+        assert.strictEqual(calledAfterDispose, 0, 'Disposed manager must not invoke generateAntiPatterns');
+    });
+
+    test('Uses injected ConfigurationService rules including flat maxSteps thresholds', async () => {
+        const fakeConfigService = {
+            getConfiguration: () => ({
+                rules: {
+                    'oversized-scenario': { severity: 'error', maxSteps: 20 }
+                }
+            })
+        } as any;
+
+        const steps = Array.from({ length: 18 }, (_, i) => ({
+            id: `step-${i}`,
+            type: 'Step',
+            uri: 'file:///configured.feature',
+            line: i + 3,
+            keyword: 'Given',
+            text: `step ${i}`,
+            definitionId: 'def-1'
+        }));
+        const fakeGraph = {
+            currentGeneration: {
+                getAllNodes: () => [
+                    { id: 'f1', type: 'Feature', uri: 'file:///configured.feature', line: 1, name: 'F1', tags: [] },
+                    { id: 's1', type: 'Scenario', uri: 'file:///configured.feature', line: 2, name: 'Flow', tags: [], steps },
+                    ...steps
+                ],
+                getAllStepDefNodes: () => [],
+                getAllStepNodes: () => steps,
+                parseErrors: new Map()
+            }
+        } as unknown as WorkspaceGraph;
+
+        const configuredManager = new AntiPatternDiagnosticsManager(fakeGraph, symbolCache, eventBus, fakeConfigService);
+        try {
+            await (configuredManager as any).runAnalysis();
+            const diags = mockCollection.get(vscode.Uri.parse('file:///configured.feature')) || [];
+            const oversized = diags.filter(d => d.code === 'oversized-scenario');
+            assert.strictEqual(oversized.length, 0, '18-step scenario should respect maxSteps: 20 from ConfigurationService');
+        } finally {
+            configuredManager.dispose();
+        }
     });
 });

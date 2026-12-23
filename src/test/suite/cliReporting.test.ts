@@ -105,8 +105,11 @@ suite('CLI SARIF, Markdown, Suppressions & Severity Gates Suite', () => {
 
         const first = sarif.runs[0].results[0];
         assert.strictEqual(first.ruleId, 'undefined-step');
+        assert.strictEqual(first.ruleIndex, 0);
         assert.strictEqual(first.level, 'error');
-        assert.strictEqual(first.locations[0].physicalLocation.region.startLine, 10);
+        assert.strictEqual(first.locations[0].physicalLocation.region.startLine, 9);
+        assert.strictEqual(sarif.runs[0].results[1].ruleIndex, 1);
+        assert.strictEqual(sarif.runs[0].results[1].locations[0].physicalLocation.region.startLine, 1);
     });
 
     test('formatAntiPatternsAsMarkdown outputs summary metrics and findings table', () => {

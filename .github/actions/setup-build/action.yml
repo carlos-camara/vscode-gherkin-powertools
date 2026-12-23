@@ -1,14 +1,26 @@
 ---
 name: 'Setup and Build'
 description: 'Sets up Node.js, installs dependencies, and compiles TypeScript'
+inputs:
+  use-cache:
+    description: 'Enable npm cache (disable in release builds to avoid cache poisoning)'
+    required: false
+    default: 'true'
 runs:
   using: "composite"
   steps:
-    - name: 🟢 Setup Node.js
+    - name: 🟢 Setup Node.js (Cached)
+      if: inputs.use-cache == 'true'
       uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: '22'
         cache: 'npm'
+
+    - name: 🟢 Setup Node.js (Clean, No Cache)
+      if: inputs.use-cache != 'true'
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: '22'
 
     - name: 📦 Install Dependencies
       shell: bash

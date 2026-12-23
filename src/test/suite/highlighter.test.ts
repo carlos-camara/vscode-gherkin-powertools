@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { GherkinHighlighter } from '../../highlighter';
+import { WorkspaceEventBus } from '../../eventBus';
 
 suite('Highlighter Test Suite', () => {
     test('Highlights structural, action, and tag keywords correctly', async () => {
@@ -77,5 +78,98 @@ suite('Highlighter Test Suite', () => {
         assert.strictEqual(called, false);
         
         highlighter.dispose();
+    });
+
+    test('Uses ClosedClosed rangeBehavior and refreshes unfocused visible split editors on textDocumentChanged', async () => {
+        const capturedOptions: vscode.DecorationRenderOptions[] = [];
+        const origCreate = vscode.window.createTextEditorDecorationType;
+        let highlighter: GherkinHighlighter | undefined;
+        const eventBus = new WorkspaceEventBus();
+
+        try {
+            (vscode.window as unknown as {
+                createTextEditorDecorationType: typeof vscode.window.createTextEditorDecorationType;
+            }).createTextEditorDecorationType = (options: vscode.DecorationRenderOptions) => {
+                capturedOptions.push(options);
+                return origCreate.call(vscode.window, options);
+            };
+
+            highlighter = new GherkinHighlighter();
+            assert.strictEqual(capturedOptions.length, 3, 'Expected 3 decoration types');
+            for (const opt of capturedOptions) {
+                assert.strictEqual(
+                    opt.rangeBehavior,
+                    vscode.DecorationRangeBehavior.ClosedClosed,
+                    'Keyword decorations must use ClosedClosed to avoid bleeding into renamed step text'
+                );
+            }
+
+            const docA = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: 'Feature: Primary\n  Scenario: S1\n    When standard shipping is calculated\n'
+            });
+            const docB = await vscode.workspace.openTextDocument({
+                language: 'feature',
+                content: 'Feature: Secondary\n  Scenario: S2\n    When flat-rate shipping is calculated\n'
+            });
+
+            let editorACalls = 0;
+            const editorBRanges: vscode.Range[][] = [];
+            const mockEditorA = {
+                document: docA,
+                setDecorations: () => {
+                    editorACalls++;
+                }
+            } as unknown as vscode.TextEditor;
+            const mockEditorB = {
+                document: docB,
+                setDecorations: (_type: vscode.TextEditorDecorationType, ranges: readonly vscode.Range[]) => {
+                    editorBRanges.push([...ranges]);
+                }
+            } as unknown as vscode.TextEditor;
+
+            // Simulate docB being visible in an unfocused split pane while mockEditorA is active
+            highlighter.highlightVisibleEditorsForDocument(docB, [mockEditorA, mockEditorB], mockEditorA);
+            assert.strictEqual(editorACalls, 0, 'Unchanged active editor must not be unnecessarily re-highlighted');
+            assert.strictEqual(editorBRanges.length, 3, 'Unfocused visible split editor must receive all 3 decoration sets');
+            const actionRanges = editorBRanges.find(r => r.length === 1 && r[0].start.line === 2);
+            assert.ok(actionRanges, 'Action keyword range on line 2 of docB should be recalculated');
+            assert.strictEqual(
+                docB.getText(actionRanges[0]),
+                'When',
+                'Action decoration must cover only the When keyword, never bleeding into renamed step text'
+            );
+
+            // Also verify eventBus wiring dispatches textDocumentChanged to highlightVisibleEditorsForDocument
+            const dispatchedUris: string[] = [];
+            const origRefresh = highlighter.highlightVisibleEditorsForDocument.bind(highlighter);
+            highlighter.highlightVisibleEditorsForDocument = (doc, visible, active) => {
+                dispatchedUris.push(doc.uri.toString());
+                origRefresh(doc, visible, active);
+            };
+            highlighter.setEventBus(eventBus);
+            eventBus.publish({
+                type: 'textDocumentChanged',
+                event: {
+                    document: docB,
+                    contentChanges: [],
+                    reason: undefined
+                }
+            });
+            assert.ok(
+                dispatchedUris.includes(docB.uri.toString()),
+                'WorkspaceEventBus textDocumentChanged must trigger visible-editor re-highlighting'
+            );
+
+            // Verify active-editor fallback when visibleEditors is empty
+            highlighter.highlightVisibleEditorsForDocument(docA, [], mockEditorA);
+            assert.strictEqual(editorACalls, 3, 'Active editor fallback should refresh when visibleEditors is empty');
+        } finally {
+            (vscode.window as unknown as {
+                createTextEditorDecorationType: typeof vscode.window.createTextEditorDecorationType;
+            }).createTextEditorDecorationType = origCreate;
+            highlighter?.dispose();
+            eventBus.dispose();
+        }
     });
 });

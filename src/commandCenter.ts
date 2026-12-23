@@ -53,6 +53,11 @@ export async function showCommandCenter() {
             description: 'Debug scenario at cursor',
             commandId: GherkinPowerToolsCommands.debugScenario.id
         },
+        {
+            label: '$(pulse) Open Execution Inspector',
+            description: 'Monitor live runs, step timelines, and failures',
+            commandId: GherkinPowerToolsCommands.openExecutionInspector.id
+        },
 
         // Step Definitions
         {
@@ -79,6 +84,11 @@ export async function showCommandCenter() {
             label: '$(stethoscope) Diagnose Workspace',
             description: 'Generate workspace troubleshooting report',
             commandId: GherkinPowerToolsCommands.diagnoseWorkspace.id
+        },
+        {
+            label: '$(info) Show Indexing Status',
+            description: 'Inspect background readiness, degraded services, or retry indexing',
+            commandId: GherkinPowerToolsCommands.showIndexingStatus.id
         }
     ];
 
