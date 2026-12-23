@@ -1666,25 +1666,34 @@ suite('Execution Inspector Webview Integration Suite', () => {
             const statusBtn = session.querySelector('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             assert.ok(statusBtn, 'Process Error toolbar pill must be a clickable button');
             assert.ok(
-                (statusBtn!.getAttribute('title') || '').includes('Click to inspect in Failures'),
-                'Process Error pill tooltip must explain what it means and what clicking does'
+                (statusBtn!.getAttribute('title') || '').includes('Click to filter process/parser errors in Failures'),
+                'Process Error pill tooltip must explain filtering process/parser errors'
             );
             session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             await flushMicrotasks();
             assert.strictEqual(store.getSelection().tab, 'failures', 'Clicking Process Error pill from Overview must open Failures tab');
 
-            // Clicking Process Error pill again while already on Failures toggles Execution Output drawer
+            // Must automatically filter Failures to only the 1 errored scenario and highlight Process Errors (1) chip
+            const erroredItems = session.querySelectorAll('.failure-list .failure-nav-item');
+            assert.strictEqual(erroredItems.length, 1, `Expected Failures filtered to 1 errored scenario, got ${erroredItems.length}`);
+            assert.ok(
+                session.querySelector('[data-action="toggle-errored-only"].active'),
+                'Process Errors (1) filter chip must be active after clicking Process Error pill'
+            );
+
+            // Clicking Process Error pill again while already filtered on Failures toggles filter off back to all 5 failures
             const statusBtnOnFailures = session.querySelector('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             assert.ok(
-                (statusBtnOnFailures?.getAttribute('title') || '').includes('Click to toggle Execution Output'),
-                'On Failures tab, Process Error pill tooltip must offer toggling Execution Output'
+                (statusBtnOnFailures?.getAttribute('title') || '').includes('Click to show all failures'),
+                'When filtered to Process Errors on Failures tab, pill tooltip must offer showing all failures'
             );
             session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             await flushMicrotasks();
-            assert.strictEqual(store.getSelection().showOutput, true, 'Clicking Process Error pill on Failures must open Output drawer');
-            session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
-            await flushMicrotasks();
-            assert.strictEqual(store.getSelection().showOutput, false, 'Second click toggles Output drawer closed');
+            assert.strictEqual(
+                session.querySelectorAll('.failure-list .failure-nav-item').length,
+                5,
+                'Second click on Process Error pill must toggle filter off back to all 5 failures'
+            );
 
             // Select the errored scenario with "ParserError: Failed to parse broken.feature" -> pill shows ParserError, headline strips duplicate prefix
             session.click('[data-action="open-failure-scenario"][data-scenario-id="sc-err-parser"]');

@@ -34,9 +34,10 @@ export function getOverviewViewScript(): string {
         const isGenericProcMsg = !rawProcMsg || /^Execution process failed without diagnostic output\.?$/i.test(rawProcMsg);
         if (run.processError && (!isGenericProcMsg || !(run.counts && run.counts.errored > 0))) {
             const displayProcMsg = rawProcMsg || 'Execution process failed without diagnostic output.';
+            const inspectErrAction = (run.counts && run.counts.errored > 0) ? ' data-action="open-process-errors"' : ' data-action="select-tab" data-tab="failures"';
             bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Execution process error:</strong> ' + esc(displayProcMsg) + '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                    (failedTotal > 0 ? '<button class="btn compact" type="button" data-action="select-tab" data-tab="failures">' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' : '') +
+                    (failedTotal > 0 ? '<button class="btn compact" type="button"' + inspectErrAction + '>' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' : '') +
                     '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
                     '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
                     '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
@@ -45,7 +46,7 @@ export function getOverviewViewScript(): string {
             const erroredN = run.counts.errored;
             bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Process / parser error in ' + erroredN + ' scenario' + (erroredN === 1 ? '' : 's') + ':</strong> The runner hit a syntax, hook, or process error outside normal step assertions.</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                    '<button class="btn compact" type="button" data-action="select-tab" data-tab="failures">' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' +
+                    '<button class="btn compact" type="button" data-action="open-process-errors">' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
                 '</div></div>';
         } else if (run.status === 'cancelled') {

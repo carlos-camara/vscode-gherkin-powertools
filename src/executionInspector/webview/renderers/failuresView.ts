@@ -87,7 +87,7 @@ export function getFailuresViewScript(): string {
         const regressionIds = new Set((run.comparisonDelta && run.comparisonDelta.regressionScenarioIds) || []);
         const filtered = getFilteredFailures(run);
 
-        const hasFailureFilter = Boolean((ui.failureSearch && ui.failureSearch.trim()) || ui.failureClusterId !== 'all' || ui.regressionsOnly);
+        const hasFailureFilter = Boolean((ui.failureSearch && ui.failureSearch.trim()) || ui.failureClusterId !== 'all' || ui.regressionsOnly || ui.erroredOnly);
         const explicitFailureInRun = snapshot.selection.scenarioId
             ? allFailed.find(s => s.id === snapshot.selection.scenarioId) || null
             : null;
@@ -134,9 +134,13 @@ export function getFailuresViewScript(): string {
                     : 'Rerun all failed scenarios'));
 
         // Similar Failure Cluster Filter Bar with pinned right action
+        const erroredOnlyCount = allFailed.filter(s => s.status === 'errored').length;
         const maxInlineClusters = ui.clustersExpanded ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
-        let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
+        let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
+        if (erroredOnlyCount > 0 && (erroredOnlyCount < allFailed.length || ui.erroredOnly)) {
+            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" data-action="toggle-errored-only" title="Filter to runner, parser, and hook errors (excluding normal step assertion failures)">Process Errors (' + erroredOnlyCount + ')</button>';
+        }
         if (regressionIds.size > 0) {
             chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
         }

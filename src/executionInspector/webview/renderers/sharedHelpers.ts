@@ -73,6 +73,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         failureLastAutoSelectionId: null,
         clustersExpanded: false,
         regressionsOnly: Boolean(initialUi.regressionsOnly),
+        erroredOnly: false,
         outputScope: initialUi.outputScope || 'run',
         outputSearch: initialUi.outputSearch || '',
         runPickerOpen: false,
@@ -456,6 +457,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const q = ui.failureSearch.trim().toLowerCase();
         return allFailed.filter(sc => {
             if (ui.regressionsOnly && !regressionIds.has(sc.id)) { return false; }
+            if (ui.erroredOnly && sc.status !== 'errored') { return false; }
             if (clusterScIds && !clusterScIds.has(sc.id)) { return false; }
             if (!q) { return true; }
             const failedSt = (sc.steps || []).find(st => isFail(st.status));
@@ -1228,16 +1230,29 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     ? run.processError.message.trim().split('\\n')[0]
                     : '';
                 const hasSpecificProcMsg = Boolean(procMsg && !/^Execution process failed without diagnostic output\.?$/i.test(procMsg));
-                const openFailures = failCount > 0 && activeTab !== 'failures';
-                const targetAction = openFailures ? ' data-action="select-tab" data-tab="failures"' : ' data-action="toggle-output"';
-                const targetHint = openFailures ? 'Click to inspect in Failures' : 'Click to toggle Execution Output';
-                const statusTooltip = run.status === 'errored'
-                    ? (hasSpecificProcMsg
-                        ? ('Process Error: ' + formatBoundedTooltip(procMsg) + ' — ' + targetHint)
-                        : (erroredCount > 0
-                            ? ('Process Error: ' + erroredCount + ' scenario' + (erroredCount === 1 ? '' : 's') + ' hit a runner, parser, or hook error outside normal step assertions — ' + targetHint)
-                            : ('Process Error: Test runner process exited with an error before completing scenarios — ' + targetHint)))
-                    : ('Failed: ' + failCount + ' failed scenario' + (failCount === 1 ? '' : 's') + ' — ' + targetHint);
+                let targetAction;
+                let statusTooltip;
+                if (run.status === 'errored') {
+                    if (erroredCount > 0) {
+                        targetAction = ' data-action="open-process-errors"';
+                        const toggleHint = activeTab === 'failures' && ui.erroredOnly
+                            ? 'Click to show all failures'
+                            : 'Click to filter process/parser errors in Failures';
+                        statusTooltip = hasSpecificProcMsg
+                            ? ('Process Error: ' + formatBoundedTooltip(procMsg) + ' — ' + toggleHint)
+                            : ('Process Error: ' + erroredCount + ' scenario' + (erroredCount === 1 ? '' : 's') + ' hit a runner, parser, or hook error outside normal step assertions — ' + toggleHint);
+                    } else {
+                        targetAction = ' data-action="toggle-output"';
+                        statusTooltip = hasSpecificProcMsg
+                            ? ('Process Error: ' + formatBoundedTooltip(procMsg) + ' — Click to toggle Execution Output')
+                            : 'Process Error: Test runner process exited with an error before completing scenarios — Click to toggle Execution Output';
+                    }
+                } else {
+                    const openFailures = failCount > 0 && activeTab !== 'failures';
+                    targetAction = openFailures ? ' data-action="select-tab" data-tab="failures"' : ' data-action="toggle-output"';
+                    const targetHint = openFailures ? 'Click to inspect in Failures' : 'Click to toggle Execution Output';
+                    statusTooltip = 'Failed: ' + failCount + ' failed scenario' + (failCount === 1 ? '' : 's') + ' — ' + targetHint;
+                }
                 statusPill = '<button type="button" class="meta-pill clickable status-' + safeCssToken(run.status) + '"' + targetAction + ' title="' + escAttr(statusTooltip) + '" aria-label="' + escAttr(statusTooltip) + '">' + statusInner + '</button>';
             } else {
                 statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';

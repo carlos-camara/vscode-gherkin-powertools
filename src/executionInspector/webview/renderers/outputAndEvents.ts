@@ -589,6 +589,7 @@ export function getOutputAndEventsScript(): string {
                 if (runId) {
                     ui.tagsExpanded = false;
                     ui.siblingsExpanded = false;
+                    ui.erroredOnly = false;
                     ui.mapPage = 1;
                     ui.featurePage = 1;
                     ui.failedSummaryPage = 1;
@@ -621,6 +622,7 @@ export function getOutputAndEventsScript(): string {
             }
             case 'open-regressions': {
                 ui.regressionsOnly = true;
+                ui.erroredOnly = false;
                 ui.failureClusterId = 'all';
                 snapshot.selection.tab = 'failures';
                 postToHost({ type: 'selectTab', tab: 'failures' });
@@ -629,16 +631,39 @@ export function getOutputAndEventsScript(): string {
             }
             case 'toggle-regressions-only': {
                 ui.regressionsOnly = !ui.regressionsOnly;
+                ui.erroredOnly = false;
                 ui.failureClusterId = 'all';
                 ui.failurePage = 1;
                 render({ onlySlot: 'main' });
                 break;
             }
+            case 'open-process-errors': {
+                const alreadyOnFailures = snapshot.selection.tab === 'failures';
+                ui.erroredOnly = alreadyOnFailures ? !ui.erroredOnly : true;
+                ui.regressionsOnly = false;
+                ui.failureClusterId = 'all';
+                ui.failurePage = 1;
+                if (!alreadyOnFailures) {
+                    snapshot.selection.tab = 'failures';
+                    postToHost({ type: 'selectTab', tab: 'failures' });
+                }
+                render();
+                break;
+            }
+            case 'toggle-errored-only': {
+                ui.erroredOnly = !ui.erroredOnly;
+                ui.regressionsOnly = false;
+                ui.failureClusterId = 'all';
+                ui.failurePage = 1;
+                render();
+                break;
+            }
             case 'failure-cluster': {
                 ui.failureClusterId = target.getAttribute('data-cluster-id') || 'all';
                 ui.regressionsOnly = false;
+                ui.erroredOnly = false;
                 ui.failurePage = 1;
-                render({ onlySlot: 'main' });
+                render();
                 break;
             }
             case 'open-failure-cluster': {
@@ -646,6 +671,7 @@ export function getOutputAndEventsScript(): string {
                 const scId = target.getAttribute('data-scenario-id') || undefined;
                 ui.failureClusterId = cid;
                 ui.regressionsOnly = false;
+                ui.erroredOnly = false;
                 snapshot.selection.tab = 'failures';
                 if (scId) {
                     snapshot.selection.scenarioId = scId;
@@ -911,6 +937,7 @@ export function getOutputAndEventsScript(): string {
                 ui.failureSearch = '';
                 ui.failureClusterId = 'all';
                 ui.regressionsOnly = false;
+                ui.erroredOnly = false;
                 ui.failurePage = 1;
                 ui.failureLastAutoSelectionId = null;
                 render({ onlySlot: 'main' });
@@ -1063,6 +1090,7 @@ export function getOutputAndEventsScript(): string {
             ui.selectedStepId = null;
             ui.failureClusterId = 'all';
             ui.regressionsOnly = false;
+            ui.erroredOnly = false;
             postToHost({ type: 'selectRun', runId: target.value });
         } else if (action === 'select-compare-run') {
             postToHost({ type: 'selectCompareRun', compareRunId: target.value });
