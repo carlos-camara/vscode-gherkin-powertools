@@ -1820,6 +1820,27 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 overviewText.includes('ParserError: Failed to parse "05_linter.feature"'),
                 `Expected Overview Process Error banner to include real second-line ParserError cause, got: ${overviewText.slice(0, 400)}`
             );
+            // 0-executed startup crash retains environment recovery buttons
+            const startupBannerText = session.querySelector('[data-state-kind="process-error"]')?.textContent || '';
+            assert.ok(
+                startupBannerText.includes('View Output') &&
+                startupBannerText.includes('Diagnose Workspace') &&
+                startupBannerText.includes('Execution Settings'),
+                `0-executed process error banner must retain recovery actions, got: ${startupBannerText}`
+            );
+
+            // Partial run with executed scenarios shows only Inspect Errors (no redundant View Output / Execution Settings)
+            store.selectRun('polish-run-1');
+            controller.open({ tab: 'overview' });
+            await waitMs(40);
+            await flushMicrotasks();
+            const partialBannerText = session.querySelector('[data-state-kind="process-error"]')?.textContent || '';
+            assert.ok(
+                partialBannerText.includes('Inspect Errors') &&
+                !partialBannerText.includes('View Output') &&
+                !partialBannerText.includes('Execution Settings'),
+                `Partial-run process error banner should show only Inspect Errors, got: ${partialBannerText}`
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();
