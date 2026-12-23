@@ -42,7 +42,13 @@ export function getTimelineViewScript(): string {
             ? '<div class="banner warning" role="status" data-state-kind="unsupported" style="margin-bottom:10px;"><div><strong>Step-level timeline unsupported:</strong> ' + esc(run.framework || 'This framework') + ' reports scenario outcomes only.</div>' +
                 '<button class="btn compact" type="button" data-action="select-tab" data-tab="overview">View Overview</button></div>'
             : '';
-        const filtered = getFilteredTimelineScenarios(run);
+        let filtered = getFilteredTimelineScenarios(run);
+        const tlFailedCount = filtered.filter(sc => isFail(sc.status)).length;
+        const tlCanSortByFailures = tlFailedCount > 0 && tlFailedCount < filtered.length;
+        if (!tlCanSortByFailures && ui.timelineSort === 'failures') {
+            ui.timelineSort = 'order';
+            filtered = getFilteredTimelineScenarios(run);
+        }
         const hasTimelineFilter = Boolean(ui.timelineSearch.trim() || ui.timelineStatusFilter !== 'all');
         const explicitInFiltered = snapshot.selection.scenarioId
             ? filtered.find(s => s.id === snapshot.selection.scenarioId)
@@ -125,7 +131,7 @@ export function getTimelineViewScript(): string {
             '<select class="page-size-select" data-action="timeline-sort" aria-label="Sort timeline scenarios">' +
                 '<option value="order"' + (ui.timelineSort === 'order' ? ' selected' : '') + '>Sort: Order</option>' +
                 '<option value="slowest"' + (ui.timelineSort === 'slowest' ? ' selected' : '') + '>Sort: Slowest</option>' +
-                '<option value="failures"' + (ui.timelineSort === 'failures' ? ' selected' : '') + '>Sort: Failures</option>' +
+                (tlCanSortByFailures ? '<option value="failures"' + (ui.timelineSort === 'failures' ? ' selected' : '') + '>Sort: Failures</option>' : '') +
                 '<option value="name"' + (ui.timelineSort === 'name' ? ' selected' : '') + '>Sort: Name</option>' +
             '</select>' +
             '<select class="scenario-select" data-action="select-timeline-scenario" aria-label="Select scenario">' +
@@ -483,7 +489,7 @@ export function getTimelineViewScript(): string {
                 '<div class="detail-kv">' +
                     '<div class="detail-k">Step</div><div>' + renderStepMarkup(selectedStep) + '</div>' +
                     '<div class="detail-k">Status</div><div><span class="meta-pill status-' + safeCssToken(selectedStep.status) + '">' + statusSymbol(selectedStep.status) + ' ' + esc(statusLabel(selectedStep.status)) + '</span></div>' +
-                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + (selectedStep.durationMs !== undefined ? (esc(sharePct) + ' of measured scenario time · ') : '') + esc(stepDurProvLabel) + ')</span></div>' +
+                    '<div class="detail-k">Duration</div><div><strong>' + esc(fmtPerfMs(selectedStep.durationMs)) + '</strong> <span style="color:var(--ei-muted);">(' + (selectedStep.durationMs !== undefined && sharePct !== '—' ? (esc(sharePct) + ' of measured scenario time · ') : '') + esc(stepDurProvLabel) + ')</span></div>' +
                     '<div class="detail-k">Gherkin Source</div><div>' + gherkinSourceValueHtml + '</div>' +
                     '<div class="detail-k">Implementation</div><div>' + implSourceValueHtml + '</div>' +
                 '</div>' +

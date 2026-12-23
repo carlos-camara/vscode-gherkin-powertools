@@ -1991,6 +1991,11 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 'true',
                 'Expected clicking Timeline scenario tag pill to filter Timeline by that tag'
             );
+            assert.strictEqual(
+                session.querySelector('[data-action="timeline-sort"] option[value="failures"]'),
+                null,
+                'Expected Sort: Failures hidden when all visible Timeline scenarios passed'
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();

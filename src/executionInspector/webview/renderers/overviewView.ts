@@ -356,6 +356,11 @@ export function getOverviewViewScript(): string {
             return true;
         });
 
+        const mapFailedInFiltered = filtered.filter(sc => isFail(sc.status)).length;
+        const mapCanSortByFailures = mapFailedInFiltered > 0 && mapFailedInFiltered < filtered.length;
+        if (!mapCanSortByFailures && ui.mapSort === 'failures') {
+            ui.mapSort = 'default';
+        }
         const hasActiveFilter = Boolean(ui.mapFilter !== 'all' || q || activeTag || ui.mapSort !== 'default');
         const statusRank = (st) => {
             if (isFail(st)) { return 0; }
@@ -718,7 +723,7 @@ export function getOverviewViewScript(): string {
                         '<select class="page-size-select" data-action="map-sort" aria-label="Sort execution map">' +
                             '<option value="default"' + (ui.mapSort === 'default' ? ' selected' : '') + '>Sort: Order</option>' +
                             '<option value="slowest"' + (ui.mapSort === 'slowest' ? ' selected' : '') + '>Sort: Slowest</option>' +
-                            '<option value="failures"' + (ui.mapSort === 'failures' ? ' selected' : '') + '>Sort: Failures first</option>' +
+                            (mapCanSortByFailures ? '<option value="failures"' + (ui.mapSort === 'failures' ? ' selected' : '') + '>Sort: Failures first</option>' : '') +
                             '<option value="name"' + (ui.mapSort === 'name' ? ' selected' : '') + '>Sort: Name</option>' +
                         '</select>' +
                         '<div class="mini-seg" role="group" aria-label="Execution map view">' +
