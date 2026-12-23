@@ -1038,12 +1038,23 @@ export function getOverviewViewScript(): string {
                     const isHot = hasMeasured && !isSubMs && st.sharePercent >= 25;
                     const isTopHot = idx === 0 && isHot;
                     const fillCls = st.failedCount > 0 ? ' failed' : (isHot ? ' slow' : '');
-                    const countText = st.callCount + '× (' + st.measuredCount + ' measured' + (st.missingDurationCount > 0 ? ', ' + st.missingDurationCount + ' missing' : '') + ')';
+                    const countText = st.measuredCount < st.callCount
+                        ? (st.callCount + '× (' + st.measuredCount + ' measured' + (st.missingDurationCount > 0 ? ', ' + st.missingDurationCount + ' missing' : '') + ')')
+                        : (st.callCount + '×');
                     const subParts = [countText];
+                    const fullStatsBits = [st.callCount + '× (' + st.measuredCount + ' measured)'];
                     if (hasMeasured) {
-                        if (typeof st.medianDurationMs === 'number') { subParts.push('med ' + fmtPerfMs(st.medianDurationMs)); }
-                        if (typeof st.p95DurationMs === 'number') { subParts.push('p95 ' + fmtPerfMs(st.p95DurationMs)); }
-                        if (typeof st.maxDurationMs === 'number') { subParts.push('max ' + fmtPerfMs(st.maxDurationMs)); }
+                        const medStr = typeof st.medianDurationMs === 'number' ? fmtPerfMs(st.medianDurationMs) : '';
+                        const p95Str = typeof st.p95DurationMs === 'number' ? fmtPerfMs(st.p95DurationMs) : '';
+                        const maxStr = typeof st.maxDurationMs === 'number' ? fmtPerfMs(st.maxDurationMs) : '';
+                        if (medStr) { fullStatsBits.push('med ' + medStr); }
+                        if (p95Str) { fullStatsBits.push('p95 ' + p95Str); }
+                        if (maxStr) { fullStatsBits.push('max ' + maxStr); }
+                        if (st.measuredCount > 1) {
+                            if (medStr) { subParts.push('med ' + medStr); }
+                            if (p95Str && p95Str !== maxStr && p95Str !== medStr) { subParts.push('p95 ' + p95Str); }
+                            if (maxStr && maxStr !== medStr) { subParts.push('max ' + maxStr); }
+                        }
                     } else {
                         subParts.push('duration missing');
                     }
@@ -1068,7 +1079,7 @@ export function getOverviewViewScript(): string {
                                 : '')
                             : '<button type="button" class="btn compact bar-src-btn" data-action="open-step-impl" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(st.sampleScenarioId) + '" data-step-id="' + escAttr(st.sampleStepId) + '" title="Open step implementation code" aria-label="Open step implementation">' + svgIcon('code', 12) + '</button>')
                         : '';
-                    const rowTitle = labelText + (st.implementationId ? ' [' + st.implementationId + ']' : '');
+                    const rowTitle = labelText + ' · ' + fullStatsBits.join(' · ') + (implLabel ? ' · ' + implLabel : '');
                     return '<div class="bar-item' + (isTopHot ? ' is-top-hot' : '') + '">' +
                         '<button type="button" class="bar-row" data-action="open-timeline-scenario" data-scenario-id="' + esc(st.sampleScenarioId) + '" data-step-id="' + esc(st.sampleStepId) + '" title="' + esc(rowTitle) + '">' +
                             '<span class="bar-rank">' + (idx + 1) + '</span>' +
