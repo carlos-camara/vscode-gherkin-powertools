@@ -1672,6 +1672,24 @@ suite('Execution Inspector Webview Integration Suite', () => {
             session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             await flushMicrotasks();
             assert.strictEqual(store.getSelection().tab, 'failures', 'Clicking Process Error pill must open Failures tab');
+
+            // Select the errored scenario with "ParserError: Failed to parse broken.feature" -> pill shows ParserError, headline strips duplicate prefix
+            session.click('[data-action="open-failure-scenario"][data-scenario-id="sc-err-parser"]');
+            await flushMicrotasks();
+            const headlineEl = session.querySelector('.failure-error-headline');
+            assert.ok(headlineEl, 'Expected failure error headline element');
+            assert.strictEqual(
+                headlineEl!.textContent.trim(),
+                'Failed to parse broken.feature',
+                `Expected duplicate "ParserError:" prefix stripped from headline, got: ${headlineEl!.textContent}`
+            );
+
+            // Stack trace links prioritize workspace frames (stack-frame-app) before site-packages frames (stack-frame-lib)
+            assert.ok(
+                session.panel.webview.html.includes('.btn.stack-frame-app') &&
+                session.panel.webview.html.includes('.btn.stack-frame-lib'),
+                'Stylesheet must differentiate workspace stack frames from library frames'
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();

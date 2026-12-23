@@ -276,31 +276,52 @@ export function getFailuresViewScript(): string {
                 '</div></div>'
             : '';
 
+        let displayErrHeadline = errHeadline;
+        if (activeError && activeError.exceptionType) {
+            const typePrefix = activeError.exceptionType + ':';
+            if (displayErrHeadline.startsWith(typePrefix)) {
+                const stripped = displayErrHeadline.slice(typePrefix.length).trim();
+                if (stripped) {
+                    displayErrHeadline = stripped;
+                }
+            }
+        }
+
         const errorCalloutHtml = activeError
             ? '<div class="failure-error-callout">' +
                 '<div class="failure-error-head">' +
                     '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">' +
                         (activeError.exceptionType ? '<span class="meta-pill status-failed" style="padding:1px 7px;font-size:10.5px;">' + esc(activeError.exceptionType) + '</span>' : '') +
                         (activeError.truncated ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;color:var(--ei-warning);">Error truncated to fit memory budget</span>' : '') +
-                        '<span class="failure-error-headline">' + esc(errHeadline) + '</span>' +
+                        '<span class="failure-error-headline">' + esc(displayErrHeadline) + '</span>' +
                     '</div>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanErrMsg || activeError.message) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
                 '</div>' +
-                (cleanErrMsg && cleanErrMsg !== errHeadline
+                (cleanErrMsg && cleanErrMsg !== errHeadline && cleanErrMsg !== displayErrHeadline
                     ? '<pre class="failure-error-pre">' + esc(cleanErrMsg) + '</pre>'
                     : '') +
               '</div>'
             : '<div style="color:var(--ei-muted);font-size:12px;margin-top:8px;">No error message was reported for this failure.</div>';
 
+        const isLibraryFrame = (uriStr) => /\\/(?:site-packages|dist-packages|node_modules|\\.venv|venv)\\//i.test(String(uriStr || '').replace(/\\\\/g, '/'));
+        const orderedStackLinks = (run.capabilities.sourceNavigation && activeError && activeError.stackLinks && activeError.stackLinks.length > 0)
+            ? activeError.stackLinks
+                .filter(l => l && isSafeSourceUri(l.uri))
+                .slice()
+                .sort((a, b) => Number(isLibraryFrame(a.uri)) - Number(isLibraryFrame(b.uri)))
+                .slice(0, 6)
+            : [];
+
         const stackHtml = (activeError && activeError.stackTrace)
             ? '<details open style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Stack Trace</summary>' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px;">' +
                     '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
-                        (run.capabilities.sourceNavigation && activeError.stackLinks && activeError.stackLinks.length > 0
-                            ? activeError.stackLinks.filter(l => l && isSafeSourceUri(l.uri)).slice(0, 6).map(l =>
-                                '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(l.uri) + '" data-line="' + safeLine(l.line, 1) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + safeLine(l.line, 1)) + '</span></button>'
-                              ).join('')
-                            : '') +
+                        orderedStackLinks.map(l => {
+                            const isLib = isLibraryFrame(l.uri);
+                            const frameCls = isLib ? 'btn compact stack-frame-lib' : 'btn compact stack-frame-app';
+                            const frameTitle = (isLib ? 'Open library frame: ' : 'Open workspace file: ') + l.displayPath + ':' + safeLine(l.line, 1);
+                            return '<button type="button" class="' + frameCls + '" data-action="open-source" data-uri="' + escAttr(l.uri) + '" data-line="' + safeLine(l.line, 1) + '" title="' + escAttr(frameTitle) + '">' + svgIcon('file', 11) + '<span>' + esc(l.displayPath + ':' + safeLine(l.line, 1)) + '</span></button>';
+                        }).join('') +
                     '</div>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Stack trace" data-text="' + esc(activeError.stackTrace) + '" title="Copy full stack trace to clipboard">' + svgIcon('copy', 12) + '<span>Copy Stack</span></button>' +
                 '</div>' +

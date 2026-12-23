@@ -425,6 +425,15 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 }
 .btn.compact { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
 .btn.icon-pill { padding: 4.5px 9px; font-size: 11.5px; }
+.btn.stack-frame-app {
+    border-color: color-mix(in srgb, var(--ei-focus) 42%, var(--ei-hairline));
+    color: var(--ei-fg);
+    font-weight: 600;
+}
+.btn.stack-frame-lib {
+    color: var(--ei-muted);
+    background: transparent;
+}
 
 .main-content {
     flex: 1 1 auto;
