@@ -593,7 +593,95 @@ export function getOverviewViewScript(): string {
             (run.isActive && ch.id === 'running')
         );
 
-        const tags = run.tagBreakdown || [];
+        const hasTagScopeFilter = Boolean(q || ui.mapFilter !== 'all');
+        let tags;
+        if (hasTagScopeFilter) {
+            const tagMap = new Map();
+            for (const sc of run.scenarios) {
+                if (q) {
+                    const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
+                    const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
+                    if (!hay.includes(q)) { continue; }
+                }
+                if (ui.mapFilter !== 'all') {
+                    if (ui.mapFilter === 'failed') {
+                        if (!isFail(sc.status)) { continue; }
+                    } else if (sc.status !== ui.mapFilter) {
+                        continue;
+                    }
+                }
+                if (!Array.isArray(sc.tags) || sc.tags.length === 0) { continue; }
+                const seenTags = new Set();
+                for (const rawTag of sc.tags) {
+                    if (typeof rawTag !== 'string') { continue; }
+                    const tag = rawTag.trim();
+                    if (!tag || seenTags.has(tag)) { continue; }
+                    seenTags.add(tag);
+                    let entry = tagMap.get(tag);
+                    if (!entry) {
+                        entry = {
+                            tag,
+                            total: 0,
+                            passed: 0,
+                            failed: 0,
+                            errored: 0,
+                            failedTotal: 0,
+                            skipped: 0,
+                            notExecuted: 0,
+                            unknown: 0,
+                            running: 0,
+                            pending: 0,
+                            cancelled: 0
+                        };
+                        tagMap.set(tag, entry);
+                    }
+                    entry.total++;
+                    if (sc.status === 'passed') { entry.passed++; }
+                    else if (sc.status === 'failed') { entry.failed++; entry.failedTotal++; }
+                    else if (sc.status === 'errored') { entry.errored++; entry.failedTotal++; }
+                    else if (sc.status === 'skipped') { entry.skipped++; }
+                    else if (sc.status === 'not_executed') { entry.notExecuted++; }
+                    else if (sc.status === 'running' || sc.status === 'starting') { entry.running++; }
+                    else if (sc.status === 'pending') { entry.pending++; }
+                    else if (sc.status === 'cancelled') { entry.cancelled++; }
+                    else { entry.unknown++; }
+                }
+            }
+            if (activeTag && !tagMap.has(activeTag)) {
+                tagMap.set(activeTag, {
+                    tag: activeTag,
+                    total: 0,
+                    passed: 0,
+                    failed: 0,
+                    errored: 0,
+                    failedTotal: 0,
+                    skipped: 0,
+                    notExecuted: 0,
+                    unknown: 0,
+                    running: 0,
+                    pending: 0,
+                    cancelled: 0
+                });
+            }
+            tags = Array.from(tagMap.values()).sort((a, b) => {
+                const aActive = (activeTag === a.tag || (!activeTag && q === a.tag.toLowerCase())) ? 1 : 0;
+                const bActive = (activeTag === b.tag || (!activeTag && q === b.tag.toLowerCase())) ? 1 : 0;
+                if (bActive !== aActive) { return bActive - aActive; }
+                return (b.failedTotal - a.failedTotal) || (b.total - a.total) || a.tag.localeCompare(b.tag);
+            });
+        } else {
+            const baseTags = run.tagBreakdown || [];
+            if (activeTag) {
+                const activeIdx = baseTags.findIndex(t => t.tag === activeTag);
+                if (activeIdx > 0) {
+                    tags = [baseTags[activeIdx]].concat(baseTags.slice(0, activeIdx), baseTags.slice(activeIdx + 1));
+                } else {
+                    tags = baseTags;
+                }
+            } else {
+                tags = baseTags;
+            }
+        }
         const maxInlineTags = (ui.tagsExpanded || tags.length <= 11) ? tags.length : 10;
         const hiddenTagCount = Math.max(0, tags.length - maxInlineTags);
         const inlineTagsHtml = tags.length > 0
@@ -603,12 +691,12 @@ export function getOverviewViewScript(): string {
                     const isTagActive = activeTag === t.tag || (!activeTag && q === t.tag.toLowerCase());
                     const tFailed = typeof t.failedTotal === 'number' ? t.failedTotal : (t.failed + (t.errored || 0));
                     const dotCls = tFailed > 0 ? 'has-fail' : (t.passed > 0 ? '' : 'neutral');
-                    const metric = tFailed > 0 ? (t.passed + '/' + t.total) : String(t.total);
+                    const metric = (ui.mapFilter === 'all' && tFailed > 0) ? (t.passed + '/' + t.total) : String(t.total);
                     const tagTitleBits = [t.passed + ' passed', tFailed + ' failed', t.skipped + ' skipped'];
                     if (t.notExecuted > 0) { tagTitleBits.push(t.notExecuted + ' not executed'); }
                     if (t.unknown > 0) { tagTitleBits.push(t.unknown + ' unknown'); }
                     if (t.cancelled > 0) { tagTitleBits.push(t.cancelled + ' cancelled'); }
-                    return '<button type="button" class="tag-pill tag-chip-btn' + (tFailed > 0 ? ' has-fail' : '') + (isTagActive ? ' active' : '') + '" aria-pressed="' + (isTagActive ? 'true' : 'false') + '" data-action="toggle-map-tag" data-tag="' + esc(t.tag) + '" title="' + esc(t.tag + ': ' + tagTitleBits.join(', ') + ' (click to filter)') + '">' +
+                    return '<button type="button" class="tag-pill tag-chip-btn' + (tFailed > 0 ? ' has-fail' : '') + (isTagActive ? ' active' : '') + '" aria-pressed="' + (isTagActive ? 'true' : 'false') + '" data-action="toggle-map-tag" data-tag="' + esc(t.tag) + '" title="' + esc(t.tag + ': ' + tagTitleBits.join(', ') + (hasTagScopeFilter ? ' in current filter' : '') + (isTagActive ? ' (click to clear)' : ' (click to filter)')) + '">' +
                         '<span class="tag-dot ' + dotCls + '" aria-hidden="true"></span>' +
                         '<span>' + esc(t.tag) + '</span>' +
                         '<span class="tag-metric">' + esc(metric) + '</span>' +

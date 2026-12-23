@@ -1743,7 +1743,7 @@ suite('Execution Inspector Webview Integration Suite', () => {
                         scenarioName: 'Batch',
                         isOutlineExample: true,
                         exampleLabel: `row=${row}`,
-                        tags: [],
+                        tags: row <= 2 ? ['@smoke', '@fast'] : (isFailingRow ? ['@payments', '@failing'] : ['@payments']),
                         line: 10 + row
                     }
                 });
@@ -1857,6 +1857,42 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 mapFilterChips.some(t => /^Failed\s*1$/.test(t)) &&
                 !mapFilterChips.some(t => /^Passed\s*\d+/.test(t)),
                 `Expected Execution Map status chip counts scoped to active search/tag filter, got: ${JSON.stringify(mapFilterChips)}`
+            );
+
+            // Execution Map tags bar also scopes to active search/status filter, pins searched tag first, and toggles off on click
+            session.input('[data-action="map-search"]', '@smoke');
+            await flushMicrotasks();
+            const smokeTagBtns = session.querySelectorAll('[data-action="toggle-map-tag"]');
+            const smokeTagLabels = smokeTagBtns.map(el => el.textContent.replace(/\s+/g, ' ').trim());
+            assert.ok(
+                smokeTagLabels.length === 2 &&
+                /@smoke\s*2/.test(smokeTagLabels[0] || '') &&
+                smokeTagBtns[0]?.getAttribute('aria-pressed') === 'true' &&
+                /@fast\s*2/.test(smokeTagLabels[1] || ''),
+                `Expected Tags bar scoped strictly to @smoke search with @smoke pinned & active first, got: ${JSON.stringify(smokeTagLabels)}`
+            );
+            // Clicking highlighted exact-searched @smoke pill clears the search filter
+            session.click('[data-action="toggle-map-tag"][data-tag="@smoke"]');
+            await flushMicrotasks();
+            const restoredTagLabels = session
+                .querySelectorAll('[data-action="toggle-map-tag"]')
+                .map(el => el.textContent.replace(/\s+/g, ' ').trim());
+            assert.ok(
+                restoredTagLabels.some(t => t.includes('@payments')) &&
+                restoredTagLabels.some(t => t.includes('@smoke')),
+                `Expected clicking active searched tag pill to clear search and restore all tags, got: ${JSON.stringify(restoredTagLabels)}`
+            );
+            // Status filter ('failed') scopes Tags bar strictly to tags with failed scenarios using matching count (not 0/N)
+            session.click('[data-action="map-filter"][data-filter="failed"]');
+            await flushMicrotasks();
+            const failedTagLabels = session
+                .querySelectorAll('[data-action="toggle-map-tag"]')
+                .map(el => el.textContent.replace(/\s+/g, ' ').trim());
+            assert.ok(
+                failedTagLabels.some(t => /@payments\s*2$/.test(t)) &&
+                failedTagLabels.some(t => /@failing\s*2$/.test(t)) &&
+                !failedTagLabels.some(t => t.includes('@smoke')),
+                `Expected Failed status filter to scope Tags bar to failing tags with filtered counts, got: ${JSON.stringify(failedTagLabels)}`
             );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;

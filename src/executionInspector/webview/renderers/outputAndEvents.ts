@@ -700,7 +700,13 @@ export function getOutputAndEventsScript(): string {
             }
             case 'toggle-map-tag': {
                 const tag = target.getAttribute('data-tag') || '';
-                ui.mapTagFilter = (ui.mapTagFilter === tag) ? '' : tag;
+                if (ui.mapTagFilter === tag) {
+                    ui.mapTagFilter = '';
+                } else if (!ui.mapTagFilter && ui.mapSearch.trim().toLowerCase() === tag.toLowerCase()) {
+                    ui.mapSearch = '';
+                } else {
+                    ui.mapTagFilter = tag;
+                }
                 ui.mapPage = 1;
                 render();
                 break;
