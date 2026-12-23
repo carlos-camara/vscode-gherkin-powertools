@@ -944,7 +944,62 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const selectedOnOtherPage = Boolean(selectedPage > 0 && selectedPage !== curPage);
         const maxCellChars = getOutlineCellMaxChars();
 
-        const controlsHtml = (view.totalRows > 10 || hasOutlineFilter)
+        // Compute cross-block column width hints, mixed-status visibility, and latency outlier threshold
+        const colMaxLen = new Map();
+        const allOutlineDurs = [];
+        let outlinePassedCount = 0;
+        let outlineFailedCount = 0;
+        let outlineSkippedCount = 0;
+        let outlineOtherCount = 0;
+        let outlineHasNotExecuted = false;
+        for (const blk of view.blocks) {
+            outlinePassedCount += blk.passedCount || 0;
+            outlineFailedCount += blk.failedCount || 0;
+            outlineSkippedCount += blk.skippedCount || 0;
+            outlineOtherCount += blk.otherCount || 0;
+            for (let cIdx = 0; cIdx < blk.columns.length; cIdx++) {
+                const colName = blk.columns[cIdx];
+                const cur = colMaxLen.get(colName) || Math.max(4, colName.length);
+                colMaxLen.set(colName, cur);
+            }
+            for (const r of blk.rows) {
+                if (r.status === 'not_executed') { outlineHasNotExecuted = true; }
+                if (typeof r.durationMs === 'number' && Number.isFinite(r.durationMs) && r.durationMs > 0) {
+                    allOutlineDurs.push(r.durationMs);
+                }
+                for (let cIdx = 0; cIdx < blk.columns.length; cIdx++) {
+                    const colName = blk.columns[cIdx];
+                    const cellStr = r.values[cIdx] !== undefined ? String(r.values[cIdx]) : '';
+                    const boundedLen = Math.min(28, cellStr.length);
+                    if (boundedLen > (colMaxLen.get(colName) || 0)) {
+                        colMaxLen.set(colName, boundedLen);
+                    }
+                }
+            }
+        }
+        const statusCategoriesPresent =
+            (outlinePassedCount > 0 ? 1 : 0) +
+            (outlineFailedCount > 0 ? 1 : 0) +
+            (outlineSkippedCount > 0 ? 1 : 0) +
+            (outlineOtherCount > 0 ? 1 : 0);
+        const hasMixedStatus = statusCategoriesPresent > 1;
+        let slowRowThresholdMs = null;
+        let outlineMedianDurMs = null;
+        if (allOutlineDurs.length >= 3) {
+            allOutlineDurs.sort((a, b) => a - b);
+            const mid = Math.floor(allOutlineDurs.length / 2);
+            outlineMedianDurMs = allOutlineDurs.length % 2 === 1
+                ? allOutlineDurs[mid]
+                : (allOutlineDurs[mid - 1] + allOutlineDurs[mid]) / 2;
+            const maxOutlineDur = allOutlineDurs[allOutlineDurs.length - 1];
+            const candidateThreshold = Math.max(20, outlineMedianDurMs * 2);
+            if (maxOutlineDur >= candidateThreshold) {
+                slowRowThresholdMs = candidateThreshold;
+            }
+        }
+        const actionsColWidth = outlineFailedCount > 0 ? 142 : 112;
+
+        const controlsHtml = (view.totalRows > 10 || hasOutlineFilter || hasMixedStatus)
             ? '<div class="outline-toolbar">' +
                 '<div class="outline-toolbar-left">' +
                     '<span class="search-wrap" style="min-width:170px;max-width:280px;">' +
@@ -1003,9 +1058,18 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
                 const hasSafeFeatureUri = isSafeSourceUri(view.featureUri);
                 const blockLineBtn = (hasSafeFeatureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number' && Number.isFinite(block.groupLine))
-                    ? '<button type="button" class="btn compact" data-action="open-source" data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeLine(block.groupLine, 1) + '" title="Open Examples block in feature file">L' + safeLine(block.groupLine, 1) + '</button>'
+                    ? '<button type="button" class="btn compact outline-block-line-btn" data-action="open-source" data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeLine(block.groupLine, 1) + '" title="Open Examples block in feature file">' + svgIcon('file', 11) + '<span>L' + safeLine(block.groupLine, 1) + '</span></button>'
                     : '';
 
+                const colWeights = block.columns.map(col => Math.max(6, (colMaxLen.get(col) || col.length) + 3));
+                const totalColWeight = colWeights.reduce((acc, w) => acc + w, 0) || 1;
+                const colgroupHtml = '<colgroup>' +
+                    '<col style="width:94px"/>' +
+                    '<col style="width:106px"/>' +
+                    colWeights.map(w => '<col style="width:' + ((w / totalColWeight) * 62).toFixed(1) + '%"/>').join('') +
+                    '<col style="width:86px"/>' +
+                    '<col style="width:' + actionsColWidth + 'px"/>' +
+                '</colgroup>';
                 const headerColsHtml = block.columns.map(col => '<th scope="col">' + esc(col) + '</th>').join('');
                 const colCount = block.columns.length + 4;
                 const rowsHtml = bucket.entries.map(({ entry, filteredIndex }) => {
@@ -1046,15 +1110,28 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     const debugTitle = row.canDebug
                         ? 'Debug this Examples row'
                         : (!run.capabilities.debugging ? 'Debugging unsupported by framework' : rerunTitle);
-                    return '<tr class="outline-row' + (isSel ? ' selected' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
+                    const rowFailed = isFail(row.status);
+                    const isSlowRow = Boolean(
+                        slowRowThresholdMs !== null &&
+                        typeof row.durationMs === 'number' &&
+                        Number.isFinite(row.durationMs) &&
+                        row.durationMs >= slowRowThresholdMs
+                    );
+                    const durTitleAttr = isSlowRow && outlineMedianDurMs !== null
+                        ? (' title="' + escAttr('Slower than outline median (' + fmtMs(outlineMedianDurMs) + ')') + '"')
+                        : '';
+                    return '<tr class="outline-row' + (isSel ? ' selected' : '') + (rowFailed ? ' is-failed' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
                         'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + escAttr(entry.rowKey) + '" ' +
                         'data-scenario-id="' + escAttr(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
                         'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
                         '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button></td>' +
                         '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
                         cellsHtml +
-                        '<td class="outline-dur">' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
-                        '<td><div class="outline-row-actions">' +
+                        '<td class="outline-dur' + (isSlowRow ? ' is-slow' : '') + '"' + durTitleAttr + '>' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
+                        '<td class="outline-actions-cell"><div class="outline-row-actions">' +
+                            (rowFailed
+                                ? '<button type="button" class="btn compact danger" data-action="open-failure-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="Inspect failure details" aria-label="' + escAttr('Inspect failure for row #' + (entry.rowIdx + 1)) + '">' + svgIcon('alert', 11) + '</button>'
+                                : '') +
                             '<button type="button" class="btn compact" data-action="open-source"' + (rowCanNav ? ' data-uri="' + escAttr(view.featureUri) + '" data-line="' + safeRowLine + '"' : ' disabled') + ' title="' + escAttr(navTitle) + '" aria-label="' + escAttr('Open source for row #' + (entry.rowIdx + 1) + ': ' + navTitle) + '">' + svgIcon('file', 11) + '</button>' +
                             '<button type="button" class="btn compact" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canRerun ? '' : ' disabled') + ' title="' + escAttr(rerunTitle) + '" aria-label="' + escAttr('Rerun row #' + (entry.rowIdx + 1) + ': ' + rerunTitle) + '">' + svgIcon('play', 10) + '</button>' +
                             '<button type="button" class="btn compact" data-action="debug-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(row.scenarioId) + '"' + (row.canDebug ? '' : ' disabled') + ' title="' + escAttr(debugTitle) + '" aria-label="' + escAttr('Debug row #' + (entry.rowIdx + 1) + ': ' + debugTitle) + '">' + svgIcon('bug', 11) + '</button>' +
@@ -1069,7 +1146,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     '</div>' +
                     '<div class="outline-table-wrap" tabindex="0" role="region" aria-label="' + escAttr('Scrollable table: ' + block.groupName) + '">' +
                         '<table class="outline-table" role="grid" aria-label="' + escAttr('Scenario Outline Results: ' + block.groupName) + '" aria-rowcount="' + (totalFiltered + 1) + '" aria-colcount="' + colCount + '">' +
-                            '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col">Duration</th><th scope="col">Actions</th></tr></thead>' +
+                            colgroupHtml +
+                            '<thead><tr role="row" aria-rowindex="1"><th scope="col">Row</th><th scope="col">Status</th>' + headerColsHtml + '<th scope="col" class="outline-col-dur">Duration</th><th scope="col" class="outline-col-actions">Actions</th></tr></thead>' +
                             '<tbody>' + rowsHtml + '</tbody>' +
                         '</table>' +
                     '</div>' +
@@ -1096,7 +1174,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             '<div class="section-header" style="margin-bottom:8px;">' +
                 '<h3 class="section-title">Scenario Outline Results <span style="font-weight:400;color:var(--ei-muted);">(' + view.totalRows + ' row' + (view.totalRows === 1 ? '' : 's') + ' · ' + view.blocks.length + ' Examples block' + (view.blocks.length === 1 ? '' : 's') + ')</span></h3>' +
                 (view.isPartialSelection
-                    ? '<span class="meta-pill delta-warn" title="Only a subset of rows was selected for this run">Partial selection</span>'
+                    ? '<span class="meta-pill delta-warn" title="' + escAttr(outlineHasNotExecuted ? 'Only a subset of rows was selected for this run' : 'This run executed a partial selection of the workspace; all recorded rows for this Scenario Outline are shown below') + '">Partial selection</span>'
                     : '<span style="font-size:11.5px;color:var(--ei-muted);">Select a row (or use ↑/↓/PageUp/PageDown/Home/End)</span>') +
             '</div>' +
             controlsHtml +

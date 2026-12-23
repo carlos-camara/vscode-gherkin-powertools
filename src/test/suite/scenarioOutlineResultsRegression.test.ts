@@ -520,9 +520,13 @@ suite('Scenario Outline Results End-to-End Regression Suite', () => {
             assert.ok(!siblingsFirst.some(s => s.id === scSecond.id));
 
             const stripFirstHtml = harness.renderSiblingStrip(snapshot.selectedRun!, scFirst, 'timeline');
-            assert.ok(stripFirstHtml.includes('Outline Examples (3):'));
+            assert.ok(stripFirstHtml.includes('Outline Examples (3 · 1 failed):'));
             const cardFirstHtml = harness.renderOutlineResultsCard(snapshot.selectedRun!, scFirst);
             assert.ok(cardFirstHtml.includes('3 rows · 2 Examples blocks'));
+            assert.ok(cardFirstHtml.includes('class="outline-toolbar"'), 'Mixed-status outline must surface filter toolbar even for <= 10 rows');
+            assert.ok(cardFirstHtml.includes('<colgroup>'), 'Outline tables must emit cross-block colgroup alignment');
+            assert.ok(cardFirstHtml.includes('outline-row is-failed'), 'Failed outline rows must be visually accented');
+            assert.ok(cardFirstHtml.includes('data-action="open-failure-scenario"'), 'Failed outline rows must include quick Inspect Failure action');
             assert.ok(!cardFirstHtml.includes(`data-scenario-id="${scSecond.id}"`));
         } finally {
             dispose();

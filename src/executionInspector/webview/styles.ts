@@ -1999,7 +1999,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     transition: background 110ms var(--ei-ease);
 }
 .outline-row:hover { background: var(--ei-hover); }
-.outline-row.selected {
+.outline-row.is-failed {
+    background: color-mix(in srgb, var(--ei-failed) 4.5%, transparent);
+}
+.outline-row.is-failed:hover {
+    background: color-mix(in srgb, var(--ei-failed) 9%, transparent);
+}
+.outline-row.selected,
+.outline-row.selected.is-failed {
     background: color-mix(in srgb, var(--ei-focus) 12%, transparent);
     box-shadow: inset 3px 0 0 var(--ei-focus);
 }
@@ -2045,17 +2052,35 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .app-shell.layout-compact .outline-cell-val { max-width: 96px; }
 .app-shell.layout-compact .outline-table th,
 .app-shell.layout-compact .outline-table td { padding: 4px 6px; font-size: 11px; }
+.outline-table th.outline-col-dur,
+.outline-table th.outline-col-actions {
+    text-align: right;
+}
 .outline-dur {
     font-family: var(--ei-mono);
     font-size: 11.5px;
     color: var(--ei-muted);
     white-space: nowrap;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+.outline-dur.is-slow {
+    color: var(--ei-amber);
+    font-weight: 600;
+}
+.outline-actions-cell {
+    text-align: right;
+    white-space: nowrap;
 }
 .outline-row-actions {
     display: inline-flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 4px;
     white-space: nowrap;
+}
+.outline-block-line-btn {
+    margin-left: 4px;
 }
 .outline-param-insights {
     margin: 0 0 10px 0;
