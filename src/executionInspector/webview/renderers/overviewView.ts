@@ -28,9 +28,7 @@ export function getOverviewViewScript(): string {
             bannerHtml = '<div class="banner warning" role="status" data-state-kind="unsupported"><div><strong>Restricted Mode:</strong> Test rerun and debug actions are disabled until this workspace is trusted.</div>' +
                 '<button class="btn compact" type="button" data-action="open-manage-trust">Manage Workspace Trust</button></div>';
         }
-        const rawProcMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
-            ? run.processError.message.trim().split('\\n')[0]
-            : '';
+        const rawProcMsg = formatProcessErrorHeadline(run.processError && run.processError.message);
         const isGenericProcMsg = !rawProcMsg || /^Execution process failed without diagnostic output\.?$/i.test(rawProcMsg);
         if (run.processError && (!isGenericProcMsg || !(run.counts && run.counts.errored > 0))) {
             const displayProcMsg = rawProcMsg || 'Execution process failed without diagnostic output.';
@@ -407,15 +405,22 @@ export function getOverviewViewScript(): string {
         const renderListCard = (sc, hideFeatureSub) => {
             const isSlowest = markSlowest && sc.id === slowestScId;
             const isSel = snapshot.selection.scenarioId === sc.id;
-            const showSub = !hideFeatureSub && distinctFeatures > 1;
+            const hasExampleLabel = Boolean(sc.isOutlineExample && sc.exampleLabel);
+            const cardPrimaryTitle = hasExampleLabel ? sc.scenarioName : formatScenarioTitle(sc);
+            const showSub = hasExampleLabel || (!hideFeatureSub && distinctFeatures > 1);
+            const cardSubText = hasExampleLabel
+                ? (hideFeatureSub || distinctFeatures <= 1
+                    ? sc.exampleLabel
+                    : (sc.exampleLabel + ' · ' + sc.featureName))
+                : sc.featureName;
             const maxTitleChars = getOutlineCellMaxChars();
             return '<button type="button" class="map-list-card ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + '" ' +
                 'data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
                 'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
                 '<span class="map-card-badge ' + safeCssToken(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
-                    '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(formatScenarioTitle(sc), maxTitleChars)) + '</div>' +
-                    (showSub ? '<div class="map-card-sub">' + esc(formatBoundedCellText(sc.featureName, 80)) + '</div>' : '') +
+                    '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(cardPrimaryTitle, maxTitleChars)) + '</div>' +
+                    (showSub ? '<div class="map-card-sub" title="' + esc(formatBoundedTooltip(cardSubText)) + '">' + esc(formatBoundedCellText(cardSubText, 88)) + '</div>' : '') +
                 '</span>' +
                 (sc.durationMs !== undefined
                     ? '<span class="map-card-dur' + (isSlowest ? ' slowest' : '') + '" title="' + (isSlowest ? 'Slowest scenario in this run' : 'Scenario duration') + '">' + esc(fmtMs(sc.durationMs)) + '</span>'

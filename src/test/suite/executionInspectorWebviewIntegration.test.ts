@@ -1775,6 +1775,51 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 siblingPills[0]?.includes('row=11') && siblingPills[1]?.includes('row=12'),
                 `Expected failing outline rows prioritized first in Failures tab, got: ${JSON.stringify(siblingPills)}`
             );
+
+            // Switch to Overview: Execution Map list cards must show exampleLabel in subtitle so Outline rows stay distinct
+            session.click('[data-action="select-tab"][data-tab="overview"]');
+            await flushMicrotasks();
+            const mapCardSubs = session
+                .querySelectorAll('.map-list-card .map-card-sub')
+                .map(el => el.textContent.trim());
+            assert.ok(
+                mapCardSubs.some(s => s.includes('row=11')) && mapCardSubs.some(s => s.includes('row=12')),
+                `Expected Execution Map list cards to surface Outline exampleLabel in subtitle, got: ${JSON.stringify(mapCardSubs)}`
+            );
+
+            // Process error banner must combine dangling trailing-colon first line with second-line real cause
+            const procErrRunId = 'polish-proc-err-run';
+            store.applyEvent({
+                type: 'run_started',
+                runId: procErrRunId,
+                name: 'Process Error Headline Check',
+                framework: 'Behave',
+                workspaceId: ws,
+                workspaceName: 'polish',
+                mode: 'run',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 71_000
+            });
+            store.applyEvent({
+                type: 'run_errored',
+                runId: procErrRunId,
+                error: {
+                    message: '05 Linter: Behave exited unexpectedly (code 1):\nParserError: Failed to parse "C:\\ws\\features\\05_linter.feature":\nParser failure at line 12',
+                    isHookOrProcessError: true
+                },
+                timestamp: 71_020
+            });
+            store.selectRun(procErrRunId);
+            controller.open({ tab: 'overview' });
+            await waitMs(40);
+            await flushMicrotasks();
+
+            const overviewText = session.getText();
+            assert.ok(
+                overviewText.includes('ParserError: Failed to parse "05_linter.feature"'),
+                `Expected Overview Process Error banner to include real second-line ParserError cause, got: ${overviewText.slice(0, 400)}`
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();

@@ -1209,6 +1209,22 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
     }
 
+    function formatProcessErrorHeadline(raw) {
+        if (typeof raw !== 'string') { return ''; }
+        const lines = raw.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);
+        if (lines.length === 0) { return ''; }
+        const shortenPath = (s) => s
+            .replace(/"(?:[A-Za-z]:[\\\\/]|\\/)[^"\\r\\n]*?[\\\\/]([^\\\\/"\\r\\n]+)"/g, '"$1"')
+            .replace(/(?:[A-Za-z]:[\\\\/]|\\/)[^\\s:"'\\r\\n]*?[\\\\/]([^\\\\/:\\s"'\\r\\n]+\\.(?:feature|py|ts|js))/gi, '$1');
+        const first = shortenPath(lines[0]);
+        if (first.endsWith(':') && lines.length > 1) {
+            const detail = lines.slice(1).find(l => !/^USING RUNNER:/i.test(l)) || lines[1];
+            const combined = first + ' ' + shortenPath(detail);
+            return formatBoundedCellText(combined.replace(/:+$/, ''), 180);
+        }
+        return formatBoundedCellText(first.replace(/:+$/, ''), 180);
+    }
+
     function renderUnifiedToolbar(run) {
         const runs = snapshot.runs || [];
         const activeTab = snapshot.selection.tab || 'overview';
@@ -1226,9 +1242,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             const statusInner = (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(statusText);
             if (run.status === 'errored' || run.status === 'failed') {
                 const erroredCount = run.counts && typeof run.counts.errored === 'number' ? run.counts.errored : 0;
-                const procMsg = run.processError && typeof run.processError.message === 'string' && run.processError.message.trim()
-                    ? run.processError.message.trim().split('\\n')[0]
-                    : '';
+                const procMsg = formatProcessErrorHeadline(run.processError && run.processError.message);
                 const hasSpecificProcMsg = Boolean(procMsg && !/^Execution process failed without diagnostic output\.?$/i.test(procMsg));
                 let targetAction;
                 let statusTooltip;
