@@ -387,7 +387,7 @@ export async function showProjectHealthDashboard(
     panel.webview.html = getLoadingHtml();
 
     try {
-        const { metrics, recommendations, snapshots, suppressedCount } = await vscode.window.withProgress({
+        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri } = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "Calculating Gherkin Health & Anti-patterns",
             cancellable: false
@@ -423,8 +423,11 @@ export async function showProjectHealthDashboard(
 
             const history = new MetricsHistory(context);
             const snapshots = history.addSnapshot(metrics);
+            const suppressionsUri = workspaceUri
+                ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
+                : undefined;
 
-            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount };
+            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri };
         });
 
         if (!isCurrentRequest()) {
@@ -434,7 +437,7 @@ export async function showProjectHealthDashboard(
         const version = context.extension?.packageJSON?.version || '1.8.9';
         const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
         const cspSource = panel.webview.cspSource || '';
-        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource });
+        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource, suppressionsUri });
 
         currentPanelMessageDisposable?.dispose();
         currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
@@ -609,6 +612,7 @@ export interface DashboardRenderOptions {
     cspSource?: string;
     nonce?: string;
     workspaceSignature?: string;
+    suppressionsUri?: string;
 }
 
 export function getDashboardHtml(
@@ -725,11 +729,11 @@ export function getDashboardHtml(
         body {
             font-family: var(--gpt-font-family);
             font-size: var(--gpt-font-size);
-            padding: 40px 32px;
+            padding: 28px 28px;
             color: var(--text-primary);
             margin: 0 auto;
             line-height: var(--gpt-line-height);
-            max-width: 1000px;
+            max-width: 1040px;
             background-color: var(--bg-base);
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
@@ -737,19 +741,19 @@ export function getDashboardHtml(
         }
 
         .header {
-            margin-bottom: 48px;
+            margin-bottom: 24px;
             display: flex;
             flex-wrap: wrap;
             justify-content: space-between;
-            align-items: baseline;
+            align-items: center;
             gap: 12px 16px;
             animation: fadeInUp 0.4s var(--gpt-ease) forwards;
         }
         .header h1 {
             margin: 0;
-            font-size: clamp(1.75rem, 4vw, 3rem);
+            font-size: clamp(1.5rem, 2.5vw, 2rem);
             font-weight: 700;
-            letter-spacing: -0.03em;
+            letter-spacing: -0.025em;
             color: var(--text-primary);
         }
         .header-controls {
@@ -785,9 +789,14 @@ export function getDashboardHtml(
             background: color-mix(in srgb, var(--gpt-status-warning) 18%, var(--bg-base));
             border: 1px solid color-mix(in srgb, var(--gpt-status-warning) 45%, var(--glass-border));
             color: var(--gpt-status-warning);
-            padding: 6px 14px;
+            padding: 5px 12px;
             font-size: 12px;
-            cursor: help;
+            font-family: inherit;
+            cursor: pointer;
+            transition: background 0.15s var(--gpt-ease);
+        }
+        .badge-suppressed:hover {
+            background: color-mix(in srgb, var(--gpt-status-warning) 28%, var(--bg-base));
         }
 
         .refresh-btn {
@@ -962,8 +971,8 @@ export function getDashboardHtml(
         .scores-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-            gap: 20px;
-            margin-bottom: 48px;
+            gap: 18px;
+            margin-bottom: 32px;
             animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.1s;
         }
 
@@ -1041,10 +1050,10 @@ export function getDashboardHtml(
         }
 
         h2.section-title {
-            font-size: 1.8rem;
+            font-size: 1.35rem;
             font-weight: 700;
             letter-spacing: -0.02em;
-            margin: 64px 0 20px 0;
+            margin: 36px 0 12px 0;
             border: none;
             padding: 0;
             color: var(--text-primary);
@@ -1270,8 +1279,8 @@ export function getDashboardHtml(
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
             gap: 12px;
-            margin-top: -28px;
-            margin-bottom: 36px;
+            margin-top: -14px;
+            margin-bottom: 28px;
         }
         .bento-card {
             background: var(--bg-surface);
@@ -2001,6 +2010,26 @@ export function getDashboardHtml(
                 featureFilter.addEventListener('change', (e) => filterFeatures(e.target.value));
             }
 
+            document.addEventListener('keydown', (e) => {
+                if (!searchInput) return;
+                const activeTag = document.activeElement && document.activeElement.tagName
+                    ? document.activeElement.tagName.toLowerCase()
+                    : '';
+                const isTyping = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
+                if (e.key === '/' && !isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    const container = searchInput.closest('.search-container');
+                    if (container && container.style.display === 'none') return;
+                    e.preventDefault();
+                    searchInput.focus();
+                    if (typeof searchInput.select === 'function') { searchInput.select(); }
+                } else if (e.key === 'Escape' && document.activeElement === searchInput && searchInput.value.length > 0) {
+                    e.preventDefault();
+                    searchInput.value = '';
+                    applyFilters();
+                    persistDashboardViewState();
+                }
+            });
+
             document.addEventListener('click', (e) => {
                 const target = e.target && e.target.closest ? e.target.closest('[data-action]') : null;
                 if (!target) return;
@@ -2064,7 +2093,11 @@ export function getDashboardHtml(
     <header class="header">
         <h1>Gherkin Health</h1>
         <div class="header-controls">
-            ${suppressedCount > 0 ? `<span class="badge badge-suppressed" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>` : ''}
+            ${suppressedCount > 0
+                ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
+                    ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
+                    : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`)
+                : ''}
             <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard" aria-label="Refresh Dashboard">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.59-9.21l5.67-5.67"/>
