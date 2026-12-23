@@ -755,6 +755,12 @@ export function getOutputAndEventsScript(): string {
                 render();
                 break;
             }
+            case 'filter-timeline-tag': {
+                const tag = target.getAttribute('data-tag') || '';
+                ui.timelineSearch = (ui.timelineSearch.trim().toLowerCase() === tag.toLowerCase()) ? '' : tag;
+                render();
+                break;
+            }
             case 'timeline-jump-slowest': {
                 const scId = target.getAttribute('data-scenario-id');
                 if (scId) {

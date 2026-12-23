@@ -132,7 +132,6 @@ export function getTimelineViewScript(): string {
         const notExecutedSteps = steps.filter(s => s.status === 'not_executed').length;
         const unknownSteps = steps.filter(s => s.status === 'unknown').length;
         const cancelledSteps = steps.filter(s => s.status === 'cancelled').length;
-        const executedSteps = passedSteps + failedSteps;
         const isDeletedSelected = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
         const canRunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedSelected && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebugSc = Boolean(canRunSc && run.capabilities.debugging);
@@ -146,8 +145,21 @@ export function getTimelineViewScript(): string {
             }
         }
 
+        const stepSummaryParts = [];
+        if (steps.length > 0) {
+            if (passedSteps > 0) { stepSummaryParts.push(passedSteps + ' passed'); }
+            if (failedSteps > 0) { stepSummaryParts.push(failedSteps + ' failed'); }
+            if (skippedSteps > 0) { stepSummaryParts.push(skippedSteps + ' skipped'); }
+            if (notExecutedSteps > 0) { stepSummaryParts.push(notExecutedSteps + ' not executed'); }
+            if (unknownSteps > 0) { stepSummaryParts.push(unknownSteps + ' unknown'); }
+            if (cancelledSteps > 0) { stepSummaryParts.push(cancelledSteps + ' cancelled'); }
+            const inProgressSteps = steps.length - (passedSteps + failedSteps + skippedSteps + notExecutedSteps + unknownSteps + cancelledSteps);
+            if (inProgressSteps > 0) { stepSummaryParts.push(inProgressSteps + ' in progress'); }
+        }
         const stepCountSummary = steps.length > 0
-            ? (executedSteps + ' executed, ' + passedSteps + ' passed, ' + failedSteps + ' failed, ' + skippedSteps + ' skipped' + (notExecutedSteps > 0 ? ', ' + notExecutedSteps + ' not executed' : '') + (unknownSteps > 0 ? ', ' + unknownSteps + ' unknown' : '') + (cancelledSteps > 0 ? ', ' + cancelledSteps + ' cancelled' : ''))
+            ? (stepSummaryParts.length === 1 && passedSteps === steps.length
+                ? (passedSteps + ' step' + (passedSteps === 1 ? '' : 's') + ' passed')
+                : (stepSummaryParts.length > 0 ? stepSummaryParts.join(', ') : (steps.length + ' step' + (steps.length === 1 ? '' : 's'))))
             : (selected.status === 'skipped'
                 ? 'Skipped before running steps'
                 : (selected.status === 'not_executed'
@@ -164,7 +176,10 @@ export function getTimelineViewScript(): string {
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;" title="' + escAttr(formatBoundedTooltip(formatScenarioTitle(selected))) + '">' + statusSymbol(selected.status) + ' ' + esc(formatBoundedCellText(formatScenarioTitle(selected), 160)) + '</div>' +
                     '<div style="font-size:12px;color:var(--ei-muted);margin-top:2px;">' + esc(selected.featureName) + (selected.ruleName ? ' · Rule: ' + esc(selected.ruleName) : '') + (selected.exampleLabel ? ' · Example: ' + esc(selected.exampleLabel) : '') + ' · ' + esc(stepCountSummary) + '</div>' +
                     (selected.tags && selected.tags.length > 0
-                        ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
+                        ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => {
+                            const isActiveTag = ui.timelineSearch.trim().toLowerCase() === t.toLowerCase();
+                            return '<button type="button" class="tag-pill tag-chip-btn' + (isActiveTag ? ' active' : '') + '" aria-pressed="' + (isActiveTag ? 'true' : 'false') + '" data-action="filter-timeline-tag" data-tag="' + escAttr(t) + '" title="' + escAttr(isActiveTag ? ('Clear ' + t + ' filter') : ('Filter Timeline by ' + t)) + '">' + esc(t) + '</button>';
+                        }).join('') + '</div>'
                         : '') +
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
@@ -285,7 +300,17 @@ export function getTimelineViewScript(): string {
         }
 
         const totalMeasuredMs = measuredSteps.reduce((acc, s) => acc + s.durationMs, 0);
-        let selectedStep = steps.find(s => s.id === ui.selectedStepId) || steps[0] || null;
+        const firstFailedStep = steps.find(s => isFail(s.status)) || null;
+        const dominantBottleneckStep = (
+            slowestStepId &&
+            measuredSteps.length > 1 &&
+            maxStepDur >= 100 &&
+            totalMeasuredMs > 0 &&
+            (maxStepDur / totalMeasuredMs) >= 0.5
+        )
+            ? (steps.find(s => s.id === slowestStepId) || null)
+            : null;
+        let selectedStep = steps.find(s => s.id === ui.selectedStepId) || firstFailedStep || dominantBottleneckStep || steps[0] || null;
         if (selectedStep) {
             ui.selectedStepId = selectedStep.id;
         }
@@ -295,8 +320,8 @@ export function getTimelineViewScript(): string {
         const axisHtml = measuredSteps.length === 0
             ? ''
             : (totalSpanMs < 4
-                ? '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtPerfMs(totalSpanMs)) + ' total</span></div>'
-                : '<div class="timeline-axis"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div>');
+                ? '<div class="timeline-axis"><div class="timeline-axis-ticks"><span>0ms</span><span>' + esc(fmtPerfMs(totalSpanMs)) + ' total</span></div></div>'
+                : '<div class="timeline-axis"><div class="timeline-axis-ticks"><span>0ms</span><span>' + esc(fmtMs(totalSpanMs * 0.25)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.5)) + '</span><span>' + esc(fmtMs(totalSpanMs * 0.75)) + '</span><span>' + esc(fmtMs(totalSpanMs)) + '</span></div></div>');
 
         let runningOffset = 0;
         const rowsHtml = steps.length === 0
@@ -333,10 +358,10 @@ export function getTimelineViewScript(): string {
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
                       : ((st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled') ? statusLabel(st.status) : fmtPerfMs(st.durationMs));
                   const bgBadge = st.isBackground
-                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;margin-left:6px;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
+                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
                       : '';
                   return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '">' +
-                      '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
+                      '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '"><span class="waterfall-step-text">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + '</span>' + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
                           (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)
                               ? '<div class="waterfall-bar ' + safeCssToken(st.status) + (isInstant ? ' is-instant' : '') + '" style="' + barStyle + '"></div>'

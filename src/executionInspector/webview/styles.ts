@@ -2169,18 +2169,28 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-size: 12.5px;
 }
 .timeline-axis {
+    display: grid;
+    grid-template-columns: minmax(220px, 42%) minmax(0, 1fr) 112px;
+    gap: 10px;
+    align-items: center;
+    padding: 0 8px 6px;
+    border-left: 1px solid transparent;
+    border-right: 1px solid transparent;
+    border-bottom: 1px solid var(--ei-hairline);
+    margin-bottom: 6px;
+}
+.timeline-axis-ticks {
+    grid-column: 2;
     display: flex;
     justify-content: space-between;
     font-family: var(--ei-mono);
     font-size: 10.5px;
     color: var(--ei-muted);
-    padding: 0 6px 6px 258px;
-    border-bottom: 1px solid var(--ei-hairline);
-    margin-bottom: 6px;
+    min-width: 0;
 }
 .waterfall-row {
     display: grid;
-    grid-template-columns: 248px 1fr 104px;
+    grid-template-columns: minmax(220px, 42%) minmax(0, 1fr) 112px;
     align-items: center;
     gap: 10px;
     padding: 6.5px 8px;
@@ -2198,10 +2208,18 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     border-color: color-mix(in srgb, var(--ei-focus) 48%, transparent);
 }
 .waterfall-step-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
     font-size: 12.5px;
+    min-width: 0;
+}
+.waterfall-step-text {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
+    flex: 0 1 auto;
 }
 .waterfall-track {
     position: relative;
@@ -2256,8 +2274,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     border-radius: 999px;
     background: color-mix(in srgb, var(--ei-amber) 18%, transparent);
     color: var(--ei-amber);
-    margin-left: 6px;
     font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .detail-kv {
@@ -2334,8 +2353,9 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 }
 @media (max-width: 760px) {
     .failures-layout { grid-template-columns: 1fr; }
-    .timeline-axis { padding-left: 0; }
-    .waterfall-row { grid-template-columns: 1fr 90px; }
+    .timeline-axis { grid-template-columns: 1fr; }
+    .timeline-axis-ticks { grid-column: 1; }
+    .waterfall-row { grid-template-columns: 1fr 96px; }
     .waterfall-track { grid-column: 1 / -1; }
 }
 .failure-list { display: flex; flex-direction: column; gap: 5px; max-height: 580px; overflow-y: auto; }

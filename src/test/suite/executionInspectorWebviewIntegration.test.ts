@@ -1894,6 +1894,103 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 !failedTagLabels.some(t => t.includes('@smoke')),
                 `Expected Failed status filter to scope Tags bar to failing tags with filtered counts, got: ${JSON.stringify(failedTagLabels)}`
             );
+
+            // Timeline UX: aligned ruler ticks, unclipped Slowest badge, concise step summary, clickable scenario tags, and smart bottleneck step selection
+            const tlRunId = 'polish-timeline-run';
+            const tlUri = `${ws}/timeline_polish.feature`;
+            const tlScId = `${tlUri}::10`;
+            store.applyEvent({
+                type: 'run_started',
+                runId: tlRunId,
+                name: 'Timeline Polish',
+                framework: 'Behave',
+                workspaceId: ws,
+                workspaceName: 'polish',
+                mode: 'run',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 72_000
+            });
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: tlRunId,
+                scenario: {
+                    id: tlScId,
+                    featureId: tlUri,
+                    featureName: 'Payments',
+                    featureUri: tlUri,
+                    scenarioId: tlScId,
+                    scenarioName: 'Slow bottleneck checkout',
+                    isOutlineExample: false,
+                    tags: ['@slow_bottleneck', '@payments'],
+                    line: 10
+                }
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId: tlRunId,
+                scenarioId: tlScId,
+                stepId: `${tlScId}::step1`,
+                index: 0,
+                keyword: 'Given',
+                text: 'the service is ready',
+                status: 'passed',
+                durationMs: 0,
+                endTime: 72_010,
+                timingSource: 'framework'
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId: tlRunId,
+                scenarioId: tlScId,
+                stepId: `${tlScId}::step2`,
+                index: 1,
+                keyword: 'When',
+                text: 'the shared settlement step runs for a long enterprise account',
+                status: 'passed',
+                durationMs: 1200,
+                endTime: 73_210,
+                timingSource: 'framework'
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: tlRunId,
+                scenarioId: tlScId,
+                status: 'passed',
+                durationMs: 1200,
+                endTime: 73_210
+            });
+            store.applyEvent({ type: 'run_finished', runId: tlRunId, status: 'passed', timestamp: 73_220 });
+            store.selectRun(tlRunId);
+            controller.open({ tab: 'timeline' });
+            await waitMs(40);
+            await flushMicrotasks();
+
+            assert.ok(
+                Boolean(session.querySelector('.timeline-axis .timeline-axis-ticks')),
+                'Expected Timeline ruler ticks to sit inside aligned .timeline-axis-ticks track column'
+            );
+            assert.ok(
+                Boolean(session.querySelector('.waterfall-step-label .waterfall-step-text')) &&
+                Boolean(session.querySelector('.waterfall-step-label .slow-tag')),
+                'Expected Slowest badge to be rendered as a non-clipped sibling of .waterfall-step-text'
+            );
+            const tlText = session.getText();
+            assert.ok(
+                tlText.includes('2 steps passed') && !tlText.includes('0 failed, 0 skipped'),
+                `Expected concise step summary without zero counts, got: ${tlText.slice(0, 400)}`
+            );
+            assert.ok(
+                tlText.includes('Step 2 of 2'),
+                `Expected dominant bottleneck step (Step 2 of 2) auto-selected in Step Inspector, got: ${tlText.slice(0, 600)}`
+            );
+            session.click('[data-action="filter-timeline-tag"][data-tag="@slow_bottleneck"]');
+            await flushMicrotasks();
+            assert.strictEqual(
+                session.querySelector('[data-action="filter-timeline-tag"][data-tag="@slow_bottleneck"]')?.getAttribute('aria-pressed'),
+                'true',
+                'Expected clicking Timeline scenario tag pill to filter Timeline by that tag'
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();
