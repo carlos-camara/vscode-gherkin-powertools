@@ -918,16 +918,40 @@ export function getOutputAndEventsScript(): string {
             case 'reset-outline-filters': {
                 ui.outlineSearch = '';
                 ui.outlineStatusFilter = 'all';
+                ui.outlineParamFilter = null;
                 ui.outlinePage = 1;
                 ui.outlineLastAutoSelectionId = null;
                 render({ onlySlot: 'main' });
                 break;
             }
+            case 'clear-outline-param-filter': {
+                ui.outlineParamFilter = null;
+                ui.outlinePage = 1;
+                render({ onlySlot: 'main' });
+                break;
+            }
             case 'outline-param-filter-value': {
+                const paramName = target.getAttribute('data-param-name') || '';
                 const rawVal = target.getAttribute('data-param-value') || '';
-                const curNorm = (ui.outlineSearch || '').trim().toLowerCase();
                 const nextNorm = rawVal.trim().toLowerCase();
-                ui.outlineSearch = (curNorm && curNorm === nextNorm) ? '' : rawVal;
+                if (paramName) {
+                    ui.outlineInsightParam = paramName;
+                }
+                const sameActiveParam = Boolean(
+                    ui.outlineParamFilter &&
+                    ui.outlineParamFilter.param === paramName &&
+                    ui.outlineParamFilter.value.trim().toLowerCase() === nextNorm
+                );
+                if (sameActiveParam) {
+                    ui.outlineParamFilter = null;
+                } else if (!ui.outlineParamFilter && ui.outlineSearch.trim().toLowerCase() === nextNorm) {
+                    ui.outlineSearch = '';
+                } else if (paramName) {
+                    ui.outlineParamFilter = { param: paramName, value: rawVal };
+                } else {
+                    const curNorm = (ui.outlineSearch || '').trim().toLowerCase();
+                    ui.outlineSearch = (curNorm && curNorm === nextNorm) ? '' : rawVal;
+                }
                 ui.outlinePage = 1;
                 render({ onlySlot: 'main' });
                 break;
@@ -1484,6 +1508,7 @@ export function getOutputAndEventsScript(): string {
                     : '';
                 ui.failurePage = 1;
                 ui.outlinePage = 1;
+                ui.outlineParamFilter = null;
                 ui.outlineLastAutoSelectionId = null;
                 ui.failureLastAutoSelectionId = null;
             } else if (snapshot.selection && snapshot.selection.stepId && !ui.selectedStepId) {

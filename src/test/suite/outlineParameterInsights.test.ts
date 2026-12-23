@@ -420,6 +420,22 @@ suite('Scenario Outline Parameter Insights', () => {
             harness.ui.outlineSearch = '';
             const restoredHtml = harness.renderOutlineResultsCard(run, selected);
             assert.ok(restoredHtml.includes('n = 3'));
+
+            // Dedicated outlineParamFilter keeps Group by stable, retains sibling value cards for 1-click switching, and updates block header counts
+            harness.ui.outlineInsightParam = '';
+            harness.ui.outlineParamFilter = { param: 'region', value: 'eu' };
+            const paramFilteredHtml = harness.renderOutlineResultsCard(run, selected);
+            assert.ok(paramFilteredHtml.includes('region = eu'), 'Active parameter filter pill must be visible');
+            assert.ok(paramFilteredHtml.includes('data-param-name="region" data-param-value="eu" aria-pressed="true"'), 'Selected param card must stay active under region');
+            assert.ok(paramFilteredHtml.includes('data-param-name="region" data-param-value="us"'), 'Sibling value card must stay visible for 1-click switching');
+            assert.ok(paramFilteredHtml.includes('2 of 3 rows'), 'Examples block header must reflect filtered row count');
+
+            // Switching Group by to another parameter drills down inside the active param filter
+            harness.ui.outlineInsightParam = 'tier';
+            const crossDimHtml = harness.renderOutlineResultsCard(run, selected);
+            assert.ok(crossDimHtml.includes('n = 2 of 3'), 'Cross-dimension Group by must scope counts to active parameter filter');
+            harness.ui.outlineParamFilter = null;
+            harness.ui.outlineInsightParam = '';
         } finally {
             store.dispose();
         }

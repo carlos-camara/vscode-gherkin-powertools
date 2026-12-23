@@ -59,6 +59,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         timelineSort: initialUi.timelineSort || 'order',
         outlineSearch: initialUi.outlineSearch || '',
         outlineStatusFilter: initialUi.outlineStatusFilter || 'all',
+        outlineParamFilter: null,
         outlineInsightParam: '',
         outlineInsightExpanded: false,
         outlinePage: 1,
@@ -583,9 +584,34 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return { key: outlineKey || fallbackKey, view };
     }
 
-    function getFilteredOutlineEntries(view, outlineKey) {
+    function getFilteredOutlineEntries(view, outlineKey, opts) {
         const q = (ui.outlineSearch || '').trim().toLowerCase();
-        const stFilter = ui.outlineStatusFilter || 'all';
+        const stFilter = (opts && opts.skipStatusFilter) ? 'all' : (ui.outlineStatusFilter || 'all');
+        const paramFilter = (!opts || !opts.skipParamFilter) && ui.outlineParamFilter && ui.outlineParamFilter.param
+            ? ui.outlineParamFilter
+            : null;
+        const paramFilterValNorm = paramFilter ? String(paramFilter.value || '').trim().toLowerCase() : '';
+        const syntheticBlocks = paramFilter ? new Set() : null;
+        const paramColMap = paramFilter ? new Map() : null;
+        if (paramFilter) {
+            for (let b = 0; b < view.blocks.length; b++) {
+                const blk = view.blocks[b];
+                if (!blk) { continue; }
+                if (isSyntheticOutlineBlock(blk)) {
+                    syntheticBlocks.add(blk);
+                    continue;
+                }
+                const cols = Array.isArray(blk.columns) ? blk.columns : [];
+                let idx = -1;
+                for (let c = 0; c < cols.length; c++) {
+                    if (typeof cols[c] === 'string' && cols[c].trim() === paramFilter.param) {
+                        idx = c;
+                        break;
+                    }
+                }
+                paramColMap.set(blk, idx);
+            }
+        }
         const entries = [];
         let globalIdx = 0;
         for (let bIdx = 0; bIdx < view.blocks.length; bIdx++) {
@@ -598,6 +624,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     if (stFilter === 'failed') {
                         if (!isFail(row.status)) { continue; }
                     } else if (row.status !== stFilter) {
+                        continue;
+                    }
+                }
+                if (paramFilter) {
+                    const read = readOutlineEntryParamValue({ block, row }, paramFilter.param, syntheticBlocks, paramColMap);
+                    if (read.state !== 'present' || read.value.trim().toLowerCase() !== paramFilterValNorm) {
                         continue;
                     }
                 }
@@ -661,7 +693,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return { state: 'present', value: s };
     }
 
-    function computeClientOutlineParameterInsights(view, filteredEntries) {
+    function computeClientOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter) {
         const blocks = Array.isArray(view && view.blocks) ? view.blocks : [];
         const paramSeen = new Set();
         const availableParameters = [];
@@ -686,9 +718,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             }
         }
 
-        const totalRows = filteredEntries.length;
-        const isFiltered = totalRows !== unfilteredTotalRows;
         if (availableParameters.length === 0) {
+            const totalRows = filteredEntries.length;
+            const isFiltered = totalRows !== unfilteredTotalRows;
             return {
                 availableParameters,
                 selectedParameter: '',
@@ -721,23 +753,28 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             return m;
         };
 
+        // Pick default parameter across all rows in the outline so Group by stays stable while filtering
         let selectedParam = (ui.outlineInsightParam && paramSeen.has(ui.outlineInsightParam))
             ? ui.outlineInsightParam
             : '';
         if (!selectedParam) {
             selectedParam = availableParameters[0];
-            if (availableParameters.length > 1 && totalRows > 0) {
+            if (availableParameters.length > 1 && unfilteredTotalRows > 0) {
                 for (let p = 0; p < availableParameters.length; p++) {
                     const candidate = availableParameters[p];
                     const candColMap = buildBlockColIdxMap(candidate);
                     const distinct = new Set();
-                    for (let i = 0; i < totalRows; i++) {
-                        const r = readOutlineEntryParamValue(filteredEntries[i], candidate, syntheticBlocks, candColMap);
-                        if (r.state === 'present') {
-                            distinct.add(r.value);
-                            if (distinct.size > 1) {
-                                selectedParam = candidate;
-                                break;
+                    for (let b = 0; b < blocks.length && distinct.size <= 1; b++) {
+                        const blk = blocks[b];
+                        const blkRows = Array.isArray(blk && blk.rows) ? blk.rows : [];
+                        for (let rIdx = 0; rIdx < blkRows.length; rIdx++) {
+                            const r = readOutlineEntryParamValue({ block: blk, row: blkRows[rIdx] }, candidate, syntheticBlocks, candColMap);
+                            if (r.state === 'present') {
+                                distinct.add(r.value);
+                                if (distinct.size > 1) {
+                                    selectedParam = candidate;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -746,6 +783,16 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             }
         }
 
+        // When filtering by the currently grouped parameter, keep sibling values visible for 1-click switching
+        const activeParamMatchesSelected = Boolean(
+            ui.outlineParamFilter &&
+            ui.outlineParamFilter.param === selectedParam &&
+            Array.isArray(entriesWithoutParamFilter)
+        );
+        const effectiveEntries = activeParamMatchesSelected ? entriesWithoutParamFilter : filteredEntries;
+        const totalRows = effectiveEntries.length;
+        const isFiltered = totalRows !== unfilteredTotalRows;
+
         const selectedColMap = buildBlockColIdxMap(selectedParam);
         const bucketMap = new Map();
         let coveredRowCount = 0;
@@ -753,7 +800,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         let emptyValueRowCount = 0;
 
         for (let i = 0; i < totalRows; i++) {
-            const entry = filteredEntries[i];
+            const entry = effectiveEntries[i];
             const read = readOutlineEntryParamValue(entry, selectedParam, syntheticBlocks, selectedColMap);
             if (read.state !== 'present') {
                 missingRowCount++;
@@ -815,8 +862,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         };
     }
 
-    function renderOutlineParameterInsights(view, filteredEntries) {
-        const insights = computeClientOutlineParameterInsights(view, filteredEntries);
+    function renderOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter) {
+        const insights = computeClientOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter);
         if (insights.unfilteredTotalRows === 0) { return ''; }
 
         if (insights.availableParameters.length === 0) {
@@ -864,7 +911,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const chipsHtml = visibleBuckets.length > 0
             ? '<div class="outline-param-grid" role="group" aria-label="' + escAttr('Observed counts by ' + insights.selectedParameter) + '">' +
                 visibleBuckets.map(b => {
-                    const isActive = Boolean(activeSearchNorm && activeSearchNorm === b.value.trim().toLowerCase());
+                    const bNorm = b.value.trim().toLowerCase();
+                    const isActive = Boolean(
+                        (ui.outlineParamFilter &&
+                            ui.outlineParamFilter.param === insights.selectedParameter &&
+                            ui.outlineParamFilter.value.trim().toLowerCase() === bNorm) ||
+                        (!ui.outlineParamFilter && activeSearchNorm && activeSearchNorm === bNorm)
+                    );
                     const countBits = [];
                     if (b.failedTotal === b.total && b.total > 0) {
                         countBits.push('<span class="param-stat failed">' + b.failedTotal + ' failed</span>');
@@ -893,7 +946,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         rateStr + (b.isSmallSample ? '; small sample' : '') + ')'
                     );
                     return '<button type="button" class="outline-param-chip' + (b.failedTotal > 0 ? ' has-failures' : '') + (isActive ? ' active' : '') + '" ' +
-                        'data-action="outline-param-filter-value" data-param-value="' + escAttr(b.value) + '" ' +
+                        'data-action="outline-param-filter-value" data-param-name="' + escAttr(insights.selectedParameter) + '" data-param-value="' + escAttr(b.value) + '" ' +
                         'aria-pressed="' + (isActive ? 'true' : 'false') + '" title="' + escAttr(chipTitle) + '">' +
                         '<div class="outline-param-card-top">' +
                             '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +
@@ -943,10 +996,18 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             ui.outlineLastAutoSelectionId = null;
             ui.outlineInsightParam = '';
             ui.outlineInsightExpanded = false;
+            ui.outlineParamFilter = null;
         }
 
         const filteredEntries = getFilteredOutlineEntries(view, outlineKey);
-        const hasOutlineFilter = Boolean((ui.outlineSearch && ui.outlineSearch.trim()) || (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all'));
+        const entriesWithoutParamFilter = ui.outlineParamFilter
+            ? getFilteredOutlineEntries(view, outlineKey, { skipParamFilter: true })
+            : filteredEntries;
+        const hasOutlineFilter = Boolean(
+            (ui.outlineSearch && ui.outlineSearch.trim()) ||
+            (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all') ||
+            (ui.outlineParamFilter && ui.outlineParamFilter.param)
+        );
         const pageSize = Math.max(10, Math.min(200, ui.outlinePageSize || 50));
         const totalFiltered = filteredEntries.length;
         const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
@@ -1022,7 +1083,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
         const actionsColWidth = outlineFailedCount > 0 ? 142 : 112;
 
-        const outlineQ = (ui.outlineSearch || '').trim().toLowerCase();
+        const statusScopeEntries = getFilteredOutlineEntries(view, outlineKey, { skipStatusFilter: true });
         const outlineStatusCounts = {
             all: 0,
             passed: 0,
@@ -1033,26 +1094,26 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             cancelled: 0,
             pending: 0
         };
-        for (const blk of view.blocks) {
-            for (const r of (blk.rows || [])) {
-                if (outlineQ) {
-                    const rowVals = Array.isArray(r.values) ? r.values.join(' ') : '';
-                    const hay = (blk.groupName + ' ' + r.status + ' ' + (r.line ? 'L' + r.line : '') + ' ' + rowVals).toLowerCase();
-                    if (!hay.includes(outlineQ)) { continue; }
-                }
-                outlineStatusCounts.all++;
-                if (r.status === 'passed') { outlineStatusCounts.passed++; }
-                else if (isFail(r.status)) { outlineStatusCounts.failed++; }
-                else if (r.status === 'skipped') { outlineStatusCounts.skipped++; }
-                else if (r.status === 'not_executed') { outlineStatusCounts.not_executed++; }
-                else if (r.status === 'cancelled') { outlineStatusCounts.cancelled++; }
-                else if (r.status === 'pending') { outlineStatusCounts.pending++; }
-                else { outlineStatusCounts.unknown++; }
-            }
+        for (const e of statusScopeEntries) {
+            const r = e.row;
+            outlineStatusCounts.all++;
+            if (r.status === 'passed') { outlineStatusCounts.passed++; }
+            else if (isFail(r.status)) { outlineStatusCounts.failed++; }
+            else if (r.status === 'skipped') { outlineStatusCounts.skipped++; }
+            else if (r.status === 'not_executed') { outlineStatusCounts.not_executed++; }
+            else if (r.status === 'cancelled') { outlineStatusCounts.cancelled++; }
+            else if (r.status === 'pending') { outlineStatusCounts.pending++; }
+            else { outlineStatusCounts.unknown++; }
         }
         const visibleOutlineStatuses = ['all', 'passed', 'failed', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].filter(st =>
             st === 'all' || outlineStatusCounts[st] > 0 || ui.outlineStatusFilter === st
         );
+
+        const activeParamPillHtml = (ui.outlineParamFilter && ui.outlineParamFilter.param)
+            ? '<button type="button" class="tag-pill tag-chip-btn active" data-action="clear-outline-param-filter" title="Clear parameter filter">' +
+                esc(ui.outlineParamFilter.param + ' = ' + formatBoundedCellText(ui.outlineParamFilter.value, 28)) +
+                ' <span aria-hidden="true">×</span></button>'
+            : '';
 
         const controlsHtml = (view.totalRows > 10 || hasOutlineFilter || hasMixedStatus)
             ? '<div class="outline-toolbar">' +
@@ -1069,6 +1130,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                             '<option value="' + st + '"' + (ui.outlineStatusFilter === st ? ' selected' : '') + '>' + esc(statusLabel(st) + ' (' + outlineStatusCounts[st] + ')') + '</option>'
                         ).join('') +
                     '</select>' +
+                    activeParamPillHtml +
                     (hasOutlineFilter ? '<button type="button" class="btn compact" data-action="reset-outline-filters">Clear Filter</button>' : '') +
                 '</div>' +
                 '<div class="outline-toolbar-right">' +
@@ -1101,15 +1163,39 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const hasSelectedInPage = pageEntries.some(e => e.row.scenarioId === selected.id);
         let rovingAssigned = false;
 
+        const filteredStatsByBlockIdx = new Map();
+        if (hasOutlineFilter) {
+            for (const fe of filteredEntries) {
+                let st = filteredStatsByBlockIdx.get(fe.blockIdx);
+                if (!st) {
+                    st = { total: 0, passed: 0, failed: 0, skipped: 0, other: 0 };
+                    filteredStatsByBlockIdx.set(fe.blockIdx, st);
+                }
+                st.total++;
+                if (fe.row.status === 'passed') { st.passed++; }
+                else if (isFail(fe.row.status)) { st.failed++; }
+                else if (fe.row.status === 'skipped') { st.skipped++; }
+                else { st.other++; }
+            }
+        }
+
         const blocksHtml = groupedPageBlocks.length === 0
             ? '<div style="color:var(--ei-muted);font-size:12px;padding:10px 2px;">No Examples rows match the current table filter.</div>'
             : groupedPageBlocks.map(bucket => {
                 const block = bucket.block;
+                const filteredStats = hasOutlineFilter ? filteredStatsByBlockIdx.get(bucket.blockIdx) : null;
+                const blkPassed = filteredStats ? filteredStats.passed : block.passedCount;
+                const blkFailed = filteredStats ? filteredStats.failed : block.failedCount;
+                const blkSkipped = filteredStats ? filteredStats.skipped : block.skippedCount;
+                const blkOther = filteredStats ? filteredStats.other : block.otherCount;
+                const blkRowsLabel = (filteredStats && filteredStats.total !== block.rows.length)
+                    ? (filteredStats.total + ' of ' + block.rows.length + ' rows')
+                    : (block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's'));
                 const countsBits = [];
-                if (block.passedCount > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + block.passedCount + ' passed</span>'); }
-                if (block.failedCount > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + block.failedCount + ' failed</span>'); }
-                if (block.skippedCount > 0) { countsBits.push('<span>' + block.skippedCount + ' skipped</span>'); }
-                if (block.otherCount > 0) { countsBits.push('<span>' + block.otherCount + ' other</span>'); }
+                if (blkPassed > 0) { countsBits.push('<span style="color:var(--ei-passed);">' + blkPassed + ' passed</span>'); }
+                if (blkFailed > 0) { countsBits.push('<span style="color:var(--ei-failed);">' + blkFailed + ' failed</span>'); }
+                if (blkSkipped > 0) { countsBits.push('<span>' + blkSkipped + ' skipped</span>'); }
+                if (blkOther > 0) { countsBits.push('<span>' + blkOther + ' other</span>'); }
 
                 const hasSafeFeatureUri = isSafeSourceUri(view.featureUri);
                 const blockLineBtn = (hasSafeFeatureUri && run.capabilities.sourceNavigation && typeof block.groupLine === 'number' && Number.isFinite(block.groupLine))
@@ -1196,7 +1282,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
                 return '<div class="outline-block" data-block-index="' + bucket.blockIdx + '" aria-label="' + esc(block.groupName) + '">' +
                     '<div class="outline-block-header">' +
-                        '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + block.rows.length + ' row' + (block.rows.length === 1 ? '' : 's') + ')</span></span>' +
+                        '<span class="outline-block-title">' + esc(block.groupName) + ' <span style="font-weight:400;color:var(--ei-muted);">(' + esc(blkRowsLabel) + ')</span></span>' +
                         '<span class="outline-block-meta">' + countsBits.join(' · ') + blockLineBtn + '</span>' +
                     '</div>' +
                     '<div class="outline-table-wrap" tabindex="0" role="region" aria-label="' + escAttr('Scrollable table: ' + block.groupName) + '">' +
@@ -1223,7 +1309,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             sizeOptions: [25, 50, 100, 200]
         });
 
-        const parameterInsightsHtml = renderOutlineParameterInsights(view, filteredEntries);
+        const parameterInsightsHtml = renderOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter);
 
         return '<section class="section-card outline-results-card" aria-label="Scenario Outline Results">' +
             '<div class="section-header" style="margin-bottom:8px;">' +
