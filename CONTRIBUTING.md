@@ -199,6 +199,8 @@ All workflows enforce:
 - **Isolated PR Concurrency & Safe Deployments**: PR workflows scope concurrency by `${{ github.event.pull_request.number || github.ref }}` so concurrent PRs never cancel each other, multi-trigger workflows cancel only stale PR runs (`github.event_name == 'pull_request'`) while preserving `main` push runs, and deployment workflows (`release.yml`, `pages.yml`) set `cancel-in-progress: false`.
 - **Truthful Canceled-Job & Matrix Status**: Multi-OS matrices set `strategy.fail-fast: false`, every job defines `timeout-minutes`, required failures never use `continue-on-error: true` or shell failure swallowing, and test result publishers guard with `!cancelled() && (success() || failure())` so canceled jobs never post misleading check runs.
 - **Fresh Caches & Traceable Release Artifacts**: The E2E `.vscode-test` cache key hashes both `package-lock.json` and `.vscode-test.js` with zero fallback `restore-keys` so cache misses download cleanly without stale binaries, and `release.yml` binds its candidate artifact to `release-candidate-${{ github.sha }}` with explicit `--expected-commit` verification.
+- **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
+  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before deploying—automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
 
 ---
 
