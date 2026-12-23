@@ -758,6 +758,20 @@ export function getDashboardHtml(
             align-items: center;
             gap: 10px;
         }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 500;
+            line-height: 1.3;
+            background: rgba(128, 128, 128, 0.1);
+            border: 1px solid var(--glass-border);
+            color: var(--text-secondary);
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
         .header .badge {
             font-size: 13px;
             padding: 4px 12px;
@@ -1141,7 +1155,17 @@ export function getDashboardHtml(
         }
         .rec-affected { font-size: 0.9em; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
         .rec-affected ul { margin: 8px 0 0 0; padding-left: 20px; }
-        .inner-item { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+        .inner-item {
+            min-width: 0;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            padding: 5px 6px;
+            border-radius: 6px;
+            transition: background 0.12s ease;
+        }
+        .inner-item:hover {
+            background: var(--gpt-hover);
+        }
 
         /* Metrics Grid */
         .metrics-grid {
@@ -2243,14 +2267,14 @@ export function getDashboardHtml(
                                                 <span style="opacity: 0.8; margin-right: 6px;">📁</span>
                                                 ${renderLink(uri, 0, uri.split('/').pop() || uri)}
                                             </div>
-                                            <span class="badge" style="background: transparent; border: 1px solid var(--vscode-badge-background); color: var(--vscode-foreground);">${items.length} items</span>
+                                            <span class="badge">${items.length} ${items.length === 1 ? 'item' : 'items'}</span>
                                         </div>
-                                        <div class="inner-items-container" data-visible="10" style="padding-left: 28px; display: flex; flex-direction: column; gap: 6px;">
+                                        <div class="inner-items-container" data-visible="10" style="padding-left: 6px; display: flex; flex-direction: column; gap: 4px;">
                                             ${renderedItems.map((item: any, j: number) => {
                                                 const itemLine = sanitizeNonNegativeInt(item.line, 0);
                                                 return `
-                                                <div class="inner-item" style="display: ${j >= 10 ? 'none' : 'flex'}; gap: 8px; font-size: 0.95em; align-items: flex-start;">
-                                                    <span style="color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; opacity: 0.8; min-width: 35px;">L${itemLine}</span>
+                                                <div class="inner-item" style="display: ${j >= 10 ? 'none' : 'flex'}; gap: 8px; font-size: 0.92em; align-items: flex-start;">
+                                                    <span style="font-variant-numeric: tabular-nums; min-width: 34px; flex-shrink: 0;">${renderLink(uri, itemLine, `L${itemLine}`)}</span>
                                                     <span style="flex-grow: 1; font-family: var(--vscode-editor-font-family);">
                                                         ${escapeHtml(item.label)}
                                                         ${item.description ? `<div style="font-size: 0.9em; opacity: 0.8; margin-top: 6px; margin-bottom: 4px; padding-left: 8px; border-left: 2px solid var(--vscode-focusBorder); line-height: 1.4;">${escapeHtml(item.description).replace(/\\n/g, '<br>')}
