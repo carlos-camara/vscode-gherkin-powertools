@@ -2383,8 +2383,8 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     padding: 8px 12px;
     margin-bottom: 12px;
     border-radius: 9px;
-    border: 1px solid color-mix(in srgb, var(--ei-amber) 34%, transparent);
-    background: color-mix(in srgb, var(--ei-amber) 9%, transparent);
+    border: 1px solid var(--ei-hairline-strong);
+    background: var(--ei-surface);
     font-size: 12px;
 }
 .failure-error-callout {

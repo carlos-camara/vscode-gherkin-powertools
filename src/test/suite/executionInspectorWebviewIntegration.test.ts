@@ -13,7 +13,7 @@ import {
     RecentExecutionsTreeProvider
 } from '../../executionInspector/sidebarProvider';
 import { createDefaultCapabilities } from '../../executionInspector/models';
-import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
+import { BEHAVE_CAPABILITIES, BehaveEventNormalizer } from '../../executionInspector/behaveAdapter';
 import {
     INSPECTOR_PERSISTED_STATE_KEY,
     PersistedInspectorViewState
@@ -1556,6 +1556,55 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 session.panel.webview.html.includes('background: var(--ei-btn2-bg);'),
                 'Disabled primary buttons must switch to neutral disabled background for Light/Dark/HC contrast'
             );
+            const sharedBannerBlock = session.panel.webview.html.match(/\.failure-shared-banner\s*\{[^}]*\}/)?.[0] || '';
+            assert.ok(
+                sharedBannerBlock.includes('background: var(--ei-surface);') && !sharedBannerBlock.includes('--ei-amber'),
+                `Similar failures banner must use neutral surface styling rather than red/amber error styling, got: ${sharedBannerBlock}`
+            );
+
+            // BehaveEventNormalizer must strip embedded Traceback from error_message even when stack_trace is also present
+            const normalizer = new BehaveEventNormalizer('tb-dedup-run', ws);
+            const rawTb = 'Traceback (most recent call last):\n  File "features/steps/refactoring_steps.py", line 65, in step_impl\n    raise NotImplementedError("missing")\nNotImplementedError: missing';
+            normalizer.normalize(
+                { event: 'scenario', data: { line: 10, name: 'Dup traceback check' } },
+                () => ({
+                    id: 'sc-tb',
+                    featureId: featureUri,
+                    featureName: 'Pay',
+                    featureUri,
+                    scenarioId: 'sc-tb',
+                    scenarioName: 'Dup traceback check',
+                    isOutlineExample: false,
+                    tags: [],
+                    line: 10
+                }),
+                1000
+            );
+            normalizer.normalize({ event: 'step_start', data: { keyword: 'Given ', name: 'missing step', line: 11 } }, () => undefined, 1001);
+            const stepEvents = normalizer.normalize(
+                {
+                    event: 'step',
+                    data: {
+                        status: 'failed',
+                        keyword: 'Given ',
+                        name: 'missing step',
+                        line: 11,
+                        error_message: `Step: missing step\n${rawTb}`,
+                        stack_trace: rawTb
+                    }
+                },
+                () => undefined,
+                1005
+            );
+            const finishedStep = stepEvents.find(e => e.type === 'step_finished');
+            assert.ok(finishedStep && finishedStep.type === 'step_finished' && finishedStep.error);
+            assert.strictEqual(
+                finishedStep.error!.message.includes('Traceback (most recent call last):'),
+                false,
+                `Error callout message must strip embedded Traceback when stack_trace is present, got: ${finishedStep.error!.message}`
+            );
+            assert.ok(finishedStep.error!.message.includes('NotImplementedError: missing'));
+            assert.ok(finishedStep.error!.stackTrace?.includes('Traceback (most recent call last):'));
 
             const rendered = session.getText();
             assert.ok(

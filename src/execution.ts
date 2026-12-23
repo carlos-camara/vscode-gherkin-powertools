@@ -1203,7 +1203,13 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 
         const execution = new vscode.ProcessExecution(details.executable, details.args, {
             cwd: workspaceFolder.uri.scheme === 'file' ? workspaceFolder.uri.fsPath : undefined,
-            env: { ...process.env, FORCE_COLOR: '1', BEHAVE_COLOR: 'always' }
+            env: {
+                ...process.env,
+                FORCE_COLOR: '1',
+                BEHAVE_COLOR: 'always',
+                PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+                PYTHONUTF8: process.env.PYTHONUTF8 || '1'
+            }
         });
 
         const task = new vscode.Task(
@@ -1433,7 +1439,12 @@ export async function debugBehave(
         }
 
         const debugArgs: string[] = [...additionalArgs];
-        const debugEnv: Record<string, string> = { FORCE_COLOR: '1', BEHAVE_COLOR: 'always' };
+        const debugEnv: Record<string, string> = {
+            FORCE_COLOR: '1',
+            BEHAVE_COLOR: 'always',
+            PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+            PYTHONUTF8: process.env.PYTHONUTF8 || '1'
+        };
         let eventsFilePath: string | undefined;
 
         if (onEvent) {
@@ -1837,7 +1848,13 @@ export async function runBehaveForTestRun(
         }
 
         return await new Promise<number | null>((resolve) => {
-            const env: NodeJS.ProcessEnv = { ...process.env, FORCE_COLOR: '1', BEHAVE_COLOR: 'always' };
+            const env: NodeJS.ProcessEnv = {
+                ...process.env,
+                FORCE_COLOR: '1',
+                BEHAVE_COLOR: 'always',
+                PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+                PYTHONUTF8: process.env.PYTHONUTF8 || '1'
+            };
             if (env.PYTHONPATH) {
                 env.PYTHONPATH = `${assetsPath}${path.delimiter}${env.PYTHONPATH}`;
             } else {

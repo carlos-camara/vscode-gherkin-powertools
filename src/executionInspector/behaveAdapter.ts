@@ -454,16 +454,22 @@ export class BehaveEventNormalizer {
             return undefined;
         }
 
-        // Split stack trace when Behave embeds "Traceback (most recent call last):" inside error_message
+        // Strip embedded "Traceback (most recent call last):" from error_message even when
+        // rawStackTrace is already provided separately, so the error callout never duplicates the stack trace.
         let message = trimmedMsg;
         let stackTrace = trimmedStack;
-        if (!stackTrace && trimmedMsg.includes('Traceback (most recent call last):')) {
-            const tbIdx = trimmedMsg.indexOf('Traceback (most recent call last):');
-            stackTrace = trimmedMsg.slice(tbIdx).trim();
+        const tbIdx = trimmedMsg.indexOf('Traceback (most recent call last):');
+        if (tbIdx !== -1) {
+            const embeddedStack = trimmedMsg.slice(tbIdx).trim();
+            if (!stackTrace) {
+                stackTrace = embeddedStack;
+            }
             const prefix = trimmedMsg.slice(0, tbIdx).trim();
-            const tbLines = stackTrace.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-            const summaryLine = tbLines.length > 0 ? tbLines[tbLines.length - 1] : trimmedMsg;
-            message = prefix ? `${prefix}\n${summaryLine}` : summaryLine;
+            const tbLines = embeddedStack.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const summaryLine = tbLines.length > 0 ? tbLines[tbLines.length - 1] : '';
+            message = prefix && summaryLine
+                ? `${prefix}\n${summaryLine}`
+                : (summaryLine || prefix || trimmedMsg);
         }
 
         const exceptionType = rawExceptionType || extractExceptionType(trimmedMsg) || (stackTrace ? extractExceptionType(stackTrace) : undefined);
