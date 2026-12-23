@@ -412,11 +412,16 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--ei-failed) 22%, transparent); }
 .btn.copied { background: color-mix(in srgb, var(--ei-passed) 16%, transparent) !important; color: var(--ei-passed) !important; border-color: color-mix(in srgb, var(--ei-passed) 38%, transparent) !important; }
 .btn:disabled {
-    opacity: 0.62;
+    opacity: 0.68;
     cursor: not-allowed;
     color: var(--gpt-disabled-fg);
     border-color: var(--gpt-disabled-border);
     border-style: dashed;
+}
+.btn.primary:disabled {
+    background: var(--ei-btn2-bg);
+    color: var(--gpt-disabled-fg);
+    border-color: var(--gpt-disabled-border);
 }
 .btn.compact { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
 .btn.icon-pill { padding: 4.5px 9px; font-size: 11.5px; }

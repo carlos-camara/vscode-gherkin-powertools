@@ -1421,4 +1421,167 @@ suite('Execution Inspector Webview Integration Suite', () => {
             store.dispose();
         }
     });
+
+    test('Failures view polish: readable disabled primary buttons, concrete failed step index/line, and disambiguated colliding cluster chips', async () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const memento = createInMemoryMemento();
+        const { fakeSymbolCache, fakeRunner } = createStubDeps();
+        const origCreate = vscode.window.createWebviewPanel;
+        const session = createInteractiveWebviewSession();
+        (vscode.window as any).createWebviewPanel = () => session.panel;
+
+        const controller = new ExecutionInspectorController(store, fakeSymbolCache, fakeRunner, 15, undefined, memento);
+
+        try {
+            const msgA = "ASSERT FAILED: Expected payment status 'APPROVED' but got 'DECLINED'";
+            const msgB = "ASSERT FAILED: Expected payment status 'APPROVED' but got 'REJECTED'";
+            const ws = 'file:///ws/polish';
+            const featureUri = `${ws}/pay.feature`;
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'polish-run-1',
+                name: 'Failures Polish Check',
+                framework: 'Behave',
+                workspaceId: ws,
+                workspaceName: 'polish',
+                mode: 'run',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 4,
+                timestamp: 60_000
+            });
+
+            const emitFailedScenario = (
+                scId: string,
+                scenarioName: string,
+                line: number,
+                stepText: string,
+                errLine: number,
+                errMsg: string,
+                ts: number
+            ) => {
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId: 'polish-run-1',
+                    scenario: {
+                        id: scId,
+                        featureId: featureUri,
+                        featureName: 'Pay',
+                        featureUri,
+                        scenarioId: scId,
+                        scenarioName,
+                        isOutlineExample: false,
+                        tags: ['@payments'],
+                        line
+                    }
+                });
+                store.applyEvent({
+                    type: 'scenario_started',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    timestamp: ts
+                });
+                store.applyEvent({
+                    type: 'step_started',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    stepId: `${scId}:s1`,
+                    index: 0,
+                    keyword: 'Given',
+                    text: 'payment service is ready',
+                    location: { uri: featureUri, line: line + 1, displayPath: 'pay.feature' },
+                    timestamp: ts + 1
+                });
+                store.applyEvent({
+                    type: 'step_finished',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    stepId: `${scId}:s1`,
+                    index: 0,
+                    keyword: 'Given',
+                    text: 'payment service is ready',
+                    status: 'passed',
+                    durationMs: 2,
+                    endTime: ts + 3
+                });
+                store.applyEvent({
+                    type: 'step_started',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    stepId: `${scId}:s2`,
+                    index: 1,
+                    keyword: 'Then',
+                    text: stepText,
+                    location: { uri: featureUri, line: line + 2, displayPath: 'pay.feature' },
+                    timestamp: ts + 4
+                });
+                store.applyEvent({
+                    type: 'step_finished',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    stepId: `${scId}:s2`,
+                    index: 1,
+                    keyword: 'Then',
+                    text: stepText,
+                    status: 'failed',
+                    durationMs: 5,
+                    location: { uri: featureUri, line: line + 2, displayPath: 'pay.feature' },
+                    error: {
+                        message: errMsg,
+                        exceptionType: 'AssertionError',
+                        location: { uri: `${ws}/steps/inspector_steps.py`, line: errLine, displayPath: 'inspector_steps.py' }
+                    },
+                    endTime: ts + 9
+                });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId: 'polish-run-1',
+                    scenarioId: scId,
+                    status: 'failed',
+                    durationMs: 9,
+                    endTime: ts + 10
+                });
+            };
+
+            emitFailedScenario('sc-c1-a', 'Cluster A member 1', 10, 'the payment response status is "APPROVED"', 65, msgA, 60_010);
+            emitFailedScenario('sc-c1-b', 'Cluster A member 2', 20, 'the payment response status is "APPROVED"', 65, msgA, 60_030);
+            emitFailedScenario('sc-c2-a', 'Cluster B member 1', 30, 'the payment outcome matches "APPROVED"', 73, msgB, 60_050);
+            emitFailedScenario('sc-c2-b', 'Cluster B member 2', 40, 'the payment outcome matches "APPROVED"', 73, msgB, 60_070);
+
+            // Leave run active to inspect disabled primary button styling + Failures details
+            controller.open({ tab: 'failures' });
+            await flushMicrotasks();
+
+            assert.ok(
+                session.panel.webview.html.includes('.btn.primary:disabled {') &&
+                session.panel.webview.html.includes('background: var(--ei-btn2-bg);'),
+                'Disabled primary buttons must switch to neutral disabled background for Light/Dark/HC contrast'
+            );
+
+            const rendered = session.getText();
+            assert.ok(
+                rendered.includes('failed at step 2 (line 12)'),
+                `Expected concrete step index and line in failure subtitle, got: ${rendered.slice(0, 400)}`
+            );
+
+            const clusterChips = session
+                .querySelectorAll('.cluster-chips [data-action="failure-cluster"]')
+                .filter(b => b.getAttribute('data-cluster-id') !== 'all')
+                .map(b => b.textContent.trim());
+            assert.strictEqual(clusterChips.length, 2, `Expected 2 distinct clusters, got ${clusterChips.length}`);
+            assert.notStrictEqual(
+                clusterChips[0],
+                clusterChips[1],
+                `Colliding cluster chips must be visually disambiguated, got: ${JSON.stringify(clusterChips)}`
+            );
+            assert.ok(
+                clusterChips.some(t => t.includes('inspector_steps.py:65')) &&
+                clusterChips.some(t => t.includes('inspector_steps.py:73')),
+                `Expected file:line suffix on colliding cluster chips, got: ${JSON.stringify(clusterChips)}`
+            );
+        } finally {
+            (vscode.window as any).createWebviewPanel = origCreate;
+            controller.dispose();
+            store.dispose();
+        }
+    });
 });

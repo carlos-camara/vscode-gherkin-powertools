@@ -141,9 +141,30 @@ export function getFailuresViewScript(): string {
             chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
         }
         if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
-            chipsHtml += clusters.slice(0, maxInlineClusters).map(cl => {
-                const shortSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
-                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(shortSig) + '</span></button>';
+            const visibleClusters = clusters.slice(0, maxInlineClusters);
+            const sigCounts = new Map();
+            for (const cl of visibleClusters) {
+                const baseSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
+                sigCounts.set(baseSig, (sigCounts.get(baseSig) || 0) + 1);
+            }
+            chipsHtml += visibleClusters.map(cl => {
+                const baseSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
+                let displaySig = baseSig;
+                if ((sigCounts.get(baseSig) || 0) > 1) {
+                    const sampleSc = cl.scenarioIds && cl.scenarioIds.length > 0
+                        ? allFailed.find(s => s.id === cl.scenarioIds[0])
+                        : null;
+                    const sampleFailedStep = sampleSc ? sampleSc.steps.find(st => isFail(st.status)) : null;
+                    const sampleLoc = (sampleFailedStep && sampleFailedStep.error && sampleFailedStep.error.location)
+                        || (sampleSc && sampleSc.error && sampleSc.error.location)
+                        || null;
+                    const suffix = sampleLoc && sampleLoc.displayPath
+                        ? (sampleLoc.displayPath + (sampleLoc.line ? ':' + sampleLoc.line : ''))
+                        : String(cl.fingerprint || cl.id).slice(-5);
+                    const trimmed = cl.signature.length > 34 ? cl.signature.slice(0, 33) + '…' : cl.signature;
+                    displaySig = trimmed + ' · ' + suffix;
+                }
+                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
             }).join('');
             if (hiddenClusters > 0) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
@@ -339,6 +360,16 @@ export function getFailuresViewScript(): string {
                 '</div>' +
               '</div>';
 
+        const failedStepIndex = failedStep ? selected.steps.indexOf(failedStep) : -1;
+        const failedStepLine = failedStep && failedStep.location && failedStep.location.line > 0
+            ? failedStep.location.line
+            : undefined;
+        const failedStepMeta = failedStep
+            ? (failedStepIndex >= 0
+                ? (' · failed at step ' + (failedStepIndex + 1) + (failedStepLine ? ' (line ' + failedStepLine + ')' : ''))
+                : (failedStepLine ? ' · failed at line ' + failedStepLine : ''))
+            : '';
+
         const detailPane = '<div class="section-card" aria-label="Failure details">' +
             '<div class="failure-detail-header">' +
                 '<div style="min-width:0;flex:1 1 260px;">' +
@@ -350,7 +381,7 @@ export function getFailuresViewScript(): string {
                     '<div style="font-size:12px;color:var(--ei-muted);margin-top:4px;">' +
                         esc(selected.featureName) +
                         (typeof selected.durationMs === 'number' ? ' · ' + esc(fmtMs(selected.durationMs)) : '') +
-                        (failedStep ? ' · failed at step' : '') +
+                        esc(failedStepMeta) +
                     '</div>' +
                     (selected.tags && selected.tags.length > 0
                         ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
