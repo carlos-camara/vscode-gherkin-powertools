@@ -28,15 +28,25 @@ export function getOverviewViewScript(): string {
             bannerHtml = '<div class="banner warning" role="status" data-state-kind="unsupported"><div><strong>Restricted Mode:</strong> Test rerun and debug actions are disabled until this workspace is trusted.</div>' +
                 '<button class="btn compact" type="button" data-action="open-manage-trust">Manage Workspace Trust</button></div>';
         }
-        if (run.processError) {
-            const rawProcMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
-                ? run.processError.message.trim().split('\\n')[0]
-                : 'Execution process failed without diagnostic output.';
-            bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Execution process error:</strong> ' + esc(rawProcMsg) + '</div>' +
+        const rawProcMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+            ? run.processError.message.trim().split('\\n')[0]
+            : '';
+        const isGenericProcMsg = !rawProcMsg || /^Execution process failed without diagnostic output\.?$/i.test(rawProcMsg);
+        if (run.processError && (!isGenericProcMsg || !(run.counts && run.counts.errored > 0))) {
+            const displayProcMsg = rawProcMsg || 'Execution process failed without diagnostic output.';
+            bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Execution process error:</strong> ' + esc(displayProcMsg) + '</div>' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                    (failedTotal > 0 ? '<button class="btn compact" type="button" data-action="select-tab" data-tab="failures">' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' : '') +
                     '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
                     '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
                     '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
+                '</div></div>';
+        } else if (run.status === 'errored' && run.counts && run.counts.errored > 0) {
+            const erroredN = run.counts.errored;
+            bannerHtml += '<div class="banner error" role="alert" data-state-kind="process-error"><div><strong>Process / parser error in ' + erroredN + ' scenario' + (erroredN === 1 ? '' : 's') + ':</strong> The runner hit a syntax, hook, or process error outside normal step assertions.</div>' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                    '<button class="btn compact" type="button" data-action="select-tab" data-tab="failures">' + svgIcon('alert', 12) + '<span>Inspect Errors</span></button>' +
+                    '<button class="btn compact" type="button" data-action="toggle-output">' + svgIcon('terminal', 12) + '<span>View Output</span></button>' +
                 '</div></div>';
         } else if (run.status === 'cancelled') {
             const cancelSummary = c.totalSelected > 0

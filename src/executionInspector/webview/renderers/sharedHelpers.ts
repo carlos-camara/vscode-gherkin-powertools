@@ -1211,9 +1211,30 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             { id: 'failures', label: 'Failures', badge: String(failCount), isFail: failCount > 0, title: 'Failures: ' + failCount + ' failed or errored' }
         ];
 
-        const statusPill = run
-            ? '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr(run.status === 'errored' ? 'Test runner process exited with an error before completing scenarios' : ('Execution status: ' + runStatusLabel(run.status))) + '" aria-label="Execution status: ' + escAttr(runStatusLabel(run.status)) + '">' + (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(runStatusLabel(run.status)) + '</span>'
-            : '';
+        let statusPill = '';
+        if (run) {
+            const statusText = runStatusLabel(run.status);
+            const statusInner = (run.isActive ? '<span class="live-dot" aria-hidden="true"></span>' : statusSymbol(run.status)) + ' ' + esc(statusText);
+            if (run.status === 'errored' || run.status === 'failed') {
+                const erroredCount = run.counts && typeof run.counts.errored === 'number' ? run.counts.errored : 0;
+                const procMsg = run.processError && typeof run.processError.message === 'string' && run.processError.message.trim()
+                    ? run.processError.message.trim().split('\\n')[0]
+                    : '';
+                const hasSpecificProcMsg = Boolean(procMsg && !/^Execution process failed without diagnostic output\.?$/i.test(procMsg));
+                const targetAction = failCount > 0 ? ' data-action="select-tab" data-tab="failures"' : ' data-action="toggle-output"';
+                const targetHint = failCount > 0 ? 'Click to inspect in Failures' : 'Click to view Execution Output';
+                const statusTooltip = run.status === 'errored'
+                    ? (hasSpecificProcMsg
+                        ? ('Process Error: ' + formatBoundedTooltip(procMsg) + ' — ' + targetHint)
+                        : (erroredCount > 0
+                            ? ('Process Error: ' + erroredCount + ' scenario' + (erroredCount === 1 ? '' : 's') + ' hit a runner, parser, or hook error outside normal step assertions — ' + targetHint)
+                            : ('Process Error: Test runner process exited with an error before completing scenarios — ' + targetHint)))
+                    : ('Failed: ' + failCount + ' failed scenario' + (failCount === 1 ? '' : 's') + ' — ' + targetHint);
+                statusPill = '<button type="button" class="meta-pill clickable status-' + safeCssToken(run.status) + '"' + targetAction + ' title="' + escAttr(statusTooltip) + '" aria-label="' + escAttr(statusTooltip) + '">' + statusInner + '</button>';
+            } else {
+                statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';
+            }
+        }
 
         const outPressed = snapshot.selection.showOutput ? 'true' : 'false';
 

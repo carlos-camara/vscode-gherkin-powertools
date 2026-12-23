@@ -1578,6 +1578,51 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 clusterChips.some(t => t.includes('inspector_steps.py:73')),
                 `Expected file:line suffix on colliding cluster chips, got: ${JSON.stringify(clusterChips)}`
             );
+
+            // Finish run with an errored scenario -> Process Error pill must be clickable and Overview must explain it
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId: 'polish-run-1',
+                scenario: {
+                    id: 'sc-err-parser',
+                    featureId: `${ws}/broken.feature`,
+                    featureName: 'Broken Feature',
+                    featureUri: `${ws}/broken.feature`,
+                    scenarioId: 'sc-err-parser',
+                    scenarioName: 'Unparseable scenario',
+                    isOutlineExample: false,
+                    tags: [],
+                    line: 5
+                }
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'polish-run-1',
+                scenarioId: 'sc-err-parser',
+                status: 'errored',
+                error: { message: 'ParserError: Failed to parse broken.feature', exceptionType: 'ParserError' },
+                endTime: 60_080
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'polish-run-1', status: 'errored', timestamp: 60_090 });
+            await waitMs(40);
+            await flushMicrotasks();
+
+            session.click('[data-action="select-tab"][data-tab="overview"]');
+            await flushMicrotasks();
+            assert.ok(
+                session.getText().includes('Process / parser error in 1 scenario'),
+                `Overview must explain Process Error when scenarios errored without global processError. Run status=${store.getSelectedRun()?.status}, text=${session.getText().slice(0, 500)}`
+            );
+
+            const statusBtn = session.querySelector('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
+            assert.ok(statusBtn, 'Process Error toolbar pill must be a clickable button');
+            assert.ok(
+                (statusBtn!.getAttribute('title') || '').includes('Click to inspect in Failures'),
+                'Process Error pill tooltip must explain what it means and what clicking does'
+            );
+            session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
+            await flushMicrotasks();
+            assert.strictEqual(store.getSelection().tab, 'failures', 'Clicking Process Error pill must open Failures tab');
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();
