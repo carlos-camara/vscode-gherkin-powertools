@@ -1128,6 +1128,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     transition: border-color 140ms var(--ei-ease);
 }
 .search-input:hover { border-color: var(--ei-hairline-strong); }
+.search-wrap .search-input::-webkit-search-cancel-button,
+.search-wrap .search-input::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+    display: none;
+}
 .search-kbd {
     position: absolute;
     right: 7px;
