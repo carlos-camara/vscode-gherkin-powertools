@@ -431,18 +431,6 @@ export function getOverviewViewScript(): string {
             '</button>';
         };
 
-        const selectedScenarioInRun = snapshot.selection.scenarioId
-            ? run.scenarios.find(s => s.id === snapshot.selection.scenarioId)
-            : null;
-        const mapSelectedHiddenByFilter = Boolean(
-            selectedScenarioInRun &&
-            hasActiveFilter &&
-            !sortedFiltered.some(s => s.id === selectedScenarioInRun.id)
-        );
-        const mapHiddenSelectionBanner = mapSelectedHiddenByFilter
-            ? '<div class="banner warning" role="status" style="margin-bottom:8px;"><div>Selected case <strong>' + esc(formatBoundedCellText(formatScenarioTitle(selectedScenarioInRun), 120)) + '</strong> is hidden by the active Execution Map filter. Selection remains preserved.</div><button class="btn compact" type="button" data-action="reset-map-filters">Reset Filters</button></div>'
-            : '';
-
         let mapBodyHtml = '';
         let mapPaginationHtml = '';
         if (sortedFiltered.length === 0) {
@@ -760,7 +748,6 @@ export function getOverviewViewScript(): string {
                         ).join('') +
                     '</div>' +
                   '</div>' +
-                  mapHiddenSelectionBanner +
                   mapBodyHtml +
                   mapPaginationHtml +
                   inlineTagsHtml
