@@ -1690,6 +1690,69 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 session.panel.webview.html.includes('.btn.stack-frame-lib'),
                 'Stylesheet must differentiate workspace stack frames from library frames'
             );
+
+            // Outline Examples strip in Failures prioritizes failing rows first and shows failed count
+            const outlineRunId = 'polish-outline-run';
+            const outlineUri = `${ws}/scale.feature`;
+            store.applyEvent({
+                type: 'run_started',
+                runId: outlineRunId,
+                name: 'Scale Outline Check',
+                framework: 'Behave',
+                workspaceId: ws,
+                workspaceName: 'polish',
+                mode: 'run',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 12,
+                timestamp: 70_000
+            });
+            for (let row = 1; row <= 12; row++) {
+                const isFailingRow = row === 11 || row === 12;
+                const scId = `${outlineUri}#scenario:5#example:${row}`;
+                store.applyEvent({
+                    type: 'scenario_enqueued',
+                    runId: outlineRunId,
+                    scenario: {
+                        id: scId,
+                        featureId: outlineUri,
+                        featureName: 'Scale',
+                        featureUri: outlineUri,
+                        scenarioId: scId,
+                        scenarioName: 'Batch',
+                        isOutlineExample: true,
+                        exampleLabel: `row=${row}`,
+                        tags: [],
+                        line: 10 + row
+                    }
+                });
+                store.applyEvent({
+                    type: 'scenario_finished',
+                    runId: outlineRunId,
+                    scenarioId: scId,
+                    status: isFailingRow ? 'failed' : 'passed',
+                    durationMs: 2,
+                    error: isFailingRow ? { message: `Row ${row} failed`, exceptionType: 'AssertionError' } : undefined,
+                    endTime: 70_010 + row
+                });
+            }
+            store.applyEvent({ type: 'run_finished', runId: outlineRunId, status: 'failed', timestamp: 70_050 });
+            store.selectRun(outlineRunId);
+            controller.open({ tab: 'failures' });
+            await waitMs(40);
+            await flushMicrotasks();
+
+            const siblingText = session.querySelector('.sibling-strip')?.textContent || '';
+            assert.ok(
+                siblingText.includes('Outline Examples (12 · 2 failed):'),
+                `Expected failed count in sibling strip label, got: ${siblingText}`
+            );
+            const siblingPills = session
+                .querySelectorAll('.sibling-strip .sibling-pill')
+                .map(el => el.textContent.trim());
+            assert.ok(
+                siblingPills[0]?.includes('row=11') && siblingPills[1]?.includes('row=12'),
+                `Expected failing outline rows prioritized first in Failures tab, got: ${JSON.stringify(siblingPills)}`
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();

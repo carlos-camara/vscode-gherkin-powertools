@@ -2299,6 +2299,12 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     gap: 14px;
     align-items: start;
 }
+@media (min-width: 761px) {
+    .failures-layout > aside {
+        position: sticky;
+        top: 0;
+    }
+}
 @media (max-width: 760px) {
     .failures-layout { grid-template-columns: 1fr; }
     .timeline-axis { padding-left: 0; }

@@ -1108,14 +1108,21 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
     function renderSiblingStrip(run, sc, targetTab) {
         const siblings = getOutlineSiblings(run, sc);
         if (siblings.length <= 1) { return ''; }
-        const maxInline = ui.siblingsExpanded ? Math.min(siblings.length, 100) : 10;
-        let visible = siblings.slice(0, maxInline);
+        const failedSiblings = siblings.filter(s => isFail(s.status));
+        const orderedSiblings = targetTab === 'failures' && failedSiblings.length > 0
+            ? failedSiblings.concat(siblings.filter(s => !isFail(s.status)))
+            : siblings;
+        const maxInline = ui.siblingsExpanded ? Math.min(orderedSiblings.length, 100) : 10;
+        let visible = orderedSiblings.slice(0, maxInline);
         if (!visible.some(s => s.id === sc.id)) {
             visible = visible.slice(0, maxInline - 1).concat([sc]);
         }
-        const hiddenCount = Math.max(0, siblings.length - visible.length);
+        const hiddenCount = Math.max(0, orderedSiblings.length - visible.length);
+        const stripSummary = failedSiblings.length > 0
+            ? ('Outline Examples (' + siblings.length + ' · ' + failedSiblings.length + ' failed):')
+            : ('Outline Examples (' + siblings.length + '):');
         return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
-            '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">Outline Examples (' + siblings.length + '):</span>' +
+            '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">' + esc(stripSummary) + '</span>' +
             visible.map(sib =>
                 '<button type="button" class="sibling-pill ' + safeCssToken(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
                     'data-action="' + (targetTab === 'failures' && isFail(sib.status) ? 'open-failure-scenario' : 'open-timeline-scenario') + '" ' +
