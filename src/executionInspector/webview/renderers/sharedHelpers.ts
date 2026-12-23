@@ -1228,8 +1228,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     ? run.processError.message.trim().split('\\n')[0]
                     : '';
                 const hasSpecificProcMsg = Boolean(procMsg && !/^Execution process failed without diagnostic output\.?$/i.test(procMsg));
-                const targetAction = failCount > 0 ? ' data-action="select-tab" data-tab="failures"' : ' data-action="toggle-output"';
-                const targetHint = failCount > 0 ? 'Click to inspect in Failures' : 'Click to view Execution Output';
+                const openFailures = failCount > 0 && activeTab !== 'failures';
+                const targetAction = openFailures ? ' data-action="select-tab" data-tab="failures"' : ' data-action="toggle-output"';
+                const targetHint = openFailures ? 'Click to inspect in Failures' : 'Click to toggle Execution Output';
                 const statusTooltip = run.status === 'errored'
                     ? (hasSpecificProcMsg
                         ? ('Process Error: ' + formatBoundedTooltip(procMsg) + ' — ' + targetHint)

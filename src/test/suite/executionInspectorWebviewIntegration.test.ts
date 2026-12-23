@@ -1671,7 +1671,20 @@ suite('Execution Inspector Webview Integration Suite', () => {
             );
             session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
             await flushMicrotasks();
-            assert.strictEqual(store.getSelection().tab, 'failures', 'Clicking Process Error pill must open Failures tab');
+            assert.strictEqual(store.getSelection().tab, 'failures', 'Clicking Process Error pill from Overview must open Failures tab');
+
+            // Clicking Process Error pill again while already on Failures toggles Execution Output drawer
+            const statusBtnOnFailures = session.querySelector('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
+            assert.ok(
+                (statusBtnOnFailures?.getAttribute('title') || '').includes('Click to toggle Execution Output'),
+                'On Failures tab, Process Error pill tooltip must offer toggling Execution Output'
+            );
+            session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
+            await flushMicrotasks();
+            assert.strictEqual(store.getSelection().showOutput, true, 'Clicking Process Error pill on Failures must open Output drawer');
+            session.click('#ei-toolbar-slot button.meta-pill.clickable.status-errored');
+            await flushMicrotasks();
+            assert.strictEqual(store.getSelection().showOutput, false, 'Second click toggles Output drawer closed');
 
             // Select the errored scenario with "ParserError: Failed to parse broken.feature" -> pill shows ParserError, headline strips duplicate prefix
             session.click('[data-action="open-failure-scenario"][data-scenario-id="sc-err-parser"]');
