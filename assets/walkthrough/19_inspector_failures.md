@@ -6,7 +6,7 @@ Use the **Failures** tab and **Output** drawer to diagnose broken scenarios quic
 
 ## Failures & Bounded Output
 
-- **Clustered Root Causes:** Related failures are grouped automatically so you can inspect shared causes, step trails, assertion details, and clickable stack trace frames.
+- **Clustered Root Causes:** Related failures are grouped automatically with contextual **Runtime Errors** and **Process Errors** filters so you can inspect shared causes, step trails, assertion details, and clickable stack trace frames.
 - **Safe Bounded Output Drawer:** Search complete run output or selected scenario output without persisting sensitive logs to disk. When a run hits process or parser errors, the **Process Error** state links directly to **View Output**, **Diagnose Workspace**, and **Execution Settings**.
 
 ---

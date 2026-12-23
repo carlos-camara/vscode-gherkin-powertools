@@ -178,7 +178,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ## Edit Behave args & Run
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
-- **Where it appears**: Testing Sidebar (Title Menu).
+- **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
 - **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
 - **Result**: Prompts to save non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` (**Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
