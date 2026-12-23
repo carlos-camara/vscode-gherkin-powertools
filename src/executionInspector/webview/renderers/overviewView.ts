@@ -841,9 +841,14 @@ export function getOverviewViewScript(): string {
                         const firstSc = memberScenarios[0];
                         const isInfra = isClusterInfra(cl, memberScenarios);
                         const distinctFeats = Array.from(new Set(memberScenarios.map(s => s.featureName).filter(Boolean)));
-                        const previewNames = memberScenarios.slice(0, 2).map(s => formatScenarioTitle(s));
-                        const moreCount = Math.max(0, memberScenarios.length - previewNames.length);
-                        const affectedSummary = previewNames.join(' · ') + (moreCount > 0 ? ' +' + moreCount + ' more' : '');
+                        const allSameOutline = memberScenarios.length > 1 && firstSc && firstSc.isOutlineExample &&
+                            memberScenarios.every(s => s.isOutlineExample && s.scenarioName === firstSc.scenarioName && s.exampleLabel);
+                        const previewNames = allSameOutline
+                            ? [firstSc.scenarioName + ' (' + memberScenarios.slice(0, 2).map(s => s.exampleLabel).join(', ') + ')']
+                            : memberScenarios.slice(0, 2).map(s => formatScenarioTitle(s));
+                        const moreCount = Math.max(0, memberScenarios.length - Math.min(2, memberScenarios.length));
+                        const affectedCore = previewNames.join(' · ');
+                        const affectedTooltip = memberScenarios.map(s => formatScenarioTitle(s)).join(' · ');
                         const firstFailedStep = firstSc && firstSc.steps ? firstSc.steps.find(st => isFail(st.status)) : null;
                         const firstErr = (firstFailedStep && firstFailedStep.error) || (firstSc && firstSc.error);
                         const errLoc = firstErr && firstErr.location ? firstErr.location : null;
@@ -860,8 +865,13 @@ export function getOverviewViewScript(): string {
                                     '<div class="failure-card-meta" style="margin-top:5px;">' +
                                         (cl.sourceFrame ? '<span>' + esc(cl.sourceFrame) + '</span>' : '') +
                                         (distinctFeats.length > 0 ? '<span>' + (cl.sourceFrame ? '· ' : '') + esc(distinctFeats.slice(0, 2).join(', ') + (distinctFeats.length > 2 ? ' +' + (distinctFeats.length - 2) : '')) + '</span>' : '') +
-                                        (affectedSummary ? '<span style="opacity:0.85;">· ' + esc(affectedSummary) + '</span>' : '') +
                                     '</div>' +
+                                    (affectedCore
+                                        ? '<div class="failure-card-affected" title="' + escAttr(formatBoundedTooltip(affectedTooltip)) + '">' +
+                                            '<span class="failure-card-affected-text">' + esc(affectedCore) + '</span>' +
+                                            (moreCount > 0 ? '<span class="failure-card-more">+' + moreCount + '&nbsp;more</span>' : '') +
+                                          '</div>'
+                                        : '') +
                                 '</span>' +
                             '</button>' +
                             '<div class="failure-card-actions">' +

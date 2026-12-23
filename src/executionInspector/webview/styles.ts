@@ -1809,6 +1809,27 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     color: var(--ei-muted);
     margin-top: 3px;
 }
+.failure-card-affected {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--ei-muted);
+    opacity: 0.88;
+    min-width: 0;
+}
+.failure-card-affected-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+.failure-card-more {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 500;
+}
 .failure-card-step {
     color: var(--ei-fg);
     opacity: 0.88;
