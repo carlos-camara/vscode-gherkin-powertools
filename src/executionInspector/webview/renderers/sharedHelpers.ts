@@ -843,32 +843,45 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
         const samplePill = insights.isFiltered
             ? '<span class="meta-pill" title="Sample size across currently filtered rows">n = ' + insights.totalRows + ' of ' + insights.unfilteredTotalRows + '</span>'
-            : '<span class="meta-pill" title="Sample size across all rows in this Scenario Outline">n = ' + insights.totalRows + '</span>';
+            : '<span class="meta-pill" title="Sample size across all rows in this Scenario Outline">' + insights.totalRows + ' row' + (insights.totalRows === 1 ? '' : 's') + ' · n = ' + insights.totalRows + '</span>';
 
         const missingPill = insights.missingRowCount > 0
             ? '<span class="meta-pill delta-warn" title="' + escAttr(insights.missingRowCount + ' row(s) missing a value for ' + insights.selectedParameter + (insights.emptyValueRowCount > 0 ? ' (' + insights.emptyValueRowCount + ' blank)' : '')) + '">' + insights.missingRowCount + ' missing</span>'
             : '';
 
+        const smallSampleBucketCount = insights.buckets.filter(b => b.isSmallSample).length;
+        const smallSampleLabel = insights.totalRows < 3
+            ? 'Small sample (n < 3)'
+            : ('Small sample (n < 3) on ' + smallSampleBucketCount + ' value' + (smallSampleBucketCount === 1 ? '' : 's'));
         const smallSamplePill = (insights.totalRows > 0 && insights.hasSmallSample)
-            ? '<span class="meta-pill" title="One or more parameter values appear in fewer than 3 rows; treat counts as descriptive only">Small sample (n &lt; 3)</span>'
+            ? '<span class="meta-pill" title="One or more parameter values appear in fewer than 3 rows; treat counts as descriptive only">' + esc(smallSampleLabel) + '</span>'
             : '';
 
         const noticeText = insights.totalRows === 0
             ? 'No Examples rows match the active filter.'
-            : ('Observed outcome counts by ' + insights.selectedParameter + ' across the current row selection (descriptive only, not causal). Click a value to filter rows.');
+            : ('Compare pass/fail rates across ' + insights.selectedParameter + ' values to spot failure patterns — click any card to filter rows (descriptive only, not causal).');
 
         const chipsHtml = visibleBuckets.length > 0
             ? '<div class="outline-param-grid" role="group" aria-label="' + escAttr('Observed counts by ' + insights.selectedParameter) + '">' +
                 visibleBuckets.map(b => {
                     const isActive = Boolean(activeSearchNorm && activeSearchNorm === b.value.trim().toLowerCase());
                     const countBits = [];
-                    if (b.passed > 0) { countBits.push('<span class="param-stat passed">' + b.passed + ' ' + statusSymbol('passed') + '</span>'); }
-                    if (b.failedTotal > 0) { countBits.push('<span class="param-stat failed">' + b.failedTotal + ' ' + statusSymbol('failed') + '</span>'); }
-                    if (b.skipped > 0) { countBits.push('<span class="param-stat skipped">' + b.skipped + ' ' + statusSymbol('skipped') + '</span>'); }
-                    if (b.notExecuted > 0) { countBits.push('<span class="param-stat skipped">' + b.notExecuted + ' ' + statusSymbol('not_executed') + '</span>'); }
-                    if (b.unknown > 0) { countBits.push('<span class="param-stat skipped">' + b.unknown + ' ' + statusSymbol('unknown') + '</span>'); }
-                    if (b.cancelled > 0) { countBits.push('<span class="param-stat skipped">' + b.cancelled + ' ' + statusSymbol('cancelled') + '</span>'); }
-                    if (b.other > 0) { countBits.push('<span class="param-stat skipped">' + b.other + ' other</span>'); }
+                    if (b.failedTotal === b.total && b.total > 0) {
+                        countBits.push('<span class="param-stat failed">' + b.failedTotal + ' failed</span>');
+                    } else if (b.passed === b.total && b.total > 0) {
+                        countBits.push('<span class="param-stat passed">' + b.passed + ' passed</span>');
+                    } else {
+                        if (b.passed > 0) { countBits.push('<span class="param-stat passed">' + b.passed + ' ' + statusSymbol('passed') + '</span>'); }
+                        if (b.failedTotal > 0) { countBits.push('<span class="param-stat failed">' + b.failedTotal + ' ' + statusSymbol('failed') + '</span>'); }
+                        if (b.skipped > 0) { countBits.push('<span class="param-stat skipped">' + b.skipped + ' ' + statusSymbol('skipped') + '</span>'); }
+                        if (b.notExecuted > 0) { countBits.push('<span class="param-stat skipped">' + b.notExecuted + ' ' + statusSymbol('not_executed') + '</span>'); }
+                        if (b.unknown > 0) { countBits.push('<span class="param-stat skipped">' + b.unknown + ' ' + statusSymbol('unknown') + '</span>'); }
+                        if (b.cancelled > 0) { countBits.push('<span class="param-stat skipped">' + b.cancelled + ' ' + statusSymbol('cancelled') + '</span>'); }
+                        if (b.other > 0) { countBits.push('<span class="param-stat skipped">' + b.other + ' other</span>'); }
+                    }
+                    const passPctW = b.total > 0 ? Math.round((b.passed / b.total) * 100) : 0;
+                    const failPctW = b.total > 0 ? Math.round((b.failedTotal / b.total) * 100) : 0;
+                    const rateLabel = b.passRatePercent !== null ? (b.passRatePercent + '% pass') : '0 executed';
                     const rateStr = b.passRatePercent !== null ? (' · ' + b.passRatePercent + '% pass') : '';
                     const chipTitle = formatBoundedTooltip(
                         insights.selectedParameter + ' = ' + b.value +
@@ -882,9 +895,18 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     return '<button type="button" class="outline-param-chip' + (b.failedTotal > 0 ? ' has-failures' : '') + (isActive ? ' active' : '') + '" ' +
                         'data-action="outline-param-filter-value" data-param-value="' + escAttr(b.value) + '" ' +
                         'aria-pressed="' + (isActive ? 'true' : 'false') + '" title="' + escAttr(chipTitle) + '">' +
-                        '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +
-                        '<span class="outline-param-n">n=' + b.total + '</span>' +
-                        '<span class="outline-param-counts">' + countBits.join('') + '</span>' +
+                        '<div class="outline-param-card-top">' +
+                            '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +
+                            '<span class="outline-param-counts">' + countBits.join('') + '</span>' +
+                        '</div>' +
+                        '<div class="outline-param-bar" aria-hidden="true">' +
+                            (passPctW > 0 ? '<span class="outline-param-bar-seg passed" style="width:' + passPctW + '%"></span>' : '') +
+                            (failPctW > 0 ? '<span class="outline-param-bar-seg failed" style="width:' + failPctW + '%"></span>' : '') +
+                        '</div>' +
+                        '<div class="outline-param-card-meta">' +
+                            '<span>' + esc(rateLabel) + '</span>' +
+                            '<span class="outline-param-n">n=' + b.total + '</span>' +
+                        '</div>' +
                     '</button>';
                 }).join('') +
                 (hiddenCount > 0 && !ui.outlineInsightExpanded
@@ -898,6 +920,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return '<div class="outline-param-insights" role="region" aria-label="Scenario Outline parameter breakdown">' +
             '<div class="outline-param-header">' +
                 '<span class="outline-param-title">Parameter Breakdown</span>' +
+                '<span class="outline-param-group-label">Group by</span>' +
                 paramSelectHtml +
                 samplePill +
                 missingPill +

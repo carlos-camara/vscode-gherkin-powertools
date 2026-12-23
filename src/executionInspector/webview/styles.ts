@@ -2101,6 +2101,11 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-weight: 600;
     color: var(--ei-fg);
 }
+.outline-param-group-label {
+    font-size: 11px;
+    color: var(--ei-muted);
+    margin-left: 4px;
+}
 .outline-param-select {
     min-width: 104px;
     max-width: 200px;
@@ -2114,22 +2119,23 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
 .outline-param-grid {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
     margin-top: 8px;
 }
 .outline-param-chip {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 152px;
+    max-width: 240px;
+    padding: 7px 10px;
     border: 1px solid var(--ei-hairline);
-    border-radius: 999px;
+    border-radius: 8px;
     background: var(--ei-bg);
     color: var(--ei-fg);
     font-size: 11.5px;
+    text-align: left;
     cursor: pointer;
-    max-width: 100%;
     transition: background 110ms var(--ei-ease), border-color 110ms var(--ei-ease);
 }
 .outline-param-chip:hover {
@@ -2140,32 +2146,74 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     outline-offset: 2px;
 }
 .outline-param-chip.has-failures {
-    border-color: color-mix(in srgb, var(--ei-failed) 45%, var(--ei-hairline));
+    border-color: color-mix(in srgb, var(--ei-failed) 42%, var(--ei-hairline));
+    background: color-mix(in srgb, var(--ei-failed) 3.5%, var(--ei-bg));
+}
+.outline-param-chip.has-failures:hover {
+    background: color-mix(in srgb, var(--ei-failed) 8%, var(--ei-bg));
 }
 .outline-param-chip.active {
     border-color: var(--ei-focus);
     background: color-mix(in srgb, var(--ei-focus) 14%, var(--ei-bg));
 }
+.outline-param-card-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+}
 .outline-param-val {
     font-family: var(--ei-mono);
     font-weight: 600;
-    overflow-wrap: anywhere;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+.outline-param-bar {
+    display: flex;
+    width: 100%;
+    height: 3.5px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--ei-fg) 10%, transparent);
+}
+.outline-param-bar-seg { height: 100%; }
+.outline-param-bar-seg.passed { background: var(--ei-passed); }
+.outline-param-bar-seg.failed { background: var(--ei-failed); }
+.outline-param-card-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--ei-muted);
+    font-variant-numeric: tabular-nums;
 }
 .outline-param-n {
     font-size: 10.5px;
     color: var(--ei-muted);
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 .outline-param-counts {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    font-size: 11px;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
-.param-stat.passed { color: var(--ei-passed); }
+.param-stat.passed { color: var(--ei-passed); font-weight: 500; }
 .param-stat.failed { color: var(--ei-failed); font-weight: 600; }
 .param-stat.skipped { color: var(--ei-muted); }
 .outline-param-more {
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    min-width: auto;
     color: var(--ei-muted);
     border-style: dashed;
 }
