@@ -591,7 +591,7 @@ export function getOverviewViewScript(): string {
         );
 
         const tags = run.tagBreakdown || [];
-        const maxInlineTags = ui.tagsExpanded ? tags.length : 10;
+        const maxInlineTags = (ui.tagsExpanded || tags.length <= 11) ? tags.length : 10;
         const hiddenTagCount = Math.max(0, tags.length - maxInlineTags);
         const inlineTagsHtml = tags.length > 0
             ? '<div class="map-tags-row" role="group" aria-label="Filter by tag">' +
@@ -613,7 +613,7 @@ export function getOverviewViewScript(): string {
                 }).join('') +
                 (hiddenTagCount > 0
                     ? '<button type="button" class="tag-pill tag-chip-btn" data-action="toggle-tags-expand">+' + hiddenTagCount + ' more</button>'
-                    : (tags.length > 10 ? '<button type="button" class="tag-pill tag-chip-btn" data-action="toggle-tags-expand">Show less</button>' : '')) +
+                    : (tags.length > 11 ? '<button type="button" class="tag-pill tag-chip-btn" data-action="toggle-tags-expand">Show less</button>' : '')) +
               '</div>'
             : '';
 

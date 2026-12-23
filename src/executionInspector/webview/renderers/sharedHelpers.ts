@@ -1114,7 +1114,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const orderedSiblings = targetTab === 'failures' && failedSiblings.length > 0
             ? failedSiblings.concat(siblings.filter(s => !isFail(s.status)))
             : siblings;
-        const maxInline = ui.siblingsExpanded ? Math.min(orderedSiblings.length, 100) : 10;
+        const maxInline = ui.siblingsExpanded
+            ? Math.min(orderedSiblings.length, 100)
+            : (orderedSiblings.length <= 11 ? orderedSiblings.length : 10);
         let visible = orderedSiblings.slice(0, maxInline);
         if (!visible.some(s => s.id === sc.id)) {
             visible = visible.slice(0, maxInline - 1).concat([sc]);
@@ -1136,7 +1138,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">+' + hiddenCount + ' more</button>'
                 : (ui.siblingsExpanded && hiddenCount > 0
                     ? '<span style="font-size:11px;color:var(--ei-muted);margin-left:4px;">+' + hiddenCount + ' more in Scenario Outline Results table</span><button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>'
-                    : (siblings.length > 10 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : ''))) +
+                    : (siblings.length > 11 ? '<button type="button" class="sibling-pill" data-action="toggle-siblings-expand">Show less</button>' : ''))) +
         '</div>';
     }
 

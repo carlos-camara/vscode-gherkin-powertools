@@ -135,7 +135,7 @@ export function getFailuresViewScript(): string {
 
         // Similar Failure Cluster Filter Bar with pinned right action
         const erroredOnlyCount = allFailed.filter(s => s.status === 'errored').length;
-        const maxInlineClusters = ui.clustersExpanded ? clusters.length : 5;
+        const maxInlineClusters = (ui.clustersExpanded || clusters.length <= 6) ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
         let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
         if (erroredOnlyCount > 0 && (erroredOnlyCount < allFailed.length || ui.erroredOnly)) {
@@ -172,7 +172,7 @@ export function getFailuresViewScript(): string {
             }).join('');
             if (hiddenClusters > 0) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
-            } else if (clusters.length > 5) {
+            } else if (clusters.length > 6) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">Show less</button>';
             }
         }
