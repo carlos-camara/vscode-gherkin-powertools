@@ -138,7 +138,11 @@ export function getFailuresViewScript(): string {
         const erroredOnlyCount = erroredScenarios.length;
         const hasProcessOrHookError = Boolean(
             run.processError ||
-            erroredScenarios.some(s => (s.error && s.error.isHookOrProcessError) || !s.steps || s.steps.length === 0)
+            erroredScenarios.some(s =>
+                !s.steps ||
+                s.steps.length === 0 ||
+                s.steps.some(st => st.isHook && isFail(st.status))
+            )
         );
         const erroredChipLabel = hasProcessOrHookError ? 'Process Errors' : 'Runtime Errors';
         const erroredChipTitle = hasProcessOrHookError
