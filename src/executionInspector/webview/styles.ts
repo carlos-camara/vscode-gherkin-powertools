@@ -2408,6 +2408,14 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     font-variant-numeric: tabular-nums;
 }
 .chip.active .cluster-count { color: inherit; }
+.cluster-divider {
+    display: inline-block;
+    width: 1px;
+    height: 18px;
+    background: var(--ei-hairline-strong);
+    margin: 0 3px;
+    align-self: center;
+}
 @media (max-width: 720px) {
     .failures-top-bar { flex-direction: column; align-items: stretch; }
     .failures-top-actions { justify-content: flex-end; }

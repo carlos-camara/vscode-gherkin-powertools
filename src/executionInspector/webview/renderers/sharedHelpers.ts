@@ -463,7 +463,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             if (!q) { return true; }
             const failedSt = (sc.steps || []).find(st => isFail(st.status));
             const errText = ((failedSt && failedSt.error && failedSt.error.message) || (sc.error && sc.error.message) || '');
-            const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + ' ' + errText).toLowerCase();
+            const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
+            const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr + ' ' + errText).toLowerCase();
             return hay.includes(q);
         });
     }

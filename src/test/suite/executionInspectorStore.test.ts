@@ -97,8 +97,19 @@ suite('Execution Inspector Store & Models Test Suite', () => {
         const diff2 = extractStructuredAssertionDiff('Expected: "active"\nActual: "suspended"');
         assert.deepStrictEqual(diff2, { expected: '"active"', actual: '"suspended"' });
 
+        const diff3 = extractStructuredAssertionDiff("ASSERT FAILED: Expected payment status 'APPROVED' but got 'DECLINED'");
+        assert.deepStrictEqual(diff3, { expected: "'APPROVED'", actual: "'DECLINED'" });
+
+        const diff4 = extractStructuredAssertionDiff("ASSERT FAILED: Checkout mismatch for user 'alice': expected 999.99, got 15.0");
+        assert.deepStrictEqual(diff4, { expected: '999.99', actual: '15.0' });
+
         const ambiguous = extractStructuredAssertionDiff('Something went wrong during checkout');
         assert.strictEqual(ambiguous, undefined);
+        assert.strictEqual(
+            extractStructuredAssertionDiff('Expected user to login but got error page'),
+            undefined,
+            'Unquoted prose must not fabricate expected/actual values'
+        );
 
         assert.strictEqual(extractExceptionType('Traceback...\nValueError: invalid token'), 'ValueError');
     });

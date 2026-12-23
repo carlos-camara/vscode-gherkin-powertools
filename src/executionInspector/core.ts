@@ -1374,6 +1374,24 @@ export function extractStructuredAssertionDiff(errorText: string): { expected: s
         }
     }
 
+    // Pattern 3: Natural single-line "Expected [label] <expected>[,] (but )?(got|received|was|found) <actual>"
+    // Restricted to explicit quoted values or scalar literals so arbitrary prose is never misparsed.
+    const quotedVal = `(?:'[^'\\r\\n]{1,120}'|"[^"\\r\\n]{1,120}")`;
+    const scalarVal = `(?:true|false|null|none|undefined|-?\\d+(?:\\.\\d+)?)`;
+    const valueAtom = `(?:${quotedVal}|${scalarVal})`;
+    const naturalRe = new RegExp(
+        `\\bexpected\\b(?:\\s+[a-zA-Z0-9_.-]+){0,4}?\\s+(${valueAtom})\\s*(?:,\\s*|\\s+)(?:but\\s+)?(?:got|received|was|found)\\s+(${valueAtom})(?=[\\s.,;)]|$)`,
+        'i'
+    );
+    const naturalMatch = errorText.match(naturalRe);
+    if (naturalMatch) {
+        const expected = naturalMatch[1].trim();
+        const actual = naturalMatch[2].trim();
+        if (expected.length > 0 && actual.length > 0 && expected !== actual) {
+            return { expected, actual };
+        }
+    }
+
     return undefined;
 }
 

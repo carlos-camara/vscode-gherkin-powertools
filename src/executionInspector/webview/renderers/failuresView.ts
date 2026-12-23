@@ -134,12 +134,21 @@ export function getFailuresViewScript(): string {
                     : 'Rerun all failed scenarios'));
 
         // Similar Failure Cluster Filter Bar with pinned right action
-        const erroredOnlyCount = allFailed.filter(s => s.status === 'errored').length;
+        const erroredScenarios = allFailed.filter(s => s.status === 'errored');
+        const erroredOnlyCount = erroredScenarios.length;
+        const hasProcessOrHookError = Boolean(
+            run.processError ||
+            erroredScenarios.some(s => (s.error && s.error.isHookOrProcessError) || !s.steps || s.steps.length === 0)
+        );
+        const erroredChipLabel = hasProcessOrHookError ? 'Process Errors' : 'Runtime Errors';
+        const erroredChipTitle = hasProcessOrHookError
+            ? 'Filter to runner, parser, and hook errors (excluding normal step assertion failures)'
+            : 'Filter to runtime step exceptions such as RuntimeError or TimeoutError (excluding assertion failures)';
         const maxInlineClusters = (ui.clustersExpanded || clusters.length <= 6) ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
         let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
         if (erroredOnlyCount > 0 && (erroredOnlyCount < allFailed.length || ui.erroredOnly)) {
-            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" data-action="toggle-errored-only" title="Filter to runner, parser, and hook errors (excluding normal step assertion failures)">Process Errors (' + erroredOnlyCount + ')</button>';
+            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" data-action="toggle-errored-only" title="' + escAttr(erroredChipTitle) + '"><span class="chip-dot failed" aria-hidden="true"></span><span>' + esc(erroredChipLabel + ' (' + erroredOnlyCount + ')') + '</span></button>';
         }
         if (regressionIds.size > 0) {
             chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
@@ -147,25 +156,44 @@ export function getFailuresViewScript(): string {
         if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
             const visibleClusters = clusters.slice(0, maxInlineClusters);
             const sigCounts = new Map();
+            const sigPaths = new Map();
+            const clusterSampleLoc = new Map();
             for (const cl of visibleClusters) {
                 const baseSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
                 sigCounts.set(baseSig, (sigCounts.get(baseSig) || 0) + 1);
+                const sampleSc = cl.scenarioIds && cl.scenarioIds.length > 0
+                    ? allFailed.find(s => s.id === cl.scenarioIds[0])
+                    : null;
+                const sampleFailedStep = sampleSc ? sampleSc.steps.find(st => isFail(st.status)) : null;
+                const sampleLoc = (sampleFailedStep && sampleFailedStep.error && sampleFailedStep.error.location)
+                    || (sampleSc && sampleSc.error && sampleSc.error.location)
+                    || null;
+                clusterSampleLoc.set(cl.id, sampleLoc);
+                if (sampleLoc && sampleLoc.displayPath) {
+                    if (!sigPaths.has(baseSig)) { sigPaths.set(baseSig, new Set()); }
+                    sigPaths.get(baseSig).add(sampleLoc.displayPath);
+                }
             }
+            chipsHtml += '<span class="cluster-divider" aria-hidden="true"></span>';
             chipsHtml += visibleClusters.map(cl => {
                 const baseSig = cl.signature.length > 52 ? cl.signature.slice(0, 51) + '…' : cl.signature;
                 let displaySig = baseSig;
                 if ((sigCounts.get(baseSig) || 0) > 1) {
-                    const sampleSc = cl.scenarioIds && cl.scenarioIds.length > 0
-                        ? allFailed.find(s => s.id === cl.scenarioIds[0])
-                        : null;
-                    const sampleFailedStep = sampleSc ? sampleSc.steps.find(st => isFail(st.status)) : null;
-                    const sampleLoc = (sampleFailedStep && sampleFailedStep.error && sampleFailedStep.error.location)
-                        || (sampleSc && sampleSc.error && sampleSc.error.location)
-                        || null;
+                    const sampleLoc = clusterSampleLoc.get(cl.id) || null;
+                    const pathsForSig = sigPaths.get(baseSig);
+                    const sameLongFile = Boolean(
+                        sampleLoc &&
+                        sampleLoc.displayPath &&
+                        sampleLoc.line &&
+                        sampleLoc.displayPath.length > 24 &&
+                        pathsForSig &&
+                        pathsForSig.size === 1
+                    );
                     const suffix = sampleLoc && sampleLoc.displayPath
-                        ? (sampleLoc.displayPath + (sampleLoc.line ? ':' + sampleLoc.line : ''))
+                        ? (sameLongFile ? ('L' + sampleLoc.line) : (sampleLoc.displayPath + (sampleLoc.line ? ':' + sampleLoc.line : '')))
                         : String(cl.fingerprint || cl.id).slice(-5);
-                    const trimmed = cl.signature.length > 34 ? cl.signature.slice(0, 33) + '…' : cl.signature;
+                    const maxMsgLen = sameLongFile ? 44 : 34;
+                    const trimmed = cl.signature.length > maxMsgLen ? cl.signature.slice(0, maxMsgLen - 1) + '…' : cl.signature;
                     displaySig = trimmed + ' · ' + suffix;
                 }
                 return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
@@ -291,6 +319,13 @@ export function getFailuresViewScript(): string {
             }
         }
 
+        const cleanErrLines = cleanErrMsg ? cleanErrMsg.split('\\n').map(l => l.trim()).filter(Boolean) : [];
+        const hasExtraErrorDetail = cleanErrLines.some(line =>
+            line !== errHeadline &&
+            line !== displayErrHeadline &&
+            !(selected.steps.length > 0 && /^Step:\\s*/i.test(line))
+        );
+
         const errorCalloutHtml = activeError
             ? '<div class="failure-error-callout">' +
                 '<div class="failure-error-head">' +
@@ -301,7 +336,7 @@ export function getFailuresViewScript(): string {
                     '</div>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Error message" data-text="' + esc(cleanErrMsg || activeError.message) + '">' + svgIcon('copy', 12) + '<span>Copy</span></button>' +
                 '</div>' +
-                (cleanErrMsg && cleanErrMsg !== errHeadline && cleanErrMsg !== displayErrHeadline
+                (hasExtraErrorDetail
                     ? '<pre class="failure-error-pre">' + esc(cleanErrMsg) + '</pre>'
                     : '') +
               '</div>'
@@ -362,7 +397,7 @@ export function getFailuresViewScript(): string {
                 '<div class="step-trail">' + selected.steps.map(st => {
                     const note = (st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled')
                         ? statusLabel(st.status)
-                        : fmtMs(st.durationMs);
+                        : fmtPerfMs(st.durationMs);
                     return '<button type="button" class="step-seq-row ' + safeCssToken(st.status) + '" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(selected.id) + '" data-step-id="' + escAttr(st.id) + '">' +
                         '<span>' + renderStepMarkup(st) + '</span>' +
                         '<span style="font-family:var(--ei-mono);font-size:11px;color:var(--ei-muted);">' + esc(note) + '</span>' +
@@ -409,7 +444,10 @@ export function getFailuresViewScript(): string {
                         esc(failedStepMeta) +
                     '</div>' +
                     (selected.tags && selected.tags.length > 0
-                        ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => '<span class="tag-pill">' + esc(t) + '</span>').join('') + '</div>'
+                        ? '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">' + selected.tags.map(t => {
+                            const isActiveTag = (ui.failureSearch || '').trim().toLowerCase() === t.toLowerCase();
+                            return '<button type="button" class="tag-pill tag-chip-btn' + (isActiveTag ? ' active' : '') + '" aria-pressed="' + (isActiveTag ? 'true' : 'false') + '" data-action="filter-failure-tag" data-tag="' + escAttr(t) + '" title="' + escAttr(isActiveTag ? ('Clear ' + t + ' filter') : ('Filter failures by ' + t)) + '">' + esc(t) + '</button>';
+                        }).join('') + '</div>'
                         : '') +
                 '</div>' +
                 '<div class="failure-detail-actions">' +

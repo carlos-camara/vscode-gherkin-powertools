@@ -750,6 +750,13 @@ export function getOutputAndEventsScript(): string {
                 render({ onlySlot: 'main' });
                 break;
             }
+            case 'filter-failure-tag': {
+                const tag = target.getAttribute('data-tag') || '';
+                ui.failureSearch = ((ui.failureSearch || '').trim().toLowerCase() === tag.toLowerCase()) ? '' : tag;
+                ui.failurePage = 1;
+                render({ onlySlot: 'main' });
+                break;
+            }
             case 'clear-timeline-search': {
                 ui.timelineSearch = '';
                 render();
