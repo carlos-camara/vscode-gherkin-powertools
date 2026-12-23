@@ -1145,9 +1145,9 @@ suite('Execution Inspector Sidebar, Webview & Security Test Suite', () => {
             new Function(scriptMatch[1]);
         }, 'Webview script must parse cleanly');
 
-        assert.ok(html.includes("med ' + fmtPerfMs"), 'Total Cost chart must show median');
-        assert.ok(html.includes("p95 ' + fmtPerfMs"), 'Total Cost chart must show P95');
-        assert.ok(html.includes("max ' + fmtPerfMs"), 'Total Cost chart must show max');
+        assert.ok(html.includes('fmtPerfMs(st.medianDurationMs)') && html.includes("'med ' + medStr"), 'Total Cost chart must show median');
+        assert.ok(html.includes('fmtPerfMs(st.p95DurationMs)') && html.includes("'p95 ' + p95Str"), 'Total Cost chart must show P95');
+        assert.ok(html.includes('fmtPerfMs(st.maxDurationMs)') && html.includes("'max ' + maxStr"), 'Total Cost chart must show max');
         assert.ok(html.includes('missing'), 'Total Cost chart must disclose missing durations');
         assert.ok(html.includes('Unresolved'), 'Total Cost chart must badge unresolved steps separately');
         assert.ok(html.includes('Ambiguous'), 'Total Cost chart must badge ambiguous steps separately');

@@ -202,7 +202,13 @@ suite('Responsive & Split Editor Layout Validation Suite', () => {
         assert.ok(dashboardHtml.includes('overflow-x: hidden;'), 'Dashboard body must suppress page-level horizontal overflow');
         assert.ok(dashboardHtml.includes('.rec-explanation {') && dashboardHtml.includes('overflow-wrap: anywhere;'));
         assert.ok(dashboardHtml.includes('.rec-fix {') && dashboardHtml.includes('overflow-wrap: anywhere;'));
-        assert.ok(dashboardHtml.includes('.inner-item { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }'));
+        const innerItemCss = dashboardHtml.match(/\.inner-item\s*\{[^}]*\}/)?.[0] || '';
+        assert.ok(
+            innerItemCss.includes('min-width: 0;') &&
+            innerItemCss.includes('overflow-wrap: anywhere;') &&
+            innerItemCss.includes('word-break: break-word;'),
+            `Dashboard .inner-item must wrap unbroken tokens safely, got: ${innerItemCss}`
+        );
         assert.ok(dashboardHtml.includes('display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;'));
         assert.ok(snapshot.selectedRun && snapshot.selectedRun.isActive === true);
     });
