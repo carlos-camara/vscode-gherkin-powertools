@@ -796,25 +796,122 @@ export function getDashboardHtml(
         }
 
         .search-container {
-            position: relative;
-            margin-bottom: 48px;
-            animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.05s;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 16px;
         }
-
+        .search-input-wrap {
+            position: relative;
+            flex: 1 1 260px;
+            min-width: 200px;
+        }
         .spotlight-search {
             width: 100%;
-            padding: 16px 20px;
-            font-size: 1.05rem;
+            padding: 10px 36px 10px 14px;
+            font-size: 0.95rem;
             font-family: var(--gpt-font-family);
             border: 1px solid var(--gpt-input-border);
-            border-radius: var(--radius-lg);
+            border-radius: var(--radius-md);
             background: var(--gpt-input-bg);
             color: var(--gpt-input-fg);
             box-shadow: var(--shadow-sm);
             transition: border-color 0.2s var(--gpt-ease), background 0.2s var(--gpt-ease), box-shadow 0.2s var(--gpt-ease);
             box-sizing: border-box;
-            -webkit-backdrop-filter: blur(20px);
-            backdrop-filter: blur(20px);
+        }
+        .search-clear-btn {
+            position: absolute;
+            right: 8px;
+            top: 50%;
+            transform: translateY(-50%);
+            width: 20px;
+            height: 20px;
+            border-radius: 999px;
+            border: none;
+            background: color-mix(in srgb, var(--gpt-fg) 14%, transparent);
+            color: var(--gpt-fg);
+            font-size: 13px;
+            line-height: 1;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            padding: 0;
+        }
+        .search-clear-btn:hover {
+            background: color-mix(in srgb, var(--gpt-fg) 24%, transparent);
+        }
+        .filter-file-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            flex: 0 1 auto;
+        }
+        .filter-file-select {
+            background: var(--vscode-dropdown-background);
+            color: var(--vscode-dropdown-foreground);
+            border: 1px solid var(--vscode-dropdown-border);
+            padding: 9px 10px;
+            border-radius: var(--radius-md);
+            font-family: inherit;
+            font-size: 0.9rem;
+            cursor: pointer;
+            max-width: 240px;
+        }
+        .filter-reset-btn {
+            background: var(--gpt-btn2-bg, rgba(128, 128, 128, 0.16));
+            color: var(--gpt-fg);
+            border: 1px solid var(--glass-border);
+            border-radius: var(--radius-md);
+            padding: 8px 12px;
+            font-family: inherit;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .filter-reset-btn:hover {
+            background: var(--gpt-btn2-hover, rgba(128, 128, 128, 0.26));
+        }
+        .score-details {
+            margin-top: 12px;
+            width: 100%;
+            text-align: left;
+            background: rgba(128, 128, 128, 0.05);
+            border: 1px solid transparent;
+            font-size: 12.5px;
+            border-radius: 8px;
+            padding: 6px 10px;
+            box-sizing: border-box;
+        }
+        .score-details:hover {
+            border-color: var(--glass-border);
+        }
+        .score-details > summary {
+            font-weight: 500;
+            font-size: 12px;
+            color: var(--text-secondary);
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            cursor: pointer;
+        }
+        .score-details > summary::-webkit-details-marker { display: none; }
+        .score-details > summary::before {
+            content: '▸';
+            font-size: 11px;
+            transition: transform 0.15s ease;
+        }
+        .score-details[open] > summary::before {
+            transform: rotate(90deg);
+        }
+        .score-details-body {
+            margin-top: 8px;
+            color: var(--text-secondary);
+            line-height: 1.6;
         }
 
         .spotlight-search::placeholder {
@@ -1108,6 +1205,23 @@ export function getDashboardHtml(
             border-bottom: 1px solid var(--glass-border);
         }
         .leaderboard-item:last-child { border-bottom: none; }
+        .leaderboard-item-btn {
+            width: 100%;
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid var(--glass-border);
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
+            cursor: pointer;
+            border-radius: 6px;
+            padding: 10px 6px;
+            transition: background 0.15s var(--gpt-ease);
+        }
+        .leaderboard-item-btn:hover {
+            background: var(--gpt-hover);
+        }
+        .leaderboard-item-btn:last-child { border-bottom: none; }
         .leaderboard-rank {
             font-size: 0.9rem; font-weight: 600; width: 24px; height: 24px;
             background: rgba(128,128,128,0.08); border-radius: 6px;
@@ -1127,50 +1241,52 @@ export function getDashboardHtml(
         .list-item { padding: 10px 12px; border-bottom: 1px solid var(--glass-border); display: flex; justify-content: space-between; align-items: center; }
         .list-item:last-child { border-bottom: none; }
 
-        /* Bento Box Grid */
+        /* Compact Overview Stats Strip */
         .bento-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-            gap: 16px;
-            margin-bottom: 32px;
+            grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+            gap: 12px;
+            margin-top: -28px;
+            margin-bottom: 36px;
         }
         .bento-card {
-            background: rgba(128,128,128,0.03);
+            background: var(--bg-surface);
             border: 1px solid var(--glass-border);
-            border-radius: var(--radius-lg);
-            padding: 20px;
+            border-radius: var(--radius-md);
+            padding: 14px 16px;
             display: flex;
             flex-direction: column;
-            justify-content: flex-end;
+            justify-content: center;
             position: relative;
             overflow: hidden;
-            transition: all 0.2s ease;
-            aspect-ratio: 1;
+            transition: background 0.2s ease, border-color 0.2s ease;
+            min-height: 72px;
         }
         .bento-card:hover {
-            background: rgba(128,128,128,0.05);
+            background: var(--gpt-hover);
         }
         .bento-value {
-            font-size: 2.8rem;
+            font-size: 1.75rem;
             font-weight: 700;
-            letter-spacing: -0.03em;
-            line-height: 1;
-            margin-bottom: 6px;
+            letter-spacing: -0.02em;
+            line-height: 1.1;
+            margin-bottom: 4px;
             color: var(--text-primary);
+            font-variant-numeric: tabular-nums;
             z-index: 1;
         }
         .bento-label {
-            font-size: 0.9rem;
+            font-size: 0.8rem;
             font-weight: 500;
             color: var(--text-secondary);
             z-index: 1;
         }
         .bento-icon {
             position: absolute;
-            right: -10px;
-            bottom: -15px;
-            font-size: 5rem;
-            opacity: 0.04;
+            right: 8px;
+            bottom: 4px;
+            font-size: 2.2rem;
+            opacity: 0.08;
             z-index: 0;
             pointer-events: none;
             line-height: 1;
@@ -1448,16 +1564,32 @@ export function getDashboardHtml(
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
             const featureFilter = document.getElementById('feature-filter');
             const uri = featureFilter ? featureFilter.value : '';
+            const clearSearchBtn = document.getElementById('search-clear-btn');
+            const clearAllBtn = document.getElementById('clear-all-filters-btn');
+            if (clearSearchBtn) { clearSearchBtn.style.display = query.length > 0 ? 'inline-flex' : 'none'; }
+            if (clearAllBtn) { clearAllBtn.style.display = (query.length > 0 || uri.length > 0) ? 'inline-flex' : 'none'; }
 
             const cards = document.querySelectorAll('.rec-card');
-            const hideOnSearch = document.querySelectorAll('.hide-on-search');
 
             if (query.length > 0) {
-                hideOnSearch.forEach(el => el.style.display = 'none');
                 document.querySelectorAll('.inner-item').forEach(el => el.style.display = 'flex');
                 document.querySelectorAll('.load-more-inner-btn').forEach(el => el.style.display = 'none');
             } else {
-                hideOnSearch.forEach(el => el.style.display = '');
+                document.querySelectorAll('.inner-items-container').forEach(container => {
+                    const innerItems = Array.from(container.querySelectorAll('.inner-item'));
+                    const limit = parseInt(container.getAttribute('data-visible') || '10', 10);
+                    innerItems.forEach((el, idx) => { el.style.display = idx < limit ? 'flex' : 'none'; });
+                    const moreBtn = container.nextElementSibling;
+                    if (moreBtn && moreBtn.classList.contains('load-more-inner-btn')) {
+                        const hidden = innerItems.length - limit;
+                        if (hidden > 0) {
+                            moreBtn.textContent = 'Show more (' + hidden + ' hidden)';
+                            moreBtn.style.display = '';
+                        } else {
+                            moreBtn.style.display = 'none';
+                        }
+                    }
+                });
             }
 
             let isTagSearch = query.startsWith('@');
@@ -1474,10 +1606,11 @@ export function getDashboardHtml(
                 }
                 renderTopTags(null);
             } else {
-                renderTopTags(null); // Do not filter top tags by text query
+                renderTopTags(null);
             }
 
             const typeCounts = {};
+            let visibleCardCount = 0;
 
             cards.forEach(card => {
                 const title = card.querySelector('.rec-title').textContent.toLowerCase();
@@ -1490,6 +1623,7 @@ export function getDashboardHtml(
 
                 if (containers.length > 0) {
                     containers.forEach(container => {
+                        if (container.classList.contains('inner-items-container')) { return; }
                         const items = Array.from(container.querySelectorAll('.filterable-item'));
                         let matchCount = 0;
                         let itemTotal = 0;
@@ -1577,6 +1711,7 @@ export function getDashboardHtml(
                 }
 
                 if (card.style.display !== 'none') {
+                    visibleCardCount++;
                     const cardType = card.getAttribute('data-type');
                     if (cardType) {
                         typeCounts[cardType] = (typeCounts[cardType] || 0) + totalCardItems;
@@ -1584,13 +1719,38 @@ export function getDashboardHtml(
                 }
             });
 
+            const apHeader = document.getElementById('antipatterns-header');
+            if (apHeader && typeof recommendationCount === 'number') {
+                const isAnyFilter = query.length > 0 || uri.length > 0;
+                apHeader.textContent = isAnyFilter
+                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + recommendationCount + ')')
+                    : ('Actionable Anti-patterns (' + recommendationCount + ')');
+            }
+            const emptyFilterEl = document.getElementById('rec-empty-filter-state');
+            if (emptyFilterEl) {
+                emptyFilterEl.style.display = (cards.length > 0 && visibleCardCount === 0) ? '' : 'none';
+            }
+
             document.querySelectorAll('.anti-pattern-badge').forEach(badge => {
                 const type = badge.getAttribute('data-type');
                 const countSpan = badge.querySelector('.badge-count');
                 if (type && countSpan) {
                     const newCount = typeCounts[type] || 0;
                     countSpan.textContent = newCount;
-                    if (newCount === 0) {
+                    const isPressed = query.length > 0 && query === type.toLowerCase();
+                    badge.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+                    if (isPressed) {
+                        badge.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
+                        badge.style.border = '1px solid transparent';
+                        badge.style.background = 'var(--vscode-button-background)';
+                        badge.style.color = 'var(--vscode-button-foreground)';
+                    } else {
+                        badge.style.boxShadow = '';
+                        badge.style.border = '1px solid var(--glass-border)';
+                        badge.style.background = 'rgba(128,128,128,0.15)';
+                        badge.style.color = '';
+                    }
+                    if (newCount === 0 && !isPressed) {
                         badge.style.display = 'none';
                     } else {
                         badge.style.display = 'inline-flex';
@@ -1638,9 +1798,16 @@ export function getDashboardHtml(
             filteredTags.forEach((t, i) => {
                 const safeCount = typeof t.count === 'number' && Number.isFinite(t.count) && t.count >= 0 ? Math.floor(t.count) : 0;
                 const barWidth = Math.max(0, Math.min(100, (safeCount / max) * 100));
+                const tagNameStr = t && t.name !== undefined && t.name !== null ? String(t.name) : '';
 
-                const item = document.createElement('div');
-                item.className = 'leaderboard-item';
+                const item = document.createElement('button');
+                item.className = 'leaderboard-item leaderboard-item-btn';
+                if (typeof item.setAttribute === 'function') {
+                    item.setAttribute('type', 'button');
+                    item.setAttribute('data-action', 'filter-tag');
+                    item.setAttribute('data-tag', tagNameStr);
+                    item.setAttribute('title', 'Filter anti-patterns by ' + tagNameStr);
+                }
 
                 const rankEl = document.createElement('div');
                 rankEl.className = 'leaderboard-rank';
@@ -1663,7 +1830,7 @@ export function getDashboardHtml(
                 nameEl.style.overflow = 'hidden';
                 nameEl.style.textOverflow = 'ellipsis';
                 nameEl.style.fontWeight = '500';
-                nameEl.textContent = t && t.name !== undefined && t.name !== null ? String(t.name) : '';
+                nameEl.textContent = tagNameStr;
 
                 const countEl = document.createElement('span');
                 countEl.className = 'badge';
@@ -1692,23 +1859,26 @@ export function getDashboardHtml(
         }
 
         function filterByTag(tagName) {
-            const input = document.querySelector('.spotlight-search');
+            const input = document.getElementById('search-input');
             if (input) {
-                const searchContainer = document.querySelector('.search-container');
-                const scrollBefore = searchContainer ? searchContainer.getBoundingClientRect().top : 0;
-
-                if (input.value === tagName) {
-                    input.value = ''; // Toggle off
-                } else {
-                    input.value = tagName; // Toggle on
-                }
+                const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
+                input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
                 applyFilters();
-
-                if (searchContainer) {
-                    const scrollAfter = searchContainer.getBoundingClientRect().top;
-                    window.scrollBy(0, scrollAfter - scrollBefore);
+                persistDashboardViewState();
+                const apHeader = document.getElementById('antipatterns-header');
+                if (apHeader && typeof apHeader.scrollIntoView === 'function') {
+                    apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
                 }
             }
+        }
+        function clearAllDashboardFilters() {
+            const searchInput = document.getElementById('search-input');
+            const featureFilter = document.getElementById('feature-filter');
+            if (searchInput) { searchInput.value = ''; }
+            if (featureFilter) { featureFilter.value = ''; }
+            applyFilters();
+            persistDashboardViewState();
+            announceDashboardStatus('Cleared all dashboard filters');
         }
         function showMoreItems(btn) {
             const container = btn.previousElementSibling;
@@ -1824,6 +1994,22 @@ export function getDashboardHtml(
                     e.preventDefault();
                     const type = target.getAttribute('data-type') || '';
                     filterByType(type, target);
+                } else if (action === 'filter-tag') {
+                    e.preventDefault();
+                    const tag = target.getAttribute('data-tag') || '';
+                    if (tag) { filterByTag(tag); }
+                } else if (action === 'clear-search') {
+                    e.preventDefault();
+                    const searchInput = document.getElementById('search-input');
+                    if (searchInput) {
+                        searchInput.value = '';
+                        searchInput.focus();
+                    }
+                    applyFilters();
+                    persistDashboardViewState();
+                } else if (action === 'clear-filters') {
+                    e.preventDefault();
+                    clearAllDashboardFilters();
                 } else if (action === 'auto-fix') {
                     e.preventDefault();
                     const ruleId = target.getAttribute('data-rule-id') || '';
@@ -1865,10 +2051,6 @@ export function getDashboardHtml(
     </header>
 
     <main id="dashboard-main" tabindex="-1">
-    <div class="search-container" role="search">
-        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, or anti-patterns...">
-    </div>
-
     <div class="hide-on-search">
         <div class="scores-grid">
         <div class="score-card premium-card health">
@@ -1877,6 +2059,13 @@ export function getDashboardHtml(
                 ${metrics.scores.health}%
             </div>
             ${renderDelta(metrics.scores.health, prevSnapshot?.health, prevSnapshot?.timestamp)}
+            <details class="score-details">
+                <summary>View Formula</summary>
+                <div class="score-details-body">
+                    <div>60% Maintainability: <strong>${metrics.scores.maintainability}%</strong></div>
+                    <div>40% Simplicity: <strong>${100 - metrics.scores.complexity}%</strong></div>
+                </div>
+            </details>
         </div>
         <div class="score-card premium-card maintain">
             <div class="score-label">Maintainability</div>
@@ -1884,9 +2073,9 @@ export function getDashboardHtml(
                 ${metrics.scores.maintainability}%
             </div>
             ${renderDelta(metrics.scores.maintainability, prevSnapshot?.maintainability, prevSnapshot?.timestamp)}
-            <details style="margin-top: 12px; text-align: left; background: rgba(128,128,128,0.05); border: none; font-size: 13px; border-radius: 8px;">
-                <summary style="font-weight: 500; font-size: 12px; color: var(--text-secondary); list-style: none; text-align: center;">View Penalties</summary>
-                <div style="margin-top: 8px; color: var(--text-secondary); line-height: 1.6;">
+            <details class="score-details">
+                <summary>View Penalties</summary>
+                <div class="score-details-body">
                     ${metrics.scores.maintainabilityPenalties.unused > 0 ? `<div>- Unused Steps: <strong>-${metrics.scores.maintainabilityPenalties.unused}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.duplicate > 0 ? `<div>- Duplicate Steps: <strong>-${metrics.scores.maintainabilityPenalties.duplicate}</strong></div>` : ''}
                     ${metrics.scores.maintainabilityPenalties.undefined > 0 ? `<div>- Undefined Steps: <strong>-${metrics.scores.maintainabilityPenalties.undefined}</strong></div>` : ''}
@@ -1900,9 +2089,9 @@ export function getDashboardHtml(
                 ${metrics.scores.complexity}%
             </div>
             ${renderDelta(metrics.scores.complexity, prevSnapshot?.complexity, prevSnapshot?.timestamp, true)}
-            <details style="margin-top: 12px; text-align: left; background: rgba(128,128,128,0.05); border: none; font-size: 13px; border-radius: 8px;">
-                <summary style="font-weight: 500; font-size: 12px; color: var(--text-secondary); list-style: none; text-align: center;">View Contributors</summary>
-                <div style="margin-top: 8px; color: var(--text-secondary); line-height: 1.6;">
+            <details class="score-details">
+                <summary>View Contributors</summary>
+                <div class="score-details-body">
                     ${metrics.scores.complexityPenalties.scenarioLength > 0 ? `<div>+ Avg Scenario Length: <strong>+${metrics.scores.complexityPenalties.scenarioLength}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.largestScenario > 0 ? `<div>+ Largest Scenario: <strong>+${metrics.scores.complexityPenalties.largestScenario}</strong></div>` : ''}
                     ${metrics.scores.complexityPenalties.backgroundLength > 0 ? `<div>+ Avg Background: <strong>+${metrics.scores.complexityPenalties.backgroundLength}</strong></div>` : ''}
@@ -1913,6 +2102,38 @@ export function getDashboardHtml(
         </div>
     </div>
 
+    <div class="bento-grid" aria-label="Workspace overview stats">
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalFeatures}</div>
+            <div class="bento-label">Features</div>
+            <div class="bento-icon" aria-hidden="true">📚</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalScenarios}</div>
+            <div class="bento-label">Scenarios</div>
+            <div class="bento-icon" aria-hidden="true">🎬</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalSteps}</div>
+            <div class="bento-label">Total Steps</div>
+            <div class="bento-icon" aria-hidden="true">👣</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.stepAnalysis.totalStepDefs}</div>
+            <div class="bento-label">Step Definitions</div>
+            <div class="bento-icon" aria-hidden="true">🧩</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.averageScenarioLength.toFixed(1)}</div>
+            <div class="bento-label">Avg. Scenario Length</div>
+            <div class="bento-icon" aria-hidden="true">📏</div>
+        </div>
+        <div class="bento-card">
+            <div class="bento-value">${metrics.totalTags}</div>
+            <div class="bento-label">Tags Used</div>
+            <div class="bento-icon" aria-hidden="true">🏷️</div>
+        </div>
+    </div>
 
     ${snapshots.length > 1 ? `
     <h2 class="section-title">Historical Trends</h2>
@@ -1925,6 +2146,23 @@ export function getDashboardHtml(
     ${recommendations.length > 0 ? `
     <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns</h2>
     <p style="color: var(--vscode-descriptionForeground); margin-bottom: 16px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
+
+    <div class="search-container" role="search">
+        <div class="search-input-wrap">
+            <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
+            <button type="button" id="search-clear-btn" class="search-clear-btn" data-action="clear-search" aria-label="Clear search" title="Clear search" style="display: none;">×</button>
+        </div>
+        ${uniqueFiles.length > 0 ? `
+        <div class="filter-file-wrap">
+            <label for="feature-filter" style="font-weight: 600; font-size: 0.9rem; white-space: nowrap;">File:</label>
+            <select id="feature-filter" class="filter-file-select">
+                <option value="">All Files (${uniqueFiles.length})</option>
+                ${uniqueFiles.map(f => `<option value="${escapeHtml(f.uri)}">${escapeHtml(f.basename)}</option>`).join('')}
+            </select>
+        </div>
+        ` : ''}
+        <button type="button" id="clear-all-filters-btn" class="filter-reset-btn" data-action="clear-filters" style="display: none;">Clear Filters</button>
+    </div>
 
     <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.45s;">
         ${(() => {
@@ -1954,16 +2192,6 @@ export function getDashboardHtml(
             }).join('');
         })()}
     </div>
-
-    ${uniqueFiles.length > 0 ? `
-    <div style="margin-bottom: 20px; animation: fadeInUp 0.6s ease-out forwards 0.5s;">
-        <label for="feature-filter" style="font-weight: 600; margin-right: 8px;">Filter by File:</label>
-        <select id="feature-filter" style="background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); padding: 4px 8px; border-radius: 4px; font-family: inherit; cursor: pointer;">
-            <option value="">All Files</option>
-            ${uniqueFiles.map(f => `<option value="${escapeHtml(f.uri)}">${escapeHtml(f.basename)}</option>`).join('')}
-        </select>
-    </div>
-    ` : ''}
 
     <div class="rec-grid">
         ${recommendations.map(rec => {
@@ -2064,24 +2292,32 @@ export function getDashboardHtml(
                     <strong>Affected Files:</strong>
                     <details>
                         <summary class="rec-summary">Show all <span class="summary-count">${rec.affectedFiles.length}</span> files</summary>
-                        <ul data-visible="10" data-files-list="true">
-                            ${(() => {
-                                const MAX_FILES = 30;
-                                const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
-                                return renderedFiles.map((uri, i) => `
+                        ${(() => {
+                            const MAX_FILES = 30;
+                            const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
+                            return `<ul data-visible="10" data-files-list="true">` +
+                                renderedFiles.map((uri, i) => `
                                     <li data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}">${renderLink(uri, 0, uri.split('/').pop() || uri)}</li>
                                 `).join('') +
+                                `</ul>` +
                                 (renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} hidden)</button>` : '') +
                                 (rec.affectedFiles.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
-                            })()}
-                        </ul>
+                        })()}
                     </details>
                 </div>` : ''}
             </div>
         `;
         }).join('')}
     </div>
+    <div id="rec-empty-filter-state" class="premium-card" style="display: none; text-align: center; padding: 32px; margin-bottom: 48px;">
+        <div style="font-weight: 600; font-size: 1.05rem; margin-bottom: 6px;">No anti-patterns match the current filter</div>
+        <p style="color: var(--vscode-descriptionForeground); margin: 0 0 14px 0;">Try adjusting your search text, tag, or file filter.</p>
+        <button type="button" class="filter-reset-btn" data-action="clear-filters">Clear Filters</button>
+    </div>
     ` : `
+    <div class="search-container" role="search" style="display: none;">
+        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
+    </div>
     <h3 id="antipatterns-header" style="margin-bottom: 20px; font-weight: 500;">Actionable Anti-patterns</h3>
     <div class="rec-grid">
         <div class="rec-card" style="text-align: center; grid-column: 1 / -1; padding: 40px;">
@@ -2093,10 +2329,8 @@ export function getDashboardHtml(
     `}
 
     <div class="hide-on-search">
-    <h2 class="section-title">Technical Debt & Quality</h2>
-    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Detailed metrics on potential issues and codebase complexity.</p>
-
-    <h2 class="section-title">Architecture & Size</h2>
+    <h2 class="section-title">Architecture &amp; Size</h2>
+    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 20px;">Largest scenarios, features, and most frequent tags across your workspace. Click any tag to filter anti-patterns.</p>
     <div class="metrics-grid">
         <div class="metric-panel">
             <button type="button" class="metric-header" aria-expanded="false" aria-controls="metric-body-scenarios">
@@ -2177,42 +2411,6 @@ export function getDashboardHtml(
             </div>
         </div>
     </div>
-
-    <h2 class="section-title">Overview Stats</h2>
-    <div class="bento-grid">
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalFeatures}</div>
-            <div class="bento-label">Features</div>
-            <div class="bento-icon">📚</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalScenarios}</div>
-            <div class="bento-label">Scenarios</div>
-            <div class="bento-icon">🎬</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalSteps}</div>
-            <div class="bento-label">Total Steps</div>
-            <div class="bento-icon">👣</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.stepAnalysis.totalStepDefs}</div>
-            <div class="bento-label">Step Definitions</div>
-            <div class="bento-icon">🧩</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.averageScenarioLength.toFixed(1)}</div>
-            <div class="bento-label">Avg. Scenario Length</div>
-            <div class="bento-icon">📏</div>
-        </div>
-        <div class="bento-card">
-            <div class="bento-value">${metrics.totalTags}</div>
-            <div class="bento-label">Tags Used</div>
-            <div class="bento-icon">🏷️</div>
-        </div>
-    </div>
-
-
 
     </div> <!-- end second hide-on-search -->
     </main>
