@@ -333,14 +333,7 @@ export function getOverviewViewScript(): string {
         // Execution Map
         const q = ui.mapSearch.trim().toLowerCase();
         const activeTag = ui.mapTagFilter;
-        const filtered = run.scenarios.filter(sc => {
-            if (ui.mapFilter !== 'all') {
-                if (ui.mapFilter === 'failed') {
-                    if (!isFail(sc.status)) { return false; }
-                } else if (sc.status !== ui.mapFilter) {
-                    return false;
-                }
-            }
+        const searchAndTagFiltered = run.scenarios.filter(sc => {
             if (activeTag) {
                 const scTags = sc.tags || [];
                 if (!scTags.includes(activeTag)) { return false; }
@@ -349,6 +342,16 @@ export function getOverviewViewScript(): string {
                 const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
                 const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
                 if (!hay.includes(q)) { return false; }
+            }
+            return true;
+        });
+        const filtered = searchAndTagFiltered.filter(sc => {
+            if (ui.mapFilter !== 'all') {
+                if (ui.mapFilter === 'failed') {
+                    if (!isFail(sc.status)) { return false; }
+                } else if (sc.status !== ui.mapFilter) {
+                    return false;
+                }
             }
             return true;
         });
@@ -549,9 +552,9 @@ export function getOverviewViewScript(): string {
             });
         }
 
-        // Execution Map chip counts strictly reflect the discovered leaf scenarios scope
-        // so All always equals the exact sum of every status chip; unreported selected cases
-        // are surfaced explicitly in the header badge when c.unreportedSelected > 0.
+        // Execution Map chip counts strictly reflect the active search/tag subset so All
+        // always equals the exact sum of every status chip in the current view; unreported
+        // selected cases are surfaced explicitly in the header badge when c.unreportedSelected > 0.
         const mapCounts = {
             passed: 0,
             failed: 0,
@@ -562,7 +565,7 @@ export function getOverviewViewScript(): string {
             unknown: 0,
             cancelled: 0
         };
-        for (const sc of run.scenarios) {
+        for (const sc of searchAndTagFiltered) {
             if (sc.status === 'passed') { mapCounts.passed++; }
             else if (isFail(sc.status)) { mapCounts.failed++; }
             else if (sc.status === 'running') { mapCounts.running++; }
@@ -573,7 +576,7 @@ export function getOverviewViewScript(): string {
             else { mapCounts.unknown++; }
         }
         const rawFilterDefs = [
-            { id: 'all', label: 'All', count: run.scenarios.length, dot: '' },
+            { id: 'all', label: 'All', count: searchAndTagFiltered.length, dot: '' },
             { id: 'passed', label: 'Passed', count: mapCounts.passed, dot: 'passed' },
             { id: 'failed', label: 'Failed', count: mapCounts.failed, dot: 'failed' },
             { id: 'running', label: 'Running', count: mapCounts.running, dot: 'running' },
@@ -597,7 +600,7 @@ export function getOverviewViewScript(): string {
             ? '<div class="map-tags-row" role="group" aria-label="Filter by tag">' +
                 '<span style="font-size:11px;color:var(--ei-muted);margin-right:3px;">Tags</span>' +
                 tags.slice(0, maxInlineTags).map(t => {
-                    const isTagActive = activeTag === t.tag;
+                    const isTagActive = activeTag === t.tag || (!activeTag && q === t.tag.toLowerCase());
                     const tFailed = typeof t.failedTotal === 'number' ? t.failedTotal : (t.failed + (t.errored || 0));
                     const dotCls = tFailed > 0 ? 'has-fail' : (t.passed > 0 ? '' : 'neutral');
                     const metric = tFailed > 0 ? (t.passed + '/' + t.total) : String(t.total);

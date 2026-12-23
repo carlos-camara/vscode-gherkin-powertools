@@ -1841,6 +1841,23 @@ suite('Execution Inspector Webview Integration Suite', () => {
                 !partialBannerText.includes('Execution Settings'),
                 `Partial-run process error banner should show only Inspect Errors, got: ${partialBannerText}`
             );
+
+            // Execution Map status chip counts reflect active search/tag filter rather than global totals
+            store.selectRun(outlineRunId);
+            controller.open({ tab: 'overview' });
+            await waitMs(40);
+            await flushMicrotasks();
+            session.input('[data-action="map-search"]', 'row=11');
+            await flushMicrotasks();
+            const mapFilterChips = session
+                .querySelectorAll('[data-action="map-filter"]')
+                .map(el => el.textContent.replace(/\s+/g, ' ').trim());
+            assert.ok(
+                mapFilterChips.some(t => /^All\s*1$/.test(t)) &&
+                mapFilterChips.some(t => /^Failed\s*1$/.test(t)) &&
+                !mapFilterChips.some(t => /^Passed\s*\d+/.test(t)),
+                `Expected Execution Map status chip counts scoped to active search/tag filter, got: ${JSON.stringify(mapFilterChips)}`
+            );
         } finally {
             (vscode.window as any).createWebviewPanel = origCreate;
             controller.dispose();
