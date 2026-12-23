@@ -999,19 +999,51 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
         const actionsColWidth = outlineFailedCount > 0 ? 142 : 112;
 
+        const outlineQ = (ui.outlineSearch || '').trim().toLowerCase();
+        const outlineStatusCounts = {
+            all: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            not_executed: 0,
+            unknown: 0,
+            cancelled: 0,
+            pending: 0
+        };
+        for (const blk of view.blocks) {
+            for (const r of (blk.rows || [])) {
+                if (outlineQ) {
+                    const rowVals = Array.isArray(r.values) ? r.values.join(' ') : '';
+                    const hay = (blk.groupName + ' ' + r.status + ' ' + (r.line ? 'L' + r.line : '') + ' ' + rowVals).toLowerCase();
+                    if (!hay.includes(outlineQ)) { continue; }
+                }
+                outlineStatusCounts.all++;
+                if (r.status === 'passed') { outlineStatusCounts.passed++; }
+                else if (isFail(r.status)) { outlineStatusCounts.failed++; }
+                else if (r.status === 'skipped') { outlineStatusCounts.skipped++; }
+                else if (r.status === 'not_executed') { outlineStatusCounts.not_executed++; }
+                else if (r.status === 'cancelled') { outlineStatusCounts.cancelled++; }
+                else if (r.status === 'pending') { outlineStatusCounts.pending++; }
+                else { outlineStatusCounts.unknown++; }
+            }
+        }
+        const visibleOutlineStatuses = ['all', 'passed', 'failed', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].filter(st =>
+            st === 'all' || outlineStatusCounts[st] > 0 || ui.outlineStatusFilter === st
+        );
+
         const controlsHtml = (view.totalRows > 10 || hasOutlineFilter || hasMixedStatus)
             ? '<div class="outline-toolbar">' +
                 '<div class="outline-toolbar-left">' +
-                    '<span class="search-wrap" style="min-width:170px;max-width:280px;">' +
+                    '<span class="search-wrap" style="min-width:210px;max-width:300px;">' +
                         '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
-                        '<input class="search-input" type="search" placeholder="Filter Examples rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
+                        '<input class="search-input" type="search" placeholder="Filter rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
                         (ui.outlineSearch
                             ? '<button type="button" class="search-clear-btn" data-action="clear-outline-search" aria-label="Clear table search" title="Clear search">×</button>'
                             : '') +
                     '</span>' +
-                    '<select class="run-select" style="min-width:96px;max-width:130px;" data-action="outline-status-filter" aria-label="Filter Examples row status">' +
-                        ['all', 'passed', 'failed', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].map(st =>
-                            '<option value="' + st + '"' + (ui.outlineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
+                    '<select class="run-select" style="min-width:108px;max-width:156px;" data-action="outline-status-filter" aria-label="Filter Examples row status">' +
+                        visibleOutlineStatuses.map(st =>
+                            '<option value="' + st + '"' + (ui.outlineStatusFilter === st ? ' selected' : '') + '>' + esc(statusLabel(st) + ' (' + outlineStatusCounts[st] + ')') + '</option>'
                         ).join('') +
                     '</select>' +
                     (hasOutlineFilter ? '<button type="button" class="btn compact" data-action="reset-outline-filters">Clear Filter</button>' : '') +

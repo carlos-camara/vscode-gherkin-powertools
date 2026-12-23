@@ -77,6 +77,38 @@ export function getTimelineViewScript(): string {
         }
         const selectWindow = filtered.slice(selectWindowStart, selectWindowEnd);
 
+        const tlSearchQ = ui.timelineSearch.trim().toLowerCase();
+        const tlStatusCounts = {
+            all: 0,
+            passed: 0,
+            failed: 0,
+            running: 0,
+            skipped: 0,
+            not_executed: 0,
+            unknown: 0,
+            cancelled: 0,
+            pending: 0
+        };
+        for (const sc of run.scenarios) {
+            if (tlSearchQ) {
+                const tagsStr = (sc.tags && sc.tags.length) ? (' ' + sc.tags.join(' ')) : '';
+                const hay = (sc.featureName + ' ' + sc.scenarioName + ' ' + (sc.exampleLabel || '') + tagsStr).toLowerCase();
+                if (!hay.includes(tlSearchQ)) { continue; }
+            }
+            tlStatusCounts.all++;
+            if (sc.status === 'passed') { tlStatusCounts.passed++; }
+            else if (isFail(sc.status)) { tlStatusCounts.failed++; }
+            else if (sc.status === 'running' || sc.status === 'starting') { tlStatusCounts.running++; }
+            else if (sc.status === 'skipped') { tlStatusCounts.skipped++; }
+            else if (sc.status === 'not_executed') { tlStatusCounts.not_executed++; }
+            else if (sc.status === 'cancelled') { tlStatusCounts.cancelled++; }
+            else if (sc.status === 'pending') { tlStatusCounts.pending++; }
+            else { tlStatusCounts.unknown++; }
+        }
+        const visibleTlStatuses = ['all', 'passed', 'failed', 'running', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].filter(st =>
+            st === 'all' || tlStatusCounts[st] > 0 || ui.timelineStatusFilter === st || (run.isActive && st === 'running')
+        );
+
         const selectorBar = '<div class="timeline-controls">' +
             '<span class="search-wrap">' +
                 '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
@@ -85,9 +117,9 @@ export function getTimelineViewScript(): string {
                     ? '<button type="button" class="search-clear-btn" data-action="clear-timeline-search" aria-label="Clear search" title="Clear search">×</button>'
                     : '<span class="search-kbd">/</span>') +
             '</span>' +
-            '<select class="run-select" style="min-width:96px;max-width:128px;" data-action="timeline-status-filter" aria-label="Filter scenario status">' +
-                ['all', 'passed', 'failed', 'running', 'skipped', 'not_executed', 'unknown', 'cancelled', 'pending'].map(st =>
-                    '<option value="' + st + '"' + (ui.timelineStatusFilter === st ? ' selected' : '') + '>' + statusLabel(st) + '</option>'
+            '<select class="run-select" style="min-width:108px;max-width:156px;" data-action="timeline-status-filter" aria-label="Filter scenario status">' +
+                visibleTlStatuses.map(st =>
+                    '<option value="' + st + '"' + (ui.timelineStatusFilter === st ? ' selected' : '') + '>' + esc(statusLabel(st) + ' (' + tlStatusCounts[st] + ')') + '</option>'
                 ).join('') +
             '</select>' +
             '<select class="page-size-select" data-action="timeline-sort" aria-label="Sort timeline scenarios">' +

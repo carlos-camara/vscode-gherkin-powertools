@@ -527,6 +527,15 @@ suite('Scenario Outline Results End-to-End Regression Suite', () => {
             assert.ok(cardFirstHtml.includes('<colgroup>'), 'Outline tables must emit cross-block colgroup alignment');
             assert.ok(cardFirstHtml.includes('outline-row is-failed'), 'Failed outline rows must be visually accented');
             assert.ok(cardFirstHtml.includes('data-action="open-failure-scenario"'), 'Failed outline rows must include quick Inspect Failure action');
+            assert.ok(
+                cardFirstHtml.includes('All (3)') &&
+                cardFirstHtml.includes('Passed (1)') &&
+                cardFirstHtml.includes('Failed (1)') &&
+                cardFirstHtml.includes('Skipped (1)') &&
+                !cardFirstHtml.includes('value="not_executed"') &&
+                !cardFirstHtml.includes('value="cancelled"'),
+                'Outline status dropdown must list only statuses present with counts'
+            );
             assert.ok(!cardFirstHtml.includes(`data-scenario-id="${scSecond.id}"`));
         } finally {
             dispose();
