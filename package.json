@@ -2,7 +2,7 @@
   "name": "vscode-gherkin-powertools",
   "displayName": "Gherkin PowerTools - BDD & Python Behave Toolkit",
   "description": "Gherkin editing, AST formatting & linting (70+ dialects), Python Behave Test Explorer, Execution Inspector, Impact Analysis, and Project Health Dashboard.",
-  "version": "1.8.9",
+  "version": "1.9.0",
   "engines": {
     "vscode": "^1.93.0"
   },
