@@ -60,6 +60,7 @@ suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite', () => {
         assert.ok(files.includes('.github/workflows/lint.yml'), 'lint.yml must be audited');
         assert.ok(files.includes('.github/workflows/labeler.yml'), 'labeler.yml must be audited');
         assert.ok(files.includes('.github/workflows/docs.yml'), 'docs.yml must be audited');
+        assert.ok(files.includes('.github/workflows/badges.yml'), 'badges.yml must be audited');
         assert.ok(files.includes('.github/actions/setup-build/action.yml'), 'setup-build composite action must be audited');
 
         const result = await workflowPolicy.auditWorkflowDirectory(repoRoot);
@@ -68,7 +69,7 @@ suite('GitHub Actions Permissions & Supply-Chain Hardening Test Suite', () => {
             true,
             `Repository workflows failed policy audit: ${result.violations.map((v) => `[${v.file}:${v.rule}] ${v.message}`).join('; ')}`
         );
-        assert.strictEqual(result.filesChecked, 8);
+        assert.strictEqual(result.filesChecked, 9);
         assert.strictEqual(result.violations.length, 0);
     });
 

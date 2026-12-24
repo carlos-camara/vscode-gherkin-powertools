@@ -204,6 +204,7 @@ All workflows enforce:
   Separating these jobs prevents back-to-back artifact metadata lookup race conditions and isolates Pages OIDC tokens from Python dependency installation.
 - **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
   The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`—automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
+- **Combined Marketplace + Open VSX Badge (`badges.yml`)**: Runs daily on `main` (and via `workflow_dispatch`) using `scripts/update-download-badge.js` to sum VS Code Marketplace (`install + updateCount`) and Open VSX (`downloadCount`) downloads, publishing `downloads.json` solely to the orphan `badges` branch via `GITHUB_TOKEN` so `main` history stays clean.
 
 ---
 
