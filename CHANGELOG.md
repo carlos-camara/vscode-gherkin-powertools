@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
+## [1.9.0] - 2026-12-24
+
+### 🐛 Fixed
+- **Split-Job GitHub Pages Deployment & Permission Isolation (`.github/workflows/pages.yml`, `src/test/suite/githubActionsReliability.test.ts`, `CONTRIBUTING.md`, #770, #771)**: Split the `Deploy Docs to Pages` workflow into an unprivileged `build` job (`contents: read`) that runs `mkdocs build --strict` and uploads `github-pages`, and a separate `deploy` job (`needs: build`, `pages: write`, `id-token: write`) for `actions/deploy-pages`, eliminating back-to-back artifact lookup race conditions and isolating OIDC deployment tokens from Python dependency installation.
+
+### ⚠️ Compatibility, Behavioral Changes & Upgrade Notes
+- **Runtime Matrix (`package.json`, `docs/compatibility.md`)**: Supports VS Code `^1.93.0` (`node20` extension bundle) and Node.js `>= 18.0.0` for the standalone CLI (`@carlos-camara/gherkin-pt`). Upgrading from `v1.8.9` is fully backwards-compatible with zero breaking configuration changes.
+
+### 📌 Known Limitations & Deferred Items
+- **Built-In Runner Scope**: Native Test Explorer execution and Execution Inspector formatting currently ship with the built-in Python Behave adapter; additional runner adapters (such as `pytest-bdd` or `Cucumber.js`) and WorkspaceGraph follow-ups (`#488`, `#489`, `#492`, `#493`) remain tracked as deferred items while `v1.9.0` is under active development.
+
 ## [1.8.9] - 2026-12-23
 
 ### 🚀 Added

@@ -242,4 +242,65 @@ suite('GitHub Actions Reliability Audit Suite', () => {
             'privileged deploy job must not execute pip install'
         );
     });
+
+    test('Pages deployment: skips dry-run Create Release executions via read-only check-trigger gate synced with release.yml', () => {
+        const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
+        const releaseYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'release.yml'), 'utf8');
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const yaml = require('js-yaml');
+        const pagesDoc = yaml.load(pagesYaml) as {
+            jobs?: Record<string, {
+                needs?: string | string[];
+                if?: string;
+                permissions?: Record<string, string>;
+                outputs?: Record<string, string>;
+                steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+            }>;
+        };
+        const releaseDoc = yaml.load(releaseYaml) as {
+            jobs?: Record<string, { steps?: Array<{ name?: string }> }>;
+        };
+
+        const gateJob = pagesDoc.jobs?.['check-trigger'];
+        const buildJob = pagesDoc.jobs?.build;
+        const deployJob = pagesDoc.jobs?.deploy;
+        assert.ok(gateJob, 'pages.yml must define a check-trigger gate job');
+        assert.ok(buildJob, 'pages.yml must define a build job');
+        assert.ok(deployJob, 'pages.yml must define a deploy job');
+
+        // Gate job stays strictly read-only and exports should_deploy
+        assert.strictEqual(gateJob.permissions?.contents, 'read');
+        assert.strictEqual(gateJob.permissions?.actions, 'read');
+        assert.strictEqual(gateJob.permissions?.pages, undefined, 'check-trigger must not hold pages: write');
+        assert.strictEqual(gateJob.permissions?.['id-token'], undefined, 'check-trigger must not hold id-token: write');
+        assert.ok(gateJob.outputs?.should_deploy, 'check-trigger must expose should_deploy output');
+
+        // Gate checks the exact live release step name that exists in release.yml
+        const expectedStepName = '🚀 Ensure GitHub Release';
+        const releaseHasStep = Object.values(releaseDoc.jobs || {}).some((j) =>
+            (j.steps || []).some((s) => s.name === expectedStepName)
+        );
+        assert.strictEqual(releaseHasStep, true, `release.yml must retain step '${expectedStepName}'`);
+        assert.ok(
+            (gateJob.steps || []).some((s) => typeof s.run === 'string' && s.run.includes(expectedStepName)),
+            `check-trigger must inspect '${expectedStepName}' conclusion to distinguish live vs dry_run runs`
+        );
+
+        // Downstream build and deploy jobs both depend on check-trigger and check should_deploy == 'true'
+        const buildNeeds = Array.isArray(buildJob.needs) ? buildJob.needs : [buildJob.needs];
+        assert.ok(buildNeeds.includes('check-trigger'), 'build job must declare needs: check-trigger');
+        assert.ok(
+            typeof buildJob.if === 'string' && buildJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
+            'build job must gate execution on check-trigger should_deploy output'
+        );
+
+        const deployNeeds = Array.isArray(deployJob.needs) ? deployJob.needs : [deployJob.needs];
+        assert.ok(deployNeeds.includes('check-trigger'), 'deploy job must declare needs: check-trigger');
+        assert.ok(deployNeeds.includes('build'), 'deploy job must declare needs: build');
+        assert.ok(
+            typeof deployJob.if === 'string' && deployJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
+            'deploy job must gate execution on check-trigger should_deploy output'
+        );
+    });
 });
