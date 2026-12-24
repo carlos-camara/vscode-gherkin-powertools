@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 
+import { SymbolCache } from './cache';
 import { dialectService } from './dialect';
 import { discoveryService } from './discovery';
 import { diagnosticRegistry, antiPatternRegistry, RULES_REGISTRY, RuleDiagnostic } from './rules';
@@ -20,7 +21,16 @@ import {
     serializeToPythonString
 } from './utils/stepDefinitionGenerator';
 
+import {
+    buildConvertScenarioToOutlineEdit,
+    escapeGherkinTableCell,
+    extractStepLiterals
+} from './utils/scenarioToOutline';
+
 export {
+    buildConvertScenarioToOutlineEdit,
+    escapeGherkinTableCell,
+    extractStepLiterals,
     buildGeneratedStepDefinition,
     extractGeneratedStepParameters,
     generateStepFunctionName,
@@ -37,8 +47,15 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
     public static readonly providedCodeActionKinds = [
         vscode.CodeActionKind.QuickFix,
         vscode.CodeActionKind.RefactorExtract,
+        vscode.CodeActionKind.RefactorRewrite,
         vscode.CodeActionKind.SourceFixAll
     ];
+
+    private readonly symbolCache?: SymbolCache;
+
+    constructor(symbolCache?: SymbolCache) {
+        this.symbolCache = symbolCache;
+    }
 
     public provideCodeActions(document: vscode.TextDocument, _range: vscode.Range | vscode.Selection, _context: vscode.CodeActionContext, _token: vscode.CancellationToken): vscode.CodeAction[] {
         if (_token?.isCancellationRequested || document.isClosed) {
@@ -345,8 +362,12 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             }
         }
 
+        const isFeatureDocument =
+            document.languageId === 'feature' ||
+            document.uri.toString().endsWith('.feature');
+
         // Add Refactoring actions if the user selects multiple valid lines in a feature file
-        if (!_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && document.uri.toString().endsWith('.feature')) {
+        if (!_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
             const extractAction = new vscode.CodeAction('Extract Steps to new definition', vscode.CodeActionKind.RefactorExtract);
             extractAction.command = {
                 command: 'gherkinPowerTools.refactor.extractStep',
@@ -356,6 +377,34 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 extractAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
             }
             actions.push(extractAction);
+        }
+
+        // Convert plain Scenario to Scenario Outline (in-memory edit, safe in Restricted Mode)
+        const wantsRewriteRefactor =
+            !_context.only ||
+            _context.only.contains(vscode.CodeActionKind.RefactorRewrite);
+        const alreadyHasScenarioWithExamplesFix = actions.some(
+            a => a.kind === vscode.CodeActionKind.QuickFix &&
+                a.diagnostics?.some(d => (d as RuleDiagnostic).ruleId === 'scenario-with-examples')
+        );
+        if (
+            !isCancelledOrStale() &&
+            wantsRewriteRefactor &&
+            !alreadyHasScenarioWithExamplesFix &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const conversion = buildConvertScenarioToOutlineEdit(document, _range, {
+                symbolCache: this.symbolCache
+            });
+            if (conversion && !isCancelledOrStale()) {
+                const convertAction = new vscode.CodeAction(
+                    `Convert to '${conversion.outlineKeyword}'`,
+                    vscode.CodeActionKind.RefactorRewrite
+                );
+                convertAction.edit = conversion.edit;
+                actions.push(convertAction);
+            }
         }
 
         return isCancelledOrStale() ? [] : actions;

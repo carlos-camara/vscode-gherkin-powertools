@@ -75,8 +75,15 @@ The real-time AST linter validates your Gherkin structure **as you type**. It gr
 - **Closed, Deleted, and Renamed Resources:** Real-time linter diagnostics (`gherkin`) are cleared immediately when a document is closed, deleted, renamed (clearing the old URI before re-linting open targets), or when its workspace folder is removed or linting is disabled.
   Workspace-level anti-pattern diagnostics (`gherkin-antipatterns`) reflect the disk-backed workspace graph, immediately clear deleted/renamed resources and disabled states, and invalidate in-flight analyses so deleted or renamed findings are never resurrected.
 
-### Quick Fixes
+### Quick Fixes & Refactoring
 For common structural errors (like a missing colon or misspelled keyword), place your cursor anywhere on the line with the underlined text and press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) or click the lightbulb to apply a Quick Fix.
+
+#### Convert Scenario to Scenario Outline
+Place your cursor on any plain `Scenario` (or inside a step containing quoted strings or numeric literals) and trigger **Refactor / Quick Fix** (<kbd>Ctrl+.</kbd> or <kbd>Ctrl+Shift+R</kbd>) to run **Convert to 'Scenario Outline'**:
+- **Automatic Literal Extraction:** Extracts double-quoted strings (`"alice"` → `"<param>"`), standalone single-quoted strings (`'gold'` → `'<param>'`, without breaking contractions like `don't` or `user's`), and standalone numeric literals (`10.0`, `42`, `-5` → `<param>`) while leaving Data Tables, DocStrings, comments, and existing `<placeholders>` untouched.
+- **Smart Column Naming & Deduplication:** When a step unambiguously matches an indexed Python Behave definition, column names are inferred automatically from the Python parameter names (for example `<username>` or `<expected>`); otherwise deterministic names (`<param1>`, `<param2>`) are generated, reusing the same placeholder when an identical literal repeats within the scenario.
+- **Dialect-Aware & Escaped Examples Table:** Rewrites the header and inserts an aligned `Examples:` table using the active document's Gherkin dialect (such as `Esquema del escenario` / `Ejemplos` in Spanish, `Plan du scénario` / `Exemples` in French, or `Szenariogrundriss` / `Beispiele` in German), escaping `|` (`\|`) and `\` (`\\`) losslessly.
+  Runs purely in memory and remains available in Restricted Mode.
 
 #### Batch Quick Fixes
 Run the **Gherkin PowerTools: Fix All Safe Auto-Fixable Problems** command to automatically correct all non-overlapping, deterministic (semantics-preserving) Quick Fixes across the entire active document without breaking undo history.
