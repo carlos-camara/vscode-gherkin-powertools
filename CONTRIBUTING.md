@@ -201,6 +201,8 @@ All workflows enforce:
 - **Fresh Caches & Traceable Release Artifacts**: The E2E `.vscode-test` cache key hashes both `package-lock.json` and `.vscode-test.js` with zero fallback `restore-keys` so cache misses download cleanly without stale binaries, and `release.yml` binds its candidate artifact to `release-candidate-${{ github.sha }}` with explicit `--expected-commit` verification.
 - **Split-Job Pages Deployment (`pages.yml`)**: Documentation builds run in an unprivileged `build` job (`contents: read`) that uploads the `github-pages` artifact, while a separate `deploy` job (`needs: build`) holds `pages: write` and `id-token: write` to run `actions/deploy-pages`.
   Separating these jobs prevents back-to-back artifact metadata lookup race conditions and isolates Pages OIDC tokens from Python dependency installation.
+- **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
+  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`—automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
 
 ---
 
