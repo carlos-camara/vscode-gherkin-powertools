@@ -97,7 +97,7 @@ function extractOpenVsxDownloads(payload) {
 function buildShieldsBadgePayload({
     vsCodeDownloads,
     openVsxDownloads,
-    label = 'total downloads',
+    label = 'Downloads',
     color = '007ACC',
     cacheSeconds = 3600
 }) {
