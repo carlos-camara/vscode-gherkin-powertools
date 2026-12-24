@@ -188,6 +188,7 @@ The CI/CD pipeline ensures that all code meets our quality and security standard
 To prevent supply-chain attacks, **all third-party GitHub Actions must be pinned to a full 40-character commit SHA**, not a mutable tag or branch (e.g., `@v2` or `@main`).
 This guarantees that the exact execution logic cannot be silently altered by an upstream provider.
 - You must leave a readable comment next to the SHA indicating the intended version/tag (e.g., `# v2.1.0`).
+- `.github/actions/setup-build/action.yml` pins `actions/setup-node` to `v7.2.0` (`node24` runtime) and sets `package-manager-cache: false` on its clean release step (`inputs.use-cache != 'true'`) so automatic caching cannot re-enable during release builds.
 - If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally—the same check is also enforced automatically in CI via `.github/workflows/lint.yml`—to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.

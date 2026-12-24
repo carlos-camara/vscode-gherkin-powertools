@@ -26,7 +26,7 @@ const repoRoot = path.resolve(__dirname, '..', '..', '..');
 const workflowPolicy = require(path.join(repoRoot, 'scripts', 'test-workflow-policy.js')) as WorkflowPolicyModule;
 
 const PINNED_CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
-const PINNED_NODE = 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020';
+const PINNED_NODE = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce';
 const PINNED_CACHE = 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9';
 const PINNED_UPLOAD = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const PINNED_DOWNLOAD = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
@@ -315,11 +315,16 @@ runs:
       with:
         node-version: '22'
         cache: 'npm'
+    - name: Setup Node Clean Without Explicit Disable
+      if: inputs.use-cache != 'true'
+      uses: ${PINNED_NODE}
+      with:
+        node-version: '22'
 `;
         const compositeViolations = workflowPolicy
             .auditWorkflowContent('.github/actions/setup-build/action.yml', ungatedComposite)
             .filter((v) => v.rule === 'cache-poisoning');
-        assert.strictEqual(compositeViolations.length, 2, 'must require use-cache input and conditional cache gating in setup-build');
+        assert.strictEqual(compositeViolations.length, 3, 'must require use-cache input, conditional cache gating, and package-manager-cache: false in setup-build');
     });
 
     test('Action pinning & least-privilege permissions: rejects mutable tags, unpinned docker refs, missing/write top-level perms, and write-all', () => {
