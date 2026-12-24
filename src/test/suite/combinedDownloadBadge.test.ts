@@ -91,7 +91,7 @@ suite('Combined Downloads Badge & Workflow Test Suite', () => {
         assert.strictEqual(stats.totalDownloads, 325);
         assert.deepStrictEqual(stats.badge, {
             schemaVersion: 1,
-            label: 'downloads',
+            label: 'total downloads',
             message: '325',
             color: '007ACC',
             cacheSeconds: 3600
