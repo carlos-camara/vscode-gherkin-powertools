@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.9.0] - 2026-12-24
 
+### 🚀 Added
+- **Safe Closing-Pipe Auto-Fix for Data & Examples Tables (`src/codeAction.ts`, `src/test/suite/quickFixAndFixAllValidation.test.ts`, `docs/diagnostics_and_fixes.md`, `docs/commands.md`, #779)**: Extended **Fix All Safe Auto-Fixable Problems** to automatically close `table-inconsistency` rows whose only syntax issue is a missing trailing `|` (preserving escaped `\|` pipes and leaving missing-cell, extra-cell, and unclosed-header rows untouched for manual Quick Fix review), and surfaced a dedicated **`Insert missing closing '|'`** preferred Quick Fix title on `Ctrl+.`.
+
 ### 🐛 Fixed
 - **Split-Job GitHub Pages Deployment & Permission Isolation (`.github/workflows/pages.yml`, `src/test/suite/githubActionsReliability.test.ts`, `CONTRIBUTING.md`, #770, #771)**: Split the `Deploy Docs to Pages` workflow into an unprivileged `build` job (`contents: read`) that runs `mkdocs build --strict` and uploads `github-pages`, and a separate `deploy` job (`needs: build`, `pages: write`, `id-token: write`) for `actions/deploy-pages`, eliminating back-to-back artifact lookup race conditions and isolating OIDC deployment tokens from Python dependency installation.
 
