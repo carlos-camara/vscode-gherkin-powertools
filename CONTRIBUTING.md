@@ -151,7 +151,7 @@ Baseline v1.8.9 coverage stands at `95.11%` lines, `91.50%` functions, and `100%
 Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
 
 ### CLI Build & Conformance Tests
-To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
+To bundle the self-contained, zero-runtime-dependency standalone CLI package (`dist-cli/`)—verified to require only Node.js built-in modules—and check CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
 npm run build:cli
 node dist-cli/cli.js --version

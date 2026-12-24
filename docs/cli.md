@@ -15,7 +15,8 @@ flowchart LR
 ```
 
 > [!NOTE]
-> During local development, you can build the standalone CLI bundle at any time by running `npm run esbuild && npm run build:cli` (output in `dist-cli/`).
+> The published npm package is a self-contained, **zero-runtime-dependency** bundle (`esbuild` compiles all dependencies into `cli.js` and `scripts/build-npm-cli.js` verifies no external `require()` calls remain), so `npx @carlos-camara/gherkin-pt` installs fast with zero transitive `node_modules`.
+> During local development, build the standalone CLI package at any time by running `npm run esbuild -- --production && npm run build:cli` (output in `dist-cli/`).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/cli.gif" alt="Command Line Interface execution" width="680" />
