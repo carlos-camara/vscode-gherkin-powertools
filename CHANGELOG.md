@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.9.0] - 2026-12-24
 
+### 🚀 Added
+- **Combined VS Code Marketplace + Open VSX Downloads Badge (`scripts/update-download-badge.js`, `.github/workflows/badges.yml`, `src/test/suite/combinedDownloadBadge.test.ts`, `README.md`, `docs/getting_started.md`, `docs/release_recovery.md`, `CONTRIBUTING.md`, #781)**: Added an automated daily updater (`badges.yml`) and zero-dependency script that sums cumulative downloads across the VS Code Marketplace (`install + updateCount`) and Open VSX Registry (`downloadCount`), publishes a Shields.io endpoint JSON to an isolated orphan `badges` branch via `GITHUB_TOKEN` without committing to `main`, and adds an Open VSX install badge and combined downloads badge to `README.md`.
+
 ### 🐛 Fixed
 - **Split-Job GitHub Pages Deployment & Permission Isolation (`.github/workflows/pages.yml`, `src/test/suite/githubActionsReliability.test.ts`, `CONTRIBUTING.md`, #770, #771)**: Split the `Deploy Docs to Pages` workflow into an unprivileged `build` job (`contents: read`) that runs `mkdocs build --strict` and uploads `github-pages`, and a separate `deploy` job (`needs: build`, `pages: write`, `id-token: write`) for `actions/deploy-pages`, eliminating back-to-back artifact lookup race conditions and isolating OIDC deployment tokens from Python dependency installation.
 
