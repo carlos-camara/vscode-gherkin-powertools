@@ -194,6 +194,55 @@ suite('GitHub Actions Reliability Audit Suite', () => {
         assert.deepStrictEqual(fs.readdirSync(emptyRepoDir), [], 'Failed audit must not create files');
     });
 
+    test('Pages deployment: splits unprivileged build and privileged deploy jobs to avoid artifact propagation races', () => {
+        const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
+        const parsed = reliabilityModule.auditWorkflowReliability(pagesYaml, 'pages.yml');
+        assert.strictEqual(parsed.passed, true, `pages.yml reliability violations: ${JSON.stringify(parsed.violations)}`);
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const yaml = require('js-yaml');
+        const doc = yaml.load(pagesYaml) as {
+            jobs?: Record<string, {
+                needs?: string | string[];
+                permissions?: Record<string, string>;
+                steps?: Array<{ uses?: string; run?: string }>;
+            }>;
+        };
+
+        assert.ok(doc.jobs?.build, 'pages.yml must define a dedicated build job');
+        assert.ok(doc.jobs?.deploy, 'pages.yml must define a dedicated deploy job');
+
+        const deployNeeds = Array.isArray(doc.jobs.deploy.needs)
+            ? doc.jobs.deploy.needs
+            : [doc.jobs.deploy.needs];
+        assert.ok(deployNeeds.includes('build'), 'pages.yml deploy job must declare needs: build');
+
+        // Build job must remain strictly read-only and perform upload-pages-artifact
+        assert.strictEqual(doc.jobs.build.permissions?.contents, 'read');
+        assert.strictEqual(doc.jobs.build.permissions?.pages, undefined, 'build job must not request pages: write');
+        assert.strictEqual(doc.jobs.build.permissions?.['id-token'], undefined, 'build job must not request id-token: write');
+        assert.ok(
+            (doc.jobs.build.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-pages-artifact@')),
+            'build job must upload the Pages artifact'
+        );
+        assert.ok(
+            !(doc.jobs.build.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/deploy-pages@')),
+            'build job must not run actions/deploy-pages in the same job as upload-pages-artifact'
+        );
+
+        // Deploy job isolates pages: write + id-token: write and runs deploy-pages without pip/build commands
+        assert.strictEqual(doc.jobs.deploy.permissions?.pages, 'write');
+        assert.strictEqual(doc.jobs.deploy.permissions?.['id-token'], 'write');
+        assert.ok(
+            (doc.jobs.deploy.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/deploy-pages@')),
+            'deploy job must execute actions/deploy-pages'
+        );
+        assert.ok(
+            !(doc.jobs.deploy.steps || []).some((s) => typeof s.run === 'string' && /\bpip\s+install\b/i.test(s.run)),
+            'privileged deploy job must not execute pip install'
+        );
+    });
+
     test('Pages deployment: skips dry-run Create Release executions via read-only check-trigger gate synced with release.yml', () => {
         const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
         const releaseYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'release.yml'), 'utf8');
@@ -214,8 +263,10 @@ suite('GitHub Actions Reliability Audit Suite', () => {
         };
 
         const gateJob = pagesDoc.jobs?.['check-trigger'];
+        const buildJob = pagesDoc.jobs?.build;
         const deployJob = pagesDoc.jobs?.deploy;
         assert.ok(gateJob, 'pages.yml must define a check-trigger gate job');
+        assert.ok(buildJob, 'pages.yml must define a build job');
         assert.ok(deployJob, 'pages.yml must define a deploy job');
 
         // Gate job stays strictly read-only and exports should_deploy
@@ -236,9 +287,17 @@ suite('GitHub Actions Reliability Audit Suite', () => {
             `check-trigger must inspect '${expectedStepName}' conclusion to distinguish live vs dry_run runs`
         );
 
-        // Downstream deploy job depends on check-trigger and checks should_deploy == 'true'
+        // Downstream build and deploy jobs both depend on check-trigger and check should_deploy == 'true'
+        const buildNeeds = Array.isArray(buildJob.needs) ? buildJob.needs : [buildJob.needs];
+        assert.ok(buildNeeds.includes('check-trigger'), 'build job must declare needs: check-trigger');
+        assert.ok(
+            typeof buildJob.if === 'string' && buildJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
+            'build job must gate execution on check-trigger should_deploy output'
+        );
+
         const deployNeeds = Array.isArray(deployJob.needs) ? deployJob.needs : [deployJob.needs];
         assert.ok(deployNeeds.includes('check-trigger'), 'deploy job must declare needs: check-trigger');
+        assert.ok(deployNeeds.includes('build'), 'deploy job must declare needs: build');
         assert.ok(
             typeof deployJob.if === 'string' && deployJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
             'deploy job must gate execution on check-trigger should_deploy output'
