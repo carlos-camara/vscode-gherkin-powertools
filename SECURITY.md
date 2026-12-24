@@ -10,8 +10,8 @@ Currently, the following versions of the extension receive security updates (`np
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.8.x   | :white_check_mark: |
-| < 1.8.0 | :x:                |
+| 1.9.x   | :white_check_mark: |
+| < 1.9.0 | :x:                |
 
 ## 2. Privacy Scope (No Telemetry, No Analytics)
 
