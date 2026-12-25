@@ -324,4 +324,40 @@ suite('Static pytest-bdd Project Detection Test Suite', () => {
             }
         }
     });
+
+    test('handles adversarial ReDoS inputs for TOML section headers and pytest_plugins in linear time', () => {
+        // 1. Adversarial TOML section header (`".` repeated 20k times with trailing invalid char)
+        const adversarialToml = `[${'".'.repeat(20_000)}!\n`;
+        const tomlStart = Date.now();
+        const tomlRes = inspectPyprojectTomlText('pyproject.toml', adversarialToml);
+        const tomlElapsedMs = Date.now() - tomlStart;
+        assert.ok(tomlElapsedMs < 500, `TOML header inspection must stay linear (took ${tomlElapsedMs}ms)`);
+        assert.ok(tomlRes.diagnostics.some(d => d.code === 'MALFORMED_CONFIG'));
+
+        // Mismatched TOML brackets (`[[section]`) must also be flagged as malformed
+        const mismatchedToml = inspectPyprojectTomlText('pyproject.toml', '[[tool.pytest]\n');
+        assert.ok(mismatchedToml.diagnostics.some(d => d.code === 'MALFORMED_CONFIG'));
+
+        // 2. Adversarial pytest_plugins assignment (`["!" "!" ...]` repeated 20k times)
+        const adversarialPlugins = `pytest_plugins = ["!"${' "!"'.repeat(20_000)}]\n`;
+        const pyStart = Date.now();
+        const pySignals = inspectPythonSourceForPytestBdd('conftest.py', adversarialPlugins);
+        const pyElapsedMs = Date.now() - pyStart;
+        assert.ok(pyElapsedMs < 500, `pytest_plugins inspection must stay linear (took ${pyElapsedMs}ms)`);
+        assert.ok(pySignals.some(s => s.kind === 'dynamic_plugin' && s.strength === 'uncertain'));
+
+        // 3. Valid static pytest_plugins list/tuple/string must NOT be flagged as dynamic
+        assert.strictEqual(
+            inspectPythonSourceForPytestBdd('conftest.py', 'pytest_plugins = ["my_plugin", "other_plugin",]\n').length,
+            0
+        );
+        assert.strictEqual(
+            inspectPythonSourceForPytestBdd('conftest.py', 'pytest_plugins = ("my_plugin", "other_plugin")\n').length,
+            0
+        );
+        assert.strictEqual(
+            inspectPythonSourceForPytestBdd('conftest.py', 'pytest_plugins = "my_plugin"\n').length,
+            0
+        );
+    });
 });
