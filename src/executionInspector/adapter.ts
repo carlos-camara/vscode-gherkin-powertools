@@ -195,6 +195,26 @@ export class ExecutionAdapterRegistry {
     }
 
     /**
+     * Resolves a registered or fallback adapter by its normalized `frameworkKey`
+     * (or `id`), returning `undefined` when no adapter matches.
+     */
+    public resolveByFrameworkKey(frameworkKey: string): ExecutionAdapter | undefined {
+        const normalized = frameworkKey.trim().toLowerCase();
+        if (!normalized) {
+            return undefined;
+        }
+        for (const adapter of this.getAll()) {
+            if (
+                adapter.frameworkKey.trim().toLowerCase() === normalized ||
+                adapter.id.trim().toLowerCase() === normalized
+            ) {
+                return adapter;
+            }
+        }
+        return undefined;
+    }
+
+    /**
      * Returns registered adapters followed by the fallback adapter (deduplicated).
      */
     public getAll(): readonly ExecutionAdapter[] {
