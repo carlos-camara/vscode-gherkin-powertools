@@ -37,7 +37,12 @@ import {
     INSPECTOR_PROTOCOL_VERSION,
     validateInspectorMessage
 } from './messageValidation';
-import { buildInspectorSnapshot, resolveSelectionForRun } from './viewModels';
+import {
+    SourceFileLiveProbe,
+    buildInspectorSnapshot,
+    probeRunSourceFilesAsync,
+    resolveSelectionForRun
+} from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 import {
     buildPersistedInspectorViewState,
@@ -84,6 +89,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private lastSyncedCompareRunId: string | undefined;
     private pendingOutputPatch: PendingOutputPatch | undefined;
     private suppressSelectionPush = false;
+    private cachedSourceProbesRunId: string | undefined;
+    private cachedSourceProbes = new Map<string, SourceFileLiveProbe>();
+    private cachedSourceProbesAt = 0;
+    private sourceProbeRefreshInFlight = false;
 
     private readonly metrics: InspectorUpdateMetrics = {
         fullSnapshotsSent: 0,
@@ -394,6 +403,50 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
+    private scheduleAsyncSourceProbeRefresh(run: ExecutionRun | undefined): void {
+        if (!run || this.disposed || this.sourceProbeRefreshInFlight) {
+            return;
+        }
+        const now = Date.now();
+        const isSameRun = this.cachedSourceProbesRunId === run.id;
+        if (isSameRun && now - this.cachedSourceProbesAt < 2000) {
+            return;
+        }
+        this.sourceProbeRefreshInFlight = true;
+        const targetRunId = run.id;
+        void probeRunSourceFilesAsync(run)
+            .then((nextProbes) => {
+                this.sourceProbeRefreshInFlight = false;
+                if (this.disposed) {
+                    return;
+                }
+                const currentSelected = this.store.getSelectedRun();
+                if (!currentSelected || currentSelected.id !== targetRunId) {
+                    return;
+                }
+                let changed = this.cachedSourceProbesRunId !== targetRunId || nextProbes.size !== this.cachedSourceProbes.size;
+                if (!changed) {
+                    for (const [k, v] of nextProbes.entries()) {
+                        const prev = this.cachedSourceProbes.get(k);
+                        if (!prev || prev.exists !== v.exists || prev.contentHash !== v.contentHash) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                this.cachedSourceProbesRunId = targetRunId;
+                this.cachedSourceProbes = nextProbes;
+                this.cachedSourceProbesAt = Date.now();
+                if (changed && this.panel?.visible) {
+                    this.dirtyData = true;
+                    this.scheduleCoalescedFlush();
+                }
+            })
+            .catch(() => {
+                this.sourceProbeRefreshInFlight = false;
+            });
+    }
+
     private buildSnapshotForPanel(): InspectorSnapshot {
         if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
             this.compareRunId = undefined;
@@ -401,11 +454,19 @@ export class ExecutionInspectorController implements vscode.Disposable {
         const selectedRun = this.store.getSelectedRun();
         this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, selectedRun);
         this.activeRunIdForUi = selectedRun?.id;
+        if (selectedRun?.id !== this.cachedSourceProbesRunId) {
+            this.cachedSourceProbesRunId = undefined;
+            this.cachedSourceProbes.clear();
+            this.cachedSourceProbesAt = 0;
+        }
+        this.scheduleAsyncSourceProbeRefresh(selectedRun);
         return buildInspectorSnapshot(
             this.store,
             this.compareRunId,
             this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true,
-            this.uiState
+            this.uiState,
+            Date.now(),
+            this.cachedSourceProbes
         );
     }
 

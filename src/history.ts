@@ -5,6 +5,64 @@ import type { ProjectHealthMetrics } from './healthMetricsTypes';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 
+const GIT_BRANCH_CACHE_TTL_MS = 5000;
+const gitBranchCache = new Map<string, { branch: string; expiresAt: number }>();
+
+export function clearGitBranchCache(): void {
+    gitBranchCache.clear();
+}
+
+function parseGitHeadContent(headContent: string): string {
+    const trimmed = headContent.trim();
+    const refPrefix = 'ref: refs/heads/';
+    if (trimmed.startsWith(refPrefix)) {
+        const branch = trimmed.slice(refPrefix.length).trim();
+        return branch || 'default';
+    }
+    if (/^[0-9a-f]{7,40}$/i.test(trimmed)) {
+        return `detached-${trimmed.slice(0, 7)}`;
+    }
+    return 'default';
+}
+
+/**
+ * Asynchronously reads the current Git branch name directly from `.git/HEAD`
+ * without spawning a subprocess or blocking the Extension Host event loop.
+ */
+export async function readGitBranchFromRootAsync(workspaceRoot: string): Promise<string> {
+    const now = Date.now();
+    const cached = gitBranchCache.get(workspaceRoot);
+    if (cached && cached.expiresAt > now) {
+        return cached.branch;
+    }
+
+    let branch = 'default';
+    try {
+        const dotGitPath = path.join(workspaceRoot, '.git');
+        const stat = await fs.promises.stat(dotGitPath);
+        let headPath: string;
+        if (stat.isDirectory()) {
+            headPath = path.join(dotGitPath, 'HEAD');
+        } else {
+            const gitFileContent = (await fs.promises.readFile(dotGitPath, 'utf8')).trim();
+            const match = gitFileContent.match(/^gitdir:\s*(.+)$/i);
+            if (!match) {
+                gitBranchCache.set(workspaceRoot, { branch, expiresAt: now + GIT_BRANCH_CACHE_TTL_MS });
+                return branch;
+            }
+            const gitDir = path.resolve(workspaceRoot, match[1].trim());
+            headPath = path.join(gitDir, 'HEAD');
+        }
+        const headContent = await fs.promises.readFile(headPath, 'utf8');
+        branch = parseGitHeadContent(headContent);
+    } catch {
+        branch = 'default';
+    }
+
+    gitBranchCache.set(workspaceRoot, { branch, expiresAt: now + GIT_BRANCH_CACHE_TTL_MS });
+    return branch;
+}
+
 /**
  * Reads the current Git branch name directly from `.git/HEAD` without spawning a subprocess.
  * Supports standard repositories as well as Git worktrees/submodules where `.git` is a file
@@ -35,17 +93,8 @@ export function readGitBranchFromRoot(workspaceRoot: string): string {
             return 'default';
         }
 
-        const headContent = fs.readFileSync(headPath, 'utf8').trim();
-        const refPrefix = 'ref: refs/heads/';
-        if (headContent.startsWith(refPrefix)) {
-            const branch = headContent.slice(refPrefix.length).trim();
-            return branch || 'default';
-        }
-
-        // Detached HEAD (commit hash)
-        if (/^[0-9a-f]{7,40}$/i.test(headContent)) {
-            return `detached-${headContent.slice(0, 7)}`;
-        }
+        const headContent = fs.readFileSync(headPath, 'utf8');
+        return parseGitHeadContent(headContent);
     } catch {
         // Ignore filesystem errors and fall back cleanly
     }
@@ -94,6 +143,21 @@ export class MetricsHistory {
         const folders = vscode.workspace.workspaceFolders;
         if (folders && folders.length > 0) {
             return readGitBranchFromRoot(folders[0].uri.fsPath);
+        }
+        return 'default';
+    }
+
+    private async getCurrentBranchAsync(folderUri?: vscode.Uri): Promise<string> {
+        if (folderUri) {
+            const rootUri = resolveWorkspaceRootForUri(folderUri) ?? folderUri;
+            if (rootUri.scheme === 'file') {
+                return readGitBranchFromRootAsync(rootUri.fsPath);
+            }
+            return 'default';
+        }
+        const folders = vscode.workspace.workspaceFolders;
+        if (folders && folders.length > 0 && folders[0].uri.scheme === 'file') {
+            return readGitBranchFromRootAsync(folders[0].uri.fsPath);
         }
         return 'default';
     }
@@ -175,17 +239,20 @@ export class MetricsHistory {
         return history.branches[targetBranch] || [];
     }
 
-    public addSnapshot(metrics: ProjectHealthMetrics, folderUri?: vscode.Uri): VersionedSnapshot[] {
+    public async getSnapshotsAsync(branch?: string, folderUri?: vscode.Uri): Promise<VersionedSnapshot[]> {
+        const history = this.getHistoryStorage(folderUri);
+        const targetBranch = branch || await this.getCurrentBranchAsync(folderUri);
+        return history.branches[targetBranch] || [];
+    }
+
+    private applySnapshotForBranch(
+        metrics: ProjectHealthMetrics,
+        branch: string,
+        folderUri?: vscode.Uri
+    ): VersionedSnapshot[] {
         const config = vscode.workspace.getConfiguration('gherkinPowerTools', folderUri);
-        const enabled = config.get<boolean>('analytics.historicalTrends.enabled', true);
-
-        if (!enabled) {
-            return this.getSnapshots(undefined, folderUri);
-        }
-
         const storageKey = this.getStorageKey(folderUri);
         const history = this.getHistoryStorage(folderUri);
-        const branch = this.getCurrentBranch(folderUri);
 
         if (!history.branches[branch]) {
             history.branches[branch] = [];
@@ -234,6 +301,34 @@ export class MetricsHistory {
 
         this.saveStorage(history, maxStorageBytes, storageKey);
         return snapshots;
+    }
+
+    public addSnapshot(metrics: ProjectHealthMetrics, folderUri?: vscode.Uri): VersionedSnapshot[] {
+        const config = vscode.workspace.getConfiguration('gherkinPowerTools', folderUri);
+        const enabled = config.get<boolean>('analytics.historicalTrends.enabled', true);
+
+        if (!enabled) {
+            return this.getSnapshots(undefined, folderUri);
+        }
+
+        const branch = this.getCurrentBranch(folderUri);
+        return this.applySnapshotForBranch(metrics, branch, folderUri);
+    }
+
+    /**
+     * Asynchronously records a project health snapshot using non-blocking Git branch
+     * resolution (`readGitBranchFromRootAsync`) on the Extension Host hot path.
+     */
+    public async addSnapshotAsync(metrics: ProjectHealthMetrics, folderUri?: vscode.Uri): Promise<VersionedSnapshot[]> {
+        const config = vscode.workspace.getConfiguration('gherkinPowerTools', folderUri);
+        const enabled = config.get<boolean>('analytics.historicalTrends.enabled', true);
+
+        if (!enabled) {
+            return this.getSnapshotsAsync(undefined, folderUri);
+        }
+
+        const branch = await this.getCurrentBranchAsync(folderUri);
+        return this.applySnapshotForBranch(metrics, branch, folderUri);
     }
 
     private saveStorage(history: HistorySchemaV1, maxStorageBytes: number, storageKey: string = MetricsHistory.STATE_KEY) {
