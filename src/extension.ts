@@ -576,7 +576,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
                 vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex), ' ', '<', '@'),
                 vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
-                vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
+                vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(symbolCache), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
                 vscode.languages.registerRenameProvider({ language }, renameProvider),
                 vscode.languages.registerReferenceProvider({ language }, referenceProvider),
                 vscode.languages.registerInlayHintsProvider({ language }, inlayHintsProvider)

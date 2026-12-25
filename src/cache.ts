@@ -802,6 +802,29 @@ export class SymbolCache {
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    /**
+     * Synchronous best-effort step lookup used by latency-sensitive Code Actions.
+     * Returns an empty list if the cache has not finished initial indexing yet.
+     */
+    public getStepDefinitionsIfReady(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
+        if (this.state !== 'ready') {
+            return [];
+        }
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    private matchStepDefinitionsSync(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
         const matches: StepDefinition[] = [];
 
         let candidates: StepDefinition[] = [];
