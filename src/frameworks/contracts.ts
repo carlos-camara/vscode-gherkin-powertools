@@ -164,13 +164,22 @@ export interface TestCollectionRequest {
 }
 
 export interface CollectedTestCase {
+    /** Collection-local runtime invocation ID (e.g., pytest `nodeid`). */
     readonly id: string;
     readonly featureCanonicalUri: string;
     readonly scenarioName: string;
     readonly line?: number;
     readonly bindingId?: string;
+    readonly bindingSourceCanonicalUri?: string;
+    readonly symbolName?: string;
     readonly exampleBlockIndex?: number;
     readonly exampleRowIndex?: number;
+    /** Stable cross-run logical case identifier separated from collection-local `id` and attempts. */
+    readonly logicalCaseId?: string;
+    readonly scenarioIdentityId?: string;
+    readonly exampleRowIdentityId?: string;
+    readonly collectionId?: string;
+    readonly customParameterId?: string;
 }
 
 export interface CollectedTestInventory {

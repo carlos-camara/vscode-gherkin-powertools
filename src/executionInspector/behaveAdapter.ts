@@ -212,6 +212,7 @@ export class BehaveEventNormalizer {
                 isOutlineExample: Boolean(resolved?.isOutlineExample),
                 tags: resolved?.tags,
                 line: resolved?.line ?? line,
+                executionIdentity: resolved?.executionIdentity,
                 timestamp: now
             });
             return events;
