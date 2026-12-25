@@ -206,6 +206,132 @@ function extractPep508PackageName(rawSpec: string): string | undefined {
     return match ? match[1] : undefined;
 }
 
+const TOML_HEADER_SEGMENT_RE = /^[A-Za-z0-9_'"-]+$/;
+
+/**
+ * Parses a TOML table or array-of-tables header (`[section.sub]` or
+ * `[[section.sub]]`) in strict linear time without backtracking regexes.
+ */
+function parseTomlSectionHeader(line: string): string | undefined {
+    let inner: string;
+    if (line.startsWith('[[')) {
+        if (!line.endsWith(']]')) {
+            return undefined;
+        }
+        inner = line.slice(2, -2).trim();
+    } else if (line.startsWith('[')) {
+        if (!line.endsWith(']')) {
+            return undefined;
+        }
+        inner = line.slice(1, -1).trim();
+    } else {
+        return undefined;
+    }
+
+    if (!inner) {
+        return undefined;
+    }
+
+    const rawSegments = inner.split('.');
+    const normalizedSegments: string[] = [];
+    for (const rawSeg of rawSegments) {
+        const seg = rawSeg.trim();
+        if (!seg || !TOML_HEADER_SEGMENT_RE.test(seg)) {
+            return undefined;
+        }
+        normalizedSegments.push(seg.replace(/["']/g, '').toLowerCase());
+    }
+    return normalizedSegments.join('.');
+}
+
+function isQuotedPythonStringLiteral(token: string): boolean {
+    if (token.length < 2) {
+        return false;
+    }
+    const quote = token[0];
+    if ((quote !== '"' && quote !== "'") || token[token.length - 1] !== quote) {
+        return false;
+    }
+    for (let i = 1; i < token.length - 1; i++) {
+        const ch = token[i];
+        if (ch === quote || ch === '\\' || ch === '\r' || ch === '\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Returns `true` when the right-hand side of `pytest_plugins = ...` is a
+ * static string literal or a static list/tuple of quoted string literals.
+ * Runs in strict linear time without backtracking quantifiers.
+ */
+function isStaticPytestPluginsRhs(rhs: string): boolean {
+    const trimmed = rhs.trim();
+    if (!trimmed) {
+        return false;
+    }
+    if (isQuotedPythonStringLiteral(trimmed)) {
+        return true;
+    }
+    const isList = trimmed.startsWith('[') && trimmed.endsWith(']');
+    const isTuple = trimmed.startsWith('(') && trimmed.endsWith(')');
+    if (!isList && !isTuple) {
+        return false;
+    }
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) {
+        return true;
+    }
+    const parts = inner.split(',');
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i].trim();
+        if (part.length === 0) {
+            if (i === parts.length - 1) {
+                continue;
+            }
+            return false;
+        }
+        if (!isQuotedPythonStringLiteral(part)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function hasStaticPythonImport(
+    strippedSource: string,
+    targetModule: string
+): 'from' | 'import' | undefined {
+    const lines = strippedSource.split(/\r?\n/);
+    let sawBareImport = false;
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+            continue;
+        }
+        if (line.startsWith('from ') || line.startsWith('from\t')) {
+            const afterFrom = line.slice(5).trimStart();
+            const importIdx = afterFrom.search(/[ \t]+import\b/);
+            if (importIdx > 0) {
+                const mod = afterFrom.slice(0, importIdx).trim();
+                if (mod === targetModule || mod.startsWith(`${targetModule}.`)) {
+                    return 'from';
+                }
+            }
+        } else if (line.startsWith('import ') || line.startsWith('import\t')) {
+            const items = line.slice(7).split(',');
+            for (const item of items) {
+                const modToken = item.trim().split(/[ \t]+/)[0];
+                if (modToken === targetModule || modToken.startsWith(`${targetModule}.`)) {
+                    sawBareImport = true;
+                }
+            }
+        }
+    }
+    return sawBareImport ? 'import' : undefined;
+}
+
 /**
  * Inspects a `pyproject.toml` file purely statically, reporting malformed TOML
  * syntax without throwing while extracting `pytest-bdd` vs plain `pytest` evidence.
@@ -295,12 +421,12 @@ export function inspectPyprojectTomlText(
 
         // Table / section header
         if (bracketDepth === 0 && noComment.startsWith('[')) {
-            const headerMatch = /^\[{1,2}\s*([A-Za-z0-9_."'-]+(?:\s*\.\s*[A-Za-z0-9_."'-]+)*)\s*\]{1,2}$/.exec(noComment);
-            if (!headerMatch) {
+            const parsedSection = parseTomlSectionHeader(noComment);
+            if (!parsedSection) {
                 recordMalformed(lineNum, `Malformed TOML section header at ${file}:${lineNum}.`);
                 continue;
             }
-            currentSection = headerMatch[1].replace(/\s+/g, '').replace(/["']/g, '').toLowerCase();
+            currentSection = parsedSection;
             currentArrayKey = '';
 
             if (currentSection === 'tool.pytest.ini_options' || currentSection === 'tool.pytest') {
@@ -709,14 +835,15 @@ export function inspectPythonSourceForPytestBdd(
     const stripped = stripPythonCommentsAndStrings(source);
 
     // 1. Direct static imports (`from pytest_bdd ...` or `import pytest_bdd`)
-    if (/^[ \t]*from[ \t]+pytest_bdd(?:\.[A-Za-z0-9_]+)*[ \t]+import\b/m.test(stripped)) {
+    const bddImportKind = hasStaticPythonImport(stripped, 'pytest_bdd');
+    if (bddImportKind === 'from') {
         signals.push({
             kind: 'python_import',
             strength: 'strong',
             file,
             detail: `Found static 'from pytest_bdd import ...' in ${file}`
         });
-    } else if (/^[ \t]*import[ \t]+(?:[A-Za-z0-9_., \t]+,[ \t]*)?pytest_bdd\b/m.test(stripped)) {
+    } else if (bddImportKind === 'import') {
         signals.push({
             kind: 'python_import',
             strength: 'strong',
@@ -747,7 +874,7 @@ export function inspectPythonSourceForPytestBdd(
                 file,
                 detail: `Found literal 'pytest_bdd' entry in pytest_plugins in ${file}`
             });
-        } else if (!/^(?:\[\s*(?:["'][^"']+["']\s*,?\s*)*\]|["'][^"']+["'])$/.test(rhs)) {
+        } else if (!isStaticPytestPluginsRhs(rhs)) {
             signals.push({
                 kind: 'dynamic_plugin',
                 strength: 'uncertain',
@@ -771,10 +898,7 @@ export function inspectPythonSourceForPytestBdd(
     }
 
     // 5. Plain pytest import (for distinguishing plain pytest projects)
-    if (
-        /^[ \t]*import[ \t]+(?:[A-Za-z0-9_., \t]+,[ \t]*)?pytest\b/m.test(stripped) ||
-        /^[ \t]*from[ \t]+pytest(?:\.[A-Za-z0-9_]+)*[ \t]+import\b/m.test(stripped)
-    ) {
+    if (hasStaticPythonImport(stripped, 'pytest')) {
         signals.push({
             kind: 'plain_pytest',
             strength: 'plain_pytest',
