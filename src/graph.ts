@@ -335,6 +335,26 @@ export interface WorkspaceGraphRebuildStatus {
     readonly currentVersion: number;
 }
 
+/**
+ * Derives a deterministic, collision-free `WorkspaceGraph` node identity for a step
+ * inside Python `context.execute_steps(...)` solely from stable source coordinates:
+ * canonical file URI, enclosing step-definition scope (`def:<decoratorLine>` or `module`),
+ * 0-based source line, 0-based `execute_steps(...)` block ordinal within that scope,
+ * and 0-based step ordinal within the block.
+ */
+export function buildExecuteStepNodeId(params: {
+    readonly uriStr: string;
+    readonly parentDefId: string;
+    readonly line: number;
+    readonly blockIndex: number;
+    readonly stepIndex: number;
+}): string {
+    const parentScope = params.parentDefId.startsWith(`${params.uriStr}:`)
+        ? `def:${params.parentDefId.slice(params.uriStr.length + 1)}`
+        : 'module';
+    return `${params.uriStr}:execute_steps:${parentScope}:${params.line}:${params.blockIndex}:${params.stepIndex}`;
+}
+
 export class WorkspaceGraph {
     public currentGeneration: WorkspaceGraphGeneration = new WorkspaceGraphGeneration(0, new Map(), new Map(), new Set());
     private updateRequests = new Map<string, number>();
@@ -1430,14 +1450,28 @@ export class WorkspaceGraph {
                 return uriStr;
             };
 
+            const blockOrdinalByParent = new Map<string, number>();
             for (const exStepBlock of executeSteps) {
+                if (exStepBlock.length === 0) {
+                    continue;
+                }
+                const parentDefId = findEnclosingStepDefId(exStepBlock[0].line);
+                const blockIndex = blockOrdinalByParent.get(parentDefId) ?? 0;
+                blockOrdinalByParent.set(parentDefId, blockIndex + 1);
+
                 let currentSemanticType: 'given' | 'when' | 'then' | 'step' = 'step';
-                for (const exStep of exStepBlock) {
-                    const stepId = `${uriStr}:execute_steps:${exStep.line}:${Math.random().toString(36).substr(2, 5)}`;
+                for (let stepIndex = 0; stepIndex < exStepBlock.length; stepIndex++) {
+                    const exStep = exStepBlock[stepIndex];
+                    const stepId = buildExecuteStepNodeId({
+                        uriStr,
+                        parentDefId,
+                        line: exStep.line,
+                        blockIndex,
+                        stepIndex
+                    });
                     const kw = exStep.keyword;
                     currentSemanticType = this.dialectService.resolveKeywordSemanticType(kw, dialect, currentSemanticType);
 
-                    const parentDefId = findEnclosingStepDefId(exStep.line);
                     const exLineText = contentLines[Math.max(0, exStep.line)] ?? '';
                     const exRange = resolveLineTokenRange(exLineText, Math.max(0, exStep.line), exStep.text);
 
