@@ -207,6 +207,20 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 if (lineIndex < 0 || lineIndex >= document.lineCount) {
                     continue;
                 }
+
+                // When every expected cell is already present and only the closing '|' is missing,
+                // emit a minimal, semantics-preserving closing-pipe Quick Fix.
+                const closingPipeFix = computeSafeMissingClosingPipeEdit(document, lineIndex);
+                if (closingPipeFix && isValidRangeInDocument(document, closingPipeFix.range)) {
+                    const action = new vscode.CodeAction("Insert missing closing '|'", vscode.CodeActionKind.QuickFix);
+                    action.edit = new vscode.WorkspaceEdit();
+                    action.edit.replace(document.uri, closingPipeFix.range, closingPipeFix.replacement);
+                    action.diagnostics = [diagnostic];
+                    action.isPreferred = true;
+                    actions.push(action);
+                    continue;
+                }
+
                 const line = document.lineAt(lineIndex);
                 const lineText = line.text;
                 const fullLineRange = line.range ?? new vscode.Range(lineIndex, 0, lineIndex, lineText.length);
@@ -471,11 +485,12 @@ export function generateSafeFixAllEdit(
     }
     const initialVersion = document.version;
 
-    // 1. Filter for safe rules, current document version, and valid in-bounds ranges
+    // 1. Filter for safe rules (plus conditionally-safe closing-pipe table fixes), current document version, and valid in-bounds ranges
     const safeDiagnostics = diagnostics.filter(d => {
         if (d.documentVersion !== document.version) return false;
         const ruleDef = RULES_REGISTRY[d.ruleId];
-        if (!ruleDef || ruleDef.safeFix !== true) return false;
+        if (!ruleDef) return false;
+        if (ruleDef.safeFix !== true && d.ruleId !== 'table-inconsistency') return false;
         return isValidRangeInDocument(document, d.range);
     });
 
@@ -505,6 +520,7 @@ export function generateSafeFixAllEdit(
         ) {
             return undefined;
         }
+        let targetRange = diagnostic.range;
         let replacement: string | undefined;
 
         if (diagnostic.ruleId === 'missing-colon') {
@@ -515,6 +531,12 @@ export function generateSafeFixAllEdit(
             replacement =
                 diagnostic.actionPayload?.replacementText ||
                 dialectService.getPrimaryBlockKeyword(dialectService.getDialect(document), 'scenarioOutline');
+        } else if (diagnostic.ruleId === 'table-inconsistency') {
+            const closingPipeFix = computeSafeMissingClosingPipeEdit(document, diagnostic.range.start.line);
+            if (closingPipeFix && isValidRangeInDocument(document, closingPipeFix.range)) {
+                targetRange = closingPipeFix.range;
+                replacement = closingPipeFix.replacement;
+            }
         }
 
         if (!replacement) {
@@ -522,24 +544,24 @@ export function generateSafeFixAllEdit(
         }
 
         // Skip no-op replacements that would not change document content
-        if (getRangeText(document, diagnostic.range) === replacement) {
+        if (getRangeText(document, targetRange) === replacement) {
             continue;
         }
 
         // Deduplicate identical (range, replacement) candidates
-        const editKey = `${diagnostic.range.start.line}:${diagnostic.range.start.character}-${diagnostic.range.end.line}:${diagnostic.range.end.character}=>${replacement}`;
+        const editKey = `${targetRange.start.line}:${targetRange.start.character}-${targetRange.end.line}:${targetRange.end.character}=>${replacement}`;
         if (seenEdits.has(editKey)) {
             continue;
         }
 
         // Reject edits that overlap or touch any previously accepted edit range
-        if (acceptedRanges.some(existing => rangesOverlapOrTouch(existing, diagnostic.range))) {
+        if (acceptedRanges.some(existing => rangesOverlapOrTouch(existing, targetRange))) {
             continue;
         }
 
         seenEdits.add(editKey);
-        acceptedRanges.push(diagnostic.range);
-        edit.replace(document.uri, diagnostic.range, replacement);
+        acceptedRanges.push(targetRange);
+        edit.replace(document.uri, targetRange, replacement);
         appliedCount++;
     }
 
@@ -1122,6 +1144,81 @@ function computeAppendPosition(fileContent: string, openDocument?: vscode.TextDo
     const lastLine = Math.max(0, lines.length - 1);
     const lastLineLength = lines[lastLine]?.length ?? 0;
     return new vscode.Position(lastLine, lastLineLength);
+}
+
+export interface SafeClosingPipeEdit {
+    readonly range: vscode.Range;
+    readonly replacement: string;
+}
+
+/**
+ * Computes a deterministic, semantics-preserving edit for a Gherkin table body row
+ * whose ONLY structural issue is a missing closing `|` delimiter (all expected cells
+ * matching the closed table header are already present).
+ *
+ * Returns `undefined` when cells are missing or extra, when the row is the table header,
+ * when the header itself is unclosed/malformed, or when the row already ends with an
+ * unescaped `|` (including rows with trailing inline `#` comments after the last pipe).
+ */
+export function computeSafeMissingClosingPipeEdit(
+    document: vscode.TextDocument,
+    lineIndex: number
+): SafeClosingPipeEdit | undefined {
+    if (lineIndex <= 0 || lineIndex >= document.lineCount) {
+        return undefined;
+    }
+
+    const lineText = document.lineAt(lineIndex).text;
+    if (!lineText.trimStart().startsWith('|')) {
+        return undefined;
+    }
+
+    let headerLineIndex = lineIndex;
+    while (headerLineIndex > 0) {
+        const prevLineText = document.lineAt(headerLineIndex - 1).text.trim();
+        if (!prevLineText.startsWith('|')) {
+            break;
+        }
+        headerLineIndex--;
+    }
+
+    if (headerLineIndex === lineIndex) {
+        return undefined;
+    }
+
+    const headerText = document.lineAt(headerLineIndex).text;
+    const { content: headerContent } = splitTrailingTableComment(headerText);
+    const trimmedHeader = headerContent.trimEnd();
+    const expectedPipes = findUnescapedPipes(trimmedHeader);
+    if (
+        expectedPipes.length < 2 ||
+        expectedPipes[expectedPipes.length - 1] !== trimmedHeader.length - 1
+    ) {
+        return undefined;
+    }
+
+    const { content: rowContent } = splitTrailingTableComment(lineText);
+    const trimmedContent = rowContent.trimEnd();
+    const currentPipes = findUnescapedPipes(trimmedContent);
+
+    if (currentPipes.length !== expectedPipes.length - 1) {
+        return undefined;
+    }
+
+    const lastPipeIndex = currentPipes[currentPipes.length - 1];
+    if (lastPipeIndex === undefined || lastPipeIndex === trimmedContent.length - 1) {
+        return undefined;
+    }
+
+    const trailingCell = trimmedContent.slice(lastPipeIndex + 1).trim();
+    if (trailingCell.length === 0) {
+        return undefined;
+    }
+
+    return {
+        range: new vscode.Range(lineIndex, trimmedContent.length, lineIndex, lineText.length),
+        replacement: ' |'
+    };
 }
 
 /**
