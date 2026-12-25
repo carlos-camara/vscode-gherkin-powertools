@@ -6,6 +6,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { BoundedAsyncProbeCache, probeFileStat } from './utils/asyncFs';
 import {
     getRemoteEnvironmentLabel,
@@ -65,9 +66,12 @@ function normalizeFrameworkKey(framework: ExecutionFrameworkId = 'behave'): stri
 }
 
 function getProjectScopeKey(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFolder): string {
-    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
-    if (folder) {
-        return ResourceIdentity.getCanonicalUriString(folder.uri);
+    if (workspaceFolder) {
+        return ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+    }
+    const resolvedRoot = resolveWorkspaceRootForUri(uri);
+    if (resolvedRoot) {
+        return ResourceIdentity.getCanonicalUriString(resolvedRoot);
     }
     return `no-workspace::${ResourceIdentity.getCanonicalUriString(uri)}`;
 }

@@ -19,6 +19,17 @@ import {
     unknownResult,
     unsupportedResult
 } from './contracts';
+import {
+    FrameworkOwnershipOptions,
+    FrameworkOwnershipResult,
+    FrameworkProjectDescriptor,
+    FrameworkRoutingDiagnostic,
+    ScopedProjectFrameworkCache,
+    buildFrameworkRoutingDiagnostic,
+    normalizeFrameworkIdentifier,
+    resolveFeatureFrameworkOwnership,
+    resolveProjectFrameworkOwnership
+} from './ownership';
 
 /**
  * Unified framework registration contract separating static detection,
@@ -41,7 +52,7 @@ export interface FrameworkAdapter {
 }
 
 function normalizeFrameworkId(id: string): string {
-    return id.trim().toLowerCase();
+    return normalizeFrameworkIdentifier(id);
 }
 
 /**
@@ -52,6 +63,9 @@ function normalizeFrameworkId(id: string): string {
 export class FrameworkRegistry {
     private readonly adaptersById = new Map<string, FrameworkAdapter>();
     private readonly executionDisposables = new Map<string, vscode.Disposable>();
+    private readonly detectionEvidenceCache = new ScopedProjectFrameworkCache<
+        FrameworkOperationResult<ProjectDetectionEvidence>
+    >();
     private readonly defaultFrameworkId: string;
     private executionRegistry?: ExecutionAdapterRegistry;
 
@@ -110,6 +124,7 @@ export class FrameworkRegistry {
         }
 
         this.adaptersById.set(key, adapter);
+        this.detectionEvidenceCache.invalidateFramework(key);
         if (this.executionRegistry && key !== this.defaultFrameworkId && adapter.execution) {
             this.executionDisposables.set(key, this.executionRegistry.register(adapter.execution));
         }
@@ -123,6 +138,7 @@ export class FrameworkRegistry {
                 disposed = true;
                 if (this.adaptersById.get(key) === adapter) {
                     this.adaptersById.delete(key);
+                    this.detectionEvidenceCache.invalidateFramework(key);
                 }
                 const disp = this.executionDisposables.get(key);
                 if (disp) {
@@ -192,9 +208,129 @@ export class FrameworkRegistry {
     ): Promise<ReadonlyArray<FrameworkOperationResult<ProjectDetectionEvidence>>> {
         const results: FrameworkOperationResult<ProjectDetectionEvidence>[] = [];
         for (const adapter of this.adaptersById.values()) {
-            results.push(await this.detectProject(adapter.id, request));
+            const res = await this.detectProject(adapter.id, request);
+            if (request.workspaceRootCanonicalUri) {
+                this.detectionEvidenceCache.set(request.workspaceRootCanonicalUri, adapter.id, res);
+            }
+            results.push(res);
         }
         return results;
+    }
+
+    /**
+     * Returns previously cached static detection results scoped strictly to
+     * `projectRootCanonicalUri` across all currently registered frameworks.
+     */
+    public getCachedProjectDetectionEvidence(
+        projectRootCanonicalUri: string
+    ): ReadonlyArray<FrameworkOperationResult<ProjectDetectionEvidence>> {
+        const evidence: FrameworkOperationResult<ProjectDetectionEvidence>[] = [];
+        for (const adapter of this.adaptersById.values()) {
+            const cached = this.detectionEvidenceCache.get(projectRootCanonicalUri, adapter.id);
+            if (cached) {
+                evidence.push(cached);
+            }
+        }
+        return evidence;
+    }
+
+    /**
+     * Evicts cached static detection evidence for a single project root without
+     * affecting sibling or nested projects.
+     */
+    public invalidateProjectDetectionCache(projectRootCanonicalUri: string): number {
+        return this.detectionEvidenceCache.invalidateProject(projectRootCanonicalUri);
+    }
+
+    /**
+     * Resolves explicit framework ownership for a project root.
+     * Uses explicit configuration first, then supplied or cached static evidence
+     * (or runs `detectAllProjects` when `detectionRequest` is provided).
+     * Never silently falls back to Behave when ownership is unknown, ambiguous,
+     * errored, or explicitly configured to another framework.
+     */
+    public async resolveProjectOwnership(
+        project: FrameworkProjectDescriptor,
+        detectionRequest?: ProjectDetectionRequest,
+        options?: FrameworkOwnershipOptions
+    ): Promise<FrameworkOwnershipResult> {
+        let staticEvidence = project.staticEvidence;
+        if (!staticEvidence) {
+            if (detectionRequest) {
+                staticEvidence = await this.detectAllProjects(detectionRequest);
+            } else {
+                const cached = this.getCachedProjectDetectionEvidence(project.projectRootCanonicalUri);
+                if (cached.length > 0) {
+                    staticEvidence = cached;
+                }
+            }
+        }
+        const effectiveOptions: FrameworkOwnershipOptions = {
+            ...options,
+            knownFrameworkIds: options?.knownFrameworkIds ?? Array.from(this.adaptersById.keys())
+        };
+        return resolveProjectFrameworkOwnership(
+            {
+                ...project,
+                staticEvidence
+            },
+            effectiveOptions
+        );
+    }
+
+    /**
+     * Resolves explicit framework ownership for a single feature across one or more
+     * projects (including mixed roots and nested project layouts).
+     */
+    public resolveFeatureOwnership(
+        featureUri: string,
+        projects: readonly FrameworkProjectDescriptor[],
+        options?: FrameworkOwnershipOptions
+    ): FrameworkOwnershipResult {
+        const enrichedProjects = projects.map(project => {
+            if (project.staticEvidence) {
+                return project;
+            }
+            const cached = this.getCachedProjectDetectionEvidence(project.projectRootCanonicalUri);
+            return cached.length > 0 ? { ...project, staticEvidence: cached } : project;
+        });
+        const effectiveOptions: FrameworkOwnershipOptions = {
+            ...options,
+            knownFrameworkIds: options?.knownFrameworkIds ?? Array.from(this.adaptersById.keys())
+        };
+        return resolveFeatureFrameworkOwnership(featureUri, enrichedProjects, effectiveOptions);
+    }
+
+    /**
+     * Builds structured routing diagnostics for all supplied projects (and optional
+     * feature URIs) to support mixed-root inspection and troubleshooting.
+     */
+    public inspectRoutingDiagnostics(
+        projects: readonly FrameworkProjectDescriptor[],
+        featureUris: readonly string[] = [],
+        options?: FrameworkOwnershipOptions
+    ): readonly FrameworkRoutingDiagnostic[] {
+        const effectiveOptions: FrameworkOwnershipOptions = {
+            ...options,
+            knownFrameworkIds: options?.knownFrameworkIds ?? Array.from(this.adaptersById.keys())
+        };
+        const enrichedProjects = projects.map(project => {
+            if (project.staticEvidence) {
+                return project;
+            }
+            const cached = this.getCachedProjectDetectionEvidence(project.projectRootCanonicalUri);
+            return cached.length > 0 ? { ...project, staticEvidence: cached } : project;
+        });
+        const diagnostics: FrameworkRoutingDiagnostic[] = [];
+        for (const project of enrichedProjects) {
+            const result = resolveProjectFrameworkOwnership(project, effectiveOptions);
+            diagnostics.push(buildFrameworkRoutingDiagnostic(result, project.label));
+        }
+        for (const featureUri of featureUris) {
+            const result = resolveFeatureFrameworkOwnership(featureUri, enrichedProjects, effectiveOptions);
+            diagnostics.push(buildFrameworkRoutingDiagnostic(result));
+        }
+        return diagnostics;
     }
 
     public async analyzeStatic(
