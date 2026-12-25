@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 📌 Known Limitations & Deferred Items
 - **Built-In Runner Scope**: Native Test Explorer execution and Execution Inspector formatting currently ship with the built-in Python Behave adapter; additional runner adapters (such as `pytest-bdd` or `Cucumber.js`) and remaining WorkspaceGraph follow-ups (`#489`, `#492`, `#493`) remain tracked as deferred items while `v1.9.0` is under active development.
 
+### 📚 Documentation
+- **Verified `v1.8.9` Release Baseline Snapshot (`docs/baseline_1_8_9.md`, `scripts/verify-baseline.js`, `src/test/suite/baselineSnapshotValidation.test.ts`, `mkdocs.yml`, #793)**: Recorded verified Git commit SHAs (`origin/main` and `v1.8.9` at `686c86d`, `release/1.9.0` merge-base), local toolchain and runtime matrix, `package.json` manifest/script inventory, baseline quality-gate results, and Behave subsystem coupling seams alongside an automated baseline validator and regression test suite.
+
 ## [1.8.9] - 2026-12-23
 
 ### 🚀 Added

@@ -82,5 +82,6 @@ nav:
   - Troubleshooting: troubleshooting.md
   - Architecture: architecture.md
   - Contributing: contributing.md
+  - Release Baseline (v1.8.9): baseline_1_8_9.md
   - Release Rollback & Recovery: release_recovery.md
   - Changelog: changelog.md
