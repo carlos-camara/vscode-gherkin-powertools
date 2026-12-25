@@ -6,7 +6,7 @@
 
 ## 1. Installation
 
-The fastest way to install is via the VS Code Marketplace:
+The fastest way to install is via the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools) (or the [Open VSX Registry](https://open-vsx.org/extension/carloscamara/vscode-gherkin-powertools) in Cursor, Windsurf, VSCodium, and Antigravity):
 
 1. Open Visual Studio Code.
 2. Open the Extensions panel: <kbd>Ctrl+Shift+X</kbd> (<kbd>Cmd+Shift+X</kbd> on macOS).
