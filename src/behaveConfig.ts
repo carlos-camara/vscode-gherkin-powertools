@@ -174,6 +174,11 @@ function stripTomlQuotes(val: string): string {
 
 const behaveConfigProbeCache = new BoundedAsyncProbeCache<BehaveConfigLoadOutcome>(5_000, 32);
 
+function normalizeBehaveConfigCacheKey(workspaceRoot: string): string {
+    const resolved = path.resolve(workspaceRoot);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export function clearBehaveProjectConfigCache(): void {
     behaveConfigProbeCache.clear();
 }
@@ -185,8 +190,9 @@ export function clearBehaveProjectConfigCache(): void {
  * higher-precedence file are never silently swallowed or cached.
  */
 export async function loadBehaveProjectConfigWithStatusAsync(workspaceRoot: string): Promise<BehaveConfigLoadOutcome> {
+    const cacheKey = normalizeBehaveConfigCacheKey(workspaceRoot);
     return behaveConfigProbeCache.getOrProbe(
-        workspaceRoot,
+        cacheKey,
         async () => {
             for (const candidate of INI_CANDIDATES) {
                 const fullPath = path.join(workspaceRoot, candidate);
@@ -243,12 +249,26 @@ export async function loadBehaveProjectConfigAsync(workspaceRoot: string): Promi
 }
 
 /**
+ * Returns the cached Behave project config without touching the filesystem.
+ * Async discovery entrypoints pre-warm the cache via `loadBehaveProjectConfigAsync`
+ * so synchronous readers like `getStepGlobs()` stay non-blocking on the Extension Host.
+ */
+export function getCachedBehaveProjectConfig(workspaceRoot: string): { hit: boolean; config: BehaveProjectConfig | null } {
+    const cached = behaveConfigProbeCache.getCached(normalizeBehaveConfigCacheKey(workspaceRoot));
+    if (!cached.hit) {
+        return { hit: false, config: null };
+    }
+    return { hit: true, config: cached.value.status === 'ok' ? cached.value.config : null };
+}
+
+/**
  * Synchronous Behave project config lookup backed by the shared short-TTL probe cache
  * so synchronous callers (e.g. `getStepGlobs()`) avoid repeated blocking disk probes.
  * Prefer `loadBehaveProjectConfigAsync()` in async code paths.
  */
 export function loadBehaveProjectConfig(workspaceRoot: string): BehaveProjectConfig | null {
-    const cached = behaveConfigProbeCache.getCached(workspaceRoot);
+    const cacheKey = normalizeBehaveConfigCacheKey(workspaceRoot);
+    const cached = behaveConfigProbeCache.getCached(cacheKey);
     if (cached.hit) {
         return cached.value.status === 'ok' ? cached.value.config : null;
     }
@@ -289,7 +309,7 @@ export function loadBehaveProjectConfig(workspaceRoot: string): BehaveProjectCon
 
     if (!hadAccessError) {
         behaveConfigProbeCache.setCached(
-            workspaceRoot,
+            cacheKey,
             result ? { status: 'ok', config: result } : { status: 'not_found' }
         );
     }

@@ -127,23 +127,66 @@ suite('DiagnosticEngine & Redaction Test Suite', () => {
         const mockContext = { subscriptions } as unknown as vscode.ExtensionContext;
 
         const originalShowInfo = vscode.window.showInformationMessage;
-        
+        let copiedToClipboard: string | undefined;
+        let sawConfirmationToast = false;
+
         try {
             // Mock showInformationMessage to return the Copy action button for the report
             (vscode.window as any).showInformationMessage = async (msg: string, ..._items: string[]) => {
                 if (msg.includes('Diagnostics gathered') || msg.includes('Diagnostic report generated')) {
                     return '📋 Copy Sanitized Report';
                 }
+                if (msg.includes('Sanitized report copied to clipboard')) {
+                    sawConfirmationToast = true;
+                }
                 return undefined;
             };
 
-            // Write some dummy text first to ensure it actually changes
-            await vscode.env.clipboard.writeText('dummy');
+            await showDiagnosticsReport(mockContext, undefined, undefined, undefined, undefined, {
+                waitForNotificationAction: true,
+                writeClipboard: async (text: string) => {
+                    // Simulate async IPC latency before clipboard write finishes
+                    await new Promise(resolve => setTimeout(resolve, 15));
+                    copiedToClipboard = text;
+                }
+            });
 
-            await showDiagnosticsReport(mockContext);
+            assert.ok(
+                copiedToClipboard && copiedToClipboard.includes('GHERKIN POWERTOOLS DIAGNOSTIC REPORT'),
+                'Expected awaited clipboard write to receive the sanitized diagnostic report'
+            );
+            assert.strictEqual(sawConfirmationToast, true, 'Should notify user only after clipboard write completes');
+        } finally {
+            vscode.window.showInformationMessage = originalShowInfo;
+        }
+    });
 
-            const clipboardText = await vscode.env.clipboard.readText();
-            assert.ok(clipboardText.includes('GHERKIN POWERTOOLS DIAGNOSTIC REPORT'));
+    test('showDiagnosticsReport handles clipboard write failures without unhandled rejections', async () => {
+        const subscriptions: vscode.Disposable[] = [];
+        const mockContext = { subscriptions } as unknown as vscode.ExtensionContext;
+        const originalShowInfo = vscode.window.showInformationMessage;
+        let sawConfirmationToast = false;
+
+        try {
+            (vscode.window as any).showInformationMessage = async (msg: string, ..._items: string[]) => {
+                if (msg.includes('Diagnostic report generated')) {
+                    return '📋 Copy Sanitized Report';
+                }
+                if (msg.includes('Sanitized report copied to clipboard')) {
+                    sawConfirmationToast = true;
+                }
+                return undefined;
+            };
+
+            const report = await showDiagnosticsReport(mockContext, undefined, undefined, undefined, undefined, {
+                waitForNotificationAction: true,
+                writeClipboard: async () => {
+                    throw new Error('Clipboard unavailable');
+                }
+            });
+
+            assert.ok(report.includes('GHERKIN POWERTOOLS DIAGNOSTIC REPORT'));
+            assert.strictEqual(sawConfirmationToast, false, 'Should not confirm copy when clipboard write fails');
         } finally {
             vscode.window.showInformationMessage = originalShowInfo;
         }

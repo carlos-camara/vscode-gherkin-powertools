@@ -1061,7 +1061,7 @@
   "scripts": {
     "build:cli": "node scripts/build-npm-cli.js",
     "vscode:prepublish": "npm run esbuild -- --production",
-    "compile": "tsc -p ./",
+    "compile": "node -e \"require('fs').rmSync('out', { recursive: true, force: true })\" && tsc -p ./",
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint-ts.js",
     "watch": "tsc -watch -p ./",
