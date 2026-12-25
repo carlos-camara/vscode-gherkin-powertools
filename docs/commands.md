@@ -19,7 +19,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: An active `.feature` file.
 - **Input**: None.
-- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
+- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`, and closing-pipe-only `table-inconsistency` rows where all expected cells are present) across the entire active document without breaking undo history. Missing or extra table cells remain manual Quick Fixes.
 - **Default shortcut**: Depends on VS Code's `editor.action.fixAll` shortcut.
 
 ---

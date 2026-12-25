@@ -6,9 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
-## [1.9.0] - 2026-12-24
+## [1.9.0] - 2026-12-25
 
 ### 🚀 Added
+- **Safe Closing-Pipe Auto-Fix for Data & Examples Tables (`src/codeAction.ts`, `src/test/suite/quickFixAndFixAllValidation.test.ts`, `docs/diagnostics_and_fixes.md`, `docs/commands.md`, #779)**: Extended **Fix All Safe Auto-Fixable Problems** to automatically close `table-inconsistency` rows whose only syntax issue is a missing trailing `|` (preserving escaped `\|` pipes and leaving missing-cell, extra-cell, and unclosed-header rows untouched for manual Quick Fix review), and surfaced a dedicated **`Insert missing closing '|'`** preferred Quick Fix title on `Ctrl+.`.
 - **Combined VS Code Marketplace + Open VSX Downloads Badge (`scripts/update-download-badge.js`, `.github/workflows/badges.yml`, `src/test/suite/combinedDownloadBadge.test.ts`, `README.md`, `docs/getting_started.md`, `docs/release_recovery.md`, `CONTRIBUTING.md`, #781)**: Added an automated daily updater (`badges.yml`) and zero-dependency script that sums cumulative downloads across the VS Code Marketplace (`install + updateCount`) and Open VSX Registry (`downloadCount`), publishes a Shields.io endpoint JSON to an isolated orphan `badges` branch via `GITHUB_TOKEN` without committing to `main`, and adds an Open VSX install badge and combined downloads badge to `README.md`.
 
 ### 🐛 Fixed
