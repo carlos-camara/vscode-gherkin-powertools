@@ -13,7 +13,7 @@ import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
 import { parseExecuteSteps } from './tokenizer';
 
-import type { EffectiveStepOrigin } from './scenarioExpansion';
+import { mergeUniqueTags, type EffectiveStepOrigin } from './scenarioExpansion';
 
 type NodeType = 'Feature' | 'Rule' | 'Background' | 'Scenario' | 'Step' | 'Example' | 'Tag' | 'StepDefinition' | 'PythonFile';
 
@@ -478,6 +478,72 @@ export class WorkspaceGraph {
         }
     }
 
+    private getSymbolCacheGeneration(): number | undefined {
+        return typeof this.symbolCache?.getGeneration === 'function'
+            ? this.symbolCache.getGeneration()
+            : undefined;
+    }
+
+    /**
+     * Reconciles `tx` against the latest `SymbolCache` step definitions when `SymbolCache`
+     * mutated concurrently across an async `await` inside a graph transaction.
+     */
+    private async reconcileStaleSymbolSnapshotTx(
+        tx: GraphTransaction,
+        expectedSymbolGen: number | undefined,
+        maxPasses: number = 2
+    ): Promise<void> {
+        let lastCheckedGen = expectedSymbolGen;
+        for (let pass = 0; pass < maxPasses; pass++) {
+            const currentGen = this.getSymbolCacheGeneration();
+            if (currentGen === lastCheckedGen || this.disposed) {
+                return;
+            }
+            lastCheckedGen = currentGen;
+
+            const allDefs = await this.symbolCache.getAllStepDefinitions();
+            if (this.disposed) {
+                return;
+            }
+            const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
+            for (const def of allDefs) {
+                const key = this.getCanonicalUri(def.uri);
+                let bucket = defsByUri.get(key);
+                if (!bucket) {
+                    bucket = { uri: def.uri, defs: [] };
+                    defsByUri.set(key, bucket);
+                }
+                bucket.defs.push(def);
+            }
+
+            // Remove Python files that no longer have step definitions in SymbolCache
+            const existingPyUris = new Set<string>();
+            for (const node of tx.nodes.values()) {
+                if (node.type === 'PythonFile' || node.type === 'StepDefinition') {
+                    existingPyUris.add(node.uri);
+                }
+            }
+            for (const pyUri of existingPyUris) {
+                if (!defsByUri.has(pyUri)) {
+                    this.removeNodesByUriTx(tx, pyUri);
+                    tx.parseErrors.delete(pyUri);
+                }
+            }
+
+            // Re-apply current Python step definitions from SymbolCache
+            for (const [pyUriStr, entry] of defsByUri.entries()) {
+                try {
+                    const content = await this.readTextFile(entry.uri, pyUriStr);
+                    this.applyPythonFileToTx(tx, pyUriStr, entry.defs, content);
+                } catch {
+                    this.applyPythonFileToTx(tx, pyUriStr, entry.defs, '');
+                }
+            }
+
+            await this.resolveImpactedStepsTx(tx, true);
+        }
+    }
+
     private async runAtomicFullBuild(options: {
         readonly token?: vscode.CancellationToken;
         readonly isRebuild: boolean;
@@ -491,10 +557,12 @@ export class WorkspaceGraph {
         this.activeRebuilds++;
 
         try {
+            const startSymbolGen = this.getSymbolCacheGeneration();
             const allDefs = await this.symbolCache.getAllStepDefinitions();
             if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
                 return;
             }
+            const postDefsSymbolGen = this.getSymbolCacheGeneration() ?? startSymbolGen;
 
             // Group step definitions by canonical URI once (O(D)) instead of filtering per file (O(F * D))
             const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
@@ -596,6 +664,13 @@ export class WorkspaceGraph {
                 if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
                     return;
                 }
+                if (this.getSymbolCacheGeneration() !== postDefsSymbolGen) {
+                    await this.reconcileStaleSymbolSnapshotTx(tx, postDefsSymbolGen);
+                    if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                        return;
+                    }
+                    this.validateGraphTransaction(tx);
+                }
                 this.currentGeneration = new WorkspaceGraphGeneration(
                     this.currentGeneration.version + 1,
                     tx.nodes,
@@ -651,8 +726,12 @@ export class WorkspaceGraph {
             if (this.disposed || this.updateRequests.get(uriStr) !== reqId) {
                 return; // Obsolete request or disposed
             }
+            const startSymbolGen = this.getSymbolCacheGeneration();
             const tx = new GraphTransaction(this.currentGeneration);
             await buildFn(tx);
+            if (!this.disposed && this.getSymbolCacheGeneration() !== startSymbolGen) {
+                await this.reconcileStaleSymbolSnapshotTx(tx, startSymbolGen);
+            }
             if (!this.disposed) {
                 this.currentGeneration = tx.commit();
             }
@@ -803,6 +882,7 @@ export class WorkspaceGraph {
             if (this.disposed) {
                 return;
             }
+            const startSymbolGen = this.getSymbolCacheGeneration();
             const tx = new GraphTransaction(this.currentGeneration);
             let stepDefinitionsTouched = Boolean(params.stepDefinitionsChanged);
 
@@ -888,6 +968,10 @@ export class WorkspaceGraph {
 
             if (stepDefinitionsTouched) {
                 await this.resolveImpactedStepsTx(tx, true);
+            }
+
+            if (!this.disposed && this.getSymbolCacheGeneration() !== startSymbolGen) {
+                await this.reconcileStaleSymbolSnapshotTx(tx, startSymbolGen);
             }
 
             if (!this.disposed) {
@@ -1108,6 +1192,63 @@ export class WorkspaceGraph {
             return stepIds;
         };
 
+        const indexScenarioNode = async (
+            sc: any,
+            parentId: string,
+            inheritedTags: readonly string[]
+        ): Promise<string> => {
+            const scId = `${uriStr}:${sc.location.line}`;
+            const scTags = processTags(sc.tags);
+            const scNode: ScenarioNode = {
+                id: scId,
+                type: 'Scenario',
+                uri: uriStr,
+                line: sc.location.line,
+                steps: await traverseSteps(sc.steps, scId, sc),
+                examples: [],
+                tags: scTags,
+                parent: parentId,
+                name: sc.name
+            };
+
+            const exampleTagLists: string[][] = [];
+            if (sc.examples) {
+                for (const ex of sc.examples) {
+                    const exId = `${uriStr}:${ex.location.line}`;
+                    const exTags = processTags(ex.tags);
+                    if (exTags.length > 0) {
+                        exampleTagLists.push(exTags);
+                    }
+                    const rowLines = (ex.tableBody || [])
+                        .map((row: any) => row?.location?.line)
+                        .filter((l: unknown): l is number => typeof l === 'number');
+                    const exNode: ExampleNode = {
+                        id: exId,
+                        type: 'Example',
+                        uri: uriStr,
+                        line: ex.location.line,
+                        tags: exTags,
+                        parent: scId,
+                        name: ex.name,
+                        rowLines,
+                        rowCount: rowLines.length
+                    };
+                    tx.setNode(exNode);
+                    scNode.examples.push(exId);
+                }
+            }
+            tx.setNode(scNode);
+
+            const effectiveTags = mergeUniqueTags(inheritedTags, scTags, ...exampleTagLists);
+            effectiveTags.forEach(t => {
+                const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                if (tNode && !tNode.targets.includes(scId)) {
+                    tNode.targets.push(scId);
+                }
+            });
+            return scId;
+        };
+
         if (featureAST.children) {
             for (const child of featureAST.children) {
                 if (child.background) {
@@ -1120,38 +1261,8 @@ export class WorkspaceGraph {
                     featureNode.backgroundId = bgId;
                     featureNode.children.push(bgId);
                 } else if (child.scenario) {
-                    const sc = child.scenario;
-                    const scId = `${uriStr}:${sc.location.line}`;
-                    const scTags = processTags(sc.tags);
-                    const scNode: ScenarioNode = {
-                        id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                        steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
-                    };
-
-                    if (sc.examples) {
-                        for (const ex of sc.examples) {
-                            const exId = `${uriStr}:${ex.location.line}`;
-                            const exTags = processTags(ex.tags);
-                            const rowLines = (ex.tableBody || [])
-                                .map((row: any) => row?.location?.line)
-                                .filter((l: unknown): l is number => typeof l === 'number');
-                            const exNode: ExampleNode = {
-                                id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                tags: exTags, parent: scId, name: ex.name,
-                                rowLines, rowCount: rowLines.length
-                            };
-                            tx.setNode(exNode);
-                            scNode.examples.push(exId);
-                        }
-                    }
-                    tx.setNode(scNode);
+                    const scId = await indexScenarioNode(child.scenario, featureId, featureTags);
                     featureNode.children.push(scId);
-
-                    const inheritedTags = [...new Set([...featureTags, ...scTags])];
-                    inheritedTags.forEach(t => {
-                        const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                        if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                    });
                 } else if (child.rule) {
                     const r = child.rule;
                     const rId = `${uriStr}:${r.location.line}`;
@@ -1160,6 +1271,7 @@ export class WorkspaceGraph {
                         id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
                         children: [], tags: rTags, parent: featureId, name: r.name
                     };
+                    const ruleEffectiveTags = mergeUniqueTags(featureTags, rTags);
 
                     if (r.children) {
                         for (const rChild of r.children) {
@@ -1173,37 +1285,8 @@ export class WorkspaceGraph {
                                 rNode.backgroundId = bgId;
                                 rNode.children.push(bgId);
                             } else if (rChild.scenario) {
-                                const sc = rChild.scenario;
-                                const scId = `${uriStr}:${sc.location.line}`;
-                                const scTags = processTags(sc.tags);
-                                const scNode: ScenarioNode = {
-                                    id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                    steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
-                                };
-                                if (sc.examples) {
-                                    for (const ex of sc.examples) {
-                                        const exId = `${uriStr}:${ex.location.line}`;
-                                        const exTags = processTags(ex.tags);
-                                        const rowLines = (ex.tableBody || [])
-                                            .map((row: any) => row?.location?.line)
-                                            .filter((l: unknown): l is number => typeof l === 'number');
-                                        const exNode: ExampleNode = {
-                                            id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                            tags: exTags, parent: scId, name: ex.name,
-                                            rowLines, rowCount: rowLines.length
-                                        };
-                                        tx.setNode(exNode);
-                                        scNode.examples.push(exId);
-                                    }
-                                }
-                                tx.setNode(scNode);
+                                const scId = await indexScenarioNode(rChild.scenario, rId, ruleEffectiveTags);
                                 rNode.children.push(scId);
-
-                                const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
-                                inheritedTags.forEach(t => {
-                                    const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                    if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                                });
                             }
                         }
                     }
@@ -1386,17 +1469,19 @@ export class WorkspaceGraph {
             if (node) {
                 if (node.type === 'Scenario') {
                     const scNode = node as ScenarioNode;
-                    const tagsToClean = new Set<string>(Array.isArray(scNode.tags) ? scNode.tags : []);
                     const parentNode = tx.nodes.get(scNode.parent);
-                    if (parentNode?.type === 'Rule') {
-                        ((parentNode as RuleNode).tags || []).forEach(t => tagsToClean.add(t));
-                        const grandParent = tx.nodes.get((parentNode as RuleNode).parent);
-                        if (grandParent?.type === 'Feature') {
-                            ((grandParent as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
-                        }
-                    } else if (parentNode?.type === 'Feature') {
-                        ((parentNode as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
-                    }
+                    const ruleTags = parentNode?.type === 'Rule' ? (parentNode as RuleNode).tags : undefined;
+                    const grandParent = parentNode?.type === 'Rule' ? tx.nodes.get((parentNode as RuleNode).parent) : undefined;
+                    const featureTags = parentNode?.type === 'Feature'
+                        ? (parentNode as FeatureNode).tags
+                        : grandParent?.type === 'Feature'
+                            ? (grandParent as FeatureNode).tags
+                            : undefined;
+                    const exampleTagLists = (scNode.examples || []).map(exId => {
+                        const exNode = tx.nodes.get(exId) as ExampleNode | undefined;
+                        return exNode?.type === 'Example' ? exNode.tags : undefined;
+                    });
+                    const tagsToClean = mergeUniqueTags(featureTags, ruleTags, scNode.tags, ...exampleTagLists);
                     tagsToClean.forEach(t => {
                         const tagNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
                         if (tagNode && tagNode.targets.includes(id)) {
@@ -1406,6 +1491,15 @@ export class WorkspaceGraph {
                             } else {
                                 tx.setNode(tagNode);
                             }
+                        }
+                    });
+                }
+                if (node.type === 'Feature' || node.type === 'Rule' || node.type === 'Example') {
+                    const containerTags = (node as FeatureNode | RuleNode | ExampleNode).tags || [];
+                    containerTags.forEach(t => {
+                        const tagNode = tx.nodes.get(`Tag:${t}`) as TagNode | undefined;
+                        if (tagNode && tagNode.targets.length === 0) {
+                            tx.deleteNode(tagNode.id);
                         }
                     });
                 }
@@ -1461,15 +1555,15 @@ export class WorkspaceGraph {
         // Clear any previous definition usage edges before recomputing resolution
         this.detachStepUsagesTx(tx, stepNode);
 
-        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
-            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType)
-            : [];
-        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
-
         // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
         const stepScopeUri = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
             ? vscode.Uri.parse(stepNode.uri)
             : undefined;
+
+        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType, stepScopeUri)
+            : [];
+        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
         if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
             const resolvedDefIds: string[] = [];
             const seenResolvedIds = new Set<string>();

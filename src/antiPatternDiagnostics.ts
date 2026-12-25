@@ -9,6 +9,7 @@ import { SuppressionEngine } from './suppressions';
 import { RuleDiagnostic, RuleId, antiPatternRegistry } from './rules';
 import { logger } from './logger';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 
 export class AntiPatternDiagnosticsManager {
     private diagnosticCollection: vscode.DiagnosticCollection;
@@ -152,6 +153,37 @@ export class AntiPatternDiagnosticsManager {
         }
     }
 
+    private filterAntiPatternsByOwner(
+        patterns: AntiPattern[],
+        matchesOwner: (uriString: string) => boolean
+    ): AntiPattern[] {
+        const scoped: AntiPattern[] = [];
+        for (const pattern of patterns) {
+            if (pattern.affectedItems && pattern.affectedItems.length > 0) {
+                const items = pattern.affectedItems.filter(item => item.uri && matchesOwner(item.uri));
+                if (items.length === 0) {
+                    continue;
+                }
+                const files = Array.from(new Set(items.map(i => i.uri)));
+                scoped.push({
+                    ...pattern,
+                    affectedFiles: files,
+                    affectedItems: items
+                });
+            } else if (pattern.affectedFiles && pattern.affectedFiles.length > 0) {
+                const files = pattern.affectedFiles.filter(uri => matchesOwner(uri));
+                if (files.length === 0) {
+                    continue;
+                }
+                scoped.push({
+                    ...pattern,
+                    affectedFiles: files
+                });
+            }
+        }
+        return scoped;
+    }
+
     private async runAnalysis(cancellationToken?: vscode.CancellationToken) {
         if (this.disposed || cancellationToken?.isCancellationRequested) {
             return;
@@ -162,16 +194,7 @@ export class AntiPatternDiagnosticsManager {
             : undefined;
         const startGraphGen = (this.graph as { currentGeneration?: unknown })?.currentGeneration;
         try {
-            const config = vscode.workspace.getConfiguration('gherkinPowerTools');
-            const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
-            if (!antiPatternsConfig.get<boolean>('enabled', true)) {
-                this.diagnosticCollection.clear();
-                antiPatternRegistry.clear();
-                return;
-            }
-
-            const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
-            const ruleConfig = resolveDashboardRules(this.configService, workspaceUri);
+            const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
             const metrics = await calculateHealthMetrics(this.graph, this.symbolCache);
             if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
                 return; // Reject stale analysis superseded by newer workspace edits/deletions
@@ -185,16 +208,81 @@ export class AntiPatternDiagnosticsManager {
                 this.triggerAnalysis(false);
                 return;
             }
-            const profile = config.get<string>('profile', 'default');
-            let antiPatterns = this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig });
 
-            // Filter out patterns that are already handled in real-time by the Linter
-            // to prevent double-squiggles in the editor.
-            antiPatterns = antiPatterns.filter(ap =>
+            const excludeRealTimeLinterPatterns = (list: AntiPattern[]) => list.filter(ap =>
                 ap.title !== 'Undefined Steps' &&
                 ap.title !== 'Ambiguous Steps in Feature Files' &&
                 ap.title !== 'Syntax Error'
             );
+
+            let antiPatterns: AntiPattern[] = [];
+
+            if (workspaceFolders.length <= 1) {
+                const scopeUri = workspaceFolders[0]?.uri;
+                const config = vscode.workspace.getConfiguration('gherkinPowerTools', scopeUri);
+                const antiPatternsConfig = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', scopeUri);
+                if (!antiPatternsConfig.get<boolean>('enabled', true)) {
+                    this.diagnosticCollection.clear();
+                    antiPatternRegistry.clear();
+                    return;
+                }
+                const ruleConfig = resolveDashboardRules(this.configService, scopeUri);
+                const profile = config.get<string>('profile', 'default');
+                antiPatterns = excludeRealTimeLinterPatterns(
+                    this.engine.generateAntiPatterns(this.graph, metrics, { profile: profile as any, rules: ruleConfig })
+                );
+            } else {
+                // Multi-root workspace: evaluate each folder with its own effective profile and rules
+                // so project-scoped configuration in Root A never leaks into Root B.
+                for (const folder of workspaceFolders) {
+                    const folderAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', folder.uri);
+                    if (!folderAntiPatternsCfg.get<boolean>('enabled', true)) {
+                        continue;
+                    }
+                    const folderConfig = vscode.workspace.getConfiguration('gherkinPowerTools', folder.uri);
+                    const folderRules = resolveDashboardRules(this.configService, folder.uri);
+                    const folderProfile = folderConfig.get<string>('profile', 'default');
+                    const generated = excludeRealTimeLinterPatterns(
+                        this.engine.generateAntiPatterns(this.graph, metrics, {
+                            profile: folderProfile as any,
+                            rules: folderRules
+                        })
+                    );
+                    antiPatterns.push(
+                        ...this.filterAntiPatternsByOwner(generated, uriStr => {
+                            try {
+                                const owner = resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr));
+                                return owner !== undefined && ResourceIdentity.areEqual(owner, folder.uri);
+                            } catch {
+                                return false;
+                            }
+                        })
+                    );
+                }
+
+                // Preserve diagnostics for standalone/untitled documents outside any workspace folder
+                const globalAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
+                if (globalAntiPatternsCfg.get<boolean>('enabled', true)) {
+                    const globalConfig = vscode.workspace.getConfiguration('gherkinPowerTools');
+                    const globalRules = resolveDashboardRules(this.configService, undefined);
+                    const globalProfile = globalConfig.get<string>('profile', 'default');
+                    const generated = excludeRealTimeLinterPatterns(
+                        this.engine.generateAntiPatterns(this.graph, metrics, {
+                            profile: globalProfile as any,
+                            rules: globalRules
+                        })
+                    );
+                    antiPatterns.push(
+                        ...this.filterAntiPatternsByOwner(generated, uriStr => {
+                            try {
+                                return resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr)) === undefined;
+                            } catch {
+                                return false;
+                            }
+                        })
+                    );
+                }
+            }
 
             if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
                 return;

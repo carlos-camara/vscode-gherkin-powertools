@@ -35,6 +35,7 @@ import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
 import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
 import { buildSafeMarkdownErrorMessage } from './webview/security';
 import { requireWorkspaceTrust } from './utils/workspaceTrust';
+import { mergeUniqueTags } from './scenarioExpansion';
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -836,7 +837,7 @@ export class GherkinTestController {
                     const ruleOwnTags: string[] = (child.rule.tags && Array.isArray(child.rule.tags))
                         ? child.rule.tags.map((t: any) => t.name)
                         : [];
-                    const ruleEffectiveTags = Array.from(new Set([...featureTags, ...ruleOwnTags]));
+                    const ruleEffectiveTags = mergeUniqueTags(featureTags, ruleOwnTags);
                     if (ruleEffectiveTags.length > 0) {
                         ruleItem.tags = ruleEffectiveTags.map(name => new vscode.TestTag(name));
                     }
@@ -872,7 +873,7 @@ export class GherkinTestController {
         const scenarioOwnTags: string[] = (scenario.tags && Array.isArray(scenario.tags))
             ? scenario.tags.map((t: any) => t.name)
             : [];
-        const effectiveScenarioTags = Array.from(new Set([...inheritedTags, ...scenarioOwnTags]));
+        const effectiveScenarioTags = mergeUniqueTags(inheritedTags, scenarioOwnTags);
         if (effectiveScenarioTags.length > 0) {
             scenarioItem.tags = effectiveScenarioTags.map(name => new vscode.TestTag(name));
         }
