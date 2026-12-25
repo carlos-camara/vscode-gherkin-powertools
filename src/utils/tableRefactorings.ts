@@ -369,7 +369,10 @@ function compareTableCells(
 export function buildTableRefactoringActions(
     document: vscode.TextDocument,
     range: vscode.Range,
-    options?: { readonly skipDeleteColumn?: boolean }
+    options?: {
+        readonly skipDeleteColumn?: boolean;
+        readonly skipDeleteColumnIndices?: ReadonlySet<number>;
+    }
 ): TableRefactoringAction[] {
     const ctx = parseTableAtCursor(document, range);
     if (!ctx) {
@@ -438,7 +441,10 @@ export function buildTableRefactoringActions(
     }
 
     // 3. Delete active column (only when table has >= 2 columns)
-    if (colCount >= 2 && !options?.skipDeleteColumn) {
+    const shouldSkipDeleteColumn =
+        Boolean(options?.skipDeleteColumn) ||
+        Boolean(options?.skipDeleteColumnIndices?.has(activeColIdx));
+    if (colCount >= 2 && !shouldSkipDeleteColumn) {
         const updatedRows = rows.map(row => {
             const nextCells = row.cells.filter((_, idx) => idx !== activeColIdx);
             return {

@@ -474,13 +474,23 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             isFeatureDocument &&
             isValidRangeInDocument(document, _range)
         ) {
-            const hasUnusedColumnQuickFix = actions.some(
-                a =>
-                    a.kind === vscode.CodeActionKind.QuickFix &&
-                    a.diagnostics?.some(d => (d as RuleDiagnostic).ruleId === 'unused-example-column')
-            );
+            const unusedColumnQuickFixIndices = new Set<number>();
+            for (const existingAction of actions) {
+                if (existingAction.kind !== vscode.CodeActionKind.QuickFix || !existingAction.diagnostics) {
+                    continue;
+                }
+                for (const diag of existingAction.diagnostics) {
+                    const richDiag = diag as RuleDiagnostic;
+                    if (
+                        richDiag.ruleId === 'unused-example-column' &&
+                        typeof richDiag.actionPayload?.columnIndex === 'number'
+                    ) {
+                        unusedColumnQuickFixIndices.add(richDiag.actionPayload.columnIndex);
+                    }
+                }
+            }
             const tableActions = buildTableRefactoringActions(document, _range, {
-                skipDeleteColumn: hasUnusedColumnQuickFix
+                skipDeleteColumnIndices: unusedColumnQuickFixIndices
             });
             for (const ta of tableActions) {
                 if (isCancelledOrStale()) {

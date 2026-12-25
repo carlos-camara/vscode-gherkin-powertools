@@ -333,4 +333,62 @@ suite('Gherkin Table Quick Refactoring Actions Test Suite', () => {
             }
         }
     });
+
+    test('GherkinCodeActionProvider suppresses Delete column only on the specific column covered by unused-example-column Quick Fix', () => {
+        const provider = new GherkinCodeActionProvider();
+        const doc = createMockDocument([
+            'Feature: Examples column dedupe',
+            '  Scenario Outline: Buy item',
+            '    Given item "<used>"',
+            '    Examples:',
+            '      | used  | unused |',
+            '      | apple | extra  |'
+        ].join('\n'), 'file:///unused-col-dedupe.feature');
+
+        const unusedDiag = new vscode.Diagnostic(
+            new vscode.Range(4, 16, 4, 22),
+            "Unused Examples column 'unused'",
+            vscode.DiagnosticSeverity.Hint
+        ) as vscode.Diagnostic & {
+            ruleId: string;
+            documentVersion: number;
+            actionPayload: Record<string, unknown>;
+        };
+        unusedDiag.ruleId = 'unused-example-column';
+        unusedDiag.documentVersion = 1;
+        unusedDiag.actionPayload = {
+            columnName: 'unused',
+            columnIndex: 1,
+            totalColumns: 2,
+            exampleTables: [{ headerLine: 4, bodyLines: [5] }]
+        };
+        diagnosticRegistry.set(doc.uri.toString(), [unusedDiag]);
+
+        // Cursor on sibling used column (col 0) -> still offers Delete column 'used'
+        const usedColActions = provider.provideCodeActions(
+            doc,
+            new vscode.Range(4, 9, 4, 9),
+            { diagnostics: [], only: undefined, triggerKind: vscode.CodeActionTriggerKind.Invoke },
+            { isCancellationRequested: false } as vscode.CancellationToken
+        );
+        assert.ok(
+            usedColActions.some(a => a.title === "Delete column 'used'"),
+            "Expected Delete column 'used' to remain available when unused-example-column targets column 1"
+        );
+        assert.ok(usedColActions.some(a => a.title === "Remove unused column 'unused'"));
+
+        // Cursor on the unused column itself (col 1) -> skips duplicate Delete column 'unused'
+        const unusedColActions = provider.provideCodeActions(
+            doc,
+            new vscode.Range(4, 18, 4, 18),
+            { diagnostics: [], only: undefined, triggerKind: vscode.CodeActionTriggerKind.Invoke },
+            { isCancellationRequested: false } as vscode.CancellationToken
+        );
+        assert.strictEqual(
+            unusedColActions.some(a => a.title === "Delete column 'unused'"),
+            false,
+            "Expected duplicate Delete column 'unused' to be suppressed when Remove unused column Quick Fix is present"
+        );
+        assert.ok(unusedColActions.some(a => a.title === "Remove unused column 'unused'"));
+    });
 });
