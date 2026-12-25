@@ -26,9 +26,11 @@ import {
     escapeGherkinTableCell,
     extractStepLiterals
 } from './utils/scenarioToOutline';
+import { buildExtractCommonStepsToBackgroundEdit } from './utils/extractToBackground';
 
 export {
     buildConvertScenarioToOutlineEdit,
+    buildExtractCommonStepsToBackgroundEdit,
     escapeGherkinTableCell,
     extractStepLiterals,
     buildGeneratedStepDefinition,
@@ -401,7 +403,11 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             document.uri.toString().endsWith('.feature');
 
         // Add Refactoring actions if the user selects multiple valid lines in a feature file
-        if (!_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
+        const wantsExtractRefactor =
+            !_context.only ||
+            _context.only.contains(vscode.CodeActionKind.RefactorExtract);
+
+        if (wantsExtractRefactor && !_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
             const extractAction = new vscode.CodeAction('Extract Steps to new definition', vscode.CodeActionKind.RefactorExtract);
             extractAction.command = {
                 command: 'gherkinPowerTools.refactor.extractStep',
@@ -411,6 +417,24 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 extractAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
             }
             actions.push(extractAction);
+        }
+
+        // Extract shared leading Given steps to Background (in-memory edit, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsExtractRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const bgExtraction = buildExtractCommonStepsToBackgroundEdit(document, _range);
+            if (bgExtraction && !isCancelledOrStale()) {
+                const bgAction = new vscode.CodeAction(
+                    `Extract common steps to '${bgExtraction.backgroundKeyword}'`,
+                    vscode.CodeActionKind.RefactorExtract
+                );
+                bgAction.edit = bgExtraction.edit;
+                actions.push(bgAction);
+            }
         }
 
         // Convert plain Scenario to Scenario Outline (in-memory edit, safe in Restricted Mode)
