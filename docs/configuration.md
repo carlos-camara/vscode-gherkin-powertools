@@ -276,7 +276,8 @@ Gherkin PowerTools automatically reads native Behave configuration files (`behav
 
 ## pytest-bdd Project Configuration Settings
 
-All `pytest` settings are resource-scoped (isolated per workspace folder in multi-root workspaces) and follow the standard precedence pipeline (`.gherkin-powertoolsrc.json` > Workspace/Folder settings > User settings > Defaults). Behave arguments (`behave.additionalArguments`) are never copied into `pytest` invocations, and execution-sensitive `pytest.*` keys are withheld in Restricted Mode (untrusted workspaces).
+All `pytest` settings are resource-scoped (isolated per workspace folder in multi-root workspaces) and follow the standard precedence pipeline (`.gherkin-powertoolsrc.json` > Workspace/Folder settings > User settings > Defaults).
+Behave arguments (`behave.additionalArguments`) are never copied into `pytest` invocations, and execution-sensitive `pytest.*` keys are withheld in Restricted Mode (untrusted workspaces).
 
 ### `gherkinPowerTools.pytest.rootDir`
 - **Purpose:** Optional workspace-relative root directory used as the working directory for `pytest-bdd` collection and execution (for example `"backend"` or `"tests"`). Leave empty to use the workspace folder root.
