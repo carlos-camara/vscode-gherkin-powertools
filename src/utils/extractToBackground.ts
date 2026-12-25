@@ -396,15 +396,7 @@ function isRangeTargetingScope(
 
     for (const sc of scenarios) {
         const prefixEndLine = sc.steps[commonPrefixLength - 1].endLine;
-        const hitsHeader = range.start.line >= sc.blockStartLine && range.end.line <= sc.headerLine;
-        const hitsPrefix =
-            range.start.line >= sc.steps[0].startLine &&
-            range.end.line <= prefixEndLine;
-        const hitsHeaderThroughPrefix =
-            range.start.line >= sc.blockStartLine &&
-            range.end.line <= prefixEndLine;
-
-        if (hitsHeader || hitsPrefix || hitsHeaderThroughPrefix) {
+        if (range.start.line >= sc.blockStartLine && range.end.line <= prefixEndLine) {
             return true;
         }
     }
@@ -431,7 +423,9 @@ function reindentStepBlock(
 
     for (let l = step.startLine + 1; l <= step.endLine; l++) {
         const rawAttach = document.lineAt(l).text;
-        if (rawAttach.startsWith(step.indent)) {
+        if (rawAttach.length === 0) {
+            out.push('');
+        } else if (rawAttach.startsWith(step.indent)) {
             out.push(`${targetStepIndent}${rawAttach.slice(step.indent.length)}`);
         } else {
             const attachTrimmed = rawAttach.trimStart();

@@ -250,6 +250,57 @@ suite('Extract Common Steps to Background Test Suite', () => {
         );
     });
 
+    test('moves identical attached DocStrings cleanly and preserves empty lines without trailing spaces', async () => {
+        const content = [
+            'Feature: Payload setup',
+            '  Scenario: First request',
+            '    Given the request body is:',
+            '      """json',
+            '      {"a": 1}',
+            '',
+            '      {"b": 2}',
+            '      """',
+            '    When the client sends POST',
+            '',
+            '  Scenario: Second request',
+            '    Given the request body is:',
+            '      """json',
+            '      {"a": 1}',
+            '',
+            '      {"b": 2}',
+            '      """',
+            '    When the client sends PUT'
+        ].join('\n');
+
+        const doc = createMockDocument(content);
+        const result = buildExtractCommonStepsToBackgroundEdit(doc, new vscode.Range(2, 4, 2, 4));
+        assert.ok(result, 'Expected extraction result for identical DocString step');
+        const updated = applyWorkspaceEditToText(content, doc.uri, result.edit);
+
+        assert.strictEqual(
+            updated,
+            [
+                'Feature: Payload setup',
+                '  Background:',
+                '    Given the request body is:',
+                '      """json',
+                '      {"a": 1}',
+                '',
+                '      {"b": 2}',
+                '      """',
+                '',
+                '  Scenario: First request',
+                '    When the client sends POST',
+                '',
+                '  Scenario: Second request',
+                '    When the client sends PUT'
+            ].join('\n')
+        );
+
+        const parsed = await parseGherkin(updated);
+        assert.strictEqual(parsed.errors.length, 0, 'Extracted DocString Background must parse with zero errors');
+    });
+
     test('never extracts Scenario Outline <placeholder> steps into Background', async () => {
         const content = [
             'Feature: Outline safety',
