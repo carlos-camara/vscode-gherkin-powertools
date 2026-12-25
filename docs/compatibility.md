@@ -67,12 +67,39 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 
 ---
 
-## Python & Behave Requirements
+## Python BDD Framework & Toolchain Matrix
 
-- **Python Versions:** Tested and supported on Python 3.8 through 3.13.
-- **Behave Versions:** Tested and supported on Behave 1.2.6+.
-- **Python Extension:** Required **only** for Debugging features in the Test Explorer (`ms-python.python`).
-- **Behave Executable:** Required **only** for test execution from the Test Explorer (`pip install behave`). The extension can execute Behave via system PATH, Poetry, Pipenv, or explicit virtual environment paths.
+Gherkin PowerTools distinguishes **static detection** from **verified runtime support** (`src/utils/toolchainMatrix.ts`).
+Detecting a framework or dependency file in a repository does **not** imply blanket compatibility with arbitrary or unpinned versions, and Gherkin PowerTools **never auto-installs Python packages**.
+
+### Pinned Compatible Combinations
+
+| Ecosystem | Implementation Stage | Tier | Python | Runner / Plugin Pair | Notes |
+|---|---|---|---|---|---|
+| **Behave** | Active & Supported | Minimum | `3.10.0` (legacy `3.8`–`3.9` EOL) | `behave==1.2.6` | Legacy Behave baseline on actively maintained Python 3.10+. |
+| **Behave** | Active & Supported | Current | `3.13.17` | `behave==1.3.3` | Verified live runtime with Cucumber Expressions & Tag Expressions v2. |
+| **pytest-bdd** | Pinned Target Contract | Minimum | `3.10.0` | `pytest==8.3.5` + `pytest-bdd==8.1.0` | Pinned `pytest 8.x` pair (`gherkin-official==29.0.0`); Python 3.9 is upstream EOL. |
+| **pytest-bdd** | Pinned Target Contract | Current | `3.13.17` | `pytest==9.2.0` + `pytest-bdd==9.0.1` | Pinned `pytest 9.x` pair (`gherkin-official>=29.0.0`). Upstream `9.0.1` docs are a reference, not a universal compatibility guarantee for unpinned combinations. |
+
+- **Detection vs. Support:**
+  - **Behave** is actively supported end-to-end (step navigation, linting, Test Explorer execution, debugging, Execution Inspector, and CLI).
+  - **pytest-bdd** currently has a pinned version contract and offline matrix fixtures (`src/test/fixtures/toolchain-matrix/`); runtime collection, editor intelligence, and execution adapter milestones build on this pinned matrix rather than claiming blanket support.
+  - Plain `pytest` installations without `pytest-bdd` are explicitly distinguished (`missing_pytest_bdd`) and are not treated as supported BDD projects.
+  - Mismatched major pairs (for example `pytest 9.x` paired with `pytest-bdd 8.1.0`) and conflicting BDD plugins (`pytest-gherkin`, `pytest-bdd-ng`) are classified as `incompatible_pair` rather than falling back silently.
+- **Additional Requirements:**
+  - **Python Extension:** Required **only** for Debugging features in the Test Explorer (`ms-python.python`).
+  - **Offline Environments:** Evaluation runs purely from local interpreter metadata with zero network requests. When a tool is missing offline, install pinned wheels from a local wheelhouse (`pip install --no-index --find-links <dir> ...`) or select a pre-provisioned virtual environment.
+
+### Upstream Licenses & Lifecycle
+
+| Component | License | Pinned Minimum | Pinned Current | Lifecycle Summary |
+|---|---|---|---|---|
+| **Python** | `PSF-2.0` | `3.10.0` | `3.13.17` | 5-year PEP release cycle; Python 3.8 (EOL Oct 2024) and 3.9 (EOL Oct 2025) are unsupported for `pytest-bdd` and legacy-only for Behave. |
+| **behave** | `BSD-2-Clause` | `1.2.6` | `1.3.3` | `1.2.6` (2018) legacy baseline; `1.3.3` (Sep 2025) current stable line for modern Python 3.x. |
+| **pytest** | `MIT` | `8.3.5` | `9.2.0` | `pytest 8.x` (2024–2025) targets Python 3.8+/3.9+; `pytest 9.x` (Nov 2025+) requires Python 3.10+ and removed deprecated 8.x APIs. |
+| **pytest-bdd** | `MIT` | `8.1.0` | `9.0.1` | `8.1.0` pairs with `pytest 8.x` and `gherkin-official 29.x`; `9.0.1` requires Python `>=3.10`, `pytest >=7.0`, and `gherkin-official >=29.0`. |
+| **gherkin-official** | `MIT` | `29.0.0` | `29.0.0+` | Official Cucumber Gherkin parser dependency of `pytest-bdd 8.x`/`9.x`. |
+| **@cucumber/gherkin** | `MIT` | `42.0.1` | `42.0.1` | Bundled TypeScript/JavaScript parser powering Gherkin PowerTools editing, linting, and CLI. |
 
 ## Standalone CLI Requirements
 
@@ -87,7 +114,7 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
 - **Continuous Minimum-Version Verification:** Both `.vscode-test.js` test profiles (`unitTests` and `e2eTests`) pin `version: '1.93.0'` across Ubuntu, macOS, and Windows in CI.
   `src/test/suite/minVscodeCompatibility.test.ts` validates manifest alignment, bundle syntax parsing on the live VS Code `1.93.0` runtime, clean activation and command registration, native Testing and Execution Inspector runs, and safe failure-path recovery.
 - **Current Stable VS Code Validation (`npm run test:stable`):** `.vscode-test.js` also defines a `stableCompatTests` profile targeting `version: 'stable'`, wired into both `.github/workflows/test.yml` (`stable-compat`) and `.github/workflows/release.yml`.
-  It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, and native `GherkinTestController` suites (`79` tests) against the latest stable VS Code release.
+  It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, and native `GherkinTestController` suites (`80` tests) against the latest stable VS Code release.
 - **Installation & Upgrade Compatibility (`v1.8.9` -> `v1.9.0`):** Zero supported `v1.8.9` settings or commands are removed (`package.json` preserves all settings, commands, and all 4 project config aliases: `.gherkin-powertoolsrc.json`, `.gherkin-powertoolsrc`, `.gherkin.json`, `.gherkin`).
   `migrateLegacyExecutionSettings()` migrates deprecated `behave.command` across Global, Workspace, and multi-root `WorkspaceFolder` scopes without overwriting an existing `behave.execution` setting or deleting `behave.command` if a write fails, and defers workspace/folder migrations in Restricted Mode.
   `MetricsHistory` migrates legacy `v0` snapshot arrays, preserves `v1` history, and archives corrupted state safely; Execution Inspector and Project Health Dashboard persisted view states degrade cleanly when absent or version-mismatched.
