@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -14,6 +15,7 @@ import {
 } from '../../pythonRuntime';
 import {
     activeExecutions,
+    classifyRunnerOutputFailure,
     clearAllExecutionReservations,
     clearSessionExecutionArgs,
     resolveBehaveExecutionDetails,
@@ -445,6 +447,13 @@ suite('Shared Python Runtime & Process Orchestration Test Suite', () => {
                 };
             };
 
+            const behaveInstalled =
+                cp.spawnSync(PYTHON_CMD, ['-m', 'behave', '--version'], {
+                    shell: false,
+                    encoding: 'utf8',
+                    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+                }).status === 0;
+
             const exitCode = await runBehaveForTestRun(
                 behaveFeature,
                 undefined,
@@ -461,15 +470,21 @@ suite('Shared Python Runtime & Process Orchestration Test Suite', () => {
                 ['--tags=@passing']
             );
 
-            assert.strictEqual(
-                exitCode,
-                0,
-                `Expected real Behave fixture run to succeed via shared orchestration. Output:\n${combinedOutput}`
-            );
-            assert.ok(
-                receivedEvents.some(e => e.event === 'scenario_result'),
-                'Refactored runBehaveForTestRun must continue streaming structured Behave events'
-            );
+            if (behaveInstalled) {
+                assert.strictEqual(
+                    exitCode,
+                    0,
+                    `Expected real Behave fixture run to succeed via shared orchestration. Output:\n${combinedOutput}`
+                );
+                assert.ok(
+                    receivedEvents.some(e => e.event === 'scenario_result'),
+                    'Refactored runBehaveForTestRun must continue streaming structured Behave events'
+                );
+            } else {
+                assert.notStrictEqual(exitCode, 0, 'Missing behave runtime must exit non-zero');
+                const diag = classifyRunnerOutputFailure(combinedOutput, exitCode, PYTHON_CMD);
+                assert.strictEqual(diag?.kind, 'missing_behave', `Expected missing_behave diagnostic, got:\n${combinedOutput}`);
+            }
             assert.strictEqual(activeExecutions.size, 0, 'Behave reservation must be cleanly released');
         } finally {
             ctsBehave.dispose();
