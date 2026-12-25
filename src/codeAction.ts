@@ -26,10 +26,12 @@ import {
     escapeGherkinTableCell,
     extractStepLiterals
 } from './utils/scenarioToOutline';
+import { buildExtractCommonStepsToBackgroundEdit } from './utils/extractToBackground';
 import { buildTableRefactoringActions } from './utils/tableRefactorings';
 
 export {
     buildConvertScenarioToOutlineEdit,
+    buildExtractCommonStepsToBackgroundEdit,
     buildTableRefactoringActions,
     escapeGherkinTableCell,
     extractStepLiterals,
@@ -91,6 +93,7 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
         const relevantRichDiagnostics = allRichDiagnostics.filter(d =>
             d.range.start.line <= _range.end.line && d.range.end.line >= _range.start.line
         );
+        let addedBatchUndefinedFix = false;
 
         for (const diagnostic of relevantRichDiagnostics) {
             if (isCancelledOrStale()) {
@@ -341,6 +344,25 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     action.isPreferred = true;
                 }
                 actions.push(action);
+
+                if (!addedBatchUndefinedFix) {
+                    const allMissingSteps = collectUndefinedStepsForDocument(document, allRichDiagnostics);
+                    if (allMissingSteps.length >= 2) {
+                        const batchTitle = `Create all ${allMissingSteps.length} missing step definitions in this file`;
+                        const batchAction = new vscode.CodeAction(batchTitle, vscode.CodeActionKind.QuickFix);
+                        batchAction.command = {
+                            command: 'gherkinPowerTools.createAllMissingStepDefinitions',
+                            title: batchTitle,
+                            arguments: [allMissingSteps, document.uri]
+                        };
+                        if (!vscode.workspace.isTrusted) {
+                            batchAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
+                        }
+                        batchAction.diagnostics = [diagnostic];
+                        actions.push(batchAction);
+                        addedBatchUndefinedFix = true;
+                    }
+                }
             }
         }
 
@@ -383,7 +405,11 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             document.uri.toString().endsWith('.feature');
 
         // Add Refactoring actions if the user selects multiple valid lines in a feature file
-        if (!_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
+        const wantsExtractRefactor =
+            !_context.only ||
+            _context.only.contains(vscode.CodeActionKind.RefactorExtract);
+
+        if (wantsExtractRefactor && !_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
             const extractAction = new vscode.CodeAction('Extract Steps to new definition', vscode.CodeActionKind.RefactorExtract);
             extractAction.command = {
                 command: 'gherkinPowerTools.refactor.extractStep',
@@ -393,6 +419,24 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 extractAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
             }
             actions.push(extractAction);
+        }
+
+        // Extract shared leading Given steps to Background (in-memory edit, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsExtractRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const bgExtraction = buildExtractCommonStepsToBackgroundEdit(document, _range);
+            if (bgExtraction && !isCancelledOrStale()) {
+                const bgAction = new vscode.CodeAction(
+                    `Extract common steps to '${bgExtraction.backgroundKeyword}'`,
+                    vscode.CodeActionKind.RefactorExtract
+                );
+                bgAction.edit = bgExtraction.edit;
+                actions.push(bgAction);
+            }
         }
 
         // Convert plain Scenario to Scenario Outline (in-memory edit, safe in Restricted Mode)
@@ -979,6 +1023,51 @@ export async function createStepDefinition(
         return targetUri;
     }
     return undefined;
+}
+
+/**
+ * Collects unique, in-order missing step definitions from current-version `undefined-step`
+ * diagnostics for a `.feature` document, resolving dialect continuation keywords (`And`/`But`/`*`)
+ * to their semantic Python Behave decorator types (`given`/`when`/`then`/`step`).
+ */
+export function collectUndefinedStepsForDocument(
+    document: vscode.TextDocument,
+    diagnostics: readonly RuleDiagnostic[]
+): Array<{ text: string; keyword: string }> {
+    const candidates = diagnostics
+        .filter(
+            d =>
+                d.ruleId === 'undefined-step' &&
+                d.documentVersion === document.version &&
+                d.range.start.line >= 0 &&
+                d.range.start.line < document.lineCount &&
+                Boolean(d.actionPayload?.stepText)
+        )
+        .sort((a, b) => {
+            if (a.range.start.line !== b.range.start.line) {
+                return a.range.start.line - b.range.start.line;
+            }
+            return a.range.start.character - b.range.start.character;
+        });
+
+    const uniqueSteps: Array<{ text: string; keyword: string }> = [];
+    const seen = new Set<string>();
+
+    for (const diagnostic of candidates) {
+        const stepText = diagnostic.actionPayload?.stepText || '';
+        if (!stepText) {
+            continue;
+        }
+        const pyKeyword = dialectService.resolveDocumentLineSemanticType(document, diagnostic.range.start.line);
+        const dedupeKey = `${pyKeyword}\0${stepText}`;
+        if (seen.has(dedupeKey)) {
+            continue;
+        }
+        seen.add(dedupeKey);
+        uniqueSteps.push({ text: stepText, keyword: pyKeyword });
+    }
+
+    return uniqueSteps;
 }
 
 /**

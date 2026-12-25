@@ -21,10 +21,19 @@ suite('Test Coverage & Test Quality Audit', () => {
             true,
             `Expected repository test quality audit to pass, violations: ${JSON.stringify(result.violations, null, 2)}`
         );
-        assert.ok(result.filesScanned >= 60, `Expected >= 60 unit test suite files, got ${result.filesScanned}`);
-        assert.ok(result.totalTests >= 900, `Expected >= 900 declared unit tests, got ${result.totalTests}`);
+        assert.ok(result.filesScanned >= 60, `Expected >= 60 test suite files, got ${result.filesScanned}`);
+        assert.ok(result.totalTests >= 900, `Expected >= 900 declared tests, got ${result.totalTests}`);
         assert.ok(result.totalAssertions >= result.totalTests, 'Repository assertions must exceed declared test count');
         assert.strictEqual(result.allowlistedSkips, 1, 'Only benchmark.perf.test.ts opt-in RUN_BENCHMARKS skip should be allowlisted');
+        const scannedFiles = new Set(result.fileReports.map((r: { file: string }) => r.file));
+        assert.ok(scannedFiles.has('src/test/e2e/extension.test.ts'), 'Test quality audit must include src/test/e2e/extension.test.ts');
+        assert.ok(scannedFiles.has('src/test/e2e/nativeRename.test.ts'), 'Test quality audit must include src/test/e2e/nativeRename.test.ts');
+
+        const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+        assert.ok(
+            typeof pkg.scripts?.compile === 'string' && pkg.scripts.compile.includes('rmSync') && pkg.scripts.compile.includes("'out'"),
+            'scripts.compile must clean stale out/ artifacts before running tsc'
+        );
     });
 
     test('Skipped tests fixture: detects unallowlisted skips while distinguishing opt-in benchmark allowlist', () => {

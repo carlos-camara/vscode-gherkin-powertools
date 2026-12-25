@@ -24,6 +24,16 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
+## Create All Missing Step Definitions
+- **Identifier**: `gherkinPowerTools.createAllMissingStepDefinitions`
+- **Where it appears**: Command Palette, Command Center (<kbd>Alt+Shift+G</kbd>), and Quick Fix menu (<kbd>Ctrl+.</kbd>) when 2 or more unique `undefined-step` diagnostics exist in the active `.feature` file.
+- **Required context**: An active `.feature` file in a trusted workspace.
+- **Input**: Prompts for a target Python step file when multiple step files exist (or offers to create one when none exists).
+- **Result**: Deduplicates all current-version `undefined-step` diagnostics in the active `.feature` file (resolving dialect `And`/`But`/`*` continuations to their semantic Python decorator types), generates stubs adapted to the target file's active `use_step_matcher(...)`, refreshes `SymbolCache`, and publishes `stepFileChanged` so diagnostics clear immediately.
+- **Default shortcut**: None.
+
+---
+
 ## Fix All Auto (Internal Code Action)
 - **Identifier**: `gherkinPowerTools.fixAllAuto`
 - **Where it appears**: Internal Code Action command invoked programmatically with a target document URI.

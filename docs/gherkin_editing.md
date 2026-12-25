@@ -85,6 +85,13 @@ Place your cursor on any plain `Scenario` (or inside a step containing quoted st
 - **Dialect-Aware & Escaped Examples Table:** Rewrites the header and inserts an aligned `Examples:` table using the active document's Gherkin dialect (such as `Esquema del escenario` / `Ejemplos` in Spanish, `Plan du scénario` / `Exemples` in French, or `Szenariogrundriss` / `Beispiele` in German), escaping `|` (`\|`) and `\` (`\\`) losslessly.
   Runs purely in memory and remains available in Restricted Mode.
 
+#### Extract Common Steps to Background
+When 2 or more `Scenario` / `Scenario Outline` blocks inside the same `Feature` or `Rule` share identical leading `Given` preconditions, place your cursor on any shared step (or the scenario / `Rule` / `Feature` header) and press <kbd>Ctrl+.</kbd> (<kbd>Ctrl+Shift+R</kbd>) to run **Extract common steps to 'Background'**:
+- **Scope-Aware & Rule-Isolated:** Extracts into a `Rule`-level `Background:` without touching sibling rules, or into a `Feature`-level `Background:` only when every scenario in the `Feature` shares the prefix without conflicting `Rule` backgrounds.
+- **Appends Cleanly & Promotes Continuations:** Inserts a new localized `Background:` above the first scenario (preserving its `@tags`) or appends to an existing `Background:` using the dialect's `And` keyword.
+  Promotes any newly leading `And` step in each scenario back to the primary `Given` keyword, moves identical attached Data Tables / DocStrings, and skips `Scenario Outline` `<placeholder>` steps so the resulting `Background:` stays valid.
+- **70+ Dialects & Restricted Mode:** Uses the document's active dialect (`Antecedentes:`, `Contexte:`, `Grundlage:`, etc.) and runs purely in memory without requiring Workspace Trust.
+
 #### Table Quick Refactorings (Data Table & Examples)
 Place your cursor in any cell of a well-formed Gherkin Data Table or `Examples:` table (outside DocStrings) and press <kbd>Ctrl+.</kbd> (<kbd>Ctrl+Shift+R</kbd>) to run in-memory table refactorings:
 - **Add column after '&lt;col&gt;'**: Inserts a new aligned column immediately after the active column across header and body rows, allocating a unique `new_col` header name.

@@ -303,4 +303,37 @@ suite('GitHub Actions Reliability Audit Suite', () => {
             'deploy job must gate execution on check-trigger should_deploy output'
         );
     });
+
+    test('Composite actions audit & workflow hardening: scans setup-build, rejects unsafe composite steps, and verifies CLI/lint/release gates', () => {
+        const fullAudit = reliabilityModule.auditAllWorkflowsReliability(REPO_ROOT);
+        assert.strictEqual(fullAudit.passed, true);
+        assert.ok(fullAudit.compositeActionsScanned >= 1, 'Expected .github/actions/setup-build/action.yml to be audited');
+
+        // Composite action negative checks: npm install, || true, and unpinned action ref
+        const badAction = [
+            'name: Bad Composite',
+            'runs:',
+            '  using: composite',
+            '  steps:',
+            '    - uses: actions/setup-node@v7',
+            '    - shell: bash',
+            '      run: npm install || true'
+        ].join('\n');
+        const badRes = reliabilityModule.auditCompositeActionReliability(badAction, '.github/actions/bad/action.yml');
+        assert.strictEqual(badRes.passed, false);
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'UNPINNED_ACTION_REF'));
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'NONDETERMINISTIC_NPM_INSTALL'));
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'SWALLOWED_STEP_FAILURE'));
+
+        // Verify test.yml smoke-tests the publishable dist-cli/cli.js package
+        const testYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'test.yml'), 'utf8');
+        assert.ok(testYaml.includes('node dist-cli/cli.js --version'), 'test.yml must smoke-test dist-cli/cli.js');
+        assert.ok(testYaml.includes('node dist-cli/cli.js analyze --format sarif'), 'test.yml must run SARIF smoke check on dist-cli/cli.js');
+
+        // Verify lint.yml enforces release-notes, media, marketplace, and recovery gates on PRs
+        const lintYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'lint.yml'), 'utf8');
+        for (const cmd of ['npm run check:release-notes', 'npm run check:media', 'npm run check:marketplace', 'npm run check:recovery']) {
+            assert.ok(lintYaml.includes(cmd), `lint.yml must run '${cmd}'`);
+        }
+    });
 });
