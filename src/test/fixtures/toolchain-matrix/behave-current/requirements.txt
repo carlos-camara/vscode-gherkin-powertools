@@ -1,0 +1,2 @@
+# Pinned current Behave test matrix (Python 3.13.x)
+behave==1.3.3

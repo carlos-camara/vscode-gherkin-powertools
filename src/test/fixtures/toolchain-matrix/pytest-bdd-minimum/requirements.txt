@@ -1,0 +1,4 @@
+# Pinned minimum pytest-bdd compatible pair (Python 3.10+)
+pytest==8.3.5
+pytest-bdd==8.1.0
+gherkin-official==29.0.0

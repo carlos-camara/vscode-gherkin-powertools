@@ -1,0 +1,2 @@
+# Pinned minimum Behave test matrix (Python 3.10.x)
+behave==1.2.6
