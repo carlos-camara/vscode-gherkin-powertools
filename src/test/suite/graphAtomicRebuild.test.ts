@@ -385,4 +385,23 @@ suite('WorkspaceGraph Atomic Full Rebuild Test Suite', () => {
         assert.strictEqual(graph.isStale, true);
         assert.strictEqual(graph.lastRebuildError, 'Transient FS failure');
     });
+
+    test('lazy initialize() preserves incrementally pre-indexed feature nodes and re-links step usages while rebuildGraph() builds fresh', async () => {
+        // Simulate incremental indexing before lazy initialize() (e.g. GherkinReferenceProvider)
+        await (graph as unknown as { indexPythonFile: (u: vscode.Uri) => Promise<void> }).indexPythonFile(stepsUri);
+        await (graph as unknown as { indexFeatureFile: (u: vscode.Uri) => Promise<void> }).indexFeatureFile(featureAUri);
+        assert.strictEqual(graph.currentGeneration.getAllStepNodes().length, 1);
+
+        // Workspace feature discovery returns [] (temp dir outside workspace), yet initialize() must keep pre-indexed nodes & usages
+        sandbox.stub(featureDiscoveryService, 'getFeatureFiles').resolves([]);
+        await graph.initialize();
+
+        assert.strictEqual(graph.currentGeneration.getAllStepNodes().length, 1, 'initialize() must preserve pre-indexed feature steps');
+        const alphaDef = graph.currentGeneration.getAllStepDefNodes().find(d => d.pattern === 'alpha is ready');
+        assert.ok(alphaDef && alphaDef.usages.length === 1, 'initialize() must preserve/re-link step definition usages');
+
+        // Explicit full rebuildGraph() starts from a clean slate and drops files not returned by discovery
+        await graph.rebuildGraph();
+        assert.strictEqual(graph.currentGeneration.getAllStepNodes().length, 0, 'rebuildGraph() must replace graph cleanly from fresh discovery');
+    });
 });

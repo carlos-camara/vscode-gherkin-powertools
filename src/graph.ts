@@ -527,10 +527,14 @@ export class WorkspaceGraph {
                 return;
             }
 
-            // Construct the replacement generation off-line in an isolated transaction starting from
-            // an empty base so `this.currentGeneration` stays intact and readable while rebuilding.
-            const emptyBase = new WorkspaceGraphGeneration(0, new Map(), new Map(), new Set(), new Map());
-            const tx = new GraphTransaction(emptyBase);
+            // Full rebuilds construct a fresh generation from an empty base so removed files never linger;
+            // initial lazy `initialize()` clones `currentGeneration` (copy-on-write, still atomic) so any
+            // nodes indexed incrementally before `initialize()` ran are preserved.
+            const baseGeneration = isRebuild
+                ? new WorkspaceGraphGeneration(0, new Map(), new Map(), new Set(), new Map())
+                : this.currentGeneration;
+            const hasPreExistingNodes = !isRebuild && baseGeneration.nodes.size > 0;
+            const tx = new GraphTransaction(baseGeneration);
 
             let processedCount = 0;
             for (const [uriStr, entry] of defsByUri.entries()) {
@@ -570,9 +574,10 @@ export class WorkspaceGraph {
                 }
             }
 
-            // Resolve any steps from execute_steps() blocks in one final pass
-            if (tx.unresolvedSteps.size > 0) {
-                await this.resolveImpactedStepsTx(tx);
+            // Resolve any steps from execute_steps() blocks (and re-link pre-existing steps when
+            // lazy initialize() ran after incremental file indexing)
+            if (tx.unresolvedSteps.size > 0 || (hasPreExistingNodes && defsByUri.size > 0)) {
+                await this.resolveImpactedStepsTx(tx, hasPreExistingNodes && defsByUri.size > 0);
             }
 
             if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
