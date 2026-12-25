@@ -57,7 +57,8 @@ suite('Combined Downloads Badge & Workflow Test Suite', () => {
 
     test('fetchCombinedDownloadStats sums both registries and fails loudly when either API errors', async () => {
         const okFetch = async (url: string) => {
-            if (url.includes('marketplace.visualstudio.com')) {
+            const { hostname } = new URL(url);
+            if (hostname === 'marketplace.visualstudio.com') {
                 return {
                     ok: true,
                     status: 200,
@@ -74,7 +75,7 @@ suite('Combined Downloads Badge & Workflow Test Suite', () => {
                     })
                 };
             }
-            if (url.includes('open-vsx.org')) {
+            if (hostname === 'open-vsx.org') {
                 return {
                     ok: true,
                     status: 200,
@@ -99,7 +100,8 @@ suite('Combined Downloads Badge & Workflow Test Suite', () => {
 
         // Outage on Open VSX must throw instead of silently overwriting total with partial data
         const failingOpenVsxFetch = async (url: string) => {
-            if (url.includes('open-vsx.org')) {
+            const { hostname } = new URL(url);
+            if (hostname === 'open-vsx.org') {
                 return { ok: false, status: 503, statusText: 'Service Unavailable', json: async () => ({}) };
             }
             return okFetch(url);
