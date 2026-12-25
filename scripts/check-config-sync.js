@@ -26,6 +26,25 @@ const jsonSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
 // 3. Expected setting definitions from CONFIG_SCHEMA_CONTRACT
 const expectedSettings = [
   {
+    key: 'gherkinPowerTools.framework',
+    section: 'framework',
+    prop: null,
+    type: 'string',
+    schemaType: 'string',
+    scope: 'resource',
+    default: 'auto',
+    enum: ['auto', 'behave', 'pytest-bdd']
+  },
+  {
+    key: 'gherkinPowerTools.featureRoots',
+    section: 'featureRoots',
+    prop: null,
+    type: 'array',
+    schemaType: 'array',
+    scope: 'resource',
+    default: []
+  },
+  {
     key: 'gherkinPowerTools.indentation.steps',
     section: 'indentation',
     prop: 'steps',
@@ -172,6 +191,42 @@ const expectedSettings = [
     type: 'string',
     schemaType: null,
     default: undefined
+  },
+  {
+    key: 'gherkinPowerTools.pytest.rootDir',
+    section: 'pytest',
+    prop: 'rootDir',
+    type: 'string',
+    schemaType: 'string',
+    scope: 'resource',
+    default: ''
+  },
+  {
+    key: 'gherkinPowerTools.pytest.configFile',
+    section: 'pytest',
+    prop: 'configFile',
+    type: 'string',
+    schemaType: 'string',
+    scope: 'resource',
+    default: ''
+  },
+  {
+    key: 'gherkinPowerTools.pytest.pythonInterpreter',
+    section: 'pytest',
+    prop: 'pythonInterpreter',
+    type: 'string',
+    schemaType: 'string',
+    scope: 'resource',
+    default: ''
+  },
+  {
+    key: 'gherkinPowerTools.pytest.additionalArguments',
+    section: 'pytest',
+    prop: 'additionalArguments',
+    type: 'array',
+    schemaType: 'array',
+    scope: 'resource',
+    default: []
   }
 ];
 
@@ -184,6 +239,12 @@ for (const s of expectedSettings) {
   if (p.type !== s.type) {
     fail(`Type mismatch in package.json for "${s.key}": expected ${s.type}, got ${p.type}`);
   }
+  if (s.scope && p.scope !== s.scope) {
+    fail(`Scope mismatch in package.json for "${s.key}": expected ${s.scope}, got ${p.scope}`);
+  }
+  if (s.enum && JSON.stringify(p.enum) !== JSON.stringify(s.enum)) {
+    fail(`Enum mismatch in package.json for "${s.key}": expected ${JSON.stringify(s.enum)}, got ${JSON.stringify(p.enum)}`);
+  }
   if (s.default !== undefined && JSON.stringify(p.default) !== JSON.stringify(s.default)) {
     fail(`Default mismatch in package.json for "${s.key}": expected ${JSON.stringify(s.default)}, got ${JSON.stringify(p.default)}`);
   }
@@ -194,18 +255,41 @@ for (const s of expectedSettings) {
   if (s.schemaType === null) continue; // Skip settings not intended for project schema
 
   const sectionObj = jsonSchema.properties?.[s.section];
-  if (!sectionObj || !sectionObj.properties) {
+  if (!sectionObj) {
     fail(`Section "${s.section}" missing in gherkin-powertools.schema.json`);
   }
-  const p = sectionObj.properties[s.prop];
+  const p = s.prop === null ? sectionObj : sectionObj.properties?.[s.prop];
+  const label = s.prop === null ? s.section : `${s.section}.${s.prop}`;
   if (!p) {
-    fail(`Property "${s.section}.${s.prop}" missing in gherkin-powertools.schema.json`);
+    fail(`Property "${label}" missing in gherkin-powertools.schema.json`);
   }
   if (p.type !== s.schemaType) {
-    fail(`Type mismatch in JSON schema for "${s.section}.${s.prop}": expected ${s.schemaType}, got ${p.type}`);
+    fail(`Type mismatch in JSON schema for "${label}": expected ${s.schemaType}, got ${p.type}`);
+  }
+  if (s.enum && JSON.stringify(p.enum) !== JSON.stringify(s.enum)) {
+    fail(`Enum mismatch in JSON schema for "${label}": expected ${JSON.stringify(s.enum)}, got ${JSON.stringify(p.enum)}`);
   }
   if (JSON.stringify(p.default) !== JSON.stringify(s.default)) {
-    fail(`Default mismatch in JSON schema for "${s.section}.${s.prop}": expected ${JSON.stringify(s.default)}, got ${JSON.stringify(p.default)}`);
+    fail(`Default mismatch in JSON schema for "${label}": expected ${JSON.stringify(s.default)}, got ${JSON.stringify(p.default)}`);
+  }
+}
+
+// Check restrictedConfigurations in package.json for execution-sensitive settings
+const restrictedConfigs = packageJson.capabilities?.untrustedWorkspaces?.restrictedConfigurations;
+if (!Array.isArray(restrictedConfigs)) {
+  fail('package.json capabilities.untrustedWorkspaces.restrictedConfigurations must be an array');
+}
+for (const restrictedKey of [
+  'gherkinPowerTools.behave.execution',
+  'gherkinPowerTools.behave.localExecutable',
+  'gherkinPowerTools.behave.additionalArguments',
+  'gherkinPowerTools.pytest.rootDir',
+  'gherkinPowerTools.pytest.configFile',
+  'gherkinPowerTools.pytest.pythonInterpreter',
+  'gherkinPowerTools.pytest.additionalArguments'
+]) {
+  if (!restrictedConfigs.includes(restrictedKey)) {
+    fail(`Execution-sensitive setting "${restrictedKey}" missing in package.json capabilities.untrustedWorkspaces.restrictedConfigurations`);
   }
 }
 

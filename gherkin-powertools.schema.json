@@ -13,6 +13,18 @@
       "description": "Baseline formatting profile. Individual settings always override the profile. Use 'custom' (the default) to configure everything manually, or pick a preset to share a baseline across your team.",
       "markdownDescription": "Baseline formatting profile. Individual settings always override the profile.\n\n| Value | Description |\n|---|---|\n| `custom` | Extension defaults — configure individual settings as needed |\n| `strict` | 4-space indent, alphabetical tags, 1 blank line between scenarios |\n| `team` | Standard team baseline — sensible defaults without being restrictive |\n| `minimal` | 2-space indent, table alignment off, tags on one line, no blank lines |\n| `legacy` | Targets older Gherkin/SpecFlow codebases: 2-space indent, alignment off |"
     },
+    "framework": {
+      "type": "string",
+      "enum": ["auto", "behave", "pytest-bdd"],
+      "default": "auto",
+      "description": "Project-scoped Python BDD framework override for this workspace folder. 'auto' detects statically without executing code; 'behave' or 'pytest-bdd' routes explicitly."
+    },
+    "featureRoots": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Optional workspace-relative directories containing .feature files (e.g. ['features', 'tests/features']). Leave empty to preserve default '**/*.feature' discovery."
+    },
     "formatter": {
       "type": "object",
       "additionalProperties": false,
@@ -156,6 +168,34 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Extra flags appended to every Behave invocation from the Test Explorer. Examples: ['--no-capture'], ['-D', 'env=staging'], ['--format', 'progress']."
+        }
+      }
+    },
+    "pytest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Project-scoped pytest-bdd configuration settings.",
+      "properties": {
+        "rootDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional workspace-relative root directory for pytest-bdd collection and execution. Leave empty to use the workspace folder root."
+        },
+        "configFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional workspace-relative pytest configuration file (pyproject.toml, pytest.ini, or setup.cfg). Leave empty for automatic pytest discovery."
+        },
+        "pythonInterpreter": {
+          "type": "string",
+          "default": "",
+          "description": "Optional project-scoped Python interpreter override for pytest-bdd operations. Leave empty to use the selected VS Code Python interpreter or local virtual environment."
+        },
+        "additionalArguments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra CLI flags appended only to pytest-bdd invocations. Never copied from behave.additionalArguments."
         }
       }
     },

@@ -186,8 +186,10 @@ export function clearMemoryArgs(
  * launch using strict precedence and strict framework separation:
  * 1. Scoped in-memory session override for `(project, framework)` (if present)
  * 2. Explicit framework-scoped configured arguments when supplied by caller
- * 3. For `behave` ONLY, resource-scoped `behave.additionalArguments` from
- *    `configService.getConfiguration(uri)` (never leaked into `pytest-bdd` or other frameworks)
+ * 3. Framework-specific resource-scoped configured arguments:
+ *    - `behave` reads ONLY `behave.additionalArguments`
+ *    - `pytest-bdd` reads ONLY `pytest.additionalArguments`
+ *    - Behave arguments are NEVER copied into pytest (and vice versa)
  *
  * Callers capture this snapshot synchronously before any asynchronous setup so
  * mid-run setting or session edits never mutate an in-flight execution.
@@ -207,12 +209,17 @@ export function snapshotExecutionAdditionalArgs(
     if (frameworkConfiguredArgs !== undefined) {
         return Object.freeze(frameworkConfiguredArgs.filter(a => a.trim().length > 0));
     }
-    if (normalizedFw !== 'behave') {
-        return Object.freeze([]);
+    if (normalizedFw === 'behave') {
+        const config = configService.getConfiguration(uri);
+        const configured = config?.behave?.additionalArguments ?? [];
+        return Object.freeze(configured.filter(a => a.trim().length > 0));
     }
-    const config = configService.getConfiguration(uri);
-    const configured = config?.behave?.additionalArguments ?? [];
-    return Object.freeze(configured.filter(a => a.trim().length > 0));
+    if (normalizedFw === 'pytest-bdd') {
+        const config = configService.getConfiguration(uri);
+        const configured = config?.pytest?.additionalArguments ?? [];
+        return Object.freeze(configured.filter(a => a.trim().length > 0));
+    }
+    return Object.freeze([]);
 }
 
 export type ExecutionModeKind = 'task' | 'debug' | 'testrun';
