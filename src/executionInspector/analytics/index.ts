@@ -225,8 +225,56 @@ export function computeExecutionAvailability(
 }
 
 /**
+ * Escapes inline Markdown and HTML metacharacters so untrusted text interpolated
+ * into prose headings or bullets cannot inject HTML, links, or formatting syntax.
+ */
+function escapeMarkdownInlineText(text: string): string {
+    return text
+        .replace(/\\/g, '\\\\')
+        .replace(/([`*_[\]()|~])/g, '\\$1')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+/**
+ * Redacts secrets/home paths, bounds to a single-line display label, and escapes
+ * Markdown/HTML characters for safe inline prose rendering.
+ */
+function formatMarkdownProseLabel(raw: unknown, maxChars: number, fallback: string): string {
+    const redacted = typeof raw === 'string' ? redactSensitiveFailureText(raw) : raw;
+    const bounded = formatBoundedDisplayLabel(redacted, maxChars, fallback);
+    return escapeMarkdownInlineText(bounded);
+}
+
+/**
+ * Redacts secrets/home paths, bounds to a single line, and wraps the result in
+ * a CommonMark inline code span using a backtick fence strictly longer than any
+ * backtick run inside the text to prevent code-span breakout.
+ */
+function formatMarkdownInlineCode(raw: unknown, maxChars: number, fallback: string): string {
+    const redacted = typeof raw === 'string' ? redactSensitiveFailureText(raw) : raw;
+    const bounded = formatBoundedDisplayLabel(redacted, maxChars, fallback);
+    const runs = bounded.match(/`+/g);
+    let maxRun = 0;
+    if (runs) {
+        for (const run of runs) {
+            if (run.length > maxRun) {
+                maxRun = run.length;
+            }
+        }
+    }
+    const fence = '`'.repeat(maxRun + 1);
+    const needsSpacePad =
+        bounded.startsWith('`') ||
+        bounded.endsWith('`') ||
+        (bounded.startsWith(' ') && bounded.endsWith(' ') && bounded.trim().length > 0);
+    return needsSpacePad ? `${fence} ${bounded} ${fence}` : `${fence}${bounded}${fence}`;
+}
+
+/**
  * Formats a clean Markdown execution summary suitable for PR comments or team chat,
- * using strictly real recorded execution metrics.
+ * using strictly real recorded execution metrics with privacy redaction and safe
+ * Markdown/HTML escaping on all dynamic fields.
  */
 export function formatExecutionSummaryMarkdown(
     run: ExecutionRun,
@@ -236,10 +284,13 @@ export function formatExecutionSummaryMarkdown(
     const perf = computePerformanceSummary(run, 5);
     const clusters = computeFailureClusters(run);
     const availability = computeExecutionAvailability(run);
-    const runName = formatBoundedDisplayLabel(run.name, 140, 'Unnamed Execution');
-    const frameworkName = formatBoundedDisplayLabel(run.framework, 64, 'Unknown');
-    const safeMode = formatBoundedDisplayLabel(run.mode, 24, 'run');
-    const safeWorkspace = run.workspaceName ? formatBoundedDisplayLabel(run.workspaceName, 80, '') : '';
+    const runName = formatMarkdownProseLabel(run.name, 140, 'Unnamed Execution');
+    const frameworkName = formatMarkdownProseLabel(run.framework, 64, 'Unknown');
+    const safeFrameworkVersion = run.fingerprint?.frameworkVersion
+        ? formatMarkdownProseLabel(run.fingerprint.frameworkVersion, 32, '')
+        : '';
+    const safeMode = formatMarkdownProseLabel(run.mode, 24, 'run');
+    const safeWorkspace = run.workspaceName ? formatMarkdownProseLabel(run.workspaceName, 80, '') : '';
     const statusText = `${getRunStatusSymbol(run.status)} ${getRunStatusLabel(run.status)}`;
     const passRate = counts.passRatePercent !== undefined
         ? `${counts.passRatePercent.toFixed(1)}%`
@@ -280,13 +331,16 @@ export function formatExecutionSummaryMarkdown(
     const lines: string[] = [
         `## Gherkin Execution Summary: Run #${run.sequenceNumber} (${runName})`,
         '',
-        `- **Status:** ${statusText} | **Framework:** ${frameworkName}${run.fingerprint?.frameworkVersion ? ` ${run.fingerprint.frameworkVersion}` : ''} (${safeMode})${safeWorkspace ? ` | **Workspace:** ${safeWorkspace}` : ''}`,
+        `- **Status:** ${statusText} | **Framework:** ${frameworkName}${safeFrameworkVersion ? ` ${safeFrameworkVersion}` : ''} (${safeMode})${safeWorkspace ? ` | **Workspace:** ${safeWorkspace}` : ''}`,
         `- **Pass Rate:** ${passRate} (${countParts.join(', ')})`,
         `- **Wall-Clock Duration:** ${formatDurationMs(perf.wallClockDurationMs)} (${formatTimingProvenanceLabel(perf.wallClockTimingSource)})${perf.hasParallelOverlap && perf.accumulatedScenarioDurationMs !== undefined ? ` | **Accumulated Scenarios (Parallel):** ${formatDurationMs(perf.accumulatedScenarioDurationMs)}` : ''}${perf.totalMeasuredStepDurationMs !== undefined ? ` | **Accumulated Step Time:** ${formatDurationMs(perf.totalMeasuredStepDurationMs)} (${formatTimingProvenanceLabel(perf.stepTimingSource)})` : ''}${perf.medianScenarioDurationMs !== undefined ? ` | **Median Scenario:** ${formatDurationMs(perf.medianScenarioDurationMs)}` : ''}${perf.p95ScenarioDurationMs !== undefined ? ` | **P95:** ${formatDurationMs(perf.p95ScenarioDurationMs)}` : ''}`
     ];
 
     if (run.fingerprint) {
-        lines.push(`- **Fingerprint:** \`${run.fingerprint.id}\` (${formatExecutionFingerprintSummary(run.fingerprint).replace(`${run.fingerprint.id} · `, '')})`);
+        const rawFingerprintSummary = formatExecutionFingerprintSummary(run.fingerprint).replace(`${run.fingerprint.id} · `, '');
+        const safeFingerprintId = formatMarkdownInlineCode(run.fingerprint.id, 80, 'unknown');
+        const safeFingerprintDetail = formatMarkdownProseLabel(rawFingerprintSummary, 160, '');
+        lines.push(`- **Fingerprint:** ${safeFingerprintId}${safeFingerprintDetail ? ` (${safeFingerprintDetail})` : ''}`);
     }
 
     if (availability.isIncompleteRun) {
@@ -357,17 +411,20 @@ export function formatExecutionSummaryMarkdown(
     if (clusters.length > 0) {
         lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} similar failure group${clusters.length === 1 ? '' : 's'})`);
         for (const c of clusters.slice(0, 10)) {
-            const sourceSuffix = c.sourceFrame ? ` · ${c.sourceFrame}` : '';
-            lines.push(`- **(${c.count}×)** \`${redactSensitiveFailureText(c.signature)}\` *(${c.fingerprint}${sourceSuffix})*`);
+            const safeSignature = formatMarkdownInlineCode(c.signature, 240, 'Failure');
+            const safeFingerprint = escapeMarkdownInlineText(c.fingerprint);
+            const safeSourceFrame = c.sourceFrame ? formatMarkdownProseLabel(c.sourceFrame, 120, '') : '';
+            const sourceSuffix = safeSourceFrame ? ` · ${safeSourceFrame}` : '';
+            lines.push(`- **(${c.count}×)** ${safeSignature} *(${safeFingerprint}${sourceSuffix})*`);
         }
     }
 
     if (perf.slowestSteps.length > 0) {
         lines.push('', '### Slowest Steps');
         for (const st of perf.slowestSteps.slice(0, 5)) {
-            const safeStep = formatBoundedDisplayLabel(st.stepText, 140, 'Unnamed Step');
-            const safeScenario = formatBoundedDisplayLabel(st.scenarioName, 120, 'Unnamed Scenario');
-            lines.push(`- **${formatDurationMs(st.durationMs)}** (\`${safeStep}\` in *${safeScenario}*)`);
+            const safeStep = formatMarkdownInlineCode(st.stepText, 140, 'Unnamed Step');
+            const safeScenario = formatMarkdownProseLabel(st.scenarioName, 120, 'Unnamed Scenario');
+            lines.push(`- **${formatDurationMs(st.durationMs)}** (${safeStep} in *${safeScenario}*)`);
         }
     }
 

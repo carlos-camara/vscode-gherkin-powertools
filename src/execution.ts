@@ -33,11 +33,16 @@ interface SessionExecutionArgsEntry {
  */
 const sessionAdditionalArgs = new Map<string, SessionExecutionArgsEntry>();
 
-const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*\S+/i;
-const SENSITIVE_KV_REPLACE_PATTERN = /((?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*)([^\s'"]+|'[^']*'|"[^"]*")/gi;
+const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*\S+/i;
+const SENSITIVE_KV_REPLACE_PATTERN = /((?:^|[\s:'",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)["']?\s*[:=]\s*)([^\s'"]+|'[^']*'|"[^"]*")/gi;
+const SENSITIVE_AUTH_HEADER_REPLACE_PATTERN = /(\b(?:Proxy-)?Authorization["']?\s*[:=]\s*['"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'"\s\r\n,;}\]]+)|([^'"\s\r\n,;}\]]+))(['"]?)/gi;
+const SENSITIVE_COOKIE_HEADER_REPLACE_PATTERN = /(\b(?:Set-)?Cookie["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n}\]]+)/gi;
 const SENSITIVE_BEARER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SENSITIVE_JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const SENSITIVE_PEM_START_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const SENSITIVE_PEM_BLOCK_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const SENSITIVE_URL_CRED_PATTERN = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g;
-const KNOWN_SECRET_TOKEN_PATTERN = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
+const KNOWN_SECRET_TOKEN_PATTERN = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
 const SENSITIVE_FLAG_NAMES = new Set([
     '--password',
     '--passwd',
@@ -77,26 +82,27 @@ export function getSessionExecutionArgsKey(
 
 /**
  * Returns `true` when an argument vector appears to contain secret/credential
- * values (e.g., `-D api_key=...`, `--token ...`, `password=...`) so callers can
- * refuse to persist them to Workspace Settings or logs.
+ * values (e.g., `-D api_key=...`, `--token ...`, `password=...`, PEM private
+ * keys, JWTs, or HTTP auth/cookie headers) so callers can refuse to persist
+ * them to Workspace Settings or logs.
  */
 export function containsSensitiveExecutionArg(args: readonly string[]): boolean {
     for (let i = 0; i < args.length; i++) {
         const arg = args[i];
-        if (
+        const isSensitive =
             SENSITIVE_ARG_PATTERN.test(arg) ||
+            SENSITIVE_PEM_START_PATTERN.test(arg) ||
             SENSITIVE_BEARER_PATTERN.test(arg) ||
+            SENSITIVE_JWT_PATTERN.test(arg) ||
             SENSITIVE_URL_CRED_PATTERN.test(arg) ||
-            KNOWN_SECRET_TOKEN_PATTERN.test(arg)
-        ) {
-            SENSITIVE_BEARER_PATTERN.lastIndex = 0;
-            SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
-            KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
-            return true;
-        }
+            KNOWN_SECRET_TOKEN_PATTERN.test(arg);
         SENSITIVE_BEARER_PATTERN.lastIndex = 0;
+        SENSITIVE_JWT_PATTERN.lastIndex = 0;
         SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
         KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
+        if (isSensitive) {
+            return true;
+        }
         const normalizedFlag = arg.trim().toLowerCase();
         if (SENSITIVE_FLAG_NAMES.has(normalizedFlag) && i + 1 < args.length && args[i + 1].trim().length > 0) {
             return true;
@@ -110,16 +116,34 @@ export function containsSensitiveExecutionArg(args: readonly string[]): boolean 
 }
 
 /**
- * Redacts potential secrets, tokens, bearer headers, and embedded URL credentials
- * from arbitrary command log lines or spawn diagnostic text.
+ * Redacts potential secrets, PEM private keys, HTTP auth/session headers,
+ * tokens, bearer headers, and embedded URL credentials from arbitrary command
+ * log lines or spawn diagnostic text.
  */
 export function redactCommandLogText(text: string): string {
     if (!text) {
         return text;
     }
-    return text
+    let result = text;
+    if (result.includes('PRIVATE KEY-----')) {
+        result = result.replace(SENSITIVE_PEM_BLOCK_PATTERN, '<redacted-private-key>');
+    }
+    return result
         .replace(SENSITIVE_URL_CRED_PATTERN, '$1<redacted>$3')
+        .replace(
+            SENSITIVE_AUTH_HEADER_REPLACE_PATTERN,
+            (
+                _match,
+                prefix: string,
+                scheme: string | undefined,
+                _schemeVal: string | undefined,
+                _rawVal: string | undefined,
+                suffix: string
+            ) => (scheme ? `${prefix}${scheme} <redacted>${suffix}` : `${prefix}<redacted>${suffix}`)
+        )
+        .replace(SENSITIVE_COOKIE_HEADER_REPLACE_PATTERN, '$1<redacted>')
         .replace(SENSITIVE_BEARER_PATTERN, '$1 <redacted>')
+        .replace(SENSITIVE_JWT_PATTERN, '<redacted>')
         .replace(SENSITIVE_FLAG_TEXT_PATTERN, '$1<redacted>')
         .replace(SENSITIVE_KV_REPLACE_PATTERN, '$1<redacted>')
         .replace(KNOWN_SECRET_TOKEN_PATTERN, '<redacted>');

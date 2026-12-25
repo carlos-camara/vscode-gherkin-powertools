@@ -44,6 +44,13 @@ Every pull request and release runs automated dependency auditing (`npm audit --
 When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mitigates command injection vulnerabilities by strictly using `vscode.ProcessExecution` and `child_process.spawn({ shell: false })`.
 Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
 
+### Execution Data Privacy & Redaction Boundaries
+Execution logs, failure fingerprints, diagnostic reports, and Execution Inspector Markdown summaries (`Copy Summary`) apply automatic pattern-based redaction and escaping before sharing:
+- **Redacted Secret Patterns**: Multiline PEM private key blocks, credentialed URLs, `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, `Digest`, `Token`, `ApiKey`, or opaque values), `X-API-Key` / `X-Auth-Token` / `X-Access-Token` headers, `Cookie` / `Set-Cookie` headers, JWT tokens, well-known VCS/cloud/API token prefixes, secret key-value pairs, and local user home paths.
+- **Markdown & HTML Escaping**: Execution Inspector Markdown exports redact dynamic fields (`run.name`, workspace name, failure signatures, source frames, step text, and scenario names), escape Markdown/HTML metacharacters in prose, and use dynamic CommonMark backtick fences for inline code spans.
+- **Best-Effort Pattern Limits**: Automated redaction is pattern-based and cannot reliably identify arbitrary custom domain secrets, unnamed opaque strings, or proprietary payloads.
+  Raw in-memory execution outputs and stack traces stay local to the active VS Code session (bounded and never persisted to disk) so you can debug locally; always review exported summaries before posting to external channels.
+
 ### CLI Input Validation, Symlink Isolation & Report Sanitization
 The standalone CLI (`@carlos-camara/gherkin-pt`) validates all command options and file paths before reading or mutating files:
 - **Containment & Symlink Safety**: `format [files...]` and `--output <file>` reject NUL bytes, control characters, path traversal outside the workspace root, symbolic links in targets or parent chains, and non-`.feature` targets for formatting; CLI glob discovery runs with `followSymbolicLinks: false`.
@@ -71,8 +78,9 @@ Gherkin PowerTools uses local storage provided by VS Code to persist certain con
 | Storage Location | Purpose | Contents Stored | How to Reset |
 | :--- | :--- | :--- | :--- |
 | **`workspaceState`** | Gherkin Health Dashboard Historical Trends | Aggregated numeric counts (e.g., number of steps) and branch names. **Does not store source code or file paths.** | Run the `Gherkin PowerTools: Clear History` command. |
+| **`workspaceState`** (`gherkinPowerTools.executionInspector.viewState.v1`) | Execution Inspector View Preferences | Allowlisted UI enum/boolean preferences (active tab, output drawer, sort/filter presets) keyed by a hashed workspace signature. **Never stores logs, error text, search strings, or run IDs.** | Resets on workspace folder change or when workspace storage is cleared. |
 | **`globalState`** | Contextual Feature Discovery | Simple boolean flags to remember if you dismissed a specific UI hint (e.g., `discovery.formatterRule.dismissed`). | Run the `Gherkin PowerTools: Reset Feature Recommendations` command. |
-| **Clipboard** | Diagnostic Reports | Only written when you explicitly click "Copy Sanitized Report". Paths are sanitized to hide local usernames. | N/A (Standard OS clipboard action) |
+| **Clipboard** | Diagnostic Reports & Execution Summaries | Written only when you click "Copy Sanitized Report", "Copy Summary", or "Copy Stack". Reports and summaries redact known secrets/home paths and escape Markdown/HTML. | N/A (Standard OS clipboard action) |
 
 ## 5. Reporting a Vulnerability
 
