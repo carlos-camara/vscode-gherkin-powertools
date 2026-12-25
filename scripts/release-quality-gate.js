@@ -24,18 +24,22 @@ const REQUIRED_RELEASE_CHECKS = [
     { id: 'reproducible-build-policy', label: 'Clean & reproducible build policy', pattern: /\bnpm run check:reproducible-build\b/ },
     { id: 'ci-reliability-policy', label: 'GitHub Actions reliability policy', pattern: /\bnpm run check:ci-reliability\b/ },
     { id: 'release-notes-policy', label: 'Release notes & changelog validation', pattern: /\bnpm run check:release-notes\b/ },
+    { id: 'media-assets-policy', label: 'Inspector media assets verification', pattern: /\bnpm run check:media\b/ },
+    { id: 'marketplace-listing-policy', label: 'Marketplace listing presentation check', pattern: /\bnpm run check:marketplace\b/ },
+    { id: 'release-recovery-policy', label: 'Release recovery runbook verification', pattern: /\bnpm run check:recovery\b/ },
     { id: 'workflow-policy', label: 'Workflow supply-chain policy', pattern: /\bnpm run check:workflows\b/ },
     { id: 'security-version', label: 'Security policy version check', pattern: /\bnpm run check:security\b/ },
     { id: 'npm-audit', label: 'Production dependency audit', pattern: /\bnpm audit\b[^\n]*--omit=dev/ },
     { id: 'deps-policy', label: 'Dependency vulnerability & asset audit', pattern: /\bnpm run check:deps\b/ },
     { id: 'unit-tests', label: 'Extension Host unit test suite', pattern: /\bnpm run test\b/ },
+    { id: 'stable-compat-tests', label: 'Current stable VS Code compatibility suite', pattern: /\bnpm run test:stable\b/ },
     { id: 'analytics-tests', label: 'Pure execution analytics tests', pattern: /\bnpm run test:analytics\b/ },
     { id: 'e2e-tests', label: 'End-to-end UI tests', pattern: /\bnpm run test:e2e\b/ },
     { id: 'cli-build', label: 'Standalone CLI bundle build', pattern: /\bnpm run build:cli\b/ },
     { id: 'vsix-package', label: 'VSIX packaging', pattern: /\bvsce package\b/ },
     { id: 'vsix-integrity', label: 'VSIX integrity verification', pattern: /\bnpm run verify:vsix\b/ },
     { id: 'release-provenance', label: 'Release provenance & changelog extraction', pattern: /\bscripts\/verify-release-candidate\.js\b/ },
-    { id: 'rc-smoke-test', label: 'Release candidate VSIX smoke testing', pattern: /\bscripts\/smoke-test-release-candidate\.js\b/ }
+    { id: 'rc-smoke-test', label: 'Release candidate VSIX smoke testing (strict VS Code CLI)', pattern: /\bscripts\/smoke-test-release-candidate\.js\b[\s\S]*--require-vscode-cli\b/ }
 ];
 
 const IGNORED_FAILURE_PATTERNS = [

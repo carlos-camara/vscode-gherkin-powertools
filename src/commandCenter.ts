@@ -69,6 +69,11 @@ export async function showCommandCenter() {
             description: 'Generate Python code for undefined step',
             commandId: GherkinPowerToolsCommands.createStepDefinition.id
         },
+        {
+            label: '$(sparkle) Create All Missing Step Definitions',
+            description: 'Generate Python stubs for all undefined steps in this feature file',
+            commandId: GherkinPowerToolsCommands.createAllMissingStepDefinitions.id
+        },
 
         // Analysis & Diagnostics
         {

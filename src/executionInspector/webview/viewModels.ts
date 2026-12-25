@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { readFileBufferAsync } from '../../utils/asyncFs';
 import {
     ExecutionError,
     ExecutionRun,
@@ -136,6 +137,72 @@ export function resolveSelectionForRun(
     return resolvedSelection;
 }
 
+export interface SourceFileLiveProbe {
+    readonly exists: boolean;
+    readonly contentHash?: string;
+}
+
+/**
+ * Asynchronously probes local source `.feature` files referenced by `run` without
+ * blocking the Extension Host event loop. Open dirty documents are hashed in-memory;
+ * clean/closed local files are read via `readFileBufferAsync` (`fs.promises.readFile`).
+ */
+export async function probeRunSourceFilesAsync(
+    run: ExecutionRun | undefined
+): Promise<Map<string, SourceFileLiveProbe>> {
+    const probes = new Map<string, SourceFileLiveProbe>();
+    if (!run) {
+        return probes;
+    }
+    const leafScenarios = getExecutableLeafScenarios(run);
+    const seenKeys = new Set<string>();
+    const tasks: Array<Promise<void>> = [];
+
+    for (const sc of leafScenarios) {
+        if (!sc.featureUri) {
+            continue;
+        }
+        const canonicalKey = normalizeCanonicalComparisonUri(sc.featureUri);
+        if (!canonicalKey || seenKeys.has(canonicalKey)) {
+            continue;
+        }
+        seenKeys.add(canonicalKey);
+
+        const parsedUri = isAllowedOpenFileUri(sc.featureUri);
+        if (!parsedUri || parsedUri.scheme !== 'file') {
+            continue;
+        }
+        const docCanonical = ResourceIdentity.getCanonicalUriString(parsedUri);
+        const openDoc = vscode.workspace.textDocuments.find(
+            d => ResourceIdentity.getCanonicalUriString(d.uri) === docCanonical
+        );
+        if (openDoc && openDoc.isDirty) {
+            probes.set(canonicalKey, {
+                exists: true,
+                contentHash: crypto.createHash('sha256').update(openDoc.getText(), 'utf8').digest('hex')
+            });
+            continue;
+        }
+
+        tasks.push((async () => {
+            const readRes = await readFileBufferAsync(parsedUri.fsPath);
+            if (readRes.ok) {
+                probes.set(canonicalKey, {
+                    exists: true,
+                    contentHash: crypto.createHash('sha256').update(readRes.value).digest('hex')
+                });
+            } else if (readRes.kind === 'missing') {
+                probes.set(canonicalKey, { exists: false });
+            }
+        })());
+    }
+
+    if (tasks.length > 0) {
+        await Promise.all(tasks);
+    }
+    return probes;
+}
+
 /**
  * Projects the framework-independent `ExecutionResultStore` into a clean,
  * serializable snapshot consumed by the Execution Inspector webview.
@@ -145,7 +212,8 @@ export function buildInspectorSnapshot(
     compareRunId?: string,
     isExecutionSidebarVisible: boolean = true,
     uiState?: InspectorUiState,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    precomputedSourceProbes?: ReadonlyMap<string, SourceFileLiveProbe>
 ): InspectorSnapshot {
     const allRuns = store.getAllRuns();
     const latestId = allRuns[0]?.id;
@@ -193,7 +261,7 @@ export function buildInspectorSnapshot(
             const recordedSnap =
                 selectedRun.sourceSnapshots?.[canonicalKey] ??
                 (parsedUri ? selectedRun.sourceSnapshots?.[ResourceIdentity.getCanonicalUriString(parsedUri)] : undefined);
-            let liveProbe: { exists: boolean; contentHash?: string } | undefined;
+            let liveProbe: SourceFileLiveProbe | undefined;
             if (parsedUri && parsedUri.scheme === 'file') {
                 try {
                     const docCanonical = ResourceIdentity.getCanonicalUriString(parsedUri);
@@ -205,6 +273,8 @@ export function buildInspectorSnapshot(
                             exists: true,
                             contentHash: crypto.createHash('sha256').update(openDoc.getText(), 'utf8').digest('hex')
                         };
+                    } else if (precomputedSourceProbes !== undefined) {
+                        liveProbe = precomputedSourceProbes.get(canonicalKey);
                     } else {
                         try {
                             const rawBuf = fs.readFileSync(parsedUri.fsPath);

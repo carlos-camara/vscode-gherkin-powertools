@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { ConfigurationService } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
-import { loadBehaveProjectConfig } from './behaveConfig';
+import { getCachedBehaveProjectConfig, loadBehaveProjectConfigAsync } from './behaveConfig';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import {
     compileGlobPattern,
@@ -66,10 +66,13 @@ export class BehaveFileDiscoveryService {
             ? [...globs]
             : ['**/steps/**/*.py', '**/features/steps/**/*.py'];
 
-        // Enrich discovery with paths declared in behave.ini / .behaverc / setup.cfg / pyproject.toml
+        // Enrich discovery with paths declared in behave.ini / .behaverc / setup.cfg / pyproject.toml.
+        // Read strictly from the non-blocking probe cache (pre-warmed asynchronously by `getStepFiles`)
+        // so synchronous callers never block the event loop or spawn untracked background file handles.
         const folder = uri ? vscode.workspace.getWorkspaceFolder(uri) : vscode.workspace.workspaceFolders?.[0];
         if (folder && folder.uri.scheme === 'file') {
-            const behaveCfg = loadBehaveProjectConfig(folder.uri.fsPath);
+            const cached = getCachedBehaveProjectConfig(folder.uri.fsPath);
+            const behaveCfg = cached.config;
             if (behaveCfg && behaveCfg.paths.length > 0) {
                 for (const p of behaveCfg.paths) {
                     const clean = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -155,6 +158,20 @@ export class BehaveFileDiscoveryService {
         if (this.lastFindFilesRef !== vscode.workspace.findFiles) {
             this.scanCache.clear();
             this.lastFindFilesRef = vscode.workspace.findFiles;
+        }
+
+        // Pre-warm native Behave config asynchronously before computing step globs
+        // so `getStepGlobs()` reads from cache without blocking the event loop.
+        const foldersToWarm = vscode.workspace.workspaceFolders ?? [];
+        if (foldersToWarm.length > 0) {
+            await Promise.all(
+                foldersToWarm
+                    .filter(f => f.uri.scheme === 'file')
+                    .map(f => loadBehaveProjectConfigAsync(f.uri.fsPath))
+            );
+            if (token?.isCancellationRequested) {
+                return [];
+            }
         }
 
         const scanFiles = async (scanToken?: vscode.CancellationToken): Promise<vscode.Uri[]> => {
