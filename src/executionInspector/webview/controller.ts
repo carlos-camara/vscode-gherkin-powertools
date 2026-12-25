@@ -13,11 +13,13 @@ import {
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
+    redactSensitiveFailureText,
     resolveBaselineRun,
     stripAnsi
 } from '../models';
 import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
+import { logger } from '../../logger';
 import { generateWebviewNonce, isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
@@ -101,7 +103,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         private readonly runner: ExecutionTargetRunner,
         throttleMs: number = 100,
         private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource,
-        private readonly workspaceState?: vscode.Memento
+        private readonly workspaceState?: vscode.Memento,
+        private readonly writeClipboard: (text: string) => Promise<void> = (text) => Promise.resolve(vscode.env.clipboard.writeText(text))
     ) {
         this.throttleMs = throttleMs;
         this.restorePersistedViewState();
@@ -893,8 +896,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 return;
 
             case 'copyText':
-                await vscode.env.clipboard.writeText(msg.text);
-                vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                try {
+                    await this.writeClipboard(msg.text);
+                    vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy ${msg.label || 'Text'} to clipboard: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy ${(msg.label || 'text').toLowerCase()} to clipboard. Please try again.`);
+                }
                 return;
 
             case 'exportMarkdown': {
@@ -903,8 +912,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!run || !markdown) {
                     return;
                 }
-                await vscode.env.clipboard.writeText(markdown);
-                vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                try {
+                    await this.writeClipboard(markdown);
+                    vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy Markdown summary for Run #${run.sequenceNumber}: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy execution summary for Run #${run.sequenceNumber} to clipboard.`);
+                }
                 return;
             }
 
