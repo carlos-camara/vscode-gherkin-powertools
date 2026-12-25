@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import { ResourceIdentity } from '../utils/resourceIdentity';
 import {
+    HistoricalExecutionIdentitySnapshot,
+    freezeHistoricalIdentitySnapshot
+} from '../frameworks/identities';
+import {
     ExecutionError,
     ExecutionMemoryBudgetSnapshot,
     ExecutionRun,
@@ -311,6 +315,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     isOutlineExample: event.scenario.isOutlineExample,
                     tags: event.scenario.tags ? Object.freeze([...event.scenario.tags]) as string[] : undefined,
                     line: event.scenario.line,
+                    ...(event.scenario.executionIdentity
+                        ? { executionIdentity: freezeHistoricalIdentitySnapshot(event.scenario.executionIdentity) }
+                        : {}),
                     status: 'pending',
                     steps: [],
                     output: '',
@@ -366,8 +373,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                     exampleValues: event.exampleValues,
                     isOutlineExample: Boolean(event.isOutlineExample),
                     tags: event.tags,
-                    line: event.line
+                    line: event.line,
+                    executionIdentity: event.executionIdentity
                 });
+                if (event.executionIdentity && !scenario.executionIdentity) {
+                    (scenario as { executionIdentity?: HistoricalExecutionIdentitySnapshot }).executionIdentity =
+                        freezeHistoricalIdentitySnapshot(event.executionIdentity);
+                }
                 if (
                     event.outlineScenarioId &&
                     event.outlineScenarioId !== scenario.id &&
@@ -1589,6 +1601,7 @@ export class ExecutionResultStore implements vscode.Disposable {
             isOutlineExample: boolean;
             tags?: string[];
             line?: number;
+            executionIdentity?: HistoricalExecutionIdentitySnapshot;
         }
     ): ScenarioExecution {
         const scenarioMap = this.scenarioIndexByRun.get(run.id)!;
@@ -1628,6 +1641,9 @@ export class ExecutionResultStore implements vscode.Disposable {
             isOutlineExample: seed.isOutlineExample,
             tags: seed.tags ? Object.freeze([...seed.tags]) as string[] : undefined,
             line: seed.line,
+            ...(seed.executionIdentity
+                ? { executionIdentity: freezeHistoricalIdentitySnapshot(seed.executionIdentity) }
+                : {}),
             status: 'pending',
             steps: [],
             output: '',

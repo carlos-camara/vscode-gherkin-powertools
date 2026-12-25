@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
+import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
 /**
  * Framework-independent execution domain models and pure helper utilities
@@ -119,6 +120,8 @@ export interface ScenarioExecution {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    /** Deeply frozen normalized identity metadata separating scenario, block/row, binding, nodeid, logical case, and attempt. */
+    readonly executionIdentity?: HistoricalExecutionIdentitySnapshot;
     status: ExecutionStatus;
     startTime?: number;
     endTime?: number;
@@ -733,6 +736,7 @@ export type NormalizedExecutionEvent =
               isOutlineExample: boolean;
               tags?: string[];
               line?: number;
+              executionIdentity?: HistoricalExecutionIdentitySnapshot;
           };
       }
     | {
@@ -759,6 +763,7 @@ export type NormalizedExecutionEvent =
           isOutlineExample?: boolean;
           tags?: string[];
           line?: number;
+          executionIdentity?: HistoricalExecutionIdentitySnapshot;
           timestamp?: number;
       }
     | {

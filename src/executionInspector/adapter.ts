@@ -12,6 +12,7 @@ import type {
     ResolvedFrameworkOwnership,
     UnknownFrameworkOwnership
 } from '../frameworks/ownership';
+import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
 /**
  * Framework-independent descriptor for an executable scenario or Scenario Outline
@@ -38,6 +39,7 @@ export interface ExecutionScenarioDescriptor {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    executionIdentity?: HistoricalExecutionIdentitySnapshot;
 }
 
 /**
