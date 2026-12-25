@@ -494,6 +494,11 @@
         "category": "Gherkin PowerTools"
       },
       {
+        "command": "gherkinPowerTools.createAllMissingStepDefinitions",
+        "title": "Create All Missing Step Definitions",
+        "category": "Gherkin PowerTools"
+      },
+      {
         "command": "gherkinPowerTools.showGherkinHealth",
         "title": "Show Gherkin Health",
         "category": "Gherkin PowerTools"
