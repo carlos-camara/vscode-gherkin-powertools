@@ -27,10 +27,12 @@ import {
     extractStepLiterals
 } from './utils/scenarioToOutline';
 import { buildExtractCommonStepsToBackgroundEdit } from './utils/extractToBackground';
+import { buildTableRefactoringActions } from './utils/tableRefactorings';
 
 export {
     buildConvertScenarioToOutlineEdit,
     buildExtractCommonStepsToBackgroundEdit,
+    buildTableRefactoringActions,
     escapeGherkinTableCell,
     extractStepLiterals,
     buildGeneratedStepDefinition,
@@ -462,6 +464,41 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 );
                 convertAction.edit = conversion.edit;
                 actions.push(convertAction);
+            }
+        }
+
+        // Table quick refactoring actions (Add/Delete column, Duplicate row, Sort rows; in-memory, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsRewriteRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const unusedColumnQuickFixIndices = new Set<number>();
+            for (const existingAction of actions) {
+                if (existingAction.kind !== vscode.CodeActionKind.QuickFix || !existingAction.diagnostics) {
+                    continue;
+                }
+                for (const diag of existingAction.diagnostics) {
+                    const richDiag = diag as RuleDiagnostic;
+                    if (
+                        richDiag.ruleId === 'unused-example-column' &&
+                        typeof richDiag.actionPayload?.columnIndex === 'number'
+                    ) {
+                        unusedColumnQuickFixIndices.add(richDiag.actionPayload.columnIndex);
+                    }
+                }
+            }
+            const tableActions = buildTableRefactoringActions(document, _range, {
+                skipDeleteColumnIndices: unusedColumnQuickFixIndices
+            });
+            for (const ta of tableActions) {
+                if (isCancelledOrStale()) {
+                    return [];
+                }
+                const tableAction = new vscode.CodeAction(ta.title, vscode.CodeActionKind.RefactorRewrite);
+                tableAction.edit = ta.edit;
+                actions.push(tableAction);
             }
         }
 
