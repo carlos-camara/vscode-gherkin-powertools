@@ -65,6 +65,18 @@ jobs:
       - name: 🧪 Audit Test Quality Policy
         run: npm run check:test-quality
 
+      - name: 📝 Verify Release Notes & Changelog Policy
+        run: npm run check:release-notes
+
+      - name: 🖼️ Verify Inspector Media Assets
+        run: npm run check:media
+
+      - name: 🏪 Verify Marketplace Listing Presentation
+        run: npm run check:marketplace
+
+      - name: 🔄 Verify Release Recovery Runbook Policy
+        run: npm run check:recovery
+
       - name: 📦 Validate Marketplace Metadata
         run: npx vsce ls
 
