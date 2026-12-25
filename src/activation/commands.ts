@@ -10,7 +10,12 @@ import {
     debugBehave,
     isDeletedWorkspaceFeatureFile
 } from '../execution';
-import { createStepDefinition } from '../codeAction';
+import {
+    createStepDefinition,
+    batchCreateStepDefinitions,
+    collectUndefinedStepsForDocument
+} from '../codeAction';
+import { diagnosticRegistry } from '../rules';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { ImpactReport } from '../impactAnalysis';
 import { parseGherkin } from '../parser';
@@ -198,6 +203,46 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         vscode.commands.registerCommand('gherkinPowerTools.createStepDefinition', async (...args) => {
             if (!checkWorkspaceTrust('step_generation')) return;
             const uri = await createStepDefinition(...args as [string, string, vscode.Uri?, vscode.CancellationToken?]);
+            if (uri) {
+                await symbolCache.updateFile(uri);
+                eventBus.publish({ type: 'stepFileChanged', uri });
+            }
+        }),
+
+        // Batch command for generating all missing step definitions in the active feature file
+        vscode.commands.registerCommand('gherkinPowerTools.createAllMissingStepDefinitions', async (
+            stepsArg?: Array<{ text: string; keyword: string }>,
+            documentUriArg?: vscode.Uri,
+            token?: vscode.CancellationToken
+        ) => {
+            if (!checkWorkspaceTrust('step_generation')) return;
+            if (token?.isCancellationRequested) return;
+
+            let stepsToCreate: Array<{ text: string; keyword: string }> | undefined =
+                Array.isArray(stepsArg) ? stepsArg : undefined;
+            let targetDocUri = documentUriArg;
+
+            if (!stepsToCreate) {
+                const activeEditor = vscode.window.activeTextEditor;
+                const activeDoc = activeEditor?.document;
+                if (
+                    !activeDoc ||
+                    (activeDoc.languageId !== 'feature' && !isFeatureResourceUri(activeDoc.uri))
+                ) {
+                    vscode.window.showInformationMessage('Open a .feature file to create missing step definitions.');
+                    return;
+                }
+                targetDocUri = activeDoc.uri;
+                const diagnostics = diagnosticRegistry.get(activeDoc.uri.toString()) || [];
+                stepsToCreate = collectUndefinedStepsForDocument(activeDoc, diagnostics);
+            }
+
+            if (!stepsToCreate || stepsToCreate.length === 0) {
+                vscode.window.showInformationMessage('No missing step definitions found in the active feature file.');
+                return;
+            }
+
+            const uri = await batchCreateStepDefinitions(stepsToCreate, targetDocUri, token);
             if (uri) {
                 await symbolCache.updateFile(uri);
                 eventBus.publish({ type: 'stepFileChanged', uri });

@@ -89,6 +89,7 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
         const relevantRichDiagnostics = allRichDiagnostics.filter(d =>
             d.range.start.line <= _range.end.line && d.range.end.line >= _range.start.line
         );
+        let addedBatchUndefinedFix = false;
 
         for (const diagnostic of relevantRichDiagnostics) {
             if (isCancelledOrStale()) {
@@ -339,6 +340,25 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     action.isPreferred = true;
                 }
                 actions.push(action);
+
+                if (!addedBatchUndefinedFix) {
+                    const allMissingSteps = collectUndefinedStepsForDocument(document, allRichDiagnostics);
+                    if (allMissingSteps.length >= 2) {
+                        const batchTitle = `Create all ${allMissingSteps.length} missing step definitions in this file`;
+                        const batchAction = new vscode.CodeAction(batchTitle, vscode.CodeActionKind.QuickFix);
+                        batchAction.command = {
+                            command: 'gherkinPowerTools.createAllMissingStepDefinitions',
+                            title: batchTitle,
+                            arguments: [allMissingSteps, document.uri]
+                        };
+                        if (!vscode.workspace.isTrusted) {
+                            batchAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
+                        }
+                        batchAction.diagnostics = [diagnostic];
+                        actions.push(batchAction);
+                        addedBatchUndefinedFix = true;
+                    }
+                }
             }
         }
 
@@ -952,6 +972,51 @@ export async function createStepDefinition(
         return targetUri;
     }
     return undefined;
+}
+
+/**
+ * Collects unique, in-order missing step definitions from current-version `undefined-step`
+ * diagnostics for a `.feature` document, resolving dialect continuation keywords (`And`/`But`/`*`)
+ * to their semantic Python Behave decorator types (`given`/`when`/`then`/`step`).
+ */
+export function collectUndefinedStepsForDocument(
+    document: vscode.TextDocument,
+    diagnostics: readonly RuleDiagnostic[]
+): Array<{ text: string; keyword: string }> {
+    const candidates = diagnostics
+        .filter(
+            d =>
+                d.ruleId === 'undefined-step' &&
+                d.documentVersion === document.version &&
+                d.range.start.line >= 0 &&
+                d.range.start.line < document.lineCount &&
+                Boolean(d.actionPayload?.stepText)
+        )
+        .sort((a, b) => {
+            if (a.range.start.line !== b.range.start.line) {
+                return a.range.start.line - b.range.start.line;
+            }
+            return a.range.start.character - b.range.start.character;
+        });
+
+    const uniqueSteps: Array<{ text: string; keyword: string }> = [];
+    const seen = new Set<string>();
+
+    for (const diagnostic of candidates) {
+        const stepText = diagnostic.actionPayload?.stepText || '';
+        if (!stepText) {
+            continue;
+        }
+        const pyKeyword = dialectService.resolveDocumentLineSemanticType(document, diagnostic.range.start.line);
+        const dedupeKey = `${pyKeyword}\0${stepText}`;
+        if (seen.has(dedupeKey)) {
+            continue;
+        }
+        seen.add(dedupeKey);
+        uniqueSteps.push({ text: stepText, keyword: pyKeyword });
+    }
+
+    return uniqueSteps;
 }
 
 /**
