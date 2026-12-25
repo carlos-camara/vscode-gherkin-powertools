@@ -407,6 +407,22 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (!run || this.disposed || this.sourceProbeRefreshInFlight) {
             return;
         }
+        // Historical source freshness only applies to terminal runs that captured sourceSnapshots.
+        // Skipping active runs and snapshot-less synthetic runs avoids unnecessary background disk
+        // probes and prevents spurious full-snapshot invalidations during streaming output_patch bursts.
+        const hasRecordedSnapshots = Boolean(
+            isTerminalRunStatus(run.status) &&
+            run.sourceSnapshots &&
+            Object.keys(run.sourceSnapshots).length > 0
+        );
+        const hasLocalFeatureUri = hasRecordedSnapshots && run.scenarios.some(sc =>
+            Boolean(sc.featureUri && /^file:/i.test(sc.featureUri))
+        );
+        if (!hasLocalFeatureUri) {
+            this.cachedSourceProbesRunId = run.id;
+            this.cachedSourceProbesAt = Date.now();
+            return;
+        }
         const now = Date.now();
         const isSameRun = this.cachedSourceProbesRunId === run.id;
         if (isSameRun && now - this.cachedSourceProbesAt < 2000) {
@@ -424,7 +440,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!currentSelected || currentSelected.id !== targetRunId) {
                     return;
                 }
-                let changed = this.cachedSourceProbesRunId !== targetRunId || nextProbes.size !== this.cachedSourceProbes.size;
+                let changed = nextProbes.size !== this.cachedSourceProbes.size;
                 if (!changed) {
                     for (const [k, v] of nextProbes.entries()) {
                         const prev = this.cachedSourceProbes.get(k);

@@ -67,14 +67,11 @@ export class BehaveFileDiscoveryService {
             : ['**/steps/**/*.py', '**/features/steps/**/*.py'];
 
         // Enrich discovery with paths declared in behave.ini / .behaverc / setup.cfg / pyproject.toml.
-        // Read from the non-blocking probe cache and schedule an async warm-up on cache miss so
-        // synchronous callers never block the Extension Host event loop on disk I/O.
+        // Read strictly from the non-blocking probe cache (pre-warmed asynchronously by `getStepFiles`)
+        // so synchronous callers never block the event loop or spawn untracked background file handles.
         const folder = uri ? vscode.workspace.getWorkspaceFolder(uri) : vscode.workspace.workspaceFolders?.[0];
         if (folder && folder.uri.scheme === 'file') {
             const cached = getCachedBehaveProjectConfig(folder.uri.fsPath);
-            if (!cached.hit) {
-                void loadBehaveProjectConfigAsync(folder.uri.fsPath);
-            }
             const behaveCfg = cached.config;
             if (behaveCfg && behaveCfg.paths.length > 0) {
                 for (const p of behaveCfg.paths) {
