@@ -208,7 +208,7 @@ suite('Multi-Root & Concurrent Execution Integration Suite', () => {
         const interleavedAdapter: ExecutionAdapter = {
             id: 'ConcurrentSynthetic',
             displayName: 'Concurrent Synthetic',
-            frameworkKey: 'concurrent-synthetic',
+            frameworkKey: 'behave',
             capabilities: createDefaultCapabilities({
                 scenarioStatus: true,
                 stepStatus: true,
