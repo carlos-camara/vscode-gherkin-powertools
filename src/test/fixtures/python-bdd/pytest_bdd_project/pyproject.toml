@@ -1,0 +1,20 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+bdd_features_base_dir = "features"
+markers = [
+    "passing: scenarios expected to pass",
+    "failing: scenarios expected to fail",
+    "parsers: exercises literal, parse, cfparse, and re parsers",
+    "duplicate_name: scenarios sharing an identical name across features",
+    "outline: scenario outline with multiple Examples blocks and duplicate rows",
+    "tier_a: first Examples block tag",
+    "tier_b: second Examples block tag",
+    "skip_case: mapped to pytest.mark.skip via pytest_bdd_apply_tag",
+    "xfail_expected: expected failure marker",
+    "xpass_nonstrict: unexpected pass with strict=False",
+    "xpass_strict: unexpected pass with strict=True",
+    "setup_fail: fixture fails during setup phase",
+    "teardown_fail: fixture fails during teardown phase",
+    "parametrized_fixture: scenario bound to a parametrized pytest fixture",
+    "nested_scope: scenario exercising nested conftest.py override",
+]
