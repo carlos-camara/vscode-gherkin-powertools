@@ -29,7 +29,13 @@ import {
     sanitizeNonNegativeInt
 } from './webview/security';
 import { getSharedStatusStateStyles, getSharedWebviewThemeStyles } from './webview/themeTokens';
-import { getCurrentWorkspaceStateSignature } from './webview/statePersistence';
+import {
+    PersistedHealthDashboardViewState,
+    buildPersistedHealthDashboardViewState,
+    getCurrentWorkspaceStateSignature,
+    loadPersistedHealthDashboardState,
+    savePersistedHealthDashboardState
+} from './webview/statePersistence';
 import {
     HEALTH_DASHBOARD_PROTOCOL_VERSION,
     validateHealthDashboardMessage
@@ -79,6 +85,7 @@ export interface HealthDashboardMessageHostDeps {
     isWorkspaceTrusted?: () => boolean;
     enforceSourceScope?: boolean;
     workspaceFolders?: readonly vscode.WorkspaceFolder[];
+    saveViewState?: (expandedPanels: string[], activeFilterType: string) => Promise<void> | void;
 }
 
 /**
@@ -238,6 +245,13 @@ export async function handleHealthDashboardMessage(
         case 'refresh': {
             const exec = deps.executeCommand ?? ((cmd: string) => vscode.commands.executeCommand(cmd));
             await exec('gherkinPowerTools.showGherkinHealth');
+            return true;
+        }
+
+        case 'saveViewState': {
+            if (deps.saveViewState) {
+                await deps.saveViewState(msg.expandedPanels, msg.activeFilterType);
+            }
             return true;
         }
     }
@@ -402,7 +416,8 @@ export async function showProjectHealthDashboard(
             const ruleConfig = resolveDashboardRules(configService, workspaceUri);
             const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
 
-            const suppressionEngine = new SuppressionEngine(workspaceRoot);
+            const suppressionEngine = new SuppressionEngine(workspaceRoot, { deferLoad: true });
+            await suppressionEngine.loadAsync();
             const suppressedCount = suppressionEngine.getSuppressedCount();
 
             // Filter out suppressed recommendations from the dashboard view
@@ -422,7 +437,7 @@ export async function showProjectHealthDashboard(
             });
 
             const history = new MetricsHistory(context);
-            const snapshots = history.addSnapshot(metrics);
+            const snapshots = await history.addSnapshotAsync(metrics);
             const suppressionsUri = workspaceUri
                 ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
                 : undefined;
@@ -437,14 +452,30 @@ export async function showProjectHealthDashboard(
         const version = context.extension?.packageJSON?.version || '1.8.9';
         const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
         const cspSource = panel.webview.cspSource || '';
-        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, { chartJsSrc, cspSource, suppressionsUri });
+        const workspaceSignature = getCurrentWorkspaceStateSignature();
+        const initialViewState = loadPersistedHealthDashboardState(context.workspaceState, workspaceSignature);
+        panel.webview.html = getDashboardHtml(metrics, recommendations, version, snapshots, suppressedCount, {
+            chartJsSrc,
+            cspSource,
+            suppressionsUri,
+            workspaceSignature,
+            initialViewState
+        });
 
         currentPanelMessageDisposable?.dispose();
         currentPanelMessageDisposable = panel.webview.onDidReceiveMessage(async message => {
             await handleHealthDashboardMessage(message, {
                 metrics,
                 symbolCache,
-                isPanelActive: isCurrentRequest
+                isPanelActive: isCurrentRequest,
+                saveViewState: async (expandedPanels, activeFilterType) => {
+                    const payload = buildPersistedHealthDashboardViewState(
+                        workspaceSignature,
+                        expandedPanels,
+                        activeFilterType
+                    );
+                    await savePersistedHealthDashboardState(context.workspaceState, payload);
+                }
             });
         });
     } catch (error) {
@@ -613,6 +644,7 @@ export interface DashboardRenderOptions {
     nonce?: string;
     workspaceSignature?: string;
     suppressionsUri?: string;
+    initialViewState?: PersistedHealthDashboardViewState;
 }
 
 export function getDashboardHtml(
@@ -1466,10 +1498,10 @@ export function getDashboardHtml(
         const vscode = acquireVsCodeApi();
         const DASHBOARD_STATE_VERSION = 1;
         const DASHBOARD_WORKSPACE_SIGNATURE = ${safeJsonForInlineScript(workspaceSignature)};
+        const DASHBOARD_INITIAL_PERSISTED_STATE = ${safeJsonForInlineScript(options?.initialViewState ?? null)};
 
         function persistDashboardViewState() {
             try {
-                if (!vscode || typeof vscode.setState !== 'function') return;
                 const expandedPanels = [];
                 document.querySelectorAll('.metric-header[aria-controls]').forEach(btn => {
                     if (btn.getAttribute('aria-expanded') === 'true') {
@@ -1482,12 +1514,22 @@ export function getDashboardHtml(
                 if (pressedBadge) {
                     activeFilterType = pressedBadge.getAttribute('data-type') || '';
                 }
-                vscode.setState({
-                    version: DASHBOARD_STATE_VERSION,
-                    workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
-                    expandedPanels,
-                    activeFilterType
-                });
+                if (vscode && typeof vscode.setState === 'function') {
+                    vscode.setState({
+                        version: DASHBOARD_STATE_VERSION,
+                        workspaceSignature: DASHBOARD_WORKSPACE_SIGNATURE,
+                        expandedPanels,
+                        activeFilterType
+                    });
+                }
+                if (vscode && typeof vscode.postMessage === 'function') {
+                    vscode.postMessage({
+                        protocolVersion: ${HEALTH_DASHBOARD_PROTOCOL_VERSION},
+                        command: 'saveViewState',
+                        expandedPanels,
+                        activeFilterType
+                    });
+                }
             } catch {
                 // Non-fatal state persistence
             }
@@ -1495,12 +1537,17 @@ export function getDashboardHtml(
 
         function restoreDashboardViewState() {
             try {
-                if (!vscode || typeof vscode.getState !== 'function') return;
-                const saved = vscode.getState();
+                let saved = undefined;
+                if (vscode && typeof vscode.getState === 'function') {
+                    saved = vscode.getState();
+                }
                 if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
-                    if (typeof vscode.setState === 'function') {
+                    if (saved !== undefined && vscode && typeof vscode.setState === 'function') {
                         vscode.setState(undefined);
                     }
+                    saved = DASHBOARD_INITIAL_PERSISTED_STATE;
+                }
+                if (!saved || typeof saved !== 'object' || saved.version !== DASHBOARD_STATE_VERSION || saved.workspaceSignature !== DASHBOARD_WORKSPACE_SIGNATURE) {
                     return;
                 }
                 if (Array.isArray(saved.expandedPanels)) {

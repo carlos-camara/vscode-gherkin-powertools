@@ -13,7 +13,7 @@ import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
 import { parseExecuteSteps } from './tokenizer';
 
-import type { EffectiveStepOrigin } from './scenarioExpansion';
+import { mergeUniqueTags, type EffectiveStepOrigin } from './scenarioExpansion';
 
 type NodeType = 'Feature' | 'Rule' | 'Background' | 'Scenario' | 'Step' | 'Example' | 'Tag' | 'StepDefinition' | 'PythonFile';
 
@@ -328,6 +328,13 @@ class GraphTransaction {
     }
 }
 
+export interface WorkspaceGraphRebuildStatus {
+    readonly isRebuilding: boolean;
+    readonly isStale: boolean;
+    readonly lastError?: string;
+    readonly currentVersion: number;
+}
+
 export class WorkspaceGraph {
     public currentGeneration: WorkspaceGraphGeneration = new WorkspaceGraphGeneration(0, new Map(), new Map(), new Set());
     private updateRequests = new Map<string, number>();
@@ -337,8 +344,40 @@ export class WorkspaceGraph {
     private symbolCache: SymbolCache;
     private readonly dialectService = new DialectService();
 
+    private isInitialized = false;
+    private disposed = false;
+    private initPromise: Promise<void> | null = null;
+    private rebuildSeq = 0;
+    private activeRebuilds = 0;
+    private _isStale = false;
+    private _lastRebuildError: string | undefined;
+
     constructor(symbolCache: SymbolCache) {
         this.symbolCache = symbolCache;
+    }
+
+    /** True while a full graph initialization or atomic rebuild is currently constructing a candidate generation. */
+    public get isRebuilding(): boolean {
+        return this.activeRebuilds > 0;
+    }
+
+    /** True when the most recent full rebuild failed and `currentGeneration` is preserving the last known-good snapshot. */
+    public get isStale(): boolean {
+        return this._isStale;
+    }
+
+    /** Error summary from the most recent failed full rebuild while `isStale` is true. */
+    public get lastRebuildError(): string | undefined {
+        return this._lastRebuildError;
+    }
+
+    public getRebuildStatus(): WorkspaceGraphRebuildStatus {
+        return {
+            isRebuilding: this.isRebuilding,
+            isStale: this._isStale,
+            lastError: this._lastRebuildError,
+            currentVersion: this.currentGeneration.version
+        };
     }
 
     private getCanonicalUri(uri: vscode.Uri | string): string {
@@ -354,7 +393,9 @@ export class WorkspaceGraph {
                 this.removeFileAsync(this.getCanonicalUri(e.uri));
             } else if (e.type === 'stepDefinitionsUpdated') {
                 if (e.uri.scheme === 'file' && e.uri.path === '/symbolCache/ready') {
-                    this.rebuildGraph();
+                    void this.rebuildGraph().catch(() => {
+                        // Error is logged and the last valid generation is preserved as stale inside rebuildGraph().
+                    });
                 } else {
                     this.indexPythonFile(e.uri);
                 }
@@ -364,16 +405,16 @@ export class WorkspaceGraph {
         });
     }
 
-    private async rebuildGraph(): Promise<void> {
-        this.currentGeneration = new WorkspaceGraphGeneration(this.currentGeneration.version + 1, new Map(), new Map(), new Set());
-        this.isInitialized = false;
-        await this.initialize();
+    /**
+     * Atomically rebuilds the full workspace graph into an isolated candidate generation.
+     * The existing `currentGeneration` remains intact and readable throughout construction
+     * and is swapped only after the replacement graph finishes building and passes validation.
+     * On failure, the last known-good generation is preserved and marked stale (`isStale === true`).
+     */
+    public async rebuildGraph(token?: vscode.CancellationToken): Promise<void> {
+        return this.runAtomicFullBuild({ token, isRebuild: true });
     }
 
-    private isInitialized = false;
-    private disposed = false;
-
-    private initPromise: Promise<void> | null = null;
     public async initialize(token?: vscode.CancellationToken): Promise<void> {
         if (this.disposed || token?.isCancellationRequested) {
             return;
@@ -382,104 +423,287 @@ export class WorkspaceGraph {
             return this.initPromise || Promise.resolve();
         }
 
-        this.initPromise = (async () => {
-            try {
-                const allDefs = await this.symbolCache.getAllStepDefinitions();
-                if (this.disposed || token?.isCancellationRequested) {
-                    return;
-                }
-
-                // Group step definitions by canonical URI once (O(D)) instead of filtering per file (O(F * D))
-                const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
-                for (const def of allDefs) {
-                    const key = this.getCanonicalUri(def.uri);
-                    let bucket = defsByUri.get(key);
-                    if (!bucket) {
-                        bucket = { uri: def.uri, defs: [] };
-                        defsByUri.set(key, bucket);
-                    }
-                    bucket.defs.push(def);
-                }
-
-                const featureUris = await featureDiscoveryService.getFeatureFiles();
-                if (this.disposed || token?.isCancellationRequested) {
-                    return;
-                }
-
-                // Fast path for non-Gherkin / empty workspaces: skip transaction cloning altogether
-                if (defsByUri.size === 0 && featureUris.length === 0) {
-                    this.isInitialized = true;
-                    return;
-                }
-
-                // Build initial generation in a single batched transaction (O(V) instead of O(F * V) map clones)
-                // while yielding periodically to keep extension-host event-loop lag responsive.
-                const previousMutex = this.commitMutex;
-                let resolveMutex: () => void;
-                this.commitMutex = new Promise(r => resolveMutex = r);
-                await previousMutex;
-
-                try {
-                    const tx = new GraphTransaction(this.currentGeneration);
-
-                    let processedCount = 0;
-                    for (const [uriStr, entry] of defsByUri.entries()) {
-                        if (this.disposed || token?.isCancellationRequested) {
-                            return;
-                        }
-                        try {
-                            const content = await this.readTextFile(entry.uri, uriStr);
-                            this.applyPythonFileToTx(tx, uriStr, entry.defs, content);
-                        } catch (err) {
-                            logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
-                        }
-                        if (++processedCount % 15 === 0) {
-                            await new Promise(r => setImmediate(r));
-                        }
-                    }
-
-                    for (const uri of featureUris) {
-                        if (this.disposed || token?.isCancellationRequested) {
-                            return;
-                        }
-                        const uriStr = this.getCanonicalUri(uri);
-                        try {
-                            const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
-                            const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
-                            const parseResult = await astRepository.getAST({ uri, version: openDoc ? openDoc.version : 0, getText: () => content });
-                            await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
-                        } catch (err) {
-                            logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
-                        }
-                        if (++processedCount % 15 === 0) {
-                            await new Promise(r => setImmediate(r));
-                        }
-                    }
-
-                    // Resolve any steps from execute_steps() blocks in one final pass
-                    if (tx.unresolvedSteps.size > 0) {
-                        await this.resolveImpactedStepsTx(tx);
-                    }
-
-                    if (!this.disposed && !token?.isCancellationRequested) {
-                        this.currentGeneration = tx.commit();
-                        this.isInitialized = true;
-                    }
-                } finally {
-                    resolveMutex!();
-                }
-            } catch (err) {
-                if (this.disposed || token?.isCancellationRequested) {
-                    return;
-                }
-                logger.error(`WorkspaceGraph: Error during initialization`, err);
-                throw err;
-            } finally {
+        const promise = this.runAtomicFullBuild({ token, isRebuild: false }).finally(() => {
+            if (this.initPromise === promise) {
                 this.initPromise = null;
             }
-        })();
+        });
+        this.initPromise = promise;
+        return promise;
+    }
 
-        return this.initPromise;
+    /**
+     * Validates structural invariants on a candidate `GraphTransaction` before atomically
+     * promoting it to `currentGeneration`. Throws if any referential or index invariant fails.
+     */
+    protected validateGraphTransaction(tx: GraphTransaction): void {
+        for (const [id, node] of tx.nodes.entries()) {
+            if (!node || node.id !== id) {
+                throw new Error(`WorkspaceGraph validation failed: node entry "${id}" has mismatched or missing id.`);
+            }
+            if (typeof node.uri !== 'string' || (node.type !== 'Tag' && node.uri.length === 0)) {
+                throw new Error(`WorkspaceGraph validation failed: node "${id}" (${node.type}) has an invalid uri.`);
+            }
+        }
+
+        for (const [uri, nodeIds] of tx.uriToNodes.entries()) {
+            for (const nodeId of nodeIds) {
+                const node = tx.nodes.get(nodeId);
+                if (!node) {
+                    throw new Error(`WorkspaceGraph validation failed: uriToNodes["${uri}"] references missing node "${nodeId}".`);
+                }
+                if (node.uri !== uri) {
+                    throw new Error(`WorkspaceGraph validation failed: node "${nodeId}" uri "${node.uri}" does not match index key "${uri}".`);
+                }
+            }
+        }
+
+        for (const stepId of tx.unresolvedSteps) {
+            const node = tx.nodes.get(stepId);
+            if (!node || node.type !== 'Step') {
+                throw new Error(`WorkspaceGraph validation failed: unresolvedSteps references non-Step or missing node "${stepId}".`);
+            }
+        }
+
+        for (const node of tx.nodes.values()) {
+            if (node.type === 'StepDefinition') {
+                const defNode = node as StepDefNode;
+                for (const usageId of defNode.usages) {
+                    const usageNode = tx.nodes.get(usageId);
+                    if (!usageNode || usageNode.type !== 'Step') {
+                        throw new Error(`WorkspaceGraph validation failed: StepDefinition "${defNode.id}" references missing or non-Step usage "${usageId}".`);
+                    }
+                }
+            }
+        }
+    }
+
+    private getSymbolCacheGeneration(): number | undefined {
+        return typeof this.symbolCache?.getGeneration === 'function'
+            ? this.symbolCache.getGeneration()
+            : undefined;
+    }
+
+    /**
+     * Reconciles `tx` against the latest `SymbolCache` step definitions when `SymbolCache`
+     * mutated concurrently across an async `await` inside a graph transaction.
+     */
+    private async reconcileStaleSymbolSnapshotTx(
+        tx: GraphTransaction,
+        expectedSymbolGen: number | undefined,
+        maxPasses: number = 2
+    ): Promise<void> {
+        let lastCheckedGen = expectedSymbolGen;
+        for (let pass = 0; pass < maxPasses; pass++) {
+            const currentGen = this.getSymbolCacheGeneration();
+            if (currentGen === lastCheckedGen || this.disposed) {
+                return;
+            }
+            lastCheckedGen = currentGen;
+
+            const allDefs = await this.symbolCache.getAllStepDefinitions();
+            if (this.disposed) {
+                return;
+            }
+            const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
+            for (const def of allDefs) {
+                const key = this.getCanonicalUri(def.uri);
+                let bucket = defsByUri.get(key);
+                if (!bucket) {
+                    bucket = { uri: def.uri, defs: [] };
+                    defsByUri.set(key, bucket);
+                }
+                bucket.defs.push(def);
+            }
+
+            // Remove Python files that no longer have step definitions in SymbolCache
+            const existingPyUris = new Set<string>();
+            for (const node of tx.nodes.values()) {
+                if (node.type === 'PythonFile' || node.type === 'StepDefinition') {
+                    existingPyUris.add(node.uri);
+                }
+            }
+            for (const pyUri of existingPyUris) {
+                if (!defsByUri.has(pyUri)) {
+                    this.removeNodesByUriTx(tx, pyUri);
+                    tx.parseErrors.delete(pyUri);
+                }
+            }
+
+            // Re-apply current Python step definitions from SymbolCache
+            for (const [pyUriStr, entry] of defsByUri.entries()) {
+                try {
+                    const content = await this.readTextFile(entry.uri, pyUriStr);
+                    this.applyPythonFileToTx(tx, pyUriStr, entry.defs, content);
+                } catch {
+                    this.applyPythonFileToTx(tx, pyUriStr, entry.defs, '');
+                }
+            }
+
+            await this.resolveImpactedStepsTx(tx, true);
+        }
+    }
+
+    private async runAtomicFullBuild(options: {
+        readonly token?: vscode.CancellationToken;
+        readonly isRebuild: boolean;
+    }): Promise<void> {
+        const { token, isRebuild } = options;
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+
+        const mySeq = ++this.rebuildSeq;
+        this.activeRebuilds++;
+
+        try {
+            const startSymbolGen = this.getSymbolCacheGeneration();
+            const allDefs = await this.symbolCache.getAllStepDefinitions();
+            if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                return;
+            }
+            const postDefsSymbolGen = this.getSymbolCacheGeneration() ?? startSymbolGen;
+
+            // Group step definitions by canonical URI once (O(D)) instead of filtering per file (O(F * D))
+            const defsByUri = new Map<string, { uri: vscode.Uri; defs: typeof allDefs }>();
+            for (const def of allDefs) {
+                const key = this.getCanonicalUri(def.uri);
+                let bucket = defsByUri.get(key);
+                if (!bucket) {
+                    bucket = { uri: def.uri, defs: [] };
+                    defsByUri.set(key, bucket);
+                }
+                bucket.defs.push(def);
+            }
+
+            const featureUris = await featureDiscoveryService.getFeatureFiles();
+            if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                return;
+            }
+
+            // Fast path for truly empty cold-start workspaces (never skip on rebuild when prior nodes exist)
+            if (
+                !isRebuild &&
+                defsByUri.size === 0 &&
+                featureUris.length === 0 &&
+                this.currentGeneration.nodes.size === 0 &&
+                this.currentGeneration.parseErrors.size === 0
+            ) {
+                this.isInitialized = true;
+                this._isStale = false;
+                this._lastRebuildError = undefined;
+                return;
+            }
+
+            // Full rebuilds construct a fresh generation from an empty base so removed files never linger;
+            // initial lazy `initialize()` clones `currentGeneration` (copy-on-write, still atomic) so any
+            // nodes indexed incrementally before `initialize()` ran are preserved.
+            const baseGeneration = isRebuild
+                ? new WorkspaceGraphGeneration(0, new Map(), new Map(), new Set(), new Map())
+                : this.currentGeneration;
+            const hasPreExistingNodes = !isRebuild && baseGeneration.nodes.size > 0;
+            const tx = new GraphTransaction(baseGeneration);
+
+            let processedCount = 0;
+            for (const [uriStr, entry] of defsByUri.entries()) {
+                if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                    return;
+                }
+                try {
+                    const content = await this.readTextFile(entry.uri, uriStr);
+                    this.applyPythonFileToTx(tx, uriStr, entry.defs, content);
+                } catch (err) {
+                    logger.error(`WorkspaceGraph: Error parsing execute_steps for ${uriStr}`, err);
+                }
+                if (++processedCount % 15 === 0) {
+                    await new Promise(r => setImmediate(r));
+                }
+            }
+
+            for (const uri of featureUris) {
+                if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                    return;
+                }
+                const uriStr = this.getCanonicalUri(uri);
+                try {
+                    const openDoc = vscode.workspace.textDocuments.find(d => this.getCanonicalUri(d.uri) === uriStr);
+                    const content = openDoc ? openDoc.getText() : await this.readTextFile(uri, uriStr);
+                    const parseResult = await astRepository.getAST({
+                        uri,
+                        version: openDoc ? openDoc.version : 0,
+                        getText: () => content
+                    });
+                    await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
+                } catch (err) {
+                    logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
+                }
+                if (++processedCount % 15 === 0) {
+                    await new Promise(r => setImmediate(r));
+                }
+            }
+
+            // Resolve any steps from execute_steps() blocks (and re-link pre-existing steps when
+            // lazy initialize() ran after incremental file indexing)
+            if (tx.unresolvedSteps.size > 0 || (hasPreExistingNodes && defsByUri.size > 0)) {
+                await this.resolveImpactedStepsTx(tx, hasPreExistingNodes && defsByUri.size > 0);
+            }
+
+            if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                return;
+            }
+
+            // Validate structural invariants before taking the commit lock and atomically swapping
+            this.validateGraphTransaction(tx);
+
+            const previousMutex = this.commitMutex;
+            let resolveMutex: () => void;
+            this.commitMutex = new Promise(r => (resolveMutex = r));
+            await previousMutex;
+
+            try {
+                if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                    return;
+                }
+                if (this.getSymbolCacheGeneration() !== postDefsSymbolGen) {
+                    await this.reconcileStaleSymbolSnapshotTx(tx, postDefsSymbolGen);
+                    if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                        return;
+                    }
+                    this.validateGraphTransaction(tx);
+                }
+                this.currentGeneration = new WorkspaceGraphGeneration(
+                    this.currentGeneration.version + 1,
+                    tx.nodes,
+                    tx.uriToNodes,
+                    tx.unresolvedSteps,
+                    tx.parseErrors
+                );
+                this.isInitialized = true;
+                this._isStale = false;
+                this._lastRebuildError = undefined;
+            } finally {
+                resolveMutex!();
+            }
+        } catch (err) {
+            if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {
+                return;
+            }
+            const hasPriorValidGeneration =
+                this.isInitialized ||
+                this.currentGeneration.version > 0 ||
+                this.currentGeneration.nodes.size > 0;
+            if (hasPriorValidGeneration) {
+                this._isStale = true;
+                this._lastRebuildError = err instanceof Error ? err.message : String(err);
+            }
+            logger.error(
+                `WorkspaceGraph: Error during ${isRebuild ? 'full graph rebuild' : 'initialization'} (preserving last valid generation v${this.currentGeneration.version})`,
+                err
+            );
+            throw err;
+        } finally {
+            this.activeRebuilds = Math.max(0, this.activeRebuilds - 1);
+        }
     }
 
     private async readTextFile(uri: vscode.Uri, uriStr: string): Promise<string> {
@@ -502,8 +726,12 @@ export class WorkspaceGraph {
             if (this.disposed || this.updateRequests.get(uriStr) !== reqId) {
                 return; // Obsolete request or disposed
             }
+            const startSymbolGen = this.getSymbolCacheGeneration();
             const tx = new GraphTransaction(this.currentGeneration);
             await buildFn(tx);
+            if (!this.disposed && this.getSymbolCacheGeneration() !== startSymbolGen) {
+                await this.reconcileStaleSymbolSnapshotTx(tx, startSymbolGen);
+            }
             if (!this.disposed) {
                 this.currentGeneration = tx.commit();
             }
@@ -654,6 +882,7 @@ export class WorkspaceGraph {
             if (this.disposed) {
                 return;
             }
+            const startSymbolGen = this.getSymbolCacheGeneration();
             const tx = new GraphTransaction(this.currentGeneration);
             let stepDefinitionsTouched = Boolean(params.stepDefinitionsChanged);
 
@@ -739,6 +968,10 @@ export class WorkspaceGraph {
 
             if (stepDefinitionsTouched) {
                 await this.resolveImpactedStepsTx(tx, true);
+            }
+
+            if (!this.disposed && this.getSymbolCacheGeneration() !== startSymbolGen) {
+                await this.reconcileStaleSymbolSnapshotTx(tx, startSymbolGen);
             }
 
             if (!this.disposed) {
@@ -959,6 +1192,63 @@ export class WorkspaceGraph {
             return stepIds;
         };
 
+        const indexScenarioNode = async (
+            sc: any,
+            parentId: string,
+            inheritedTags: readonly string[]
+        ): Promise<string> => {
+            const scId = `${uriStr}:${sc.location.line}`;
+            const scTags = processTags(sc.tags);
+            const scNode: ScenarioNode = {
+                id: scId,
+                type: 'Scenario',
+                uri: uriStr,
+                line: sc.location.line,
+                steps: await traverseSteps(sc.steps, scId, sc),
+                examples: [],
+                tags: scTags,
+                parent: parentId,
+                name: sc.name
+            };
+
+            const exampleTagLists: string[][] = [];
+            if (sc.examples) {
+                for (const ex of sc.examples) {
+                    const exId = `${uriStr}:${ex.location.line}`;
+                    const exTags = processTags(ex.tags);
+                    if (exTags.length > 0) {
+                        exampleTagLists.push(exTags);
+                    }
+                    const rowLines = (ex.tableBody || [])
+                        .map((row: any) => row?.location?.line)
+                        .filter((l: unknown): l is number => typeof l === 'number');
+                    const exNode: ExampleNode = {
+                        id: exId,
+                        type: 'Example',
+                        uri: uriStr,
+                        line: ex.location.line,
+                        tags: exTags,
+                        parent: scId,
+                        name: ex.name,
+                        rowLines,
+                        rowCount: rowLines.length
+                    };
+                    tx.setNode(exNode);
+                    scNode.examples.push(exId);
+                }
+            }
+            tx.setNode(scNode);
+
+            const effectiveTags = mergeUniqueTags(inheritedTags, scTags, ...exampleTagLists);
+            effectiveTags.forEach(t => {
+                const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
+                if (tNode && !tNode.targets.includes(scId)) {
+                    tNode.targets.push(scId);
+                }
+            });
+            return scId;
+        };
+
         if (featureAST.children) {
             for (const child of featureAST.children) {
                 if (child.background) {
@@ -971,38 +1261,8 @@ export class WorkspaceGraph {
                     featureNode.backgroundId = bgId;
                     featureNode.children.push(bgId);
                 } else if (child.scenario) {
-                    const sc = child.scenario;
-                    const scId = `${uriStr}:${sc.location.line}`;
-                    const scTags = processTags(sc.tags);
-                    const scNode: ScenarioNode = {
-                        id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                        steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: featureId, name: sc.name
-                    };
-
-                    if (sc.examples) {
-                        for (const ex of sc.examples) {
-                            const exId = `${uriStr}:${ex.location.line}`;
-                            const exTags = processTags(ex.tags);
-                            const rowLines = (ex.tableBody || [])
-                                .map((row: any) => row?.location?.line)
-                                .filter((l: unknown): l is number => typeof l === 'number');
-                            const exNode: ExampleNode = {
-                                id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                tags: exTags, parent: scId, name: ex.name,
-                                rowLines, rowCount: rowLines.length
-                            };
-                            tx.setNode(exNode);
-                            scNode.examples.push(exId);
-                        }
-                    }
-                    tx.setNode(scNode);
+                    const scId = await indexScenarioNode(child.scenario, featureId, featureTags);
                     featureNode.children.push(scId);
-
-                    const inheritedTags = [...new Set([...featureTags, ...scTags])];
-                    inheritedTags.forEach(t => {
-                        const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                        if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                    });
                 } else if (child.rule) {
                     const r = child.rule;
                     const rId = `${uriStr}:${r.location.line}`;
@@ -1011,6 +1271,7 @@ export class WorkspaceGraph {
                         id: rId, type: 'Rule', uri: uriStr, line: r.location.line,
                         children: [], tags: rTags, parent: featureId, name: r.name
                     };
+                    const ruleEffectiveTags = mergeUniqueTags(featureTags, rTags);
 
                     if (r.children) {
                         for (const rChild of r.children) {
@@ -1024,37 +1285,8 @@ export class WorkspaceGraph {
                                 rNode.backgroundId = bgId;
                                 rNode.children.push(bgId);
                             } else if (rChild.scenario) {
-                                const sc = rChild.scenario;
-                                const scId = `${uriStr}:${sc.location.line}`;
-                                const scTags = processTags(sc.tags);
-                                const scNode: ScenarioNode = {
-                                    id: scId, type: 'Scenario', uri: uriStr, line: sc.location.line,
-                                    steps: await traverseSteps(sc.steps, scId, sc), examples: [], tags: scTags, parent: rId, name: sc.name
-                                };
-                                if (sc.examples) {
-                                    for (const ex of sc.examples) {
-                                        const exId = `${uriStr}:${ex.location.line}`;
-                                        const exTags = processTags(ex.tags);
-                                        const rowLines = (ex.tableBody || [])
-                                            .map((row: any) => row?.location?.line)
-                                            .filter((l: unknown): l is number => typeof l === 'number');
-                                        const exNode: ExampleNode = {
-                                            id: exId, type: 'Example', uri: uriStr, line: ex.location.line,
-                                            tags: exTags, parent: scId, name: ex.name,
-                                            rowLines, rowCount: rowLines.length
-                                        };
-                                        tx.setNode(exNode);
-                                        scNode.examples.push(exId);
-                                    }
-                                }
-                                tx.setNode(scNode);
+                                const scId = await indexScenarioNode(rChild.scenario, rId, ruleEffectiveTags);
                                 rNode.children.push(scId);
-
-                                const inheritedTags = [...new Set([...featureTags, ...rTags, ...scTags])];
-                                inheritedTags.forEach(t => {
-                                    const tNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
-                                    if (tNode && !tNode.targets.includes(scId)) tNode.targets.push(scId);
-                                });
                             }
                         }
                     }
@@ -1237,17 +1469,19 @@ export class WorkspaceGraph {
             if (node) {
                 if (node.type === 'Scenario') {
                     const scNode = node as ScenarioNode;
-                    const tagsToClean = new Set<string>(Array.isArray(scNode.tags) ? scNode.tags : []);
                     const parentNode = tx.nodes.get(scNode.parent);
-                    if (parentNode?.type === 'Rule') {
-                        ((parentNode as RuleNode).tags || []).forEach(t => tagsToClean.add(t));
-                        const grandParent = tx.nodes.get((parentNode as RuleNode).parent);
-                        if (grandParent?.type === 'Feature') {
-                            ((grandParent as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
-                        }
-                    } else if (parentNode?.type === 'Feature') {
-                        ((parentNode as FeatureNode).tags || []).forEach(t => tagsToClean.add(t));
-                    }
+                    const ruleTags = parentNode?.type === 'Rule' ? (parentNode as RuleNode).tags : undefined;
+                    const grandParent = parentNode?.type === 'Rule' ? tx.nodes.get((parentNode as RuleNode).parent) : undefined;
+                    const featureTags = parentNode?.type === 'Feature'
+                        ? (parentNode as FeatureNode).tags
+                        : grandParent?.type === 'Feature'
+                            ? (grandParent as FeatureNode).tags
+                            : undefined;
+                    const exampleTagLists = (scNode.examples || []).map(exId => {
+                        const exNode = tx.nodes.get(exId) as ExampleNode | undefined;
+                        return exNode?.type === 'Example' ? exNode.tags : undefined;
+                    });
+                    const tagsToClean = mergeUniqueTags(featureTags, ruleTags, scNode.tags, ...exampleTagLists);
                     tagsToClean.forEach(t => {
                         const tagNode = tx.getNodeForMutation<TagNode>(`Tag:${t}`);
                         if (tagNode && tagNode.targets.includes(id)) {
@@ -1257,6 +1491,15 @@ export class WorkspaceGraph {
                             } else {
                                 tx.setNode(tagNode);
                             }
+                        }
+                    });
+                }
+                if (node.type === 'Feature' || node.type === 'Rule' || node.type === 'Example') {
+                    const containerTags = (node as FeatureNode | RuleNode | ExampleNode).tags || [];
+                    containerTags.forEach(t => {
+                        const tagNode = tx.nodes.get(`Tag:${t}`) as TagNode | undefined;
+                        if (tagNode && tagNode.targets.length === 0) {
+                            tx.deleteNode(tagNode.id);
                         }
                     });
                 }
@@ -1312,15 +1555,15 @@ export class WorkspaceGraph {
         // Clear any previous definition usage edges before recomputing resolution
         this.detachStepUsagesTx(tx, stepNode);
 
-        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
-            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType)
-            : [];
-        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
-
         // Multi-row Scenario Outline step: evaluate every deduplicated combination across all blocks
         const stepScopeUri = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
             ? vscode.Uri.parse(stepNode.uri)
             : undefined;
+
+        const unsupportedDefs = typeof this.symbolCache.getUnsupportedStepDefinitions === 'function'
+            ? await this.symbolCache.getUnsupportedStepDefinitions(stepNode.semanticType, stepScopeUri)
+            : [];
+        const unsupportedIds = unsupportedDefs.map(d => `${this.getCanonicalUri(d.uri)}:${d.decoratorRange.start.line}`);
         if (stepNode.outlineCombinations && stepNode.outlineCombinations.length > 0) {
             const resolvedDefIds: string[] = [];
             const seenResolvedIds = new Set<string>();
@@ -1499,6 +1742,9 @@ export class WorkspaceGraph {
 
     public dispose() {
         this.disposed = true;
+        this.rebuildSeq++;
+        this._isStale = false;
+        this._lastRebuildError = undefined;
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this.currentGeneration = new WorkspaceGraphGeneration(this.currentGeneration.version + 1, new Map(), new Map(), new Set());

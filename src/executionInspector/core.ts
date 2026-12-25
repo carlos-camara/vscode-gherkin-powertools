@@ -1032,7 +1032,10 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
     const rawProject = typeof input.project === 'string' ? input.project.trim() : '';
     let project: string | undefined;
     if (rawProject && !SECRET_LIKE_TOKEN_PATTERN.test(rawProject) && !rawProject.includes('://')) {
-        const cleanedProject = rawProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
+        const redactedHomeProject = rawProject
+            .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
+            .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>');
+        const cleanedProject = redactedHomeProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
         if (cleanedProject.length > 0) {
             project = cleanedProject;
         }

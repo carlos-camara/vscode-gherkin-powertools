@@ -52,16 +52,63 @@ function probeCommandVersion(command, args) {
     return null;
 }
 
+function resolveNpmVersion() {
+    if (process.platform === 'win32') {
+        // Node.js >= 20.12.2 rejects spawning `.cmd` wrappers with `shell: false` (EINVAL).
+        // Invoke `npm-cli.js` directly through Node or read its sibling package.json safely without a shell.
+        const candidateNodePaths = [
+            resolveNodeExecutable(),
+            process.execPath
+        ].filter(Boolean);
+        const npmCliCandidates = [];
+        if (process.env.npm_execpath && process.env.npm_execpath.endsWith('.js')) {
+            npmCliCandidates.push(process.env.npm_execpath);
+        }
+        for (const nodePath of candidateNodePaths) {
+            const nodeDir = path.dirname(nodePath);
+            npmCliCandidates.push(path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+        }
+        for (const cliPath of npmCliCandidates) {
+            if (!fs.existsSync(cliPath)) {
+                continue;
+            }
+            const pkgPath = path.resolve(path.dirname(cliPath), '..', 'package.json');
+            if (fs.existsSync(pkgPath)) {
+                try {
+                    const ver = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+                    if (typeof ver === 'string' && ver.trim().length > 0) {
+                        return ver.trim();
+                    }
+                } catch {
+                    // Fall through to node invocation
+                }
+            }
+            const verFromNode = probeCommandVersion(resolveNodeExecutable(), [cliPath, '--version']);
+            if (verFromNode) {
+                return verFromNode;
+            }
+        }
+    } else {
+        const direct = probeCommandVersion('npm', ['--version']);
+        if (direct) {
+            return direct;
+        }
+    }
+
+    if (process.env.npm_config_user_agent) {
+        const match = process.env.npm_config_user_agent.match(/npm\/([^\s]+)/);
+        if (match && match[1]) {
+            return match[1];
+        }
+    }
+    return null;
+}
+
 /**
  * Records exact toolchain versions (Node, npm, Python, esbuild, TypeScript, vsce) and host OS/arch.
  */
 function collectToolchainVersions(repoRoot = REPO_ROOT) {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const npmVersion =
-        probeCommandVersion(npmBin, ['--version']) ||
-        (process.env.npm_config_user_agent
-            ? (process.env.npm_config_user_agent.match(/npm\/([^\s]+)/) || [])[1] || null
-            : null);
+    const npmVersion = resolveNpmVersion();
 
     const pythonVersion =
         probeCommandVersion('python3', ['--version']) ||

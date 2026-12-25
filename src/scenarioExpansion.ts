@@ -63,10 +63,13 @@ function extractTagNames(tags: unknown): string[] {
     return out;
 }
 
-function mergeUniqueTags(...groups: readonly (readonly string[])[]): string[] {
+export function mergeUniqueTags(...groups: readonly (readonly string[] | undefined)[]): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const group of groups) {
+        if (!group) {
+            continue;
+        }
         for (const tag of group) {
             if (!seen.has(tag)) {
                 seen.add(tag);

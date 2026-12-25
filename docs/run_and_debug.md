@@ -319,8 +319,10 @@ Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `So
 ### Framework Compatibility, Privacy & Known Limitations
 
 - **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
-- **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables. Output buffers are size-bounded in memory and never persisted to disk.
-- **Known Limitations (v1.8.9):**
+- **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables.
+  Output buffers are size-bounded in memory and never persisted to disk.
+  Exported Markdown summaries (**Copy Summary**) automatically redact known secret patterns (PEM keys, auth/cookie headers, JWTs, API tokens, credentialed URLs, and home paths) and escape Markdown/HTML characters; pattern-based redaction is best-effort, so review summaries before posting to public channels.
+- **Known Limitations:**
   - Execution history is retained in memory for the current VS Code session (latest 5 completed runs plus any active runs).
   - Behave hook durations (`before_scenario`, `after_step`, etc.) and step-scoped stdout capture are not emitted by the default Behave formatter and are omitted rather than fabricated.
   - Structured Expected vs Actual panels appear only when an unambiguous assertion format is reported; otherwise the original error message is displayed verbatim.
