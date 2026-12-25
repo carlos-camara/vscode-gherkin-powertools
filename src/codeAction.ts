@@ -26,9 +26,11 @@ import {
     escapeGherkinTableCell,
     extractStepLiterals
 } from './utils/scenarioToOutline';
+import { buildTableRefactoringActions } from './utils/tableRefactorings';
 
 export {
     buildConvertScenarioToOutlineEdit,
+    buildTableRefactoringActions,
     escapeGherkinTableCell,
     extractStepLiterals,
     buildGeneratedStepDefinition,
@@ -418,6 +420,31 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 );
                 convertAction.edit = conversion.edit;
                 actions.push(convertAction);
+            }
+        }
+
+        // Table quick refactoring actions (Add/Delete column, Duplicate row, Sort rows; in-memory, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsRewriteRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const hasUnusedColumnQuickFix = actions.some(
+                a =>
+                    a.kind === vscode.CodeActionKind.QuickFix &&
+                    a.diagnostics?.some(d => (d as RuleDiagnostic).ruleId === 'unused-example-column')
+            );
+            const tableActions = buildTableRefactoringActions(document, _range, {
+                skipDeleteColumn: hasUnusedColumnQuickFix
+            });
+            for (const ta of tableActions) {
+                if (isCancelledOrStale()) {
+                    return [];
+                }
+                const tableAction = new vscode.CodeAction(ta.title, vscode.CodeActionKind.RefactorRewrite);
+                tableAction.edit = ta.edit;
+                actions.push(tableAction);
             }
         }
 
