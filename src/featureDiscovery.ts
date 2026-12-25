@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { ConfigurationService } from './configuration';
+import { ConfigurationService, buildFeatureGlobsFromRoots } from './configuration';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import {
@@ -59,11 +59,8 @@ export class FeatureDiscoveryService {
     }
 
     public getFeatureGlobs(uri?: vscode.Uri): string[] {
-        const globs = this.configService?.getConfiguration(uri).featureGlobs;
-        if (globs && globs.length > 0) {
-            return globs;
-        }
-        return ['**/*.feature'];
+        const config = this.configService?.getConfiguration(uri);
+        return buildFeatureGlobsFromRoots(config?.featureRoots, config?.featureGlobs);
     }
 
     public getIgnoreGlobs(uri?: vscode.Uri): string[] {

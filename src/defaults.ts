@@ -10,6 +10,8 @@ for (const [key, rule] of Object.entries(RULES_REGISTRY)) {
 }
 
 export const DEFAULT_CONFIG = {
+    framework: 'auto' as 'auto' | 'behave' | 'pytest-bdd',
+    featureRoots: [] as string[],
     indentation: { steps: 4 },
     tables: { alignToKeyword: true },
     docStrings: { alignToKeyword: true, formatJson: 'auto' },
@@ -26,6 +28,12 @@ export const DEFAULT_CONFIG = {
             executable: "behave",
             arguments: []
         }
+    },
+    pytest: {
+        rootDir: "",
+        configFile: "",
+        pythonInterpreter: "",
+        additionalArguments: [] as string[]
     },
     featureGlobs: ["**/*.feature"]
 };

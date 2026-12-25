@@ -62,7 +62,11 @@
       "restrictedConfigurations": [
         "gherkinPowerTools.behave.execution",
         "gherkinPowerTools.behave.localExecutable",
-        "gherkinPowerTools.behave.additionalArguments"
+        "gherkinPowerTools.behave.additionalArguments",
+        "gherkinPowerTools.pytest.rootDir",
+        "gherkinPowerTools.pytest.configFile",
+        "gherkinPowerTools.pytest.pythonInterpreter",
+        "gherkinPowerTools.pytest.additionalArguments"
       ]
     }
   },
@@ -115,6 +119,33 @@
             "Low-interference: 2-space indent, table alignment off, tags on one line, no blank line enforcement",
             "Targets older Gherkin/SpecFlow codebases: 2-space indent, table alignment off"
           ]
+        },
+        "gherkinPowerTools.framework": {
+          "type": "string",
+          "order": 0.5,
+          "scope": "resource",
+          "enum": [
+            "auto",
+            "behave",
+            "pytest-bdd"
+          ],
+          "default": "auto",
+          "markdownDescription": "Project-scoped Python BDD framework override for this workspace folder.\n\n- `auto` — Detect the owning framework statically without executing workspace code (default)\n- `behave` — Route this workspace folder explicitly to Behave\n- `pytest-bdd` — Route this workspace folder explicitly to pytest-bdd without falling back to Behave",
+          "markdownEnumDescriptions": [
+            "Detect the owning framework statically per workspace folder (default)",
+            "Force Behave for this workspace folder",
+            "Force pytest-bdd for this workspace folder"
+          ]
+        },
+        "gherkinPowerTools.featureRoots": {
+          "type": "array",
+          "order": 0.6,
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Optional workspace-relative directories containing `.feature` files (for example `[\"features\", \"tests/features\"]`). When empty (the default), legacy discovery (`**/*.feature`) applies."
         },
         "gherkinPowerTools.formatter.enabled": {
           "type": "boolean",
@@ -287,6 +318,37 @@
           },
           "default": [],
           "markdownDescription": "Extra flags appended to **every** Behave invocation from the Test Explorer.\n\n**Examples:** `[\"--no-capture\"]` · `[\"-D\", \"env=staging\"]` · `[\"--format\", \"progress\"]`"
+        },
+        "gherkinPowerTools.pytest.rootDir": {
+          "type": "string",
+          "order": 33.1,
+          "scope": "resource",
+          "default": "",
+          "markdownDescription": "Optional workspace-relative root directory for `pytest-bdd` collection and execution (for example `\"backend\"` or `\"tests\"`). Leave empty to use the workspace folder root."
+        },
+        "gherkinPowerTools.pytest.configFile": {
+          "type": "string",
+          "order": 33.2,
+          "scope": "resource",
+          "default": "",
+          "markdownDescription": "Optional workspace-relative pytest configuration file (`pyproject.toml`, `pytest.ini`, or `setup.cfg`) passed to `pytest-bdd` invocations. Leave empty to let pytest discover configuration automatically."
+        },
+        "gherkinPowerTools.pytest.pythonInterpreter": {
+          "type": "string",
+          "order": 33.3,
+          "scope": "resource",
+          "default": "",
+          "markdownDescription": "Optional project-scoped Python interpreter override for `pytest-bdd` operations in this workspace folder. Leave empty to use the selected VS Code Python interpreter or local virtual environment."
+        },
+        "gherkinPowerTools.pytest.additionalArguments": {
+          "type": "array",
+          "order": 33.4,
+          "scope": "resource",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Extra CLI flags appended **only** to `pytest-bdd` invocations for this workspace folder. Never shared with or copied from `gherkinPowerTools.behave.additionalArguments`.\n\n**Examples:** `[\"-v\"]` · `[\"--tb=short\"]` · `[\"-m\", \"smoke\"]`"
         },
         "gherkinPowerTools.execution.showStepDurations": {
           "type": "boolean",
