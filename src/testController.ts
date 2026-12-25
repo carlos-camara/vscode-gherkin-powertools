@@ -1367,8 +1367,6 @@ export class GherkinTestController {
             return false;
         }
 
-        const run = mode !== 'debug' ? this.controller.createTestRun(request) : undefined;
-
         const includeRoots: vscode.TestItem[] = [];
         if (request.include) {
             includeRoots.push(...request.include);
@@ -1442,57 +1440,120 @@ export class GherkinTestController {
             collectExecutionTargets(root);
         }
 
-        const itemsToRun = executionItems;
-
-        // Recursively enqueue only non-excluded targets so the UI shows accurate spinners
-        const enqueueItem = (item: vscode.TestItem) => {
-            if (item.id.includes('#error:') || excludedIds.has(item.id)) {
-                return;
-            }
-            run?.enqueued(item);
-            item.children.forEach(enqueueItem);
-        };
-        itemsToRun.forEach(enqueueItem);
-
         if (token.isCancellationRequested) {
-            run?.end();
+            if (mode === 'run') {
+                const cancelledRun = this.controller.createTestRun(request);
+                cancelledRun.end();
+            }
             return false;
         }
 
         if (mode === 'edit') {
-            const firstUri = itemsToRun[0]?.uri ?? includeRoots[0]?.uri;
+            const firstUri = executionItems[0]?.uri ?? includeRoots[0]?.uri;
             if (firstUri) {
                 await vscode.commands.executeCommand('gherkinPowerTools.runScenarioWithArgs', firstUri, undefined);
             }
-            run?.end();
             return true;
         }
 
-        // Filter out targets whose source feature files were deleted from disk
-        const missingFiles: string[] = [];
-        const liveExecutionItems: vscode.TestItem[] = [];
-        for (const item of executionItems) {
-            if (item.uri && await isDeletedWorkspaceFeatureFile(item.uri)) {
-                this.controller.items.delete(getCanonicalId(item.uri));
-                const name = getUriBaseName(item.uri);
-                if (!missingFiles.includes(name)) {
-                    missingFiles.push(name);
-                }
-                continue;
-            }
-            liveExecutionItems.push(item);
-        }
-
-        if (missingFiles.length > 0 && liveExecutionItems.length === 0) {
-            vscode.window.showWarningMessage(
-                `Source feature file no longer exists on disk: ${missingFiles.join(', ')}.`
-            );
-            run?.end();
+        if (executionItems.length === 0) {
             return false;
         }
 
-        if (liveExecutionItems.length === 0) {
-            run?.end();
+        const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
+            return extractLineFromId(item.id);
+        };
+
+        // Validate adapter support and synchronously reserve scoped execution slots
+        // BEFORE any async filesystem check or native TestRun creation so concurrent
+        // requests for the same target cannot race into duplicate processes or create
+        // orphan TestRun instances.
+        const itemReservations = new Map<vscode.TestItem, ExecutionReservation>();
+        const releaseAllReservations = () => {
+            for (const reservation of itemReservations.values()) {
+                reservation.release();
+            }
+            itemReservations.clear();
+        };
+
+        let candidateItems: vscode.TestItem[] = executionItems;
+        if (mode === 'run') {
+            const supportedItems: vscode.TestItem[] = [];
+            let unsupportedOutlineAdapterName: string | undefined;
+            for (const item of executionItems) {
+                const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
+                const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
+                if (item.description === 'Example' && !itemAdapter.capabilities.outlineExampleGranularity) {
+                    unsupportedOutlineAdapterName = itemAdapter.displayName;
+                    continue;
+                }
+                supportedItems.push(item);
+            }
+            if (supportedItems.length === 0 && unsupportedOutlineAdapterName) {
+                vscode.window.showWarningMessage(
+                    `Scenario Outline example row execution is not supported by the "${unsupportedOutlineAdapterName}" execution adapter.`
+                );
+                return false;
+            }
+
+            const reservedItems: vscode.TestItem[] = [];
+            let runnableWithUriCount = 0;
+            for (const item of supportedItems) {
+                if (!item.uri) {
+                    continue;
+                }
+                runnableWithUriCount++;
+                const targetLine = resolveTargetLine(item);
+                const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+                const reservation = tryReserveExecution(item.uri, targetLine, 'testrun', itemFolder);
+                if (reservation) {
+                    itemReservations.set(item, reservation);
+                    reservedItems.push(item);
+                }
+            }
+            if (runnableWithUriCount > 0 && reservedItems.length === 0) {
+                vscode.window.showWarningMessage('This test is already running.');
+                return false;
+            }
+            candidateItems = reservedItems;
+        }
+
+        // Filter out targets whose source feature files were deleted from disk,
+        // releasing any reservation held for a deleted target immediately.
+        const missingFiles: string[] = [];
+        const liveExecutionItems: vscode.TestItem[] = [];
+        try {
+            for (const item of candidateItems) {
+                if (item.uri && await isDeletedWorkspaceFeatureFile(item.uri)) {
+                    const staleReservation = itemReservations.get(item);
+                    if (staleReservation) {
+                        staleReservation.release();
+                        itemReservations.delete(item);
+                    }
+                    this.controller.items.delete(getCanonicalId(item.uri));
+                    const name = getUriBaseName(item.uri);
+                    if (!missingFiles.includes(name)) {
+                        missingFiles.push(name);
+                    }
+                    continue;
+                }
+                liveExecutionItems.push(item);
+            }
+        } catch (err) {
+            releaseAllReservations();
+            throw err;
+        }
+
+        if (missingFiles.length > 0 && liveExecutionItems.length === 0) {
+            releaseAllReservations();
+            vscode.window.showWarningMessage(
+                `Source feature file no longer exists on disk: ${missingFiles.join(', ')}.`
+            );
+            return false;
+        }
+
+        if (liveExecutionItems.length === 0 || token.isCancellationRequested) {
+            releaseAllReservations();
             return false;
         }
 
@@ -1521,60 +1582,19 @@ export class GherkinTestController {
             }
         }
 
-        if (mode === 'run') {
-            const supportedItems: vscode.TestItem[] = [];
-            let unsupportedOutlineAdapterName: string | undefined;
-            for (const item of liveExecutionItems) {
-                const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
-                const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
-                if (item.description === 'Example' && !itemAdapter.capabilities.outlineExampleGranularity) {
-                    unsupportedOutlineAdapterName = itemAdapter.displayName;
-                    continue;
-                }
-                supportedItems.push(item);
-            }
-            if (supportedItems.length === 0 && unsupportedOutlineAdapterName) {
-                vscode.window.showWarningMessage(
-                    `Scenario Outline example row execution is not supported by the "${unsupportedOutlineAdapterName}" execution adapter.`
-                );
-                run?.end();
-                return false;
-            }
-            liveExecutionItems.splice(0, liveExecutionItems.length, ...supportedItems);
-        }
+        const effectiveExecutionItems: vscode.TestItem[] = liveExecutionItems;
 
-        const resolveTargetLine = (item: vscode.TestItem): number | undefined => {
-            return extractLineFromId(item.id);
+        const run = mode === 'run' ? this.controller.createTestRun(request) : undefined;
+
+        // Recursively enqueue only non-excluded live targets so the UI shows accurate spinners
+        const enqueueItem = (item: vscode.TestItem) => {
+            if (item.id.includes('#error:') || excludedIds.has(item.id)) {
+                return;
+            }
+            run?.enqueued(item);
+            item.children.forEach(enqueueItem);
         };
-
-        // Synchronously reserve scoped execution slots BEFORE any async work or store run creation
-        // so simultaneous requests for the same target cannot race into duplicate processes while
-        // independent targets / separate workspace roots still run concurrently.
-        const itemReservations = new Map<vscode.TestItem, ExecutionReservation>();
-        let effectiveExecutionItems: vscode.TestItem[] = liveExecutionItems;
-        if (mode === 'run') {
-            const reservedItems: vscode.TestItem[] = [];
-            let runnableWithUriCount = 0;
-            for (const item of liveExecutionItems) {
-                if (!item.uri) {
-                    continue;
-                }
-                runnableWithUriCount++;
-                const targetLine = resolveTargetLine(item);
-                const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
-                const reservation = tryReserveExecution(item.uri, targetLine, 'testrun', itemFolder);
-                if (reservation) {
-                    itemReservations.set(item, reservation);
-                    reservedItems.push(item);
-                }
-            }
-            if (runnableWithUriCount > 0 && reservedItems.length === 0) {
-                vscode.window.showWarningMessage('This test is already running.');
-                run?.end();
-                return false;
-            }
-            effectiveExecutionItems = reservedItems;
-        }
+        effectiveExecutionItems.forEach(enqueueItem);
 
         // Resolve the execution adapter per target and snapshot resource-scoped additional
         // arguments synchronously at launch so mid-run setting or session edits never mutate in-flight runs.
@@ -1592,13 +1612,6 @@ export class GherkinTestController {
                 snapshotExecutionAdditionalArgs(item.uri, this.configService, itemAdapter.frameworkKey, itemFolder)
             );
         }
-
-        const releaseAllReservations = () => {
-            for (const reservation of itemReservations.values()) {
-                reservation.release();
-            }
-            itemReservations.clear();
-        };
 
         // Partition targets into deterministic batches by (adapter.id, workspaceId) so
         // mixed multi-root workspaces with distinct adapters execute independently with

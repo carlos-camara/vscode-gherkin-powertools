@@ -31,7 +31,7 @@ export class AntiPatternDiagnosticsManager {
 
         const workspaceFolders = vscode.workspace.workspaceFolders;
         const workspaceRoot = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri.fsPath : undefined;
-        this.suppressionEngine = new SuppressionEngine(workspaceRoot);
+        this.suppressionEngine = new SuppressionEngine(workspaceRoot, { deferLoad: true });
 
         this.eventBusDisposable = this.eventBus.onEvent(event => {
             if (this.disposed) {
@@ -287,7 +287,14 @@ export class AntiPatternDiagnosticsManager {
             if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
                 return;
             }
-            this.updateDiagnostics(antiPatterns);
+            // Preload suppression engines asynchronously before updating diagnostics
+            // so the Extension Host never blocks on synchronous filesystem reads.
+            await this.suppressionEngine.loadAsync();
+            const preloadedEngines = await this.preloadSuppressionEnginesAsync(workspaceFolders);
+            if (this.disposed || cancellationToken?.isCancellationRequested || gen !== this.analysisGeneration) {
+                return;
+            }
+            this.updateDiagnostics(antiPatterns, preloadedEngines);
         } catch (error) {
             if (!this.disposed && !cancellationToken?.isCancellationRequested && gen === this.analysisGeneration) {
                 logger.error(`Error running anti-pattern analysis: ${error}`);
@@ -295,7 +302,27 @@ export class AntiPatternDiagnosticsManager {
         }
     }
 
-    private updateDiagnostics(antiPatterns: AntiPattern[]) {
+    private async preloadSuppressionEnginesAsync(
+        workspaceFolders: readonly vscode.WorkspaceFolder[]
+    ): Promise<Map<string, SuppressionEngine>> {
+        const engines = new Map<string, SuppressionEngine>();
+        await Promise.all(
+            workspaceFolders
+                .filter(folder => folder.uri.scheme === 'file')
+                .map(async folder => {
+                    const key = ResourceIdentity.getCanonicalUriString(folder.uri);
+                    const engine = new SuppressionEngine(folder.uri.fsPath, { deferLoad: true });
+                    await engine.loadAsync();
+                    engines.set(key, engine);
+                })
+        );
+        return engines;
+    }
+
+    private updateDiagnostics(
+        antiPatterns: AntiPattern[],
+        preloadedEngines: Map<string, SuppressionEngine> = new Map()
+    ) {
         this.diagnosticCollection.clear();
         antiPatternRegistry.clear();
 
@@ -307,8 +334,8 @@ export class AntiPatternDiagnosticsManager {
 
             // Handle specific affected items
             if (pattern.affectedItems && pattern.affectedItems.length > 0) {
-                // Pre-load dynamic suppression engines for all affected URIs
-                const dynamicEngines = new Map<string, SuppressionEngine>();
+                // Reuse preloaded async suppression engines for all affected URIs
+                const dynamicEngines = preloadedEngines;
                 for (const item of pattern.affectedItems) {
                     if (item.uri) {
                         const uriString = item.uri;

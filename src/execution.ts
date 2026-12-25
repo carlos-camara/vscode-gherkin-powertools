@@ -1419,10 +1419,8 @@ export async function debugBehave(
         vscode.window.showErrorMessage(hostCheck.reason);
         return false;
     }
-    if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
-        vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
-        return false;
-    }
+    // Synchronously reserve the debug target BEFORE any async filesystem check so two
+    // concurrent debug requests for the same target cannot race past the reservation check.
     const reservation = tryReserveExecution(uri, line, 'debug', workspaceFolder);
     if (!reservation) {
         vscode.window.showWarningMessage('This test is already running.');
@@ -1436,6 +1434,13 @@ export async function debugBehave(
 
     let delegatedToPromise = false;
     try {
+        if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+            vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
+            return false;
+        }
+        if (token?.isCancellationRequested) {
+            return false;
+        }
         const pythonExtension = vscode.extensions.getExtension('ms-python.python');
         const debugpyExtension = vscode.extensions.getExtension('ms-python.debugpy');
 
