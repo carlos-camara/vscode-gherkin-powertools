@@ -136,6 +136,10 @@ suite('Clean & Reproducible Build Validation Suite', () => {
             `Expected repository reproducible build policy to pass, got: ${JSON.stringify(policy.violations)}`
         );
         assert.ok(policy.toolchain.node.startsWith('v'), `Expected Node version, got ${policy.toolchain.node}`);
+        assert.ok(
+            typeof policy.toolchain.npm === 'string' && /^\d+\.\d+\.\d+/.test(policy.toolchain.npm),
+            `Expected resolved npm semver without shell:true EINVAL, got ${policy.toolchain.npm}`
+        );
         assert.ok(policy.toolchain.esbuild, 'Expected locked esbuild version to be recorded');
         assert.ok(policy.toolchain.typescript, 'Expected locked TypeScript version to be recorded');
         assert.ok(policy.toolchain.vsce, 'Expected locked @vscode/vsce version to be recorded');

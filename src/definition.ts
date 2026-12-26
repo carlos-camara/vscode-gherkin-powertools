@@ -4,14 +4,21 @@ import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { isLineInsideDocString } from './utils/sourceNavigation';
 import { resolveFeatureStepAtPosition } from './utils/providerStepResolution';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
     private cache: SymbolCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(cache: SymbolCache, environmentIndex?: EnvironmentIndexService) {
+    constructor(
+        cache: SymbolCache,
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.cache = cache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideDefinition(
@@ -55,6 +62,19 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
                     }
                     return locations;
                 }
+            }
+        }
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested) {
+                return null;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.provideDefinition(document, position, routing.snapshot, token);
+            }
+            if (routing.decision === 'ambiguous') {
+                return null;
             }
         }
 

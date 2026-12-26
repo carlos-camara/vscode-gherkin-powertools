@@ -1,0 +1,4 @@
+# Pinned current pytest-bdd compatible pair (Python 3.10-3.13)
+pytest==9.2.0
+pytest-bdd==9.0.1
+gherkin-official==29.0.0

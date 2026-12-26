@@ -238,8 +238,12 @@ suite('Workspace Trust Enforcement Audit Suite', () => {
             fs.writeFileSync(path.join(customStepDir, 'my_steps.py'), "@given('a')\ndef step_a(context):\n    pass\n", 'utf8');
 
             sandbox.stub(vscode.workspace, 'workspaceFolders').value([workspaceFolder]);
-            let offeredButtons: string[] = [];
-            sandbox.stub(vscode.window, 'showInformationMessage').callsFake((async (_msg: string, ...items: string[]) => {
+            let offeredButtons: string[] | undefined;
+            sandbox.stub(vscode.window, 'showInformationMessage').callsFake((async (msg: string, ...items: string[]) => {
+                // Ignore unrelated ambient extension activation toasts (e.g. FirstRunExperience welcome prompt)
+                if (!msg.includes('outside stepGlobs')) {
+                    return undefined;
+                }
                 offeredButtons = items;
                 // Simulate a forced bypass returning '⚙️ Settings' even though not offered
                 return '⚙️ Settings';

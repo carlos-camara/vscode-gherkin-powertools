@@ -13,11 +13,13 @@ import {
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
+    redactSensitiveFailureText,
     resolveBaselineRun,
     stripAnsi
 } from '../models';
 import { ExecutionResultStore, ExecutionStoreChangeEvent } from '../store';
 import { SymbolCache } from '../../cache';
+import { logger } from '../../logger';
 import { generateWebviewNonce, isAllowedOpenFileUri } from '../../webview/security';
 import { SourceLocationPresenter } from '../../utils/sourceLocationPresenter';
 import { getUriBaseName, isAllowedRunSourceUri, probeNavigationTarget } from '../../utils/sourceNavigation';
@@ -35,7 +37,12 @@ import {
     INSPECTOR_PROTOCOL_VERSION,
     validateInspectorMessage
 } from './messageValidation';
-import { buildInspectorSnapshot, resolveSelectionForRun } from './viewModels';
+import {
+    SourceFileLiveProbe,
+    buildInspectorSnapshot,
+    probeRunSourceFilesAsync,
+    resolveSelectionForRun
+} from './viewModels';
 import { getExecutionInspectorHtml } from './htmlTemplate';
 import {
     buildPersistedInspectorViewState,
@@ -82,6 +89,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private lastSyncedCompareRunId: string | undefined;
     private pendingOutputPatch: PendingOutputPatch | undefined;
     private suppressSelectionPush = false;
+    private cachedSourceProbesRunId: string | undefined;
+    private cachedSourceProbes = new Map<string, SourceFileLiveProbe>();
+    private cachedSourceProbesAt = 0;
+    private sourceProbeRefreshInFlight = false;
 
     private readonly metrics: InspectorUpdateMetrics = {
         fullSnapshotsSent: 0,
@@ -101,7 +112,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         private readonly runner: ExecutionTargetRunner,
         throttleMs: number = 100,
         private readonly sidebarVisibility?: ExecutionSidebarVisibilitySource,
-        private readonly workspaceState?: vscode.Memento
+        private readonly workspaceState?: vscode.Memento,
+        private readonly writeClipboard: (text: string) => Promise<void> = (text) => Promise.resolve(vscode.env.clipboard.writeText(text))
     ) {
         this.throttleMs = throttleMs;
         this.restorePersistedViewState();
@@ -391,6 +403,66 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
     }
 
+    private scheduleAsyncSourceProbeRefresh(run: ExecutionRun | undefined): void {
+        if (!run || this.disposed || this.sourceProbeRefreshInFlight) {
+            return;
+        }
+        // Historical source freshness only applies to terminal runs that captured sourceSnapshots.
+        // Skipping active runs and snapshot-less synthetic runs avoids unnecessary background disk
+        // probes and prevents spurious full-snapshot invalidations during streaming output_patch bursts.
+        const hasRecordedSnapshots = Boolean(
+            isTerminalRunStatus(run.status) &&
+            run.sourceSnapshots &&
+            Object.keys(run.sourceSnapshots).length > 0
+        );
+        const hasLocalFeatureUri = hasRecordedSnapshots && run.scenarios.some(sc =>
+            Boolean(sc.featureUri && /^file:/i.test(sc.featureUri))
+        );
+        if (!hasLocalFeatureUri) {
+            this.cachedSourceProbesRunId = run.id;
+            this.cachedSourceProbesAt = Date.now();
+            return;
+        }
+        const now = Date.now();
+        const isSameRun = this.cachedSourceProbesRunId === run.id;
+        if (isSameRun && now - this.cachedSourceProbesAt < 2000) {
+            return;
+        }
+        this.sourceProbeRefreshInFlight = true;
+        const targetRunId = run.id;
+        void probeRunSourceFilesAsync(run)
+            .then((nextProbes) => {
+                this.sourceProbeRefreshInFlight = false;
+                if (this.disposed) {
+                    return;
+                }
+                const currentSelected = this.store.getSelectedRun();
+                if (!currentSelected || currentSelected.id !== targetRunId) {
+                    return;
+                }
+                let changed = nextProbes.size !== this.cachedSourceProbes.size;
+                if (!changed) {
+                    for (const [k, v] of nextProbes.entries()) {
+                        const prev = this.cachedSourceProbes.get(k);
+                        if (!prev || prev.exists !== v.exists || prev.contentHash !== v.contentHash) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                this.cachedSourceProbesRunId = targetRunId;
+                this.cachedSourceProbes = nextProbes;
+                this.cachedSourceProbesAt = Date.now();
+                if (changed && this.panel?.visible) {
+                    this.dirtyData = true;
+                    this.scheduleCoalescedFlush();
+                }
+            })
+            .catch(() => {
+                this.sourceProbeRefreshInFlight = false;
+            });
+    }
+
     private buildSnapshotForPanel(): InspectorSnapshot {
         if (this.compareRunId && !this.store.getRun(this.compareRunId)) {
             this.compareRunId = undefined;
@@ -398,11 +470,19 @@ export class ExecutionInspectorController implements vscode.Disposable {
         const selectedRun = this.store.getSelectedRun();
         this.uiState = reconcileInspectorUiStateForRun(this.uiState, this.activeRunIdForUi, selectedRun);
         this.activeRunIdForUi = selectedRun?.id;
+        if (selectedRun?.id !== this.cachedSourceProbesRunId) {
+            this.cachedSourceProbesRunId = undefined;
+            this.cachedSourceProbes.clear();
+            this.cachedSourceProbesAt = 0;
+        }
+        this.scheduleAsyncSourceProbeRefresh(selectedRun);
         return buildInspectorSnapshot(
             this.store,
             this.compareRunId,
             this.sidebarVisibility ? this.sidebarVisibility.isVisible() : true,
-            this.uiState
+            this.uiState,
+            Date.now(),
+            this.cachedSourceProbes
         );
     }
 
@@ -893,8 +973,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 return;
 
             case 'copyText':
-                await vscode.env.clipboard.writeText(msg.text);
-                vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                try {
+                    await this.writeClipboard(msg.text);
+                    vscode.window.showInformationMessage(`${msg.label || 'Text'} copied to clipboard.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy ${msg.label || 'Text'} to clipboard: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy ${(msg.label || 'text').toLowerCase()} to clipboard. Please try again.`);
+                }
                 return;
 
             case 'exportMarkdown': {
@@ -903,8 +989,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (!run || !markdown) {
                     return;
                 }
-                await vscode.env.clipboard.writeText(markdown);
-                vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                try {
+                    await this.writeClipboard(markdown);
+                    vscode.window.showInformationMessage(`Execution summary for Run #${run.sequenceNumber} copied as Markdown.`);
+                } catch (err) {
+                    const detail = redactSensitiveFailureText(err instanceof Error ? err.message : String(err ?? 'Unknown clipboard error'));
+                    logger.warn(`ExecutionInspectorController: failed to copy Markdown summary for Run #${run.sequenceNumber}: ${detail}`);
+                    vscode.window.showErrorMessage(`Failed to copy execution summary for Run #${run.sequenceNumber} to clipboard.`);
+                }
                 return;
             }
 

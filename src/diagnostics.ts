@@ -17,6 +17,12 @@ import { resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
 import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
 import { redactCommandLogText, redactExecutionArgs } from './execution';
+import {
+    PytestBddReadinessReport,
+    formatPytestBddReadinessSummary,
+    probePytestBddRuntimeReadiness
+} from './frameworks/pytestBddReadiness';
+import { logger } from './logger';
 import pkg from '../package.json';
 
 interface DiagnosticReport {
@@ -41,6 +47,7 @@ interface DiagnosticReport {
     projectConfigUri?: vscode.Uri;
     projectConfigHasError?: boolean;
     nativeBehaveConfigStatus?: string;
+    pytestBddReadiness?: PytestBddReadinessReport;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
     recommendations: string[];
@@ -305,6 +312,20 @@ export class DiagnosticEngine {
             }
         }
 
+        let pytestBddReadiness: PytestBddReadinessReport | undefined;
+        const effectiveFramework = (config as { framework?: string }).framework;
+        if (mainFolder && effectiveFramework === 'pytest-bdd') {
+            pytestBddReadiness = await probePytestBddRuntimeReadiness(mainFolder, {
+                workspaceFolder: workspaceFolders[0],
+                configService,
+                notifyOnUntrusted: false
+            });
+            if (!pytestBddReadiness.ready) {
+                warnings.push(`pytest-bdd runtime readiness (${pytestBddReadiness.status}): ${pytestBddReadiness.message}`);
+                recommendations.push(pytestBddReadiness.guidance);
+            }
+        }
+
         return {
             extensionVersion,
             vscodeVersion,
@@ -327,6 +348,7 @@ export class DiagnosticEngine {
             ...(activeProjectConfigUri ? { projectConfigUri: activeProjectConfigUri } : {}),
             projectConfigHasError: projectConfigErrorCategory !== 'ok' && projectConfigErrorCategory !== 'not_found',
             nativeBehaveConfigStatus,
+            ...(pytestBddReadiness ? { pytestBddReadiness } : {}),
             bootstrapCapabilities,
             warnings,
             recommendations,
@@ -369,6 +391,12 @@ export class DiagnosticEngine {
             lines.push(`Native Behave Config    : ${report.nativeBehaveConfigStatus}`);
         }
         lines.push('');
+
+        if (report.pytestBddReadiness) {
+            lines.push('--- PYTEST-BDD RUNTIME READINESS ---');
+            lines.push(formatPytestBddReadinessSummary(report.pytestBddReadiness));
+            lines.push('');
+        }
 
         if (report.bootstrapCapabilities.length > 0) {
             lines.push('--- BOOTSTRAP CAPABILITIES ---');
@@ -413,12 +441,24 @@ export function disposeDiagnosticsChannel(): void {
     }
 }
 
+export interface ShowDiagnosticsReportOptions {
+    /**
+     * When true, awaits the notification prompt and any triggered Copy / Open Config
+     * action before resolving. Defaults to false so interactive VS Code commands do
+     * not block while a toast stays open.
+     */
+    readonly waitForNotificationAction?: boolean;
+    /** Optional clipboard writer override for deterministic error-path testing. */
+    readonly writeClipboard?: (text: string) => Thenable<void> | Promise<void>;
+}
+
 export async function showDiagnosticsReport(
     context: vscode.ExtensionContext,
     symbolCache?: SymbolCache,
     featureCache?: FeatureCache,
     configService?: ConfigurationService,
-    bootstrap?: DeferredBootstrap
+    bootstrap?: DeferredBootstrap,
+    options?: ShowDiagnosticsReportOptions
 ): Promise<string> {
     const engine = new DiagnosticEngine();
     const report = await engine.collectDiagnostics(symbolCache, featureCache, configService, bootstrap);
@@ -438,17 +478,27 @@ export async function showDiagnosticsReport(
         ? ['📋 Copy Sanitized Report', 'Open Config']
         : ['📋 Copy Sanitized Report'];
 
-    vscode.window.showInformationMessage(
-        'Gherkin: Diagnostic report generated in Output Channel.',
-        ...actions
-    ).then(selection => {
+    const writeClipboard = options?.writeClipboard ?? ((text: string) => vscode.env.clipboard.writeText(text));
+
+    const notificationActionPromise = Promise.resolve(
+        vscode.window.showInformationMessage(
+            'Gherkin: Diagnostic report generated in Output Channel.',
+            ...actions
+        )
+    ).then(async selection => {
         if (selection === '📋 Copy Sanitized Report') {
-            vscode.env.clipboard.writeText(sanitizedMarkdown);
-            vscode.window.showInformationMessage('Sanitized report copied to clipboard.');
+            await writeClipboard(sanitizedMarkdown);
+            void vscode.window.showInformationMessage('Sanitized report copied to clipboard.');
         } else if (selection === 'Open Config' && report.projectConfigUri) {
-            void openConfigurationSafely(report.projectConfigUri);
+            await openConfigurationSafely(report.projectConfigUri);
         }
+    }).catch(err => {
+        logger.warn(`Failed to complete diagnostics report action: ${err instanceof Error ? err.message : String(err)}`);
     });
+
+    if (options?.waitForNotificationAction) {
+        await notificationActionPromise;
+    }
 
     return sanitizedMarkdown;
 }

@@ -19,11 +19,22 @@ export class SuppressionEngine {
     private suppressionsFile: string | undefined;
     private workspaceRoot: string | undefined;
 
-    constructor(workspaceRoot?: string) {
+    constructor(workspaceRoot?: string, options?: { deferLoad?: boolean }) {
         this.workspaceRoot = workspaceRoot;
         if (workspaceRoot) {
             this.suppressionsFile = path.join(workspaceRoot, '.gherkin-pt-suppressions.json');
-            this.load();
+            if (!options?.deferLoad) {
+                this.load();
+            }
+        }
+    }
+
+    private parseSuppressionsContent(content: string): Suppression[] {
+        try {
+            const parsed = JSON.parse(content);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
         }
     }
 
@@ -31,16 +42,27 @@ export class SuppressionEngine {
         if (this.suppressionsFile && fs.existsSync(this.suppressionsFile)) {
             try {
                 const content = fs.readFileSync(this.suppressionsFile, 'utf8');
-                const parsed = JSON.parse(content);
-                if (Array.isArray(parsed)) {
-                    this.suppressions = parsed;
-                } else {
-                    this.suppressions = [];
-                }
-            } catch (e) {
+                this.suppressions = this.parseSuppressionsContent(content);
+            } catch {
                 this.suppressions = [];
             }
         } else {
+            this.suppressions = [];
+        }
+    }
+
+    /**
+     * Asynchronously loads suppressions from disk without blocking the Extension Host event loop.
+     */
+    public async loadAsync(): Promise<void> {
+        if (!this.suppressionsFile) {
+            this.suppressions = [];
+            return;
+        }
+        try {
+            const content = await fs.promises.readFile(this.suppressionsFile, 'utf8');
+            this.suppressions = this.parseSuppressionsContent(content);
+        } catch {
             this.suppressions = [];
         }
     }
@@ -51,8 +73,18 @@ export class SuppressionEngine {
         }
     }
 
+    public async saveAsync(): Promise<void> {
+        if (this.suppressionsFile) {
+            await fs.promises.writeFile(this.suppressionsFile, JSON.stringify(this.suppressions, null, 2), 'utf8');
+        }
+    }
+
     public reload() {
         this.load();
+    }
+
+    public async reloadAsync(): Promise<void> {
+        await this.loadAsync();
     }
 
     private toRelative(uriString: string): string {

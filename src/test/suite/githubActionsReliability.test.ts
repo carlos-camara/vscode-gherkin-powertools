@@ -193,4 +193,147 @@ suite('GitHub Actions Reliability Audit Suite', () => {
         assert.match(cliMissing.stderr, /\[MISSING_WORKFLOWS_DIR\]/);
         assert.deepStrictEqual(fs.readdirSync(emptyRepoDir), [], 'Failed audit must not create files');
     });
+
+    test('Pages deployment: splits unprivileged build and privileged deploy jobs to avoid artifact propagation races', () => {
+        const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
+        const parsed = reliabilityModule.auditWorkflowReliability(pagesYaml, 'pages.yml');
+        assert.strictEqual(parsed.passed, true, `pages.yml reliability violations: ${JSON.stringify(parsed.violations)}`);
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const yaml = require('js-yaml');
+        const doc = yaml.load(pagesYaml) as {
+            jobs?: Record<string, {
+                needs?: string | string[];
+                permissions?: Record<string, string>;
+                steps?: Array<{ uses?: string; run?: string }>;
+            }>;
+        };
+
+        assert.ok(doc.jobs?.build, 'pages.yml must define a dedicated build job');
+        assert.ok(doc.jobs?.deploy, 'pages.yml must define a dedicated deploy job');
+
+        const deployNeeds = Array.isArray(doc.jobs.deploy.needs)
+            ? doc.jobs.deploy.needs
+            : [doc.jobs.deploy.needs];
+        assert.ok(deployNeeds.includes('build'), 'pages.yml deploy job must declare needs: build');
+
+        // Build job must remain strictly read-only and perform upload-pages-artifact
+        assert.strictEqual(doc.jobs.build.permissions?.contents, 'read');
+        assert.strictEqual(doc.jobs.build.permissions?.pages, undefined, 'build job must not request pages: write');
+        assert.strictEqual(doc.jobs.build.permissions?.['id-token'], undefined, 'build job must not request id-token: write');
+        assert.ok(
+            (doc.jobs.build.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-pages-artifact@')),
+            'build job must upload the Pages artifact'
+        );
+        assert.ok(
+            !(doc.jobs.build.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/deploy-pages@')),
+            'build job must not run actions/deploy-pages in the same job as upload-pages-artifact'
+        );
+
+        // Deploy job isolates pages: write + id-token: write and runs deploy-pages without pip/build commands
+        assert.strictEqual(doc.jobs.deploy.permissions?.pages, 'write');
+        assert.strictEqual(doc.jobs.deploy.permissions?.['id-token'], 'write');
+        assert.ok(
+            (doc.jobs.deploy.steps || []).some((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/deploy-pages@')),
+            'deploy job must execute actions/deploy-pages'
+        );
+        assert.ok(
+            !(doc.jobs.deploy.steps || []).some((s) => typeof s.run === 'string' && /\bpip\s+install\b/i.test(s.run)),
+            'privileged deploy job must not execute pip install'
+        );
+    });
+
+    test('Pages deployment: skips dry-run Create Release executions via read-only check-trigger gate synced with release.yml', () => {
+        const pagesYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'pages.yml'), 'utf8');
+        const releaseYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'release.yml'), 'utf8');
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const yaml = require('js-yaml');
+        const pagesDoc = yaml.load(pagesYaml) as {
+            jobs?: Record<string, {
+                needs?: string | string[];
+                if?: string;
+                permissions?: Record<string, string>;
+                outputs?: Record<string, string>;
+                steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+            }>;
+        };
+        const releaseDoc = yaml.load(releaseYaml) as {
+            jobs?: Record<string, { steps?: Array<{ name?: string }> }>;
+        };
+
+        const gateJob = pagesDoc.jobs?.['check-trigger'];
+        const buildJob = pagesDoc.jobs?.build;
+        const deployJob = pagesDoc.jobs?.deploy;
+        assert.ok(gateJob, 'pages.yml must define a check-trigger gate job');
+        assert.ok(buildJob, 'pages.yml must define a build job');
+        assert.ok(deployJob, 'pages.yml must define a deploy job');
+
+        // Gate job stays strictly read-only and exports should_deploy
+        assert.strictEqual(gateJob.permissions?.contents, 'read');
+        assert.strictEqual(gateJob.permissions?.actions, 'read');
+        assert.strictEqual(gateJob.permissions?.pages, undefined, 'check-trigger must not hold pages: write');
+        assert.strictEqual(gateJob.permissions?.['id-token'], undefined, 'check-trigger must not hold id-token: write');
+        assert.ok(gateJob.outputs?.should_deploy, 'check-trigger must expose should_deploy output');
+
+        // Gate checks the exact live release step name that exists in release.yml
+        const expectedStepName = '🚀 Ensure GitHub Release';
+        const releaseHasStep = Object.values(releaseDoc.jobs || {}).some((j) =>
+            (j.steps || []).some((s) => s.name === expectedStepName)
+        );
+        assert.strictEqual(releaseHasStep, true, `release.yml must retain step '${expectedStepName}'`);
+        assert.ok(
+            (gateJob.steps || []).some((s) => typeof s.run === 'string' && s.run.includes(expectedStepName)),
+            `check-trigger must inspect '${expectedStepName}' conclusion to distinguish live vs dry_run runs`
+        );
+
+        // Downstream build and deploy jobs both depend on check-trigger and check should_deploy == 'true'
+        const buildNeeds = Array.isArray(buildJob.needs) ? buildJob.needs : [buildJob.needs];
+        assert.ok(buildNeeds.includes('check-trigger'), 'build job must declare needs: check-trigger');
+        assert.ok(
+            typeof buildJob.if === 'string' && buildJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
+            'build job must gate execution on check-trigger should_deploy output'
+        );
+
+        const deployNeeds = Array.isArray(deployJob.needs) ? deployJob.needs : [deployJob.needs];
+        assert.ok(deployNeeds.includes('check-trigger'), 'deploy job must declare needs: check-trigger');
+        assert.ok(deployNeeds.includes('build'), 'deploy job must declare needs: build');
+        assert.ok(
+            typeof deployJob.if === 'string' && deployJob.if.includes("needs.check-trigger.outputs.should_deploy == 'true'"),
+            'deploy job must gate execution on check-trigger should_deploy output'
+        );
+    });
+
+    test('Composite actions audit & workflow hardening: scans setup-build, rejects unsafe composite steps, and verifies CLI/lint/release gates', () => {
+        const fullAudit = reliabilityModule.auditAllWorkflowsReliability(REPO_ROOT);
+        assert.strictEqual(fullAudit.passed, true);
+        assert.ok(fullAudit.compositeActionsScanned >= 1, 'Expected .github/actions/setup-build/action.yml to be audited');
+
+        // Composite action negative checks: npm install, || true, and unpinned action ref
+        const badAction = [
+            'name: Bad Composite',
+            'runs:',
+            '  using: composite',
+            '  steps:',
+            '    - uses: actions/setup-node@v7',
+            '    - shell: bash',
+            '      run: npm install || true'
+        ].join('\n');
+        const badRes = reliabilityModule.auditCompositeActionReliability(badAction, '.github/actions/bad/action.yml');
+        assert.strictEqual(badRes.passed, false);
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'UNPINNED_ACTION_REF'));
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'NONDETERMINISTIC_NPM_INSTALL'));
+        assert.ok(badRes.violations.some((v: ReliabilityViolation) => v.code === 'SWALLOWED_STEP_FAILURE'));
+
+        // Verify test.yml smoke-tests the publishable dist-cli/cli.js package
+        const testYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'test.yml'), 'utf8');
+        assert.ok(testYaml.includes('node dist-cli/cli.js --version'), 'test.yml must smoke-test dist-cli/cli.js');
+        assert.ok(testYaml.includes('node dist-cli/cli.js analyze --format sarif'), 'test.yml must run SARIF smoke check on dist-cli/cli.js');
+
+        // Verify lint.yml enforces release-notes, media, marketplace, and recovery gates on PRs
+        const lintYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'lint.yml'), 'utf8');
+        for (const cmd of ['npm run check:release-notes', 'npm run check:media', 'npm run check:marketplace', 'npm run check:recovery']) {
+            assert.ok(lintYaml.includes(cmd), `lint.yml must run '${cmd}'`);
+        }
+    });
 });

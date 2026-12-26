@@ -19,8 +19,18 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: An active `.feature` file.
 - **Input**: None.
-- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, and `scenario-with-examples`) across the entire active document without breaking undo history.
+- **Result**: Automatically applies all non-overlapping, deterministic (semantics-preserving) safe diagnostic Quick Fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`, and closing-pipe-only `table-inconsistency` rows where all expected cells are present) across the entire active document without breaking undo history. Missing or extra table cells remain manual Quick Fixes.
 - **Default shortcut**: Depends on VS Code's `editor.action.fixAll` shortcut.
+
+---
+
+## Create All Missing Step Definitions
+- **Identifier**: `gherkinPowerTools.createAllMissingStepDefinitions`
+- **Where it appears**: Command Palette, Command Center (<kbd>Alt+Shift+G</kbd>), and Quick Fix menu (<kbd>Ctrl+.</kbd>) when 2 or more unique `undefined-step` diagnostics exist in the active `.feature` file.
+- **Required context**: An active `.feature` file in a trusted workspace.
+- **Input**: Prompts for a target Python step file when multiple step files exist (or offers to create one when none exists).
+- **Result**: Deduplicates all current-version `undefined-step` diagnostics in the active `.feature` file (resolving dialect `And`/`But`/`*` continuations to their semantic Python decorator types), generates stubs adapted to the target file's active `use_step_matcher(...)`, refreshes `SymbolCache`, and publishes `stepFileChanged` so diagnostics clear immediately.
+- **Default shortcut**: None.
 
 ---
 

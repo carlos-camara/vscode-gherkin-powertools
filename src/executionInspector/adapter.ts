@@ -5,6 +5,14 @@ import {
     ExecutionCapabilities,
     NormalizedExecutionEvent
 } from './models';
+import type {
+    AmbiguousFrameworkOwnership,
+    ErrorFrameworkOwnership,
+    FrameworkOwnershipResult,
+    ResolvedFrameworkOwnership,
+    UnknownFrameworkOwnership
+} from '../frameworks/ownership';
+import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
 /**
  * Framework-independent descriptor for an executable scenario or Scenario Outline
@@ -31,6 +39,7 @@ export interface ExecutionScenarioDescriptor {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    executionIdentity?: HistoricalExecutionIdentitySnapshot;
 }
 
 /**
@@ -132,6 +141,39 @@ export interface ExecutionAdapter {
 }
 
 /**
+ * Explicit ownership-aware execution adapter lookup outcome.
+ * Guarantees that `pytest-bdd` or any non-Behave selection, ambiguity, unknown
+ * project, or configuration error NEVER silently falls back to the default Behave adapter.
+ */
+export type ExecutionAdapterResolutionResult =
+    | {
+        readonly kind: 'resolved';
+        readonly adapter: ExecutionAdapter;
+        readonly ownership: ResolvedFrameworkOwnership;
+    }
+    | {
+        readonly kind: 'unregistered_framework';
+        readonly frameworkId: string;
+        readonly ownership: ResolvedFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'ambiguous';
+        readonly ownership: AmbiguousFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'unknown';
+        readonly ownership: UnknownFrameworkOwnership;
+        readonly message: string;
+    }
+    | {
+        readonly kind: 'error';
+        readonly ownership: ErrorFrameworkOwnership;
+        readonly message: string;
+    };
+
+/**
  * Resolves the appropriate `ExecutionAdapter` for a target URI / workspace root,
  * supporting mixed multi-root workspaces while preserving a deterministic default adapter.
  */
@@ -192,6 +234,75 @@ export class ExecutionAdapterRegistry {
             }
         }
         return this.fallbackAdapter;
+    }
+
+    /**
+     * Resolves a registered or fallback adapter by its normalized `frameworkKey`
+     * (or `id`), returning `undefined` when no adapter matches.
+     */
+    public resolveByFrameworkKey(frameworkKey: string): ExecutionAdapter | undefined {
+        const normalized = frameworkKey.trim().toLowerCase();
+        if (!normalized) {
+            return undefined;
+        }
+        for (const adapter of this.getAll()) {
+            if (
+                adapter.frameworkKey.trim().toLowerCase() === normalized ||
+                adapter.id.trim().toLowerCase() === normalized
+            ) {
+                return adapter;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Resolves an `ExecutionAdapter` strictly from an explicit `FrameworkOwnershipResult`.
+     * Never silently falls back to `fallbackAdapter` (Behave) when ownership is resolved
+     * to an unregistered framework (such as `pytest-bdd` before adapter registration),
+     * ambiguous, unknown, or errored.
+     */
+    public resolveForOwnership(
+        ownership: FrameworkOwnershipResult
+    ): ExecutionAdapterResolutionResult {
+        if (ownership.status === 'resolved') {
+            const adapter = this.resolveByFrameworkKey(ownership.frameworkId);
+            if (!adapter) {
+                return {
+                    kind: 'unregistered_framework',
+                    frameworkId: ownership.frameworkId,
+                    ownership,
+                    message: `Framework '${ownership.frameworkId}' owns this target, but no execution adapter is registered for it. Execution will not fall back to ${this.fallbackAdapter.displayName}.`
+                };
+            }
+            return {
+                kind: 'resolved',
+                adapter,
+                ownership
+            };
+        }
+
+        if (ownership.status === 'ambiguous') {
+            return {
+                kind: 'ambiguous',
+                ownership,
+                message: ownership.remediation
+            };
+        }
+
+        if (ownership.status === 'unknown') {
+            return {
+                kind: 'unknown',
+                ownership,
+                message: ownership.remediation
+            };
+        }
+
+        return {
+            kind: 'error',
+            ownership,
+            message: ownership.remediation
+        };
     }
 
     /**

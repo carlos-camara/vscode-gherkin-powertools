@@ -15,6 +15,15 @@ import {
     ExecutionTargetResult
 } from './adapter';
 import {
+    FrameworkCapabilities,
+    ProjectDetectionEvidence,
+    ProjectDetectionRequest,
+    createDefaultFrameworkCapabilities,
+    okResult,
+    unknownResult
+} from '../frameworks/contracts';
+import type { FrameworkAdapter } from '../frameworks/registry';
+import {
     ExecutionCapabilities,
     ExecutionError,
     NormalizedExecutionEvent,
@@ -43,6 +52,16 @@ export const BEHAVE_CAPABILITIES: ExecutionCapabilities = createDefaultCapabilit
     sourceNavigation: true,
     debugging: true,
     outlineExampleGranularity: true
+});
+
+export const BEHAVE_FRAMEWORK_CAPABILITIES: FrameworkCapabilities = createDefaultFrameworkCapabilities({
+    staticDetection: true,
+    staticStepAnalysis: true,
+    trustedCollection: false,
+    fixtureIntelligence: true,
+    stepGeneration: true,
+    stepRename: true,
+    execution: BEHAVE_CAPABILITIES
 });
 
 export interface BehaveRawEvent {
@@ -193,6 +212,7 @@ export class BehaveEventNormalizer {
                 isOutlineExample: Boolean(resolved?.isOutlineExample),
                 tags: resolved?.tags,
                 line: resolved?.line ?? line,
+                executionIdentity: resolved?.executionIdentity,
                 timestamp: now
             });
             return events;
@@ -672,4 +692,102 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
 
 export function createBehaveExecutionAdapter(): ExecutionAdapter {
     return new BehaveExecutionAdapter();
+}
+
+const BEHAVE_CONFIG_MARKERS = new Set(['behave.ini', '.behaverc', 'tox.ini']);
+
+function detectBehaveStaticEvidence(
+    request: ProjectDetectionRequest
+): ProjectDetectionEvidence | undefined {
+    const override = request.explicitFrameworkOverride?.trim().toLowerCase();
+    if (override === 'behave') {
+        return {
+            frameworkId: 'behave',
+            detected: true,
+            confidence: 'explicit',
+            reasons: ['Explicit framework override set to behave']
+        };
+    }
+
+    const candidates = request.candidateRelativePaths;
+    if (!candidates) {
+        return undefined;
+    }
+
+    const reasons: string[] = [];
+    for (const rawPath of candidates) {
+        const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+        const lower = normalized.toLowerCase();
+        const base = path.posix.basename(lower);
+        if (BEHAVE_CONFIG_MARKERS.has(base)) {
+            reasons.push(`Found Behave configuration file: ${normalized}`);
+        } else if (base === 'environment.py' && (lower === 'environment.py' || lower.endsWith('/environment.py'))) {
+            reasons.push(`Found Behave lifecycle hooks file: ${normalized}`);
+        } else if (/(?:^|\/)features\/steps\/[^/]+\.py$/.test(lower)) {
+            reasons.push(`Found Behave steps directory module: ${normalized}`);
+        }
+    }
+
+    if (reasons.length === 0) {
+        return {
+            frameworkId: 'behave',
+            detected: false,
+            confidence: 'none',
+            reasons: []
+        };
+    }
+
+    const hasStrongMarker = reasons.some(
+        r => r.includes('configuration file') || r.includes('lifecycle hooks') || r.includes('steps directory')
+    );
+    return {
+        frameworkId: 'behave',
+        detected: true,
+        confidence: hasStrongMarker ? 'high' : 'medium',
+        reasons
+    };
+}
+
+/**
+ * Wraps the existing `BehaveExecutionAdapter` into the unified `FrameworkAdapter`
+ * contract without rewriting Behave execution, formatting, or normalization logic.
+ */
+export function createBehaveFrameworkAdapter(
+    executionAdapter: ExecutionAdapter = createBehaveExecutionAdapter()
+): FrameworkAdapter {
+    return {
+        id: 'behave',
+        displayName: BEHAVE_FRAMEWORK_ID,
+        capabilities: BEHAVE_FRAMEWORK_CAPABILITIES,
+        detection: {
+            async detectProject(request) {
+                const evidence = detectBehaveStaticEvidence(request);
+                if (!evidence) {
+                    return unknownResult(
+                        'behave',
+                        'No workspace candidate file inventory was supplied for static Behave detection.'
+                    );
+                }
+                return okResult('behave', evidence);
+            }
+        },
+        staticAnalysis: {
+            async analyzeWorkspace(request) {
+                if (!request.featureCanonicalUris || request.featureCanonicalUris.length === 0) {
+                    return unknownResult(
+                        'behave',
+                        'No feature URIs were supplied for static Behave workspace analysis.'
+                    );
+                }
+                return okResult('behave', {
+                    frameworkId: 'behave',
+                    indexedDefinitionCount: 0,
+                    resolvedBindingCount: request.featureCanonicalUris.length,
+                    completeness: 'unknown',
+                    unknownReasons: ['Static step matching is served by the shared SymbolCache and WorkspaceGraph services.']
+                });
+            }
+        },
+        execution: executionAdapter
+    };
 }

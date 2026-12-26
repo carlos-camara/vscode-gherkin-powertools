@@ -11,14 +11,21 @@ import {
     normalizeStepDefinitionCandidates,
     resolveFeatureStepAtPosition
 } from './utils/providerStepResolution';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 export class GherkinReferenceProvider implements vscode.ReferenceProvider {
     private workspaceGraph: WorkspaceGraph;
     private symbolCache: SymbolCache;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(workspaceGraph: WorkspaceGraph, symbolCache: SymbolCache) {
+    constructor(
+        workspaceGraph: WorkspaceGraph,
+        symbolCache: SymbolCache,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.workspaceGraph = workspaceGraph;
         this.symbolCache = symbolCache;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideReferences(
@@ -29,6 +36,19 @@ export class GherkinReferenceProvider implements vscode.ReferenceProvider {
     ): Promise<vscode.Location[] | null> {
         if (token?.isCancellationRequested) {
             return null;
+        }
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested) {
+                return null;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.provideReferences(document, position, context, routing.snapshot, token);
+            }
+            if (routing.decision === 'ambiguous') {
+                return null;
+            }
         }
 
         const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
