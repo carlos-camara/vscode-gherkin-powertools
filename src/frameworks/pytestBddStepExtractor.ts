@@ -75,8 +75,14 @@ export interface PytestBddStepDecorator {
     readonly reFlags?: string;
     /** Static keys declared inside `extra_types={...}` on `parsers.parse`/`parsers.cfparse`. */
     readonly extraTypeNames: readonly string[];
+    /** Static key -> raw Python expression map from `extra_types={...}` or `extra_types=dict(...)`. */
+    readonly extraTypeEntries?: Readonly<Record<string, string>>;
     /** Static keys declared inside `converters={...}` on the step decorator. */
     readonly converterNames: readonly string[];
+    /** Static key -> raw Python expression map from `converters={...}` or `converters=dict(...)`. */
+    readonly converterEntries?: Readonly<Record<string, string>>;
+    /** Explicit `case_sensitive=True|False` argument on `parsers.parse`/`parsers.cfparse`, if present. */
+    readonly caseSensitive?: boolean;
     /** Optional `target_fixture="..."` name declared on the decorator. */
     readonly targetFixture?: string;
     readonly targetFixtureSpan?: TextSpan;
@@ -542,33 +548,87 @@ export function parseStaticStringExpression(
     };
 }
 
-function extractStaticDictKeys(content: string, startOffset: number, endOffset: number): string[] {
+function extractStaticDictEntries(
+    content: string,
+    startOffset: number,
+    endOffset: number
+): { keys: string[]; entries: Record<string, string> } {
     const s = skipWhitespaceAndComments(content, startOffset, endOffset);
     let e = endOffset;
     while (e > s && (content[e - 1] === ' ' || content[e - 1] === '\t' || content[e - 1] === '\r' || content[e - 1] === '\n')) {
         e--;
     }
-    if (s >= e || content[s] !== '{') {
-        return [];
-    }
-    const closeIdx = findMatchingCloseDelimiter(content, s, '{', '}');
-    if (closeIdx !== e - 1) {
-        return [];
-    }
     const keys: string[] = [];
-    const entries = splitPythonCallArguments(content, s + 1, closeIdx);
-    for (const entry of entries) {
-        const raw = entry.rawValue;
-        const colonIdx = raw.indexOf(':');
-        if (colonIdx <= 0) {
-            continue;
+    const entries: Record<string, string> = {};
+    if (s >= e) {
+        return { keys, entries };
+    }
+
+    // Case 1: Dict literal `{ "Key": expr, ... }`
+    if (content[s] === '{') {
+        const closeIdx = findMatchingCloseDelimiter(content, s, '{', '}');
+        if (closeIdx !== e - 1) {
+            return { keys, entries };
         }
-        const keyStr = scanPythonStringAt(raw.trim(), 0);
-        if (keyStr && keyStr.closed && keyStr.literalEndOffset === raw.slice(0, colonIdx).trim().length) {
-            keys.push(unescapePythonStringLiteral(keyStr.rawInnerText, keyStr.isRaw));
+        const rawEntries = splitPythonCallArguments(content, s + 1, closeIdx);
+        for (const entry of rawEntries) {
+            const raw = entry.rawValue;
+            const trimmed = raw.trim();
+            const keyStr = scanPythonStringAt(trimmed, 0);
+            if (!keyStr || !keyStr.closed) {
+                continue;
+            }
+            const afterKey = trimmed.slice(keyStr.literalEndOffset).trimStart();
+            if (!afterKey.startsWith(':')) {
+                continue;
+            }
+            const key = unescapePythonStringLiteral(keyStr.rawInnerText, keyStr.isRaw);
+            const val = afterKey.slice(1).trim();
+            if (key) {
+                if (!keys.includes(key)) {
+                    keys.push(key);
+                }
+                if (val) {
+                    entries[key] = val;
+                }
+            }
+        }
+        return { keys, entries };
+    }
+
+    // Case 2: `dict(Key=expr, ...)`
+    if (content.startsWith('dict', s)) {
+        const afterDict = skipWhitespaceAndComments(content, s + 4, e);
+        if (afterDict < e && content[afterDict] === '(') {
+            const closeIdx = findMatchingCloseDelimiter(content, afterDict, '(', ')');
+            if (closeIdx === e - 1) {
+                const kwargs = splitPythonCallArguments(content, afterDict + 1, closeIdx);
+                for (const kw of kwargs) {
+                    if (kw.keyword) {
+                        if (!keys.includes(kw.keyword)) {
+                            keys.push(kw.keyword);
+                        }
+                        if (kw.rawValue) {
+                            entries[kw.keyword] = kw.rawValue;
+                        }
+                    }
+                }
+            }
         }
     }
-    return keys;
+
+    return { keys, entries };
+}
+
+function parseStaticBoolLiteral(raw: string): boolean | undefined {
+    const trimmed = raw.trim();
+    if (trimmed === 'True') {
+        return true;
+    }
+    if (trimmed === 'False') {
+        return false;
+    }
+    return undefined;
 }
 
 function extractRegexFlags(rawFlagExpr: string): string | undefined {
@@ -937,7 +997,10 @@ interface PendingStepDecorator {
     readonly stringPrefix?: string;
     readonly reFlags?: string;
     readonly extraTypeNames: readonly string[];
+    readonly extraTypeEntries?: Readonly<Record<string, string>>;
     readonly converterNames: readonly string[];
+    readonly converterEntries?: Readonly<Record<string, string>>;
+    readonly caseSensitive?: boolean;
     readonly targetFixture?: string;
     readonly targetFixtureSpan?: TextSpan;
     readonly stackIndex: number;
@@ -1253,6 +1316,7 @@ function parseStepDecoratorCall(params: {
     let targetFixture: string | undefined;
     let targetFixtureSpan: TextSpan | undefined;
     let converterNames: string[] = [];
+    let converterEntries: Record<string, string> = {};
 
     for (const arg of callArgs) {
         if (arg.keyword === 'target_fixture') {
@@ -1267,9 +1331,13 @@ function parseStepDecoratorCall(params: {
                 targetFixtureSpan = parsedTf.patternSpan ?? parsedTf.literalSpan;
             }
         } else if (arg.keyword === 'converters') {
-            converterNames = extractStaticDictKeys(content, arg.valueStartOffset, arg.valueEndOffset);
+            const extracted = extractStaticDictEntries(content, arg.valueStartOffset, arg.valueEndOffset);
+            converterNames = extracted.keys;
+            converterEntries = extracted.entries;
         }
     }
+    const frozenConverterEntries =
+        Object.keys(converterEntries).length > 0 ? Object.freeze({ ...converterEntries }) : undefined;
 
     // Locate the pattern argument: first positional argument or `name=` keyword argument
     const patternArg =
@@ -1295,6 +1363,7 @@ function parseStepDecoratorCall(params: {
             isInterpolatedFString: false,
             extraTypeNames: Object.freeze([]),
             converterNames: Object.freeze(converterNames),
+            ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
             ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
             stackIndex,
             decoratorRange
@@ -1326,6 +1395,7 @@ function parseStepDecoratorCall(params: {
             ...(directStr.stringPrefix !== undefined ? { stringPrefix: directStr.stringPrefix } : {}),
             extraTypeNames: Object.freeze([]),
             converterNames: Object.freeze(converterNames),
+            ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
             ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
             stackIndex,
             decoratorRange,
@@ -1354,6 +1424,7 @@ function parseStepDecoratorCall(params: {
             isInterpolatedFString: directStr.kind === 'interpolated_fstring',
             extraTypeNames: Object.freeze([]),
             converterNames: Object.freeze(converterNames),
+            ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
             ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
             stackIndex,
             decoratorRange
@@ -1377,14 +1448,23 @@ function parseStepDecoratorCall(params: {
                     innerArgs.find(a => a.keyword === 'format' || a.keyword === 'name' || a.keyword === 'pattern');
 
                 let extraTypeNames: string[] = [];
+                let extraTypeEntries: Record<string, string> = {};
                 let reFlags: string | undefined;
+                let caseSensitive: boolean | undefined;
                 for (const innerArg of innerArgs) {
                     if (innerArg.keyword === 'extra_types') {
-                        extraTypeNames = extractStaticDictKeys(content, innerArg.valueStartOffset, innerArg.valueEndOffset);
+                        const extracted = extractStaticDictEntries(content, innerArg.valueStartOffset, innerArg.valueEndOffset);
+                        extraTypeNames = extracted.keys;
+                        extraTypeEntries = extracted.entries;
                     } else if (innerArg.keyword === 'flags') {
                         reFlags = extractRegexFlags(innerArg.rawValue);
+                    } else if (innerArg.keyword === 'case_sensitive') {
+                        caseSensitive = parseStaticBoolLiteral(innerArg.rawValue);
                     }
                 }
+                const frozenExtraTypeEntries =
+                    Object.keys(extraTypeEntries).length > 0 ? Object.freeze({ ...extraTypeEntries }) : undefined;
+
                 // Positional flags argument on `parsers.re(pattern, re.I)`
                 if (!reFlags && parserResolution && parserResolution.kind === 're') {
                     const positionalArgs = innerArgs.filter(a => a.keyword === undefined);
@@ -1410,7 +1490,10 @@ function parseStepDecoratorCall(params: {
                         isConcatenatedLiteral: false,
                         isInterpolatedFString: false,
                         extraTypeNames: Object.freeze(extraTypeNames),
+                        ...(frozenExtraTypeEntries ? { extraTypeEntries: frozenExtraTypeEntries } : {}),
                         converterNames: Object.freeze(converterNames),
+                        ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
+                        ...(caseSensitive !== undefined ? { caseSensitive } : {}),
                         ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
                         stackIndex,
                         decoratorRange,
@@ -1446,7 +1529,10 @@ function parseStepDecoratorCall(params: {
                             ...(innerStr.stringPrefix !== undefined ? { stringPrefix: innerStr.stringPrefix } : {}),
                             ...(reFlags ? { reFlags } : {}),
                             extraTypeNames: Object.freeze(extraTypeNames),
+                            ...(frozenExtraTypeEntries ? { extraTypeEntries: frozenExtraTypeEntries } : {}),
                             converterNames: Object.freeze(converterNames),
+                            ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
+                            ...(caseSensitive !== undefined ? { caseSensitive } : {}),
                             ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
                             stackIndex,
                             decoratorRange,
@@ -1479,7 +1565,10 @@ function parseStepDecoratorCall(params: {
                         isInterpolatedFString: innerStr.kind === 'interpolated_fstring',
                         ...(reFlags ? { reFlags } : {}),
                         extraTypeNames: Object.freeze(extraTypeNames),
+                        ...(frozenExtraTypeEntries ? { extraTypeEntries: frozenExtraTypeEntries } : {}),
                         converterNames: Object.freeze(converterNames),
+                        ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
+                        ...(caseSensitive !== undefined ? { caseSensitive } : {}),
                         ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
                         stackIndex,
                         decoratorRange,
@@ -1507,6 +1596,7 @@ function parseStepDecoratorCall(params: {
         isInterpolatedFString: false,
         extraTypeNames: Object.freeze([]),
         converterNames: Object.freeze(converterNames),
+        ...(frozenConverterEntries ? { converterEntries: frozenConverterEntries } : {}),
         ...(targetFixture ? { targetFixture, targetFixtureSpan } : {}),
         stackIndex,
         decoratorRange
