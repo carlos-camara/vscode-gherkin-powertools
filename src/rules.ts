@@ -427,6 +427,10 @@ interface CodeActionPayload {
     replacementText?: string;
     stepText?: string;
     stepKeyword?: string;
+    effectiveKeyword?: 'given' | 'when' | 'then';
+    framework?: 'behave' | 'pytest-bdd';
+    targetModuleUri?: string;
+    targetModuleRelativePath?: string;
     suggestedStepTypes?: Array<'given' | 'when' | 'then'>;
     scopeType?: string;
     scopeValue?: string;

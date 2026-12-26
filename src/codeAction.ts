@@ -28,6 +28,10 @@ import {
 } from './utils/scenarioToOutline';
 import { buildExtractCommonStepsToBackgroundEdit } from './utils/extractToBackground';
 import { buildTableRefactoringActions } from './utils/tableRefactorings';
+import {
+    PytestBddEditorIntelligenceService,
+    buildPytestBddQuickFixStub
+} from './frameworks/pytestBddEditorService';
 
 export {
     buildConvertScenarioToOutlineEdit,
@@ -56,9 +60,11 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
     ];
 
     private readonly symbolCache?: SymbolCache;
+    private readonly pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(symbolCache?: SymbolCache) {
+    constructor(symbolCache?: SymbolCache, pytestBddEditor?: PytestBddEditorIntelligenceService) {
         this.symbolCache = symbolCache;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public provideCodeActions(document: vscode.TextDocument, _range: vscode.Range | vscode.Selection, _context: vscode.CodeActionContext, _token: vscode.CancellationToken): vscode.CodeAction[] {
@@ -323,13 +329,50 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     }
                 }
 
-                const action = new vscode.CodeAction('Create empty step definition', vscode.CodeActionKind.QuickFix);
-
-
-                let pyKeyword = dialectService.resolveDocumentLineSemanticType(document, lineIndex);
+                const pyKeyword =
+                    diagnostic.actionPayload?.effectiveKeyword ||
+                    dialectService.resolveDocumentLineSemanticType(document, lineIndex);
 
                 // Extract step text securely without parsing the human-readable message
                 const stepText = diagnostic.actionPayload?.stepText || '';
+
+                if (diagnostic.actionPayload?.framework === 'pytest-bdd') {
+                    const targetCanonical: string | undefined = diagnostic.actionPayload?.targetModuleUri;
+                    const targetRel: string = diagnostic.actionPayload?.targetModuleRelativePath || 'test module';
+                    const targetUri = targetCanonical
+                        ? (this.pytestBddEditor?.resolveModuleUriFromCanonical(targetCanonical) ??
+                              vscode.Uri.parse(targetCanonical))
+                        : undefined;
+                    if (targetUri) {
+                        const openModDoc = vscode.workspace.textDocuments.find(
+                            d => !d.isClosed && d.uri.toString() === targetUri.toString()
+                        );
+                        const existingSource = openModDoc ? openModDoc.getText() : '';
+                        const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
+                        const action = new vscode.CodeAction(
+                            `Create pytest-bdd step definition in '${targetRel}'`,
+                            vscode.CodeActionKind.QuickFix
+                        );
+                        const edit = new vscode.WorkspaceEdit();
+                        if (stub.importStatement) {
+                            edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
+                        }
+                        const insertLine = openModDoc ? openModDoc.lineCount : 999999;
+                        edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
+                        action.edit = edit;
+                        if (!vscode.workspace.isTrusted) {
+                            action.disabled = { reason: 'Workspace Trust is required to modify Python code' };
+                        }
+                        action.diagnostics = [diagnostic];
+                        if (suggestedTypes.length === 0) {
+                            action.isPreferred = true;
+                        }
+                        actions.push(action);
+                    }
+                    continue;
+                }
+
+                const action = new vscode.CodeAction('Create empty step definition', vscode.CodeActionKind.QuickFix);
 
                 action.command = {
                     command: 'gherkinPowerTools.createStepDefinition',
