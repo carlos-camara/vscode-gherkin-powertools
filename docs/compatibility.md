@@ -45,8 +45,10 @@ remote host context while preserving `vscode-remote://` authorities and spaces a
 ### Workspace Trust & Restricted Mode Policy
 
 Gherkin PowerTools declares `capabilities.untrustedWorkspaces.supported: "limited"` and restricts
-`gherkinPowerTools.behave.execution`, `gherkinPowerTools.behave.localExecutable`, and
-`gherkinPowerTools.behave.additionalArguments` in `package.json`.
+`gherkinPowerTools.behave.execution`, `gherkinPowerTools.behave.localExecutable`,
+`gherkinPowerTools.behave.additionalArguments`, `gherkinPowerTools.pytest.rootDir`,
+`gherkinPowerTools.pytest.configFile`, `gherkinPowerTools.pytest.pythonInterpreter`, and
+`gherkinPowerTools.pytest.additionalArguments` in `package.json`.
 Workspace Trust is enforced consistently at command boundaries, webview message handlers, and backend services:
 
 - **Allowed in Restricted Mode (read-only and single-buffer editing):** Gherkin parsing, syntax highlighting,
@@ -88,6 +90,10 @@ Detecting a framework or dependency file in a repository does **not** imply blan
   - Mismatched major pairs (for example `pytest 9.x` paired with `pytest-bdd 8.1.0`) and conflicting BDD plugins (`pytest-gherkin`, `pytest-bdd-ng`) are classified as `incompatible_pair` rather than falling back silently.
 - **Additional Requirements:**
   - **Python Extension:** Required **only** for Debugging features in the Test Explorer (`ms-python.python`).
+  - **Trusted Explicit Runtime Readiness Probe (`src/frameworks/pytestBddReadiness.ts`):** Availability and version checks for `pytest` and `pytest-bdd` run **only** during trusted explicit runtime operations
+    (such as **Diagnose Workspace** on a `pytest-bdd` project or explicit readiness validation) inside the selected Python interpreter (`pytest.pythonInterpreter` -> `ms-python.python` -> local venv -> PATH fallback).
+    The probe inspects `importlib.metadata` with the workspace directory removed from `sys.path` so workspace modules are never imported, spawns zero processes in Restricted Mode,
+    distinguishes missing `pytest`, missing `pytest-bdd`, unsupported versions, and incompatible pairs, and **never** runs `pip install`.
   - **Offline Environments:** Evaluation runs purely from local interpreter metadata with zero network requests. When a tool is missing offline, install pinned wheels from a local wheelhouse (`pip install --no-index --find-links <dir> ...`) or select a pre-provisioned virtual environment.
 
 ### Upstream Licenses & Lifecycle

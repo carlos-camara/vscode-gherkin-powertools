@@ -17,6 +17,11 @@ import { resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
 import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
 import { redactCommandLogText, redactExecutionArgs } from './execution';
+import {
+    PytestBddReadinessReport,
+    formatPytestBddReadinessSummary,
+    probePytestBddRuntimeReadiness
+} from './frameworks/pytestBddReadiness';
 import { logger } from './logger';
 import pkg from '../package.json';
 
@@ -42,6 +47,7 @@ interface DiagnosticReport {
     projectConfigUri?: vscode.Uri;
     projectConfigHasError?: boolean;
     nativeBehaveConfigStatus?: string;
+    pytestBddReadiness?: PytestBddReadinessReport;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
     recommendations: string[];
@@ -306,6 +312,20 @@ export class DiagnosticEngine {
             }
         }
 
+        let pytestBddReadiness: PytestBddReadinessReport | undefined;
+        const effectiveFramework = (config as { framework?: string }).framework;
+        if (mainFolder && effectiveFramework === 'pytest-bdd') {
+            pytestBddReadiness = await probePytestBddRuntimeReadiness(mainFolder, {
+                workspaceFolder: workspaceFolders[0],
+                configService,
+                notifyOnUntrusted: false
+            });
+            if (!pytestBddReadiness.ready) {
+                warnings.push(`pytest-bdd runtime readiness (${pytestBddReadiness.status}): ${pytestBddReadiness.message}`);
+                recommendations.push(pytestBddReadiness.guidance);
+            }
+        }
+
         return {
             extensionVersion,
             vscodeVersion,
@@ -328,6 +348,7 @@ export class DiagnosticEngine {
             ...(activeProjectConfigUri ? { projectConfigUri: activeProjectConfigUri } : {}),
             projectConfigHasError: projectConfigErrorCategory !== 'ok' && projectConfigErrorCategory !== 'not_found',
             nativeBehaveConfigStatus,
+            ...(pytestBddReadiness ? { pytestBddReadiness } : {}),
             bootstrapCapabilities,
             warnings,
             recommendations,
@@ -370,6 +391,12 @@ export class DiagnosticEngine {
             lines.push(`Native Behave Config    : ${report.nativeBehaveConfigStatus}`);
         }
         lines.push('');
+
+        if (report.pytestBddReadiness) {
+            lines.push('--- PYTEST-BDD RUNTIME READINESS ---');
+            lines.push(formatPytestBddReadinessSummary(report.pytestBddReadiness));
+            lines.push('');
+        }
 
         if (report.bootstrapCapabilities.length > 0) {
             lines.push('--- BOOTSTRAP CAPABILITIES ---');
