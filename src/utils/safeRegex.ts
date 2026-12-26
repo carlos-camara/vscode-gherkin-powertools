@@ -1050,7 +1050,7 @@ function checkAstSafety(
                     const nextSummary = summarizeNode(nextNode);
                     if (nextNode.kind === 'quantifier' && nextNode.max === Infinity) {
                         const nextBodySummary = summarizeNode(nextNode.body);
-                        if (setsOverlap(curSummary.allChars, nextBodySummary.allChars)) {
+                        if (nextBodySummary.canMatchEmpty || setsOverlap(curSummary.lastSet, nextBodySummary.firstSet)) {
                             return {
                                 code: 'adjacent_overlapping_quantifiers',
                                 message: 'Adjacent overlapping unbounded quantifiers can cause polynomial backtracking on non-matching input.'
