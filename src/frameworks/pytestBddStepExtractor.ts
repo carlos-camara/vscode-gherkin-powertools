@@ -127,11 +127,11 @@ const PARSER_CALLABLES: Readonly<Record<string, 'parse' | 'cfparse' | 're' | 'li
     string: 'literal'
 };
 
-interface LineOffsetIndex {
+export interface LineOffsetIndex {
     readonly lineStarts: readonly number[];
 }
 
-function buildLineOffsetIndex(content: string): LineOffsetIndex {
+export function buildLineOffsetIndex(content: string): LineOffsetIndex {
     const starts: number[] = [0];
     for (let i = 0; i < content.length; i++) {
         if (content[i] === '\n') {
@@ -141,7 +141,7 @@ function buildLineOffsetIndex(content: string): LineOffsetIndex {
     return { lineStarts: starts };
 }
 
-function offsetToLineCol(index: LineOffsetIndex, offset: number): { line: number; col: number } {
+export function offsetToLineCol(index: LineOffsetIndex, offset: number): { line: number; col: number } {
     const starts = index.lineStarts;
     let lo = 0;
     let hi = starts.length - 1;
@@ -156,7 +156,7 @@ function offsetToLineCol(index: LineOffsetIndex, offset: number): { line: number
     return { line: lo, col: offset - starts[lo] };
 }
 
-function makeSpan(index: LineOffsetIndex, startOffset: number, endOffset: number): TextSpan {
+export function makeSpan(index: LineOffsetIndex, startOffset: number, endOffset: number): TextSpan {
     const start = offsetToLineCol(index, startOffset);
     const end = offsetToLineCol(index, endOffset);
     return {
@@ -167,7 +167,7 @@ function makeSpan(index: LineOffsetIndex, startOffset: number, endOffset: number
     };
 }
 
-function isIdentStart(ch: string): boolean {
+export function isIdentStart(ch: string): boolean {
     if (!ch) {
         return false;
     }
@@ -179,7 +179,7 @@ function isIdentStart(ch: string): boolean {
     );
 }
 
-function isIdentPart(ch: string): boolean {
+export function isIdentPart(ch: string): boolean {
     if (!ch) {
         return false;
     }
@@ -192,7 +192,7 @@ function isIdentPart(ch: string): boolean {
     );
 }
 
-interface ScannedStringLiteral {
+export interface ScannedStringLiteral {
     readonly prefix: string;
     readonly quoteDelimiter: PythonQuoteDelimiter;
     readonly rawInnerText: string;
@@ -211,7 +211,7 @@ interface ScannedStringLiteral {
  * (including `r`, `u`, `f`, `b`, `rf`, `fr`, `rb`, `br` prefixes and
  * single or triple quotes) and scans it in strict linear time.
  */
-function scanPythonStringAt(content: string, offset: number): ScannedStringLiteral | undefined {
+export function scanPythonStringAt(content: string, offset: number): ScannedStringLiteral | undefined {
     const len = content.length;
     if (offset >= len) {
         return undefined;
@@ -281,7 +281,7 @@ function scanPythonStringAt(content: string, offset: number): ScannedStringLiter
     };
 }
 
-function skipWhitespaceAndComments(content: string, offset: number, endOffset: number): number {
+export function skipWhitespaceAndComments(content: string, offset: number, endOffset: number): number {
     let i = offset;
     while (i < endOffset) {
         const ch = content[i];
@@ -303,7 +303,7 @@ function skipWhitespaceAndComments(content: string, offset: number, endOffset: n
     return i;
 }
 
-function findMatchingCloseDelimiter(
+export function findMatchingCloseDelimiter(
     content: string,
     openOffset: number,
     openChar: '(' | '[' | '{',
@@ -344,7 +344,7 @@ function findMatchingCloseDelimiter(
     return -1;
 }
 
-interface ParsedCallArgument {
+export interface ParsedCallArgument {
     readonly keyword?: string;
     readonly valueStartOffset: number;
     readonly valueEndOffset: number;
@@ -355,7 +355,7 @@ interface ParsedCallArgument {
  * Splits a Python call argument list (`content.slice(start, end)`) at top-level
  * commas, respecting nested `()`, `[]`, `{}`, comments, and string literals.
  */
-function splitPythonCallArguments(
+export function splitPythonCallArguments(
     content: string,
     startOffset: number,
     endOffset: number
@@ -444,7 +444,7 @@ function splitPythonCallArguments(
     return args;
 }
 
-interface ParsedStaticStringExpr {
+export interface ParsedStaticStringExpr {
     readonly kind: 'static' | 'interpolated_fstring' | 'unclosed_string' | 'not_string';
     readonly value?: string;
     readonly rawInnerText?: string;
@@ -462,7 +462,7 @@ interface ParsedStaticStringExpr {
  * implicitly concatenated adjacent string literals (optionally wrapped in
  * parentheses). Never evaluates `+`, variables, calls, or interpolated f-strings.
  */
-function parseStaticStringExpression(
+export function parseStaticStringExpression(
     content: string,
     startOffset: number,
     endOffset: number,
@@ -611,7 +611,7 @@ function unbindLocalName(bindings: MutableImportBindings, name: string): void {
     bindings.parserCallableAliases.delete(name);
 }
 
-function parseImportItemsClause(clause: string): Array<{ imported: string; local: string }> {
+export function parseImportItemsClause(clause: string): Array<{ imported: string; local: string }> {
     const cleaned = clause.replace(/#[^\r\n]*/g, '').replace(/[()\\\r\n]/g, ' ').trim();
     if (!cleaned) {
         return [];
@@ -754,7 +754,7 @@ function resolveParserCallKind(
     return { kind: 'custom', customName: calleeExpr };
 }
 
-function readQualifiedIdent(content: string, startOffset: number, endOffset: number): { text: string; endOffset: number } | undefined {
+export function readQualifiedIdent(content: string, startOffset: number, endOffset: number): { text: string; endOffset: number } | undefined {
     let i = startOffset;
     if (i >= endOffset || !isIdentStart(content[i])) {
         return undefined;
@@ -782,7 +782,7 @@ function readQualifiedIdent(content: string, startOffset: number, endOffset: num
     return { text: compact, endOffset: i };
 }
 
-interface ParsedFunctionTarget {
+export interface ParsedFunctionTarget {
     readonly functionName: string;
     readonly functionRange: TextSpan;
     readonly functionParams: readonly string[];
@@ -825,7 +825,7 @@ function extractParameterNames(content: string, openParen: number, closeParen: n
     return params;
 }
 
-function parseFunctionHeaderAt(
+export function parseFunctionHeaderAt(
     content: string,
     startOffset: number,
     lineIndex: LineOffsetIndex
