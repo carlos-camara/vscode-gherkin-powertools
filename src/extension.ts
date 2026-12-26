@@ -24,6 +24,7 @@ import { WorkspaceGraph } from './graph';
 import { metricsLogger } from './metrics';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
+import { PytestBddDiscoveryService } from './frameworks/pytestBddDiscovery';
 import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
 import { showDiagnosticsReport, disposeDiagnosticsChannel } from './diagnostics';
 import { FirstRunExperience, runDeferredOnboarding } from './onboarding';
@@ -201,6 +202,12 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         discoveryService.eventBus = eventBus;
         featureDiscoveryService.configService = configService;
         featureDiscoveryService.eventBus = eventBus;
+        const pytestBddDiscovery = new PytestBddDiscoveryService();
+        pytestBddDiscovery.configService = configService;
+        pytestBddDiscovery.eventBus = eventBus;
+        if (!lifecycle.register(pytestBddDiscovery)) {
+            return;
+        }
 
         const executionStore = new ExecutionResultStore();
         if (!lifecycle.register(executionStore)) {
@@ -472,6 +479,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             linter,
             antiPatternDiagnostics,
             executionStore,
+            pytestBddDiscovery,
             eventBus
         });
         if (!lifecycle.register(fileLifecycle)) {
