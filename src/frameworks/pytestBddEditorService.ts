@@ -1,0 +1,1985 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import type { GherkinDocument, Step } from '@cucumber/messages';
+import { astRepository } from '../ast';
+import { ConfigurationService } from '../configuration';
+import { dialectService } from '../dialect';
+import { WorkspaceEventBus } from '../eventBus';
+import { parseGherkin } from '../parser';
+import { RuleDiagnostic } from '../rules';
+import { TextSpan } from '../tokenizer';
+import { readTextFileAsync } from '../utils/asyncFs';
+import { ResourceIdentity } from '../utils/resourceIdentity';
+import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
+import { isLineInsideDocString, isPythonResourceUri } from '../utils/sourceNavigation';
+import {
+    generateStepFunctionName,
+    resolveUniquePythonFunctionName
+} from '../utils/stepDefinitionGenerator';
+import { resolveWorkspaceRootForUri } from '../utils/workspaceScope';
+import {
+    DetectionConfidence,
+    FrameworkOperationResult,
+    ProjectDetectionEvidence,
+    okResult
+} from './contracts';
+import {
+    ExtractedFeatureScenarioIdentities,
+    extractFeatureIdentitiesFromGherkinDocument
+} from './identities';
+import {
+    FrameworkOwnershipSource,
+    FrameworkProjectDescriptor,
+    resolveFeatureFrameworkOwnership
+} from './ownership';
+import {
+    PytestBddBindingGraph,
+    PytestBddConfigFileInput,
+    PytestBddFeatureInput,
+    PytestBddModuleInput,
+    PytestBddResolvedScenarioBinding,
+    buildPytestBddBindingGraph,
+    getFeatureBindingState,
+    getScenarioBindings,
+    toFeatureFrameworkBindings
+} from './pytestBddBindings';
+import {
+    detectPytestBddStatically,
+    toProjectDetectionEvidence
+} from './pytestBddDetection';
+import { PytestBddDiscoveryService } from './pytestBddDiscovery';
+import { PytestBddStepDecorator } from './pytestBddStepExtractor';
+import { isPytestBddKeywordCompatible, matchPytestBddStep } from './pytestBddStepMatcher';
+import {
+    PytestBddModuleVisibilityScope,
+    PytestBddScopedStepDefinition,
+    PytestBddScopedStepResolution,
+    PytestBddVisibilityIndex,
+    buildPytestBddVisibilityIndex,
+    resolveEffectiveGherkinStepKeywords,
+    resolveModuleVisibilityScope,
+    resolveStepInScope
+} from './pytestBddVisibility';
+
+/**
+ * Shared VS Code editor intelligence coordinator for `pytest-bdd` workspaces.
+ *
+ * Responsibilities:
+ * - Routes `.feature` and `.py` editor features (Completion, Hover, Definition,
+ *   References, Diagnostics, and Quick Fixes) strictly via framework ownership
+ *   and detection confidence without affecting Behave workspaces.
+ * - Lazily builds and caches per-project `PytestBddBindingGraph` and
+ *   `PytestBddVisibilityIndex` snapshots using async filesystem reads plus live
+ *   unsaved editor buffers, invalidated incrementally via `WorkspaceEventBus`.
+ * - Never fabricates definitive `undefined-step` errors for unbound features,
+ *   dynamic bindings, custom parsers, unknown/dynamic plugins, or ambiguous
+ *   project ownership.
+ */
+
+const IGNORED_SCAN_DIRS = new Set([
+    '.git',
+    '.hg',
+    '.svn',
+    '.venv',
+    'venv',
+    'env',
+    '.tox',
+    '.nox',
+    '.mypy_cache',
+    '.pytest_cache',
+    '.ruff_cache',
+    '__pycache__',
+    'node_modules',
+    'dist',
+    'dist-cli',
+    'out',
+    'build',
+    'site-packages',
+    'dist-packages',
+    '.eggs'
+]);
+
+const PYTEST_CONFIG_FILENAMES = new Set([
+    'pyproject.toml',
+    'pytest.ini',
+    'setup.cfg',
+    'tox.ini'
+]);
+
+const BEHAVE_CONFIG_FILENAMES = new Set([
+    'behave.ini',
+    '.behaverc',
+    'behave.toml'
+]);
+
+const MAX_SCAN_DEPTH = 16;
+const MAX_SCAN_FILES = 1500;
+const MAX_OUTLINE_ROWS_PER_STEP = 100;
+
+export interface PytestBddProjectIntelligenceSnapshot {
+    readonly projectRootUri: vscode.Uri;
+    readonly projectRootCanonicalUri: string;
+    readonly generation: number;
+    readonly explicitFramework: 'auto' | 'behave' | 'pytest-bdd';
+    readonly bindingGraph: PytestBddBindingGraph;
+    readonly visibilityIndex: PytestBddVisibilityIndex;
+    readonly projectDescriptor: FrameworkProjectDescriptor;
+    readonly featureAstByCanonicalUri: ReadonlyMap<string, GherkinDocument>;
+    readonly featureUriByCanonicalUri: ReadonlyMap<string, vscode.Uri>;
+    readonly moduleUriByCanonicalUri: ReadonlyMap<string, vscode.Uri>;
+    readonly hasPytestBddEvidence: boolean;
+    readonly hasBehaveEvidence: boolean;
+}
+
+export type PytestBddRoutingResult =
+    | {
+          readonly decision: 'behave';
+          readonly confidence?: DetectionConfidence;
+          readonly source?: FrameworkOwnershipSource;
+      }
+    | {
+          readonly decision: 'pytest-bdd';
+          readonly confidence: DetectionConfidence;
+          readonly source: FrameworkOwnershipSource;
+          readonly snapshot: PytestBddProjectIntelligenceSnapshot;
+      }
+    | {
+          readonly decision: 'ambiguous';
+          readonly candidateFrameworkIds: readonly string[];
+          readonly reasons: readonly string[];
+          readonly remediation: string;
+          readonly snapshot: PytestBddProjectIntelligenceSnapshot;
+      };
+
+export interface PytestBddFeatureLineContext {
+    readonly bindingState: 'bound' | 'unbound' | 'dynamic_possible';
+    readonly featureRelativePath: string;
+    readonly scenarioName?: string;
+    readonly scenarioOrdinal?: number;
+    readonly isOnScenarioHeader: boolean;
+    readonly isInBackground: boolean;
+    readonly bindings: readonly PytestBddResolvedScenarioBinding[];
+    readonly scopes: readonly PytestBddModuleVisibilityScope[];
+}
+
+export interface PytestBddQuickFixStubResult {
+    readonly insertText: string;
+    readonly importStatement?: string;
+    readonly functionName: string;
+}
+
+function spanToVsCodeRange(span: TextSpan): vscode.Range {
+    return new vscode.Range(span.startLine, span.startCol, span.endLine, span.endCol);
+}
+
+function normalizePosixRel(rootFsPath: string, targetFsPath: string): string | undefined {
+    const rel = path.relative(rootFsPath, targetFsPath).replace(/\\/g, '/');
+    if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+        return undefined;
+    }
+    return rel;
+}
+
+async function scanProjectFilesAsync(rootFsPath: string): Promise<string[]> {
+    const out: string[] = [];
+
+    const walk = async (dirFsPath: string, depth: number): Promise<void> => {
+        if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES) {
+            return;
+        }
+        let entries: fs.Dirent[];
+        try {
+            entries = await fs.promises.readdir(dirFsPath, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+            if (out.length >= MAX_SCAN_FILES) {
+                return;
+            }
+            if (entry.isSymbolicLink()) {
+                continue;
+            }
+            const fullPath = path.join(dirFsPath, entry.name);
+            if (entry.isDirectory()) {
+                if (IGNORED_SCAN_DIRS.has(entry.name.toLowerCase())) {
+                    continue;
+                }
+                await walk(fullPath, depth + 1);
+            } else if (entry.isFile()) {
+                const rel = normalizePosixRel(rootFsPath, fullPath);
+                if (rel) {
+                    out.push(rel);
+                }
+            }
+        }
+    };
+
+    await walk(rootFsPath, 0);
+    return out;
+}
+
+function buildOpenDocumentLookup(): Map<string, string> {
+    const openDocs = new Map<string, string>();
+    for (const doc of vscode.workspace.textDocuments) {
+        if (!doc.isClosed) {
+            openDocs.set(ResourceIdentity.getCanonicalUriString(doc.uri), doc.getText());
+        }
+    }
+    return openDocs;
+}
+
+function hasStaticBehaveImport(source: string): boolean {
+    const lines = source.split(/\r?\n/);
+    for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#')) {
+            continue;
+        }
+        if (
+            trimmed.startsWith('from behave ') ||
+            trimmed.startsWith('from behave.') ||
+            trimmed === 'import behave' ||
+            trimmed.startsWith('import behave ') ||
+            trimmed.startsWith('import behave,')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function buildParseSnippetAndLabelLocal(pattern: string): {
+    snippet: vscode.SnippetString;
+    label: string;
+} {
+    const snippet = new vscode.SnippetString();
+    let label = '';
+    let literalBuf = '';
+    let counter = 1;
+
+    const flushLiteral = () => {
+        if (literalBuf.length > 0) {
+            snippet.appendText(literalBuf);
+            label += literalBuf;
+            literalBuf = '';
+        }
+    };
+
+    for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '{') {
+            if (pattern[i + 1] === '{') {
+                literalBuf += '{';
+                i++;
+                continue;
+            }
+            const closeIdx = pattern.indexOf('}', i + 1);
+            if (closeIdx !== -1) {
+                const inside = pattern.slice(i + 1, closeIdx);
+                const colonIdx = inside.indexOf(':');
+                const rawName = (colonIdx === -1 ? inside : inside.slice(0, colonIdx)).trim();
+                const cleanName = rawName.replace(/[?*+]$/, '').trim() || `param${counter}`;
+                flushLiteral();
+                const displayToken = `<${cleanName}>`;
+                snippet.appendPlaceholder(displayToken, counter++);
+                label += displayToken;
+                i = closeIdx;
+                continue;
+            }
+        } else if (ch === '}' && pattern[i + 1] === '}') {
+            literalBuf += '}';
+            i++;
+            continue;
+        }
+        literalBuf += ch;
+    }
+    flushLiteral();
+    return { snippet, label };
+}
+
+function buildRegexSnippetAndLabelLocal(pattern: string): {
+    snippet: vscode.SnippetString;
+    label: string;
+} {
+    let cleaned = pattern;
+    if (cleaned.startsWith('^')) {
+        cleaned = cleaned.slice(1);
+    }
+    if (cleaned.endsWith('$')) {
+        cleaned = cleaned.slice(0, -1);
+    }
+    const snippet = new vscode.SnippetString();
+    let label = '';
+    let literalBuf = '';
+    let counter = 1;
+
+    const flushLiteral = () => {
+        if (literalBuf.length > 0) {
+            snippet.appendText(literalBuf);
+            label += literalBuf;
+            literalBuf = '';
+        }
+    };
+
+    for (let i = 0; i < cleaned.length; i++) {
+        if (cleaned[i] === '(' && cleaned.startsWith('(?P<', i)) {
+            const closeAngle = cleaned.indexOf('>', i + 4);
+            if (closeAngle !== -1) {
+                // Find matching ')'
+                let depth = 1;
+                let j = closeAngle + 1;
+                while (j < cleaned.length && depth > 0) {
+                    if (cleaned[j] === '\\') {
+                        j += 2;
+                        continue;
+                    }
+                    if (cleaned[j] === '(') {
+                        depth++;
+                    } else if (cleaned[j] === ')') {
+                        depth--;
+                    }
+                    j++;
+                }
+                if (depth === 0) {
+                    const name = cleaned.slice(i + 4, closeAngle).trim() || `param${counter}`;
+                    flushLiteral();
+                    const token = `<${name}>`;
+                    snippet.appendPlaceholder(token, counter++);
+                    label += token;
+                    i = j - 1;
+                    continue;
+                }
+            }
+        }
+        if (cleaned[i] === '\\' && i + 1 < cleaned.length) {
+            const next = cleaned[i + 1];
+            if ('.^$*+?()[]{}|\\/'.includes(next)) {
+                literalBuf += next;
+                i++;
+                continue;
+            }
+        }
+        literalBuf += cleaned[i];
+    }
+    flushLiteral();
+    return { snippet, label };
+}
+
+function serializePython3String(text: string): string {
+    const escaped = text
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r')
+        .replace(/\t/g, '\\t');
+    return `"${escaped}"`;
+}
+
+function formatPytestBddDecoratorPreview(dec: PytestBddStepDecorator): string {
+    const fnName = dec.functionName || 'step_impl';
+    const params = dec.functionParams.join(', ');
+    const asyncPrefix = dec.isAsync ? 'async ' : '';
+    const extraParts: string[] = [];
+    if (dec.targetFixture) {
+        extraParts.push(`target_fixture=${serializePython3String(dec.targetFixture)}`);
+    }
+    if (dec.converterNames.length > 0) {
+        extraParts.push(`converters={${dec.converterNames.map(c => `"${c}": ...`).join(', ')}}`);
+    }
+    const extraSuffix = extraParts.length > 0 ? `, ${extraParts.join(', ')}` : '';
+    let argPreview: string;
+    if (dec.evaluationStatus === 'custom_parser' || dec.evaluationStatus === 'dynamic') {
+        argPreview = dec.pattern;
+    } else if (dec.parserKind === 'literal') {
+        argPreview = serializePython3String(dec.pattern);
+    } else {
+        argPreview = `parsers.${dec.parserKind}(${serializePython3String(dec.pattern)})`;
+    }
+    return `@${dec.type}(${argPreview}${extraSuffix})\n${asyncPrefix}def ${fnName}(${params}):`;
+}
+
+/**
+ * Builds a clean, standalone `pytest-bdd` Python step definition stub ready to
+ * insert into a bound test module.
+ */
+export function buildPytestBddQuickFixStub(
+    stepText: string,
+    semanticType: 'given' | 'when' | 'then' | 'step',
+    targetModuleContent: string
+): PytestBddQuickFixStubResult {
+    const pyKeyword = semanticType === 'given' || semanticType === 'when' || semanticType === 'then'
+        ? semanticType
+        : 'given';
+    const baseFnName = generateStepFunctionName(stepText);
+    const functionName = resolveUniquePythonFunctionName(baseFnName, targetModuleContent);
+
+    // Convert `<placeholder>` tokens (if present from an outline step) into `parsers.parse("{placeholder}")`
+    const placeholders: string[] = [];
+    let hasPlaceholders = false;
+    let parsePattern = '';
+    for (let i = 0; i < stepText.length; i++) {
+        if (stepText[i] === '<') {
+            const closeIdx = stepText.indexOf('>', i + 1);
+            if (closeIdx > i + 1) {
+                const rawName = stepText.slice(i + 1, closeIdx).trim();
+                if (rawName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rawName)) {
+                    hasPlaceholders = true;
+                    if (!placeholders.includes(rawName)) {
+                        placeholders.push(rawName);
+                    }
+                    parsePattern += `{${rawName}}`;
+                    i = closeIdx;
+                    continue;
+                }
+            }
+        }
+        parsePattern += stepText[i];
+    }
+
+    const decoratorArg = hasPlaceholders
+        ? `parsers.parse(${serializePython3String(parsePattern)})`
+        : serializePython3String(stepText);
+    const paramList = placeholders.join(', ');
+    const insertText = `\n\n@${pyKeyword}(${decoratorArg})\ndef ${functionName}(${paramList}):\n    raise NotImplementedError(${serializePython3String(`Step not implemented: ${stepText}`)})\n`;
+
+    const neededImports: string[] = [];
+    const hasPytestBddImport = (sym: string): boolean => {
+        const lines = targetModuleContent.split(/\r?\n/);
+        for (const line of lines) {
+            const t = line.trim();
+            if (t.startsWith('from pytest_bdd import') && t.includes(sym)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!hasPytestBddImport(pyKeyword)) {
+        neededImports.push(pyKeyword);
+    }
+    if (hasPlaceholders && !hasPytestBddImport('parsers')) {
+        neededImports.push('parsers');
+    }
+
+    const importStatement =
+        neededImports.length > 0 ? `from pytest_bdd import ${neededImports.join(', ')}\n` : undefined;
+
+    return Object.freeze({
+        insertText,
+        ...(importStatement ? { importStatement } : {}),
+        functionName
+    });
+}
+
+function expandStepTextForRow(
+    stepText: string,
+    columns: readonly string[],
+    values: readonly string[]
+): string {
+    let rendered = stepText;
+    for (let i = 0; i < columns.length && i < values.length; i++) {
+        const col = columns[i];
+        if (!col) {
+            continue;
+        }
+        rendered = rendered.split(`<${col}>`).join(values[i]);
+    }
+    return rendered;
+}
+
+export class PytestBddEditorIntelligenceService implements vscode.Disposable {
+    private readonly snapshotsByRoot = new Map<string, PytestBddProjectIntelligenceSnapshot>();
+    private readonly inFlightByRoot = new Map<string, Promise<PytestBddProjectIntelligenceSnapshot | undefined>>();
+    private readonly generationByRoot = new Map<string, number>();
+    private eventBusDisposable?: vscode.Disposable;
+    private disposed = false;
+
+    constructor(
+        private readonly configService?: ConfigurationService,
+        private readonly discoveryService?: PytestBddDiscoveryService,
+        eventBus?: WorkspaceEventBus
+    ) {
+        if (eventBus) {
+            this.setEventBus(eventBus);
+        }
+    }
+
+    public setEventBus(eventBus: WorkspaceEventBus): void {
+        this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = eventBus.onEvent(e => {
+            if (this.disposed) {
+                return;
+            }
+            if (e.type === 'pytestBddScopeInvalidated') {
+                this.invalidateProject(e.projectRootCanonicalUri);
+            } else if (
+                e.type === 'diagnosticsConfigChanged' ||
+                e.type === 'filesCreated' ||
+                e.type === 'filesDeleted' ||
+                e.type === 'filesRenamed' ||
+                e.type === 'stepDefinitionsUpdated' ||
+                e.type === 'stepFileDeleted'
+            ) {
+                this.invalidateAll();
+            } else if (e.type === 'textDocumentChanged') {
+                const uri = e.event.document.uri;
+                if (isPythonResourceUri(uri) || uri.fsPath.toLowerCase().endsWith('.feature')) {
+                    const root = this.resolveProjectRootUri(uri);
+                    if (root) {
+                        this.invalidateProject(ResourceIdentity.getCanonicalUriString(root));
+                    } else {
+                        this.invalidateAll();
+                    }
+                }
+            }
+        });
+    }
+
+    public invalidateProject(rootCanonicalUri: string): void {
+        const nextGen = (this.generationByRoot.get(rootCanonicalUri) ?? 0) + 1;
+        this.generationByRoot.set(rootCanonicalUri, nextGen);
+        this.snapshotsByRoot.delete(rootCanonicalUri);
+        this.inFlightByRoot.delete(rootCanonicalUri);
+    }
+
+    public invalidateAll(): void {
+        for (const root of Array.from(this.snapshotsByRoot.keys())) {
+            this.generationByRoot.set(root, (this.generationByRoot.get(root) ?? 0) + 1);
+        }
+        this.snapshotsByRoot.clear();
+        this.inFlightByRoot.clear();
+    }
+
+    public dispose(): void {
+        this.disposed = true;
+        this.eventBusDisposable?.dispose();
+        this.eventBusDisposable = undefined;
+        this.snapshotsByRoot.clear();
+        this.inFlightByRoot.clear();
+    }
+
+    private resolveProjectRootUri(uri: vscode.Uri, overrideRootUri?: vscode.Uri): vscode.Uri | undefined {
+        if (overrideRootUri) {
+            return overrideRootUri;
+        }
+        return resolveWorkspaceRootForUri(uri);
+    }
+
+    /**
+     * Resolves framework routing for `uri` using explicit configuration, static
+     * detection evidence, and static `pytest-bdd` bindings through `resolveFeatureFrameworkOwnership`.
+     */
+    public async resolveRoutingForUri(
+        uri: vscode.Uri,
+        token?: vscode.CancellationToken,
+        options?: { readonly overrideRootUri?: vscode.Uri; readonly explicitFrameworkOverride?: 'auto' | 'behave' | 'pytest-bdd' }
+    ): Promise<PytestBddRoutingResult> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return { decision: 'behave' };
+        }
+
+        const rootUri = this.resolveProjectRootUri(uri, options?.overrideRootUri);
+        if (!rootUri) {
+            return { decision: 'behave' };
+        }
+
+        const explicitFramework: 'auto' | 'behave' | 'pytest-bdd' =
+            options?.explicitFrameworkOverride ??
+            this.configService?.getEffectivePytestConfig(uri).configuredFramework ??
+            'auto';
+
+        // Fast path: explicit Behave skips all pytest-bdd indexing
+        if (explicitFramework === 'behave') {
+            return {
+                decision: 'behave',
+                confidence: 'explicit',
+                source: 'explicit_project_override'
+            };
+        }
+
+        const snapshot = await this.getOrBuildSnapshot(rootUri, explicitFramework, token);
+        if (!snapshot || token?.isCancellationRequested) {
+            return { decision: 'behave' };
+        }
+
+        if (explicitFramework === 'pytest-bdd') {
+            return {
+                decision: 'pytest-bdd',
+                confidence: 'explicit',
+                source: 'explicit_project_override',
+                snapshot
+            };
+        }
+
+        // Auto mode: evaluate ownership strictly via `resolveFeatureFrameworkOwnership`
+        if (!snapshot.hasPytestBddEvidence) {
+            return { decision: 'behave' };
+        }
+
+        const ownership = resolveFeatureFrameworkOwnership(
+            ResourceIdentity.getCanonicalUriString(uri),
+            [snapshot.projectDescriptor]
+        );
+
+        if (ownership.status === 'resolved' && ownership.frameworkId === 'pytest-bdd') {
+            return {
+                decision: 'pytest-bdd',
+                confidence: ownership.confidence,
+                source: ownership.source,
+                snapshot
+            };
+        }
+
+        if (ownership.status === 'ambiguous') {
+            return {
+                decision: 'ambiguous',
+                candidateFrameworkIds: ownership.candidateFrameworkIds,
+                reasons: ownership.reasons,
+                remediation: ownership.remediation,
+                snapshot
+            };
+        }
+
+        return { decision: 'behave' };
+    }
+
+    public async getOrBuildSnapshot(
+        rootUri: vscode.Uri,
+        explicitFramework: 'auto' | 'behave' | 'pytest-bdd' = 'auto',
+        token?: vscode.CancellationToken
+    ): Promise<PytestBddProjectIntelligenceSnapshot | undefined> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const rootCanonical = ResourceIdentity.getCanonicalUriString(rootUri);
+        const cached = this.snapshotsByRoot.get(rootCanonical);
+        if (cached && cached.explicitFramework === explicitFramework) {
+            return cached;
+        }
+
+        const inFlight = this.inFlightByRoot.get(rootCanonical);
+        if (inFlight) {
+            const res = await inFlight;
+            if (res && res.explicitFramework === explicitFramework) {
+                return res;
+            }
+        }
+
+        const expectedGen = this.generationByRoot.get(rootCanonical) ?? 0;
+        const buildPromise = this.buildSnapshot(rootUri, rootCanonical, explicitFramework, expectedGen, token);
+        this.inFlightByRoot.set(rootCanonical, buildPromise);
+        try {
+            const snapshot = await buildPromise;
+            if (
+                snapshot &&
+                !this.disposed &&
+                (this.generationByRoot.get(rootCanonical) ?? 0) === expectedGen
+            ) {
+                this.snapshotsByRoot.set(rootCanonical, snapshot);
+            }
+            return snapshot;
+        } finally {
+            if (this.inFlightByRoot.get(rootCanonical) === buildPromise) {
+                this.inFlightByRoot.delete(rootCanonical);
+            }
+        }
+    }
+
+    private async buildSnapshot(
+        rootUri: vscode.Uri,
+        rootCanonical: string,
+        explicitFramework: 'auto' | 'behave' | 'pytest-bdd',
+        generation: number,
+        token?: vscode.CancellationToken
+    ): Promise<PytestBddProjectIntelligenceSnapshot | undefined> {
+        const rootFsPath = rootUri.fsPath;
+        const openDocs = buildOpenDocumentLookup();
+
+        let candidateRelPaths: string[] = [];
+        const scopeSnap = this.discoveryService?.getProjectSnapshot(rootUri);
+        if (scopeSnap && scopeSnap.initialized) {
+            const allUris = [
+                ...scopeSnap.features,
+                ...scopeSnap.conftests,
+                ...scopeSnap.pythonModules,
+                ...scopeSnap.configFiles
+            ];
+            for (const u of allUris) {
+                const rel = normalizePosixRel(rootFsPath, u.fsPath);
+                if (rel) {
+                    candidateRelPaths.push(rel);
+                }
+            }
+            candidateRelPaths = Array.from(new Set(candidateRelPaths)).sort();
+        } else {
+            candidateRelPaths = await scanProjectFilesAsync(rootFsPath);
+        }
+
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const readRelText = async (rel: string): Promise<string | undefined> => {
+            const fullPath = path.join(rootFsPath, rel);
+            const canonical = ResourceIdentity.getCanonicalUriString(vscode.Uri.file(fullPath));
+            const openBuf = openDocs.get(canonical);
+            if (openBuf !== undefined) {
+                return openBuf;
+            }
+            const res = await readTextFileAsync(fullPath);
+            return res.ok ? res.value : undefined;
+        };
+
+        // 1. Static pytest-bdd detection (zero execution)
+        const pytestReport = await detectPytestBddStatically(
+            {
+                workspaceRootCanonicalUri: rootCanonical,
+                workspaceRootPath: rootFsPath,
+                fileScheme: rootUri.scheme,
+                candidateRelativePaths: candidateRelPaths,
+                explicitFrameworkOverride: explicitFramework === 'pytest-bdd' ? 'pytest-bdd' : undefined
+            },
+            {
+                readFile: async rel => {
+                    const text = await readRelText(rel);
+                    if (text !== undefined) {
+                        return { ok: true, content: text };
+                    }
+                    return { ok: false, kind: 'missing' };
+                }
+            }
+        );
+
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const hasPytestBddEvidence =
+            explicitFramework === 'pytest-bdd' || Boolean(pytestReport?.detected);
+
+        // Fast exit for pure Behave projects when `auto` detects zero pytest-bdd evidence
+        if (!hasPytestBddEvidence) {
+            const emptyGraph = buildPytestBddBindingGraph({
+                projectRootUri: rootCanonical,
+                features: [],
+                modules: []
+            });
+            const emptyIndex = buildPytestBddVisibilityIndex({
+                projectRootUri: rootCanonical,
+                modules: []
+            });
+            return Object.freeze({
+                projectRootUri: rootUri,
+                projectRootCanonicalUri: rootCanonical,
+                generation,
+                explicitFramework,
+                bindingGraph: emptyGraph,
+                visibilityIndex: emptyIndex,
+                projectDescriptor: Object.freeze({
+                    projectRootCanonicalUri: rootCanonical,
+                    explicitFramework: explicitFramework === 'auto' ? undefined : explicitFramework
+                }),
+                featureAstByCanonicalUri: new Map(),
+                featureUriByCanonicalUri: new Map(),
+                moduleUriByCanonicalUri: new Map(),
+                hasPytestBddEvidence: false,
+                hasBehaveEvidence: false
+            });
+        }
+
+        // 2. Read config, feature, and Python files asynchronously
+        const configFiles: PytestBddConfigFileInput[] = [];
+        const features: PytestBddFeatureInput[] = [];
+        const modules: PytestBddModuleInput[] = [];
+        const featureAstByCanonicalUri = new Map<string, GherkinDocument>();
+        const featureUriByCanonicalUri = new Map<string, vscode.Uri>();
+        const moduleUriByCanonicalUri = new Map<string, vscode.Uri>();
+
+        let hasBehaveEvidence = false;
+        const behaveReasons: string[] = [];
+
+        for (const rel of candidateRelPaths) {
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
+            const lower = rel.toLowerCase();
+            const base = path.posix.basename(lower);
+
+            if (BEHAVE_CONFIG_FILENAMES.has(base)) {
+                hasBehaveEvidence = true;
+                behaveReasons.push(`Found Behave configuration file '${rel}'.`);
+                continue;
+            }
+
+            if (PYTEST_CONFIG_FILENAMES.has(base)) {
+                const content = await readRelText(rel);
+                if (content !== undefined) {
+                    configFiles.push({ fileName: rel, content });
+                }
+                continue;
+            }
+
+            if (lower.endsWith('.feature')) {
+                const text = await readRelText(rel);
+                if (text === undefined) {
+                    continue;
+                }
+                const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
+                const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
+                const parsed = await parseGherkin(text);
+                let scenarios: readonly ExtractedFeatureScenarioIdentities[] = [];
+                if (parsed.document) {
+                    featureAstByCanonicalUri.set(canonical, parsed.document);
+                    scenarios = extractFeatureIdentitiesFromGherkinDocument(canonical, parsed.document);
+                }
+                featureUriByCanonicalUri.set(canonical, fileUri);
+                features.push({
+                    uri: canonical,
+                    relativePath: rel,
+                    scenarios
+                });
+                continue;
+            }
+
+            if (lower.endsWith('.py')) {
+                const source = await readRelText(rel);
+                if (source === undefined) {
+                    continue;
+                }
+                if (base === 'environment.py' && (lower.includes('/features/') || lower.startsWith('features/'))) {
+                    hasBehaveEvidence = true;
+                    behaveReasons.push(`Found Behave environment file '${rel}'.`);
+                } else if (hasStaticBehaveImport(source)) {
+                    hasBehaveEvidence = true;
+                    behaveReasons.push(`Found static 'behave' import in '${rel}'.`);
+                }
+
+                const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
+                const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
+                moduleUriByCanonicalUri.set(canonical, fileUri);
+                modules.push({
+                    uri: canonical,
+                    relativePath: rel,
+                    source
+                });
+            }
+        }
+
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootCanonical,
+            configFiles,
+            features,
+            modules
+        });
+
+        const visibilityIndex = buildPytestBddVisibilityIndex({
+            projectRootUri: rootCanonical,
+            modules,
+            allowOutlinePlaceholders: true
+        });
+
+        const staticEvidence: FrameworkOperationResult<ProjectDetectionEvidence>[] = [];
+        if (pytestReport) {
+            staticEvidence.push(okResult('pytest-bdd', toProjectDetectionEvidence(pytestReport)));
+        }
+        if (hasBehaveEvidence) {
+            staticEvidence.push(
+                okResult('behave', {
+                    frameworkId: 'behave',
+                    detected: true,
+                    confidence: 'high' as const,
+                    reasons: behaveReasons
+                })
+            );
+        }
+
+        const projectDescriptor: FrameworkProjectDescriptor = Object.freeze({
+            projectRootCanonicalUri: rootCanonical,
+            explicitFramework: explicitFramework === 'auto' ? undefined : explicitFramework,
+            staticEvidence: Object.freeze(staticEvidence),
+            featureBindings: toFeatureFrameworkBindings(bindingGraph)
+        });
+
+        return Object.freeze({
+            projectRootUri: rootUri,
+            projectRootCanonicalUri: rootCanonical,
+            generation,
+            explicitFramework,
+            bindingGraph,
+            visibilityIndex,
+            projectDescriptor,
+            featureAstByCanonicalUri,
+            featureUriByCanonicalUri,
+            moduleUriByCanonicalUri,
+            hasPytestBddEvidence,
+            hasBehaveEvidence
+        });
+    }
+
+    /**
+     * Resolves the binding state and module visibility scope(s) at `zeroBasedLine`
+     * of a `.feature` document.
+     */
+    public async resolveContextForFeatureLine(
+        document: vscode.TextDocument,
+        zeroBasedLine: number,
+        snapshot: PytestBddProjectIntelligenceSnapshot
+    ): Promise<PytestBddFeatureLineContext> {
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const featureState = getFeatureBindingState(snapshot.bindingGraph, canonical);
+        const featureRelativePath =
+            featureState?.relativePath ??
+            normalizePosixRel(snapshot.projectRootUri.fsPath, document.uri.fsPath) ??
+            path.basename(document.uri.fsPath);
+
+        let docAst = snapshot.featureAstByCanonicalUri.get(canonical);
+        if (!docAst) {
+            try {
+                const parsed = await astRepository.getAST(document);
+                if (parsed.document) {
+                    docAst = parsed.document;
+                }
+            } catch {
+                // Ignore parse failures while typing
+            }
+        }
+
+        const targetLine1 = zeroBasedLine + 1;
+        let activeScenarioName: string | undefined;
+        let activeScenarioOrdinal: number | undefined;
+        let isOnScenarioHeader = false;
+        let isInBackground = false;
+
+        if (docAst?.feature?.children) {
+            const scenarioOrdinalByScope = new Map<string, number>();
+            const ruleOrdinalByName = new Map<string, number>();
+
+            type BlockInfo = {
+                kind: 'background' | 'scenario';
+                startLine1: number;
+                name?: string;
+                ordinal?: number;
+            };
+            const blocks: BlockInfo[] = [];
+
+            const visitScenario = (sc: any, ruleName: string | undefined, ruleOrd: number) => {
+                const name = String(sc.name ?? '').trim();
+                const key = JSON.stringify([ruleName ?? '', ruleOrd, name]);
+                const ord = scenarioOrdinalByScope.get(key) ?? 0;
+                scenarioOrdinalByScope.set(key, ord + 1);
+                blocks.push({
+                    kind: 'scenario',
+                    startLine1: sc.location?.line ?? 0,
+                    name,
+                    ordinal: ord
+                });
+            };
+
+            for (const child of docAst.feature.children) {
+                if (child.background) {
+                    blocks.push({
+                        kind: 'background',
+                        startLine1: child.background.location?.line ?? 0
+                    });
+                } else if (child.scenario) {
+                    visitScenario(child.scenario, undefined, 0);
+                } else if (child.rule) {
+                    const rName = String(child.rule.name ?? '').trim();
+                    const rOrd = ruleOrdinalByName.get(rName) ?? 0;
+                    ruleOrdinalByName.set(rName, rOrd + 1);
+                    for (const rc of child.rule.children ?? []) {
+                        if (rc.background) {
+                            blocks.push({
+                                kind: 'background',
+                                startLine1: rc.background.location?.line ?? 0
+                            });
+                        } else if (rc.scenario) {
+                            visitScenario(rc.scenario, rName || undefined, rOrd);
+                        }
+                    }
+                }
+            }
+
+            blocks.sort((a, b) => a.startLine1 - b.startLine1);
+            let activeBlock: BlockInfo | undefined;
+            for (const b of blocks) {
+                if (b.startLine1 <= targetLine1) {
+                    activeBlock = b;
+                } else {
+                    break;
+                }
+            }
+
+            if (activeBlock?.kind === 'background') {
+                isInBackground = true;
+            } else if (activeBlock?.kind === 'scenario') {
+                activeScenarioName = activeBlock.name;
+                activeScenarioOrdinal = activeBlock.ordinal;
+                isOnScenarioHeader = activeBlock.startLine1 === targetLine1;
+            }
+        }
+
+        let bindings: readonly PytestBddResolvedScenarioBinding[] = [];
+        if (activeScenarioName !== undefined) {
+            bindings = getScenarioBindings(
+                snapshot.bindingGraph,
+                canonical,
+                activeScenarioName,
+                activeScenarioOrdinal
+            );
+        } else if (isInBackground && featureState) {
+            bindings = featureState.bindings;
+        } else if (featureState) {
+            bindings = featureState.bindings;
+        }
+
+        const uniqueModuleUris = Array.from(new Set(bindings.map(b => b.moduleCanonicalUri)));
+        const scopes = uniqueModuleUris.map(modUri =>
+            resolveModuleVisibilityScope(snapshot.visibilityIndex, modUri)
+        );
+
+        let bindingState: 'bound' | 'unbound' | 'dynamic_possible' = 'unbound';
+        if (bindings.length > 0) {
+            bindingState = 'bound';
+        } else if (snapshot.bindingGraph.hasDynamicBindings) {
+            bindingState = 'dynamic_possible';
+        }
+
+        return Object.freeze({
+            bindingState,
+            featureRelativePath,
+            ...(activeScenarioName !== undefined ? { scenarioName: activeScenarioName } : {}),
+            ...(activeScenarioOrdinal !== undefined ? { scenarioOrdinal: activeScenarioOrdinal } : {}),
+            isOnScenarioHeader,
+            isInBackground,
+            bindings: Object.freeze(bindings),
+            scopes: Object.freeze(scopes)
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Completion Provider Routing
+    // -----------------------------------------------------------------------
+
+    public async provideCompletions(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        semanticType: 'given' | 'when' | 'then' | 'step',
+        typedText: string,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.CompletionItem[]> {
+        if (token?.isCancellationRequested) {
+            return [];
+        }
+
+        const lineCtx = await this.resolveContextForFeatureLine(document, position.line, snapshot);
+        if (token?.isCancellationRequested) {
+            return [];
+        }
+
+        const targetKeyword: 'given' | 'when' | 'then' =
+            semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
+
+        const candidateSteps: PytestBddScopedStepDefinition[] = [];
+        const isUnboundFallback = lineCtx.scopes.length === 0;
+
+        if (lineCtx.scopes.length > 0) {
+            for (const scope of lineCtx.scopes) {
+                candidateSteps.push(...scope.visibleSteps);
+            }
+        } else {
+            // Unbound feature authoring fallback: offer steps across project modules, clearly labeled
+            for (const mod of Object.values(snapshot.visibilityIndex.modulesByUri)) {
+                const modScope = resolveModuleVisibilityScope(snapshot.visibilityIndex, mod.canonicalUri);
+                candidateSteps.push(...modScope.visibleSteps);
+            }
+        }
+
+        const typedLower = typedText.trim().toLowerCase();
+        const itemsByKey = new Map<
+            string,
+            {
+                readonly item: vscode.CompletionItem;
+                readonly tierRank: number;
+                readonly matchScore: number;
+                readonly label: string;
+            }
+        >();
+
+        for (const scopedDef of candidateSteps) {
+            if (token?.isCancellationRequested) {
+                return [];
+            }
+            const dec = scopedDef.compiled.decorator;
+            if (semanticType !== 'step' && !isPytestBddKeywordCompatible(dec.type, targetKeyword)) {
+                continue;
+            }
+
+            let label = dec.pattern;
+            let insertText: string | vscode.SnippetString = dec.pattern;
+            let badge = dec.parserKind as string;
+
+            if (dec.evaluationStatus === 'custom_parser') {
+                badge = `custom: ${dec.customParserName || 'unknown'}`;
+                label = dec.pattern;
+                insertText = dec.pattern;
+            } else if (dec.evaluationStatus === 'dynamic') {
+                badge = 'dynamic';
+                label = dec.pattern;
+                insertText = dec.pattern;
+            } else if (dec.parserKind === 'literal') {
+                // Default literal parser preserves `{raw_braces}` verbatim!
+                label = dec.pattern;
+                insertText = dec.pattern;
+            } else if (dec.parserKind === 're') {
+                const built = buildRegexSnippetAndLabelLocal(dec.pattern);
+                label = built.label;
+                insertText = built.snippet;
+            } else {
+                const built = buildParseSnippetAndLabelLocal(dec.pattern);
+                label = built.label;
+                insertText = built.snippet;
+            }
+
+            const labelLower = label.toLowerCase();
+            let matchScore = 2;
+            if (!typedLower) {
+                matchScore = 1;
+            } else if (labelLower.startsWith(typedLower)) {
+                matchScore = 0;
+            } else if (labelLower.includes(typedLower)) {
+                matchScore = 1;
+            } else {
+                matchScore = 3;
+            }
+
+            const dedupeKey = `${label}::${dec.type}::${dec.parserKind}`;
+            const existing = itemsByKey.get(dedupeKey);
+            if (existing && existing.tierRank <= scopedDef.tierRank) {
+                continue;
+            }
+
+            let kind = vscode.CompletionItemKind.Function;
+            if (dec.type === 'given') kind = vscode.CompletionItemKind.Event;
+            else if (dec.type === 'when') kind = vscode.CompletionItemKind.Method;
+            else if (dec.type === 'then') kind = vscode.CompletionItemKind.Value;
+
+            const item = new vscode.CompletionItem(label, kind);
+            item.insertText = insertText;
+            const unboundSuffix = isUnboundFallback
+                ? lineCtx.bindingState === 'dynamic_possible'
+                    ? ' · dynamic binding'
+                    : ' · unbound feature'
+                : '';
+            item.detail = `(pytest-bdd · ${badge}) @${dec.type} — ${scopedDef.sourceRelativePath}${unboundSuffix}`;
+
+            const docMd = new vscode.MarkdownString();
+            docMd.appendCodeblock(formatPytestBddDecoratorPreview(dec), 'python');
+            if (dec.documentation) {
+                docMd.appendMarkdown(`\n\n${dec.documentation}`);
+            }
+            if (dec.evaluationStatus === 'custom_parser' || dec.evaluationStatus === 'dynamic') {
+                docMd.appendMarkdown(
+                    `\n\n> ℹ️ This definition uses a **${badge}** parser/expression and cannot be statically verified.`
+                );
+            }
+            item.documentation = docMd;
+
+            const rankStr = String(scopedDef.tierRank).padStart(3, '0');
+            item.sortText = `${matchScore}_${rankStr}_${labelLower}`;
+
+            itemsByKey.set(dedupeKey, {
+                item,
+                tierRank: scopedDef.tierRank,
+                matchScore,
+                label
+            });
+        }
+
+        const sorted = Array.from(itemsByKey.values()).sort((a, b) =>
+            (a.item.sortText ?? '').localeCompare(b.item.sortText ?? '')
+        );
+        return sorted.map(e => e.item);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Hover Provider Routing
+    // -----------------------------------------------------------------------
+
+    public async provideHover(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.Hover | undefined> {
+        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+            return undefined;
+        }
+
+        const lineCtx = await this.resolveContextForFeatureLine(document, position.line, snapshot);
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        // Hover on Scenario / Scenario Outline header -> show pytest-bdd binding info
+        if (lineCtx.isOnScenarioHeader) {
+            const md = new vscode.MarkdownString();
+            md.supportThemeIcons = true;
+            if (lineCtx.bindings.length > 0) {
+                md.appendMarkdown(`$(link) **pytest-bdd Bound Scenario** (\`${lineCtx.scenarioName}\`)\n\n`);
+                for (const b of lineCtx.bindings) {
+                    const modUri =
+                        snapshot.moduleUriByCanonicalUri.get(b.moduleCanonicalUri) ??
+                        vscode.Uri.parse(b.moduleCanonicalUri);
+                    const line1 = b.navigationRange.startLine + 1;
+                    const link = SourceLocationPresenter.formatMarkdownLink(modUri, line1);
+                    const label = b.functionName
+                        ? `\`@scenario\` **${b.functionName}**`
+                        : `\`scenarios()\` bulk binding`;
+                    md.appendMarkdown(`- ${label} — ${link}\n`);
+                }
+            } else if (lineCtx.bindingState === 'dynamic_possible') {
+                md.appendMarkdown(
+                    `$(info) **pytest-bdd Binding Uncertain:** Scenario \`${lineCtx.scenarioName}\` has no static \`@scenario\` / \`scenarios()\` binding, but dynamic binding declarations exist in this project (requires trusted pytest collection).`
+                );
+            } else {
+                md.appendMarkdown(
+                    `$(warning) **pytest-bdd Unbound Scenario:** \`${lineCtx.scenarioName}\` is not statically bound by any \`@scenario(...)\` decorator or \`scenarios(...)\` call in this project.`
+                );
+            }
+            return new vscode.Hover(md, document.lineAt(position.line).range);
+        }
+
+        const rawLine = document.lineAt(position.line).text;
+        const dialect = dialectService.getDialect(document);
+        const match = rawLine.match(dialectService.getStepRegex(dialect));
+        if (!match) {
+            return undefined;
+        }
+
+        const stepText = match[2].trim();
+        if (!stepText) {
+            return undefined;
+        }
+
+        const kwIdx = rawLine.indexOf(match[1]);
+        const searchFrom = kwIdx >= 0 ? kwIdx + match[1].length : 0;
+        const textIdx = rawLine.indexOf(stepText, searchFrom);
+        const stepRange =
+            textIdx >= 0
+                ? new vscode.Range(position.line, textIdx, position.line, textIdx + stepText.length)
+                : new vscode.Range(position.line, 0, position.line, rawLine.length);
+
+        const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+        const effKw: 'given' | 'when' | 'then' =
+            semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
+
+        if (lineCtx.scopes.length === 0) {
+            const md = new vscode.MarkdownString();
+            md.supportThemeIcons = true;
+            if (lineCtx.bindingState === 'dynamic_possible') {
+                md.appendMarkdown(
+                    `$(info) **pytest-bdd Step Uncertain (Dynamic Binding):** Feature \`${lineCtx.featureRelativePath}\` has no static binding, and dynamic \`@scenario\` / \`scenarios()\` declarations exist in this project.`
+                );
+            } else {
+                md.appendMarkdown(
+                    `$(info) **pytest-bdd Unbound Feature:** Feature \`${lineCtx.featureRelativePath}\` is not bound to any Python test module, so step visibility scope cannot be resolved statically.`
+                );
+            }
+            return new vscode.Hover(md, stepRange);
+        }
+
+        const resolutions = lineCtx.scopes.map(scope => resolveStepInScope(scope, effKw, stepText));
+        const resolvedMatches = resolutions.flatMap(r => r.matches);
+        const shadowedMatches = resolutions.flatMap(r => r.shadowedMatches);
+        const isAmbiguous = resolutions.some(r => r.status === 'ambiguous');
+        const isUncertain = resolvedMatches.length === 0 && resolutions.some(r => r.status === 'uncertain');
+
+        if (resolvedMatches.length === 0 && !isUncertain) {
+            return undefined;
+        }
+
+        const md = new vscode.MarkdownString();
+        md.supportThemeIcons = true;
+
+        if (isUncertain) {
+            const reasons = Array.from(new Set(resolutions.flatMap(r => r.reasons)));
+            md.appendMarkdown(`$(info) **pytest-bdd Step Match Uncertain:** \`${stepText}\`\n\n`);
+            for (const reason of reasons.slice(0, 5)) {
+                md.appendMarkdown(`- ${reason}\n`);
+            }
+            return new vscode.Hover(md, stepRange);
+        }
+
+        if (isAmbiguous) {
+            md.appendMarkdown(
+                `> ⚠️ **Ambiguous pytest-bdd Step:** Matches **${resolvedMatches.length}** overlapping definitions at the same visibility tier.\n\n`
+            );
+        }
+
+        const seenDefs = new Set<string>();
+        let printedCount = 0;
+        for (const m of resolvedMatches) {
+            const dec = m.definition.compiled.decorator;
+            const defKey = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
+            if (seenDefs.has(defKey)) {
+                continue;
+            }
+            seenDefs.add(defKey);
+            if (printedCount > 0) {
+                md.appendMarkdown(`\n\n---\n\n`);
+            }
+            printedCount++;
+
+            const modUri =
+                snapshot.moduleUriByCanonicalUri.get(m.definition.sourceModuleCanonicalUri) ??
+                vscode.Uri.parse(m.definition.sourceModuleCanonicalUri);
+            const line1 = dec.decoratorRange.startLine + 1;
+            const link = SourceLocationPresenter.formatMarkdownLink(modUri, line1);
+            const icon =
+                dec.type === 'given'
+                    ? 'symbol-event'
+                    : dec.type === 'when'
+                        ? 'symbol-method'
+                        : dec.type === 'then'
+                            ? 'symbol-constant'
+                            : 'symbol-function';
+
+            md.appendMarkdown(
+                `$(${icon}) **${dec.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${link} &nbsp;•&nbsp; $(gear) \`pytest-bdd · ${dec.parserKind}\` (${m.definition.origin})\n\n`
+            );
+            md.appendCodeblock(formatPytestBddDecoratorPreview(dec), 'python');
+
+            if (dec.targetFixture) {
+                md.appendMarkdown(`\n$(plug) **Provides fixture:** \`${dec.targetFixture}\`\n`);
+            }
+            if (m.hasOpaqueExtraTypes) {
+                md.appendMarkdown(
+                    `\n> ℹ️ **Unverified \`extra_types\`:** \`${m.definition.compiled.opaqueExtraTypes.join('`, `')}\` matched permissively.\n`
+                );
+            }
+            const invalidConvs = m.converterChecks.filter(c => c.status === 'invalid_value');
+            if (invalidConvs.length > 0) {
+                for (const ic of invalidConvs) {
+                    md.appendMarkdown(`\n> ⚠️ **Converter mismatch:** ${ic.message}\n`);
+                }
+            }
+            if (dec.documentation) {
+                md.appendMarkdown(`\n\n`);
+                md.appendCodeblock(dec.documentation, 'text');
+            }
+        }
+
+        if (shadowedMatches.length > 0) {
+            md.appendMarkdown(`\n\n---\n\n_Shadows ${shadowedMatches.length} ancestor definition(s):_ `);
+            md.appendMarkdown(
+                shadowedMatches
+                    .map(s => `\`${s.definition.sourceRelativePath}:${s.definition.compiled.decorator.decoratorRange.startLine + 1}\``)
+                    .join(', ')
+            );
+        }
+
+        return new vscode.Hover(md, stepRange);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Go to Definition Routing
+    // -----------------------------------------------------------------------
+
+    public async provideDefinition(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.Location[] | null> {
+        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+            return null;
+        }
+
+        const lineCtx = await this.resolveContextForFeatureLine(document, position.line, snapshot);
+        if (token?.isCancellationRequested) {
+            return null;
+        }
+
+        // Go to Definition on Scenario / Scenario Outline header -> Python @scenario function or scenarios() call
+        if (lineCtx.isOnScenarioHeader && lineCtx.bindings.length > 0) {
+            return lineCtx.bindings.map(b => {
+                const modUri =
+                    snapshot.moduleUriByCanonicalUri.get(b.moduleCanonicalUri) ??
+                    vscode.Uri.parse(b.moduleCanonicalUri);
+                return new vscode.Location(modUri, spanToVsCodeRange(b.navigationRange));
+            });
+        }
+
+        const rawLine = document.lineAt(position.line).text;
+        const dialect = dialectService.getDialect(document);
+        const match = rawLine.match(dialectService.getStepRegex(dialect));
+        if (!match) {
+            return null;
+        }
+
+        const stepText = match[2].trim();
+        if (!stepText || lineCtx.scopes.length === 0) {
+            return null;
+        }
+
+        const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+        const effKw: 'given' | 'when' | 'then' =
+            semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
+
+        const locations: vscode.Location[] = [];
+        const seen = new Set<string>();
+
+        for (const scope of lineCtx.scopes) {
+            const res = resolveStepInScope(scope, effKw, stepText);
+            for (const m of res.matches) {
+                const dec = m.definition.compiled.decorator;
+                const key = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
+                if (seen.has(key)) {
+                    continue;
+                }
+                seen.add(key);
+                const modUri =
+                    snapshot.moduleUriByCanonicalUri.get(m.definition.sourceModuleCanonicalUri) ??
+                    vscode.Uri.parse(m.definition.sourceModuleCanonicalUri);
+                locations.push(new vscode.Location(modUri, spanToVsCodeRange(dec.decoratorRange)));
+            }
+        }
+
+        return locations.length > 0 ? locations : null;
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Find References Routing (both `.py` and `.feature`)
+    // -----------------------------------------------------------------------
+
+    public async provideReferences(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        context: vscode.ReferenceContext,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.Location[] | null> {
+        if (token?.isCancellationRequested) {
+            return null;
+        }
+
+        const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
+        const targetDefKeys = new Set<string>();
+        const targetDeclLocations: vscode.Location[] = [];
+
+        if (isPython) {
+            const modCanonical = ResourceIdentity.getCanonicalUriString(document.uri);
+            const indexedMod = snapshot.visibilityIndex.modulesByUri[modCanonical];
+            if (!indexedMod) {
+                return null;
+            }
+            for (const compiled of indexedMod.compiledSteps) {
+                const dec = compiled.decorator;
+                const decRange = spanToVsCodeRange(dec.decoratorRange);
+                const fnRange = dec.functionRange ? spanToVsCodeRange(dec.functionRange) : undefined;
+                if (decRange.contains(position) || (fnRange && fnRange.contains(position))) {
+                    const key = `${modCanonical}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
+                    targetDefKeys.add(key);
+                    targetDeclLocations.push(new vscode.Location(document.uri, decRange));
+                }
+            }
+        } else {
+            const lineCtx = await this.resolveContextForFeatureLine(document, position.line, snapshot);
+            if (token?.isCancellationRequested) {
+                return null;
+            }
+            const rawLine = document.lineAt(position.line).text;
+            const dialect = dialectService.getDialect(document);
+            const match = rawLine.match(dialectService.getStepRegex(dialect));
+            if (!match || lineCtx.scopes.length === 0) {
+                return null;
+            }
+            const stepText = match[2].trim();
+            const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+            const effKw: 'given' | 'when' | 'then' =
+                semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
+
+            for (const scope of lineCtx.scopes) {
+                const res = resolveStepInScope(scope, effKw, stepText);
+                for (const m of res.matches) {
+                    const dec = m.definition.compiled.decorator;
+                    const key = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
+                    if (!targetDefKeys.has(key)) {
+                        targetDefKeys.add(key);
+                        const modUri =
+                            snapshot.moduleUriByCanonicalUri.get(m.definition.sourceModuleCanonicalUri) ??
+                            vscode.Uri.parse(m.definition.sourceModuleCanonicalUri);
+                        targetDeclLocations.push(
+                            new vscode.Location(modUri, spanToVsCodeRange(dec.decoratorRange))
+                        );
+                    }
+                }
+            }
+        }
+
+        if (targetDefKeys.size === 0 || token?.isCancellationRequested) {
+            return null;
+        }
+
+        const locations: vscode.Location[] = [];
+        const seenLocs = new Set<string>();
+        const addLoc = (uri: vscode.Uri, range: vscode.Range) => {
+            const k = `${ResourceIdentity.getCanonicalUriString(uri)}:${range.start.line}:${range.start.character}:${range.end.line}:${range.end.character}`;
+            if (!seenLocs.has(k)) {
+                seenLocs.add(k);
+                locations.push(new vscode.Location(uri, range));
+            }
+        };
+
+        if (context.includeDeclaration) {
+            for (const declLoc of targetDeclLocations) {
+                addLoc(declLoc.uri, declLoc.range);
+            }
+        }
+
+        // Scan all bound features in the same project and match steps strictly within each bound scope
+        const scopeCache = new Map<string, PytestBddModuleVisibilityScope>();
+        const getScope = (modCanonical: string): PytestBddModuleVisibilityScope => {
+            let s = scopeCache.get(modCanonical);
+            if (!s) {
+                s = resolveModuleVisibilityScope(snapshot.visibilityIndex, modCanonical);
+                scopeCache.set(modCanonical, s);
+            }
+            return s;
+        };
+
+        for (const [featureCanonical, featureState] of Object.entries(snapshot.bindingGraph.featuresByUri)) {
+            if (token?.isCancellationRequested) {
+                return null;
+            }
+            if (!featureState.runnable) {
+                continue;
+            }
+            const docAst = snapshot.featureAstByCanonicalUri.get(featureCanonical);
+            const featureUri = snapshot.featureUriByCanonicalUri.get(featureCanonical);
+            if (!docAst?.feature || !featureUri) {
+                continue;
+            }
+
+            const checkStepsAgainstScopes = (
+                rawSteps: readonly Step[],
+                scopes: readonly PytestBddModuleVisibilityScope[]
+            ) => {
+                const effSteps = resolveEffectiveGherkinStepKeywords(
+                    rawSteps.map(s => ({ keyword: s.keyword, text: s.text, keywordType: s.keywordType }))
+                );
+                for (let idx = 0; idx < rawSteps.length; idx++) {
+                    const step = rawSteps[idx];
+                    const eff = effSteps[idx];
+                    for (const scope of scopes) {
+                        const res = resolveStepInScope(scope, eff.effectiveKeyword, eff.text.trim());
+                        const hits = res.matches.some(m => {
+                            const d = m.definition.compiled.decorator;
+                            const k = `${m.definition.sourceModuleCanonicalUri}:${d.decoratorRange.startLine}:${d.decoratorRange.startCol}`;
+                            return targetDefKeys.has(k);
+                        });
+                        if (hits) {
+                            const line0 = Math.max(0, step.location.line - 1);
+                            const col0 = Math.max(0, (step.location.column ?? 1) - 1);
+                            addLoc(
+                                featureUri,
+                                new vscode.Range(line0, col0, line0, col0 + step.keyword.length + step.text.length)
+                            );
+                            break;
+                        }
+                    }
+                }
+            };
+
+            const featureScopes = featureState.boundModuleUris.map(getScope);
+            const scenarioOrdByScope = new Map<string, number>();
+            const ruleOrdByName = new Map<string, number>();
+
+            const visitScenario = (sc: any, ruleName: string | undefined, ruleOrd: number) => {
+                const name = String(sc.name ?? '').trim();
+                const ordKey = JSON.stringify([ruleName ?? '', ruleOrd, name]);
+                const ord = scenarioOrdByScope.get(ordKey) ?? 0;
+                scenarioOrdByScope.set(ordKey, ord + 1);
+
+                const scBindings = getScenarioBindings(snapshot.bindingGraph, featureCanonical, name, ord);
+                if (scBindings.length === 0) {
+                    return;
+                }
+                const scScopes = Array.from(new Set(scBindings.map(b => b.moduleCanonicalUri))).map(getScope);
+                checkStepsAgainstScopes(sc.steps ?? [], scScopes);
+            };
+
+            for (const child of docAst.feature.children ?? []) {
+                if (child.background) {
+                    checkStepsAgainstScopes(child.background.steps ?? [], featureScopes);
+                } else if (child.scenario) {
+                    visitScenario(child.scenario, undefined, 0);
+                } else if (child.rule) {
+                    const rName = String(child.rule.name ?? '').trim();
+                    const rOrd = ruleOrdByName.get(rName) ?? 0;
+                    ruleOrdByName.set(rName, rOrd + 1);
+                    for (const rc of child.rule.children ?? []) {
+                        if (rc.background) {
+                            checkStepsAgainstScopes(rc.background.steps ?? [], featureScopes);
+                        } else if (rc.scenario) {
+                            visitScenario(rc.scenario, rName || undefined, rOrd);
+                        }
+                    }
+                }
+            }
+        }
+
+        return locations;
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Diagnostics / Linter Routing
+    // -----------------------------------------------------------------------
+
+    public async provideStepDiagnostics(
+        document: vscode.TextDocument,
+        gherkinDocument: GherkinDocument,
+        routing: Extract<PytestBddRoutingResult, { decision: 'pytest-bdd' | 'ambiguous' }>,
+        diagnostics: vscode.Diagnostic[],
+        isStale?: () => boolean
+    ): Promise<void> {
+        if (!gherkinDocument.feature || isStale?.()) {
+            return;
+        }
+
+        const featureLine0 = Math.max(0, (gherkinDocument.feature.location?.line ?? 1) - 1);
+        const featureLineRange = document.lineAt(Math.min(featureLine0, Math.max(0, document.lineCount - 1))).range;
+
+        if (routing.decision === 'ambiguous') {
+            const diag = new RuleDiagnostic(
+                featureLineRange,
+                `ℹ️ Ambiguous BDD framework ownership (${routing.candidateFrameworkIds.join(' vs ')}): ${routing.remediation}`,
+                vscode.DiagnosticSeverity.Information,
+                'framework-ownership-ambiguous',
+                document.version
+            );
+            diag.source = 'Gherkin Definition';
+            diagnostics.push(diag);
+            return;
+        }
+
+        const snapshot = routing.snapshot;
+        const featureCanonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const featureState = getFeatureBindingState(snapshot.bindingGraph, featureCanonical);
+
+        // Unbound feature: emit ONE clear informational diagnostic on Feature line, NEVER false undefined-steps
+        if (!featureState || featureState.status === 'unbound') {
+            const isDynamicPossible =
+                featureState?.mayBeBoundDynamically || snapshot.bindingGraph.hasDynamicBindings;
+            const msg = isDynamicPossible
+                ? `ℹ️ pytest-bdd feature '${featureState?.relativePath ?? path.basename(document.uri.fsPath)}' has no static @scenario/scenarios() binding, but dynamic binding declarations exist (requires trusted pytest collection).`
+                : `ℹ️ pytest-bdd feature '${featureState?.relativePath ?? path.basename(document.uri.fsPath)}' is not bound by any @scenario(...) decorator or scenarios(...) call in this project.`;
+            const diag = new RuleDiagnostic(
+                featureLineRange,
+                msg,
+                vscode.DiagnosticSeverity.Information,
+                'pytest-bdd-unbound-feature',
+                document.version
+            );
+            diag.source = 'Gherkin Definition';
+            diagnostics.push(diag);
+            return;
+        }
+
+        const scopeCache = new Map<string, PytestBddModuleVisibilityScope>();
+        const getScope = (modCanonical: string): PytestBddModuleVisibilityScope => {
+            let s = scopeCache.get(modCanonical);
+            if (!s) {
+                s = resolveModuleVisibilityScope(snapshot.visibilityIndex, modCanonical);
+                scopeCache.set(modCanonical, s);
+            }
+            return s;
+        };
+
+        const evaluateStepsInScopes = (
+            rawSteps: readonly Step[],
+            scopes: readonly PytestBddModuleVisibilityScope[],
+            bindings: readonly PytestBddResolvedScenarioBinding[],
+            scenarioNode?: any
+        ) => {
+            const effSteps = resolveEffectiveGherkinStepKeywords(
+                rawSteps.map(s => ({ keyword: s.keyword, text: s.text, keywordType: s.keywordType }))
+            );
+
+            // Prepare Scenario Outline rows (bounded to MAX_OUTLINE_ROWS_PER_STEP)
+            const outlineRows: Array<{ columns: string[]; values: string[]; line?: number }> = [];
+            if (scenarioNode?.examples && Array.isArray(scenarioNode.examples)) {
+                for (const block of scenarioNode.examples) {
+                    const columns = (block.tableHeader?.cells ?? []).map((c: any) => String(c.value ?? ''));
+                    for (const row of block.tableBody ?? []) {
+                        if (outlineRows.length >= MAX_OUTLINE_ROWS_PER_STEP) {
+                            break;
+                        }
+                        outlineRows.push({
+                            columns,
+                            values: (row.cells ?? []).map((c: any) => String(c.value ?? '')),
+                            line: row.location?.line
+                        });
+                    }
+                }
+            }
+
+            const primaryBinding = bindings[0];
+
+            for (let idx = 0; idx < rawSteps.length; idx++) {
+                if (isStale?.()) {
+                    return;
+                }
+                const step = rawSteps[idx];
+                const eff = effSteps[idx];
+                const stepText = step.text.trim();
+                const keyword = step.keyword.trim();
+
+                const line0 = Math.max(0, step.location.line - 1);
+                if (line0 >= document.lineCount) {
+                    continue;
+                }
+                const lineText = document.lineAt(line0).text;
+                let startChar = step.location.column ? Math.max(0, step.location.column - 1) : 0;
+                const textIdx = lineText.indexOf(stepText, startChar);
+                if (textIdx !== -1) {
+                    startChar = textIdx;
+                }
+                const range = new vscode.Range(
+                    line0,
+                    startChar,
+                    line0,
+                    Math.max(startChar + 1, startChar + stepText.length)
+                );
+
+                // Determine texts to evaluate: expanded outline rows if `<placeholder>` + Examples exist, else raw stepText
+                const textsToCheck: Array<{ text: string; rowLine?: number }> =
+                    stepText.includes('<') && outlineRows.length > 0
+                        ? outlineRows.map(r => ({
+                              text: expandStepTextForRow(stepText, r.columns, r.values),
+                              rowLine: r.line
+                          }))
+                        : [{ text: stepText }];
+
+                let resolvedCount = 0;
+                let ambiguousCount = 0;
+                let uncertainCount = 0;
+                let undefinedCount = 0;
+                let firstAmbiguousRes: PytestBddScopedStepResolution | undefined;
+                let firstUncertainRes: PytestBddScopedStepResolution | undefined;
+                let firstInvalidConverterMsg: string | undefined;
+                let firstUndefinedSample: { text: string; rowLine?: number } | undefined;
+
+                for (const candidate of textsToCheck) {
+                    // Evaluate across bound module scopes (typically 1)
+                    const scopeResList = scopes.map(sc =>
+                        resolveStepInScope(sc, eff.effectiveKeyword, candidate.text)
+                    );
+                    const anyAmbiguous = scopeResList.find(r => r.status === 'ambiguous');
+                    const anyUncertain = scopeResList.find(r => r.status === 'uncertain');
+                    const anyUndefined = scopeResList.find(r => r.status === 'undefined');
+
+                    if (anyAmbiguous) {
+                        ambiguousCount++;
+                        if (!firstAmbiguousRes) {
+                            firstAmbiguousRes = anyAmbiguous;
+                        }
+                    } else if (anyUndefined) {
+                        undefinedCount++;
+                        if (!firstUndefinedSample) {
+                            firstUndefinedSample = candidate;
+                        }
+                    } else if (anyUncertain) {
+                        uncertainCount++;
+                        if (!firstUncertainRes) {
+                            firstUncertainRes = anyUncertain;
+                        }
+                    } else {
+                        resolvedCount++;
+                        for (const sr of scopeResList) {
+                            const badConv = sr.winner?.converterChecks.find(c => c.status === 'invalid_value');
+                            if (badConv && !firstInvalidConverterMsg) {
+                                firstInvalidConverterMsg = badConv.message;
+                            }
+                        }
+                    }
+                }
+
+                if (ambiguousCount > 0 && firstAmbiguousRes) {
+                    const patterns = firstAmbiguousRes.matches
+                        .map(m => `'${m.definition.compiled.decorator.pattern}'`)
+                        .join(', ');
+                    const diag = new RuleDiagnostic(
+                        range,
+                        `⚠️ Ambiguous pytest-bdd step: matches multiple definitions at the same visibility tier (${patterns})`,
+                        vscode.DiagnosticSeverity.Warning,
+                        'ambiguous-step',
+                        document.version
+                    );
+                    diag.source = 'Gherkin Definition';
+                    diagnostics.push(diag);
+                } else if (undefinedCount > 0) {
+                    // Check if step exists under a different keyword in scope to offer keyword-change Quick Fix
+                    const otherKeywords: Array<'given' | 'when' | 'then'> = (
+                        ['given', 'when', 'then'] as const
+                    ).filter(k => k !== eff.effectiveKeyword);
+                    const matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
+                    const sampleText = firstUndefinedSample?.text ?? stepText;
+                    for (const okw of otherKeywords) {
+                        const matchedOther = scopes.some(sc => {
+                            const r = resolveStepInScope(sc, okw, sampleText);
+                            return r.status === 'resolved' || r.status === 'ambiguous';
+                        });
+                        if (matchedOther) {
+                            matchingOtherTypes.push(okw);
+                        }
+                    }
+
+                    const definedAs = matchingOtherTypes.map(t => `@${t}`).join(', ');
+                    const msg =
+                        matchingOtherTypes.length > 0
+                            ? `⚠️ Undefined pytest-bdd '${keyword}' step (defined as ${definedAs}): "${stepText}"`
+                            : `⚠️ Undefined pytest-bdd step: "${stepText}"`;
+                    const diag = new RuleDiagnostic(
+                        range,
+                        msg,
+                        vscode.DiagnosticSeverity.Warning,
+                        'undefined-step',
+                        document.version,
+                        {
+                            framework: 'pytest-bdd',
+                            stepText,
+                            stepKeyword: keyword,
+                            effectiveKeyword: eff.effectiveKeyword,
+                            ...(primaryBinding
+                                ? {
+                                      targetModuleUri: primaryBinding.moduleCanonicalUri,
+                                      targetModuleRelativePath: primaryBinding.moduleRelativePath
+                                  }
+                                : {}),
+                            ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
+                        }
+                    );
+                    diag.source = 'Gherkin Definition';
+                    diagnostics.push(diag);
+                } else if (uncertainCount > 0 && firstUncertainRes) {
+                    const summaryReason =
+                        firstUncertainRes.reasons[0] ||
+                        'Step could not be verified statically due to custom parser, dynamic expression, or external pytest plugins.';
+                    const diag = new RuleDiagnostic(
+                        range,
+                        `ℹ️ pytest-bdd step match uncertain for "${stepText}": ${summaryReason}`,
+                        vscode.DiagnosticSeverity.Information,
+                        'unsupported-step-matcher',
+                        document.version
+                    );
+                    diag.source = 'Gherkin Definition';
+                    diagnostics.push(diag);
+                } else if (resolvedCount > 0 && firstInvalidConverterMsg) {
+                    const diag = new RuleDiagnostic(
+                        range,
+                        `⚠️ pytest-bdd converter warning: ${firstInvalidConverterMsg}`,
+                        vscode.DiagnosticSeverity.Warning,
+                        'pytest-bdd-invalid-converter-value',
+                        document.version
+                    );
+                    diag.source = 'Gherkin Definition';
+                    diagnostics.push(diag);
+                }
+            }
+        };
+
+        const featureScopes = featureState.boundModuleUris.map(getScope);
+        const scenarioOrdByScope = new Map<string, number>();
+        const ruleOrdByName = new Map<string, number>();
+
+        const visitScenario = (sc: any, ruleName: string | undefined, ruleOrd: number) => {
+            const name = String(sc.name ?? '').trim();
+            const ordKey = JSON.stringify([ruleName ?? '', ruleOrd, name]);
+            const ord = scenarioOrdByScope.get(ordKey) ?? 0;
+            scenarioOrdByScope.set(ordKey, ord + 1);
+
+            const scBindings = getScenarioBindings(snapshot.bindingGraph, featureCanonical, name, ord);
+            if (scBindings.length === 0) {
+                const scLine0 = Math.max(0, (sc.location?.line ?? 1) - 1);
+                if (scLine0 < document.lineCount) {
+                    const scMsg = snapshot.bindingGraph.hasDynamicBindings
+                        ? `ℹ️ pytest-bdd scenario '${name}' has no static binding, but dynamic binding declarations exist in this project.`
+                        : `ℹ️ pytest-bdd scenario '${name}' is not bound by any @scenario(...) decorator or scenarios(...) call.`;
+                    const diag = new RuleDiagnostic(
+                        document.lineAt(scLine0).range,
+                        scMsg,
+                        vscode.DiagnosticSeverity.Information,
+                        'pytest-bdd-unbound-scenario',
+                        document.version
+                    );
+                    diag.source = 'Gherkin Definition';
+                    diagnostics.push(diag);
+                }
+                return;
+            }
+
+            const scScopes = Array.from(new Set(scBindings.map(b => b.moduleCanonicalUri))).map(getScope);
+            evaluateStepsInScopes(sc.steps ?? [], scScopes, scBindings, sc);
+        };
+
+        for (const child of gherkinDocument.feature.children ?? []) {
+            if (isStale?.()) {
+                return;
+            }
+            if (child.background) {
+                evaluateStepsInScopes(child.background.steps ?? [], featureScopes, featureState.bindings);
+            } else if (child.scenario) {
+                visitScenario(child.scenario, undefined, 0);
+            } else if (child.rule) {
+                const rName = String(child.rule.name ?? '').trim();
+                const rOrd = ruleOrdByName.get(rName) ?? 0;
+                ruleOrdByName.set(rName, rOrd + 1);
+                for (const rc of child.rule.children ?? []) {
+                    if (isStale?.()) {
+                        return;
+                    }
+                    if (rc.background) {
+                        evaluateStepsInScopes(rc.background.steps ?? [], featureScopes, featureState.bindings);
+                    } else if (rc.scenario) {
+                        visitScenario(rc.scenario, rName || undefined, rOrd);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks whether a `TextDocument` or `Uri` can be matched with a quick-fix
+     * target module URI from its cached snapshot.
+     */
+    public resolveModuleUriFromCanonical(
+        canonicalUri: string
+    ): vscode.Uri | undefined {
+        for (const snap of this.snapshotsByRoot.values()) {
+            const found = snap.moduleUriByCanonicalUri.get(canonicalUri);
+            if (found) {
+                return found;
+            }
+        }
+        try {
+            return vscode.Uri.parse(canonicalUri);
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * Helper to verify `matchPytestBddStep` parity directly for diagnostics/tests.
+     */
+    public static matchCompiledDefinition = matchPytestBddStep;
+}

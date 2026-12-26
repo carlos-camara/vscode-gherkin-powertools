@@ -16,6 +16,7 @@ import {
     resolveFeatureStepAtPosition,
     formatDecoratorPreview
 } from './utils/providerStepResolution';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
@@ -60,11 +61,18 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
     private symbolCache: SymbolCache;
     private featureCache: FeatureCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(symbolCache: SymbolCache, featureCache: FeatureCache, environmentIndex?: EnvironmentIndexService) {
+    constructor(
+        symbolCache: SymbolCache,
+        featureCache: FeatureCache,
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.symbolCache = symbolCache;
         this.featureCache = featureCache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideHover(
@@ -155,6 +163,24 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 }
             } catch {
                 // Fall through if AST cannot be parsed
+            }
+        }
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.provideHover(document, position, routing.snapshot, token);
+            }
+            if (routing.decision === 'ambiguous') {
+                const md = new vscode.MarkdownString();
+                md.supportThemeIcons = true;
+                md.appendMarkdown(
+                    `$(info) **Ambiguous BDD Framework Ownership** (${routing.candidateFrameworkIds.join(' vs ')}): ${routing.remediation}`
+                );
+                return new vscode.Hover(md, document.lineAt(position.line).range);
             }
         }
 

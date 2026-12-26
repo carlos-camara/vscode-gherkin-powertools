@@ -15,6 +15,7 @@ import {
     buildFeatureUncertainStepMessage,
     describeUnsupportedMatcher
 } from './unsupportedMatcherDiagnostics';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 const COMMON_PROSE_WORDS = new Set([
     // English articles, prepositions, pronouns, conjunctions, and common prose plurals
@@ -97,19 +98,29 @@ export class GherkinLinter {
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private workspaceGraph?: WorkspaceGraph;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
     private invalidationQueue: Map<string, InvalidationReason> = new Map();
     private flushDebounceTimer?: NodeJS.Timeout;
     private isFlushing = false;
     private suppressionEnginesByRoot: Map<string, SuppressionEngine> = new Map();
 
-    constructor(symbolCache: SymbolCache, private configService: ConfigurationService) {
+    constructor(
+        symbolCache: SymbolCache,
+        private configService: ConfigurationService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.diagnosticCollection = vscode.languages.createDiagnosticCollection('gherkin');
         this.symbolCache = symbolCache;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public setWorkspaceGraph(graph: WorkspaceGraph) {
         this.workspaceGraph = graph;
+    }
+
+    public setPytestBddEditor(editor: PytestBddEditorIntelligenceService) {
+        this.pytestBddEditor = editor;
     }
 
     public setEventBus(eventBus: WorkspaceEventBus) {
@@ -147,7 +158,7 @@ export class GherkinLinter {
                     this.suppressionEnginesByRoot.clear();
                 }
                 this.queueInvalidation({ type: 'configurationChanged', affectsLinter: true });
-            } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
+            } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted' || e.type === 'pytestBddScopeInvalidated') {
                 let affected: vscode.Uri[] | undefined = undefined;
                 if (this.workspaceGraph) {
                     // Correctness-first: if definitions change, any unresolved step might now be resolved,
@@ -685,6 +696,29 @@ export class GherkinLinter {
 
             const blockKeywords = dialectService.getBlockKeywords(dialect);
 
+            const pytestRouting = this.pytestBddEditor
+                ? await this.pytestBddEditor.resolveRoutingForUri(document.uri)
+                : undefined;
+            if (isStale()) {
+                return;
+            }
+            const handledStepsByPytestBdd = Boolean(
+                pytestRouting &&
+                (pytestRouting.decision === 'pytest-bdd' || pytestRouting.decision === 'ambiguous')
+            );
+            if (handledStepsByPytestBdd && this.pytestBddEditor && pytestRouting && pytestRouting.decision !== 'behave') {
+                await this.pytestBddEditor.provideStepDiagnostics(
+                    document,
+                    gherkinDocument,
+                    pytestRouting,
+                    diagnostics,
+                    isStale
+                );
+                if (isStale()) {
+                    return;
+                }
+            }
+
             this.checkDescription(gherkinDocument.feature, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'feature');
             if (gherkinDocument.feature.children) {
                 for (const child of gherkinDocument.feature.children) {
@@ -700,9 +734,11 @@ export class GherkinLinter {
                                 }
                                 const ruleScenario = ruleChild.scenario || ruleChild.background;
                                 if (ruleScenario) {
-                                    await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario, isStale);
-                                    if (isStale()) {
-                                        return;
+                                    if (!handledStepsByPytestBdd) {
+                                        await this.checkSteps(ruleScenario.steps || [], diagnostics, document, ruleChild.scenario, isStale);
+                                        if (isStale()) {
+                                            return;
+                                        }
                                     }
                                     this.checkScenarioExamples(ruleChild.scenario, diagnostics, document);
                                     this.checkDescription(ruleScenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');
@@ -712,9 +748,11 @@ export class GherkinLinter {
                     } else {
                         const scenario = child.scenario || child.background;
                         if (scenario) {
-                            await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario, isStale);
-                            if (isStale()) {
-                                return;
+                            if (!handledStepsByPytestBdd) {
+                                await this.checkSteps(scenario.steps || [], diagnostics, document, child.scenario, isStale);
+                                if (isStale()) {
+                                    return;
+                                }
                             }
                             this.checkScenarioExamples(child.scenario, diagnostics, document);
                             this.checkDescription(scenario, diagnostics, document, allExpectedKeywords, blockKeywords, dialect, 'scenario');

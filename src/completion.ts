@@ -9,6 +9,7 @@ import { unescapePythonStringLiteral } from './stepMatcher';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { SAFE_REGEX_LIMITS, safeRegexTest } from './utils/safeRegex';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 function compareAscii(a: string, b: string): number {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -315,19 +316,22 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
     private contextCache: CompletionContextCache;
     private featureCache?: FeatureCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
     constructor(
         symbolCache: SymbolCache,
         rankingService: CompletionRankingService,
         contextCache: CompletionContextCache,
         featureCache?: FeatureCache,
-        environmentIndex?: EnvironmentIndexService
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
     ) {
         this.symbolCache = symbolCache;
         this.rankingService = rankingService;
         this.contextCache = contextCache;
         this.featureCache = featureCache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideCompletionItems(
@@ -413,6 +417,30 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
 
         // Determine semantic type of the current step
         const semanticType = dialectService.resolveDocumentLineSemanticType(document, position.line);
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token.isCancellationRequested) {
+                return undefined;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                const items = await this.pytestBddEditor.provideCompletions(
+                    document,
+                    position,
+                    semanticType,
+                    typedText,
+                    routing.snapshot,
+                    token
+                );
+                for (const item of items) {
+                    item.range = replaceRange;
+                }
+                return items;
+            }
+            if (routing.decision === 'ambiguous') {
+                return [];
+            }
+        }
 
         let definitions: StepDefinition[];
         let isIncomplete = false;
