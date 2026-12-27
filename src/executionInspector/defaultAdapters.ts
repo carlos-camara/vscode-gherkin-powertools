@@ -3,6 +3,10 @@ import {
     createBehaveExecutionAdapter,
     createBehaveFrameworkAdapter
 } from './behaveAdapter';
+import {
+    PytestBddExecutionAdapterOptions,
+    createPytestBddExecutionAdapter
+} from './pytestBddAdapter';
 import { FrameworkRegistry } from '../frameworks/registry';
 import {
     PytestBddStaticDetectionOptions,
@@ -11,11 +15,16 @@ import {
 
 /**
  * Creates the default `ExecutionAdapterRegistry` backed by the built-in
- * `BehaveExecutionAdapter`. Kept separate from `GherkinTestController` so
- * the controller never depends directly on Behave-specific implementations.
+ * `BehaveExecutionAdapter` fallback with `PytestBddExecutionAdapter` registered
+ * for explicit `pytest-bdd` routing. Kept separate from `GherkinTestController`
+ * so the controller never depends directly on framework-specific implementations.
  */
-export function createDefaultExecutionAdapterRegistry(): ExecutionAdapterRegistry {
-    return new ExecutionAdapterRegistry(createBehaveExecutionAdapter());
+export function createDefaultExecutionAdapterRegistry(
+    pytestBddExecutionOptions?: PytestBddExecutionAdapterOptions
+): ExecutionAdapterRegistry {
+    return new ExecutionAdapterRegistry(createBehaveExecutionAdapter(), [
+        createPytestBddExecutionAdapter(pytestBddExecutionOptions)
+    ]);
 }
 
 /**

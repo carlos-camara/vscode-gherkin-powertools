@@ -2621,17 +2621,52 @@ export class GherkinTestController {
                                 }
                             };
 
+                            const itemFwMeta = this.getTestItemFrameworkMetadata(item);
+                            const findLeafByCollectedNodeId = (
+                                rootNode: vscode.TestItem,
+                                runtimeNodeId: string
+                            ): vscode.TestItem | undefined => {
+                                const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
+                                if (
+                                    isExecutableLeafTestItem(rootNode) &&
+                                    nodeMeta?.collectedNodeIds.includes(runtimeNodeId)
+                                ) {
+                                    return rootNode;
+                                }
+                                for (const [, child] of rootNode.children) {
+                                    const found = findLeafByCollectedNodeId(child, runtimeNodeId);
+                                    if (found) {
+                                        return found;
+                                    }
+                                }
+                                return undefined;
+                            };
+                            const resolveDescriptorForNodeId = (
+                                runtimeNodeId: string
+                            ): ExecutionScenarioDescriptor | undefined => {
+                                const matched = findLeafByCollectedNodeId(item, runtimeNodeId);
+                                return matched ? this.describeExecutableItem(matched) : undefined;
+                            };
+                            const targetProjectRootUri = itemFwMeta?.projectRootCanonicalUri
+                                ? vscode.Uri.parse(itemFwMeta.projectRootCanonicalUri)
+                                : undefined;
+
                             try {
                                 adapterResult = await adapter.runTarget({
                                     runId: invocationRunId,
                                     targetUri: item.uri,
                                     targetLine: line,
+                                    ...(itemFwMeta?.frameworkId === 'pytest-bdd' && itemFwMeta.collectedNodeIds.length > 0
+                                        ? { targetNodeIds: itemFwMeta.collectedNodeIds }
+                                        : {}),
+                                    ...(targetProjectRootUri ? { projectRootUri: targetProjectRootUri } : {}),
                                     workspaceFolder: folder,
                                     configService: this.configService,
                                     additionalArgs: launchAdditionalArgsByItem.get(item),
                                     reservation: itemReservation,
                                     token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
+                                    resolveNodeId: resolveDescriptorForNodeId,
                                     onOutput: (text) => {
                                         capturedOutput += text;
                                         if (!runFinalized && !nativeRunEnded) {

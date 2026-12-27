@@ -224,7 +224,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        const executionAdapters = createDefaultExecutionAdapterRegistry();
+        const executionAdapters = createDefaultExecutionAdapterRegistry({
+            extensionPath: context.extensionPath
+        });
         const testController = new GherkinTestController(
             context,
             configService,
