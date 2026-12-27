@@ -1,0 +1,407 @@
+"""
+Gherkin PowerTools — Trusted pytest-bdd collection reporting plugin.
+
+Loaded explicitly during trusted `python -m pytest --collect-only` invocations via
+`-p vscode_pytest_bdd_collector` with `GHERKIN_POWERTOOLS_COLLECTION_REPORT`
+pointing to a mode-0600 temporary JSON output path.
+
+Design & security invariants:
+- Never executes tests (invoked strictly with `--collect-only`).
+- Separates `pytest-bdd` scenario items from ordinary `pytest` items so plain
+  Python unit tests are counted separately and never listed as BDD scenarios.
+- Supports both `pytest-bdd` 8.x (`__scenario__` attribute) and 9.x+
+  (`pytest_bdd.scenario.scenario_wrapper_template_registry`) safely.
+- Captures exact pytest `nodeid`, custom `callspec.id`, feature path, scenario
+  name, 1-based scenario line, Gherkin outline example parameters, markers,
+  deselected items, and collection errors (e.g., broken `conftest.py`).
+- Never evaluates or dumps arbitrary fixture values; only non-secret outline
+  example keys/values and non-example parameter names are recorded.
+- Marks items with `dynamicMetadataUnresolved: true` whenever feature or
+  scenario metadata cannot be resolved from the collected item.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import sys
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+REPORT_ENV_VAR = "GHERKIN_POWERTOOLS_COLLECTION_REPORT"
+SCHEMA_VERSION = 1
+MAX_DESELECTED_RECORDED = 5000
+
+
+def _safe_pkg_version(name: str) -> Optional[str]:
+    try:
+        return importlib_metadata.version(name)
+    except Exception:
+        return None
+
+
+def _get_pytest_bdd_registry() -> Any:
+    mod = sys.modules.get("pytest_bdd.scenario")
+    if mod is not None:
+        reg = getattr(mod, "scenario_wrapper_template_registry", None)
+        if reg is not None:
+            return reg
+    try:
+        import pytest_bdd.scenario as scenario_mod  # type: ignore
+
+        return getattr(scenario_mod, "scenario_wrapper_template_registry", None)
+    except Exception:
+        return None
+
+
+def _lookup_scenario_on_callable(fn: Any, registry: Any) -> Any:
+    if fn is None:
+        return None
+    candidates = [fn]
+    try:
+        unwrapped = inspect.unwrap(fn)
+        if unwrapped is not fn:
+            candidates.append(unwrapped)
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        sc = getattr(candidate, "__scenario__", None)
+        if sc is not None:
+            return sc
+        if registry is not None:
+            try:
+                reg_sc = registry.get(candidate)
+                if reg_sc is not None:
+                    return reg_sc
+            except TypeError:
+                pass
+            except Exception:
+                pass
+    return None
+
+
+def _extract_bdd_metadata(item: Any, registry: Any) -> Tuple[bool, Any, Optional[Dict[str, str]]]:
+    """
+    Returns `(is_bdd, scenario_obj_or_none, example_params_or_none)`.
+    Ordinary pytest test items return `(False, None, None)`.
+    """
+    scenario = getattr(item, "_pytest_bdd_scenario", None)
+    if scenario is None:
+        fn = getattr(item, "obj", None)
+        if fn is None:
+            fn = getattr(item, "function", None)
+        scenario = _lookup_scenario_on_callable(fn, registry)
+
+    if scenario is None:
+        pyfuncitem = getattr(item, "_pyfuncitem", None)
+        if pyfuncitem is not None:
+            scenario = _lookup_scenario_on_callable(getattr(pyfuncitem, "_obj", None), registry)
+
+    example_params: Optional[Dict[str, str]] = None
+    has_example_marker = False
+    callspec = getattr(item, "callspec", None)
+    params = getattr(callspec, "params", None) if callspec is not None else None
+    if isinstance(params, dict) and "_pytest_bdd_example" in params:
+        has_example_marker = True
+        raw_example = params.get("_pytest_bdd_example")
+        if isinstance(raw_example, dict):
+            example_params = {str(k): str(v) for k, v in raw_example.items()}
+
+    is_bdd = (scenario is not None) or has_example_marker
+    return is_bdd, scenario, example_params
+
+
+def _resolve_abs_path(raw_path: Any, base_dir: Optional[str]) -> Optional[str]:
+    if not raw_path:
+        return None
+    try:
+        p = Path(str(raw_path))
+        if not p.is_absolute() and base_dir:
+            p = Path(base_dir) / p
+        return str(p.resolve())
+    except Exception:
+        try:
+            return os.path.abspath(str(raw_path))
+        except Exception:
+            return str(raw_path)
+
+
+def _extract_marker_info(item: Any) -> Tuple[List[str], Optional[str], Optional[str], Optional[bool]]:
+    marker_names: List[str] = []
+    seen = set()
+    skip_reason: Optional[str] = None
+    xfail_reason: Optional[str] = None
+    xfail_strict: Optional[bool] = None
+
+    iter_markers = getattr(item, "iter_markers", None)
+    if callable(iter_markers):
+        try:
+            for mark in iter_markers():
+                name = str(getattr(mark, "name", "") or "")
+                if name and name not in seen:
+                    seen.add(name)
+                    marker_names.append(name)
+                kwargs = getattr(mark, "kwargs", {}) or {}
+                if name in ("skip", "skipif") and skip_reason is None:
+                    reason = kwargs.get("reason")
+                    if reason is not None:
+                        skip_reason = str(reason)
+                elif name == "xfail" and xfail_reason is None:
+                    reason = kwargs.get("reason")
+                    if reason is not None:
+                        xfail_reason = str(reason)
+                    strict_val = kwargs.get("strict")
+                    if isinstance(strict_val, bool):
+                        xfail_strict = strict_val
+        except Exception:
+            pass
+
+    marker_names.sort()
+    return marker_names, skip_reason, xfail_reason, xfail_strict
+
+
+def _short_error_message(report: Any) -> str:
+    longreprtext = str(getattr(report, "longreprtext", "") or "").strip()
+    if not longreprtext:
+        longreprtext = str(getattr(report, "longrepr", "") or "").strip()
+    if not longreprtext:
+        return f"Collection failed for {getattr(report, 'nodeid', '<unknown>')}"
+    for line in reversed(longreprtext.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("E   "):
+            return stripped[4:].strip()
+    lines = [ln.strip() for ln in longreprtext.splitlines() if ln.strip()]
+    return lines[-1] if lines else longreprtext[:300]
+
+
+try:
+    import pytest as _pytest_mod  # type: ignore
+
+    _trylast_hookimpl = _pytest_mod.hookimpl(trylast=True)
+except Exception:
+    def _trylast_hookimpl(fn: Any) -> Any:
+        return fn
+
+
+class _GherkinPowerToolsCollectionPlugin:
+    def __init__(self, report_path: str) -> None:
+        self.report_path = report_path
+        self.root_path: Optional[str] = None
+        self.ini_path: Optional[str] = None
+        self.pytest_version: Optional[str] = None
+        self.pytest_bdd_version: Optional[str] = None
+        self.bdd_items: List[Dict[str, Any]] = []
+        self.ordinary_pytest_item_count: int = 0
+        self.deselected_bdd_count: int = 0
+        self.deselected_ordinary_count: int = 0
+        self.deselected_bdd_nodeids: List[str] = []
+        self.collection_errors: List[Dict[str, Any]] = []
+        self.warnings: List[str] = []
+        self._report_written: bool = False
+
+    def pytest_configure(self, config: Any) -> None:
+        rootpath = getattr(config, "rootpath", None) or getattr(config, "rootdir", None)
+        if rootpath is not None:
+            self.root_path = str(rootpath)
+        inipath = getattr(config, "inipath", None)
+        if inipath is not None:
+            self.ini_path = str(inipath)
+        try:
+            import pytest  # type: ignore
+
+            self.pytest_version = getattr(pytest, "__version__", None) or _safe_pkg_version("pytest")
+        except Exception:
+            self.pytest_version = _safe_pkg_version("pytest")
+        self.pytest_bdd_version = _safe_pkg_version("pytest-bdd")
+
+    def pytest_collectreport(self, report: Any) -> None:
+        if not getattr(report, "failed", False):
+            return
+        nodeid = str(getattr(report, "nodeid", "") or "")
+        location_raw = getattr(report, "location", None)
+        location: Optional[Dict[str, Any]] = None
+        if isinstance(location_raw, (tuple, list)) and len(location_raw) >= 2:
+            location = {
+                "path": str(location_raw[0]),
+                "line": int(location_raw[1]) if isinstance(location_raw[1], int) else None,
+            }
+        longreprtext = str(getattr(report, "longreprtext", "") or getattr(report, "longrepr", "") or "")
+        self.collection_errors.append(
+            {
+                "nodeid": nodeid,
+                "location": location,
+                "message": _short_error_message(report),
+                "longrepr": longreprtext[:8000],
+            }
+        )
+
+    def pytest_deselected(self, items: List[Any]) -> None:
+        registry = _get_pytest_bdd_registry()
+        for item in items:
+            is_bdd, _sc, _ex = _extract_bdd_metadata(item, registry)
+            if is_bdd:
+                self.deselected_bdd_count += 1
+                if len(self.deselected_bdd_nodeids) < MAX_DESELECTED_RECORDED:
+                    self.deselected_bdd_nodeids.append(str(getattr(item, "nodeid", "")))
+            else:
+                self.deselected_ordinary_count += 1
+
+    @_trylast_hookimpl
+    def pytest_collection_modifyitems(self, session: Any, config: Any, items: List[Any]) -> None:
+        registry = _get_pytest_bdd_registry()
+        collected: List[Dict[str, Any]] = []
+        ordinary_count = 0
+
+        for item in items:
+            is_bdd, scenario, example_params = _extract_bdd_metadata(item, registry)
+            if not is_bdd:
+                ordinary_count += 1
+                continue
+
+            unresolved_reasons: List[str] = []
+            feature = getattr(scenario, "feature", None) if scenario is not None else None
+            raw_feature_filename = getattr(feature, "filename", None) if feature is not None else None
+            feature_rel_path = getattr(feature, "rel_filename", None) if feature is not None else None
+            feature_name = getattr(feature, "name", None) if feature is not None else None
+            feature_path = _resolve_abs_path(raw_feature_filename, self.root_path)
+            if not feature_path:
+                unresolved_reasons.append("feature_path_unavailable")
+
+            scenario_name = getattr(scenario, "name", None) if scenario is not None else None
+            if not isinstance(scenario_name, str) or not scenario_name.strip():
+                scenario_name = None
+                unresolved_reasons.append("scenario_name_unavailable")
+
+            scenario_line_raw = getattr(scenario, "line_number", None) if scenario is not None else None
+            scenario_line: Optional[int] = (
+                int(scenario_line_raw)
+                if isinstance(scenario_line_raw, int) and scenario_line_raw > 0
+                else None
+            )
+            if scenario_line is None:
+                unresolved_reasons.append("scenario_line_unavailable")
+
+            tags_set = set()
+            for tag_source in (
+                getattr(feature, "tags", None) if feature is not None else None,
+                getattr(scenario, "tags", None) if scenario is not None else None,
+            ):
+                if tag_source:
+                    for tag in tag_source:
+                        t_str = str(tag).strip()
+                        if t_str:
+                            tags_set.add(t_str)
+
+            callspec = getattr(item, "callspec", None)
+            callspec_id: Optional[str] = None
+            non_example_param_names: List[str] = []
+            if callspec is not None:
+                raw_id = getattr(callspec, "id", None)
+                if raw_id is not None:
+                    callspec_id = str(raw_id)
+                params = getattr(callspec, "params", None)
+                if isinstance(params, dict):
+                    non_example_param_names = sorted(
+                        str(k) for k in params.keys() if k != "_pytest_bdd_example"
+                    )
+
+            is_outline = bool(
+                (scenario is not None and getattr(scenario, "templated", False))
+                or (example_params is not None)
+            )
+
+            module_raw = getattr(item, "path", None) or getattr(item, "fspath", None)
+            module_path = _resolve_abs_path(module_raw, self.root_path)
+
+            loc_line_0: Optional[int] = None
+            loc_rel_path: Optional[str] = None
+            loc = getattr(item, "location", None)
+            if isinstance(loc, (tuple, list)) and len(loc) >= 2:
+                loc_rel_path = str(loc[0])
+                if isinstance(loc[1], int) and loc[1] >= 0:
+                    loc_line_0 = int(loc[1])
+
+            function_name = str(
+                getattr(item, "originalname", None) or getattr(item, "name", "") or ""
+            )
+
+            markers, skip_reason, xfail_reason, xfail_strict = _extract_marker_info(item)
+
+            collected.append(
+                {
+                    "nodeid": str(getattr(item, "nodeid", "")),
+                    "modulePath": module_path,
+                    "moduleRelPath": loc_rel_path,
+                    "functionName": function_name,
+                    "functionLine": (loc_line_0 + 1) if loc_line_0 is not None else None,
+                    "featurePath": feature_path,
+                    "featureRelPath": str(feature_rel_path) if feature_rel_path is not None else None,
+                    "featureName": str(feature_name) if feature_name is not None else None,
+                    "scenarioName": scenario_name,
+                    "scenarioLine": scenario_line,
+                    "isOutline": is_outline,
+                    "tags": sorted(tags_set),
+                    "markers": markers,
+                    "skipReason": skip_reason,
+                    "xfailReason": xfail_reason,
+                    "xfailStrict": xfail_strict,
+                    "callspecId": callspec_id,
+                    "exampleParams": example_params,
+                    "nonExampleParamNames": non_example_param_names,
+                    "dynamicMetadataUnresolved": len(unresolved_reasons) > 0,
+                    "unresolvedReasons": unresolved_reasons,
+                }
+            )
+
+        self.bdd_items = collected
+        self.ordinary_pytest_item_count = ordinary_count
+
+    def _write_report(self, exit_code: int) -> None:
+        payload = {
+            "schemaVersion": SCHEMA_VERSION,
+            "exitStatus": exit_code,
+            "rootPath": self.root_path,
+            "iniPath": self.ini_path,
+            "pytestVersion": self.pytest_version,
+            "pytestBddVersion": self.pytest_bdd_version,
+            "bddItems": self.bdd_items,
+            "ordinaryPytestItemCount": self.ordinary_pytest_item_count,
+            "deselectedBddCount": self.deselected_bdd_count,
+            "deselectedOrdinaryCount": self.deselected_ordinary_count,
+            "deselectedBddNodeIds": self.deselected_bdd_nodeids,
+            "collectionErrors": self.collection_errors,
+            "warnings": self.warnings,
+        }
+
+        try:
+            with open(self.report_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+                fh.flush()
+            self._report_written = True
+        except Exception as exc:
+            sys.stderr.write(
+                f"[Gherkin PowerTools] Failed to write pytest-bdd collection report: {exc}\n"
+            )
+
+    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
+        try:
+            exit_code = int(exitstatus)
+        except Exception:
+            exit_code = 1
+        self._write_report(exit_code)
+
+    def pytest_unconfigure(self, config: Any) -> None:
+        if not self._report_written and (self.collection_errors or self.bdd_items):
+            self._write_report(2 if self.collection_errors else 0)
+
+
+def pytest_configure(config: Any) -> None:
+    report_path = os.environ.get(REPORT_ENV_VAR, "").strip()
+    if not report_path:
+        return
+    plugin = _GherkinPowerToolsCollectionPlugin(report_path)
+    config.pluginmanager.register(plugin, name="gherkin_powertools_pytest_bdd_collector")
+    plugin.pytest_configure(config)

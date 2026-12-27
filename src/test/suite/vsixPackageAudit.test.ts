@@ -81,6 +81,7 @@ suite('VSIX Package Contents Security Audit Test Suite', () => {
         writeRel(root, 'extension/assets/logo-transparent.png', 'PNG');
         writeRel(root, 'extension/assets/execution-inspector.svg', '<svg></svg>');
         writeRel(root, 'extension/assets/vscode_behave_formatter.py', '# Behave formatter\n');
+        writeRel(root, 'extension/assets/vscode_pytest_bdd_collector.py', '# pytest-bdd collector\n');
         writeRel(root, 'extension/assets/vendor/chart.umd.min.js', '/*! Chart.js v4.6.3 */\nwindow.Chart = {};\n');
         writeRel(root, 'extension/assets/walkthrough/1_open.md', '# Open\n');
         return root;
