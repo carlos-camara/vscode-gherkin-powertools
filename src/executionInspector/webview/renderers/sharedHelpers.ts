@@ -575,6 +575,26 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return 'Timing unavailable';
     }
 
+    function outcomeAnnotationLabel(annotation) {
+        if (annotation === 'xfail') { return 'XFAIL'; }
+        if (annotation === 'xpass') { return 'XPASS'; }
+        if (annotation === 'strict_xpass') { return 'Strict XPASS'; }
+        if (annotation === 'deselected') { return 'Deselected'; }
+        if (annotation === 'interrupted') { return 'Interrupted'; }
+        return '';
+    }
+
+    function failureOriginLabel(origin, phase) {
+        const eff = origin || (phase === 'setup' ? 'setup' : (phase === 'teardown' ? 'teardown' : (phase === 'collection' ? 'collection' : '')));
+        if (eff === 'setup') { return 'Setup / Fixture Error'; }
+        if (eff === 'teardown') { return 'Teardown Error'; }
+        if (eff === 'scenario_body') { return 'Scenario Body Failure'; }
+        if (eff === 'collection') { return 'Collection Error'; }
+        if (eff === 'process') { return 'Process Error'; }
+        if (eff === 'step') { return 'Step Failure'; }
+        return '';
+    }
+
     function getActiveOutlineView(run, selected) {
         if (!run || !selected || !selected.isOutlineExample) { return null; }
         const outlineKey = run.outlineKeyByScenarioId && run.outlineKeyByScenarioId[selected.id];

@@ -1,7 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import {
     ExecutionError,
+    ExecutionFailureOrigin,
+    ExecutionOutcomeAnnotation,
     NormalizedExecutionEvent,
     SourceLocationRef,
     TimingProvenance,
@@ -361,6 +364,27 @@ function sanitizeDurationSec(raw: unknown): number | undefined {
     return raw;
 }
 
+function toSafeSourceUri(rawPathOrUri: string | undefined): string | undefined {
+    if (!rawPathOrUri) {
+        return undefined;
+    }
+    const trimmed = rawPathOrUri.trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (/^(?:file|untitled|vscode-remote|vscode-vfs):/i.test(trimmed)) {
+        return trimmed;
+    }
+    if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('/')) {
+        try {
+            return pathToFileURL(trimmed).toString();
+        } catch {
+            return trimmed;
+        }
+    }
+    return trimmed;
+}
+
 interface NodeCaseTracker {
     readonly nodeid: string;
     readonly scenarioId: string;
@@ -375,6 +399,7 @@ interface NodeCaseTracker {
     startTs?: number;
     reports: PytestPhaseReport[];
     hasBddHookActivity: boolean;
+    hadStepFailure: boolean;
 }
 
 /**
@@ -522,7 +547,7 @@ export class PytestBddEventNormalizer {
             const stepText = typeof data.stepText === 'string' ? data.stepText : '';
             const keyword = typeof data.keyword === 'string' ? data.keyword : undefined;
             const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? data.stepLine : undefined;
-            const locUri = tracker.resolved?.featureUri ?? tracker.featurePath;
+            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
                     ? { uri: locUri, line: stepLine }
@@ -559,22 +584,41 @@ export class PytestBddEventNormalizer {
             const timingSource: TimingProvenance =
                 durationMs !== undefined ? 'framework' : 'unavailable';
 
+            const implUri = typeof data.implFile === 'string' ? toSafeSourceUri(data.implFile) : undefined;
             const implLocation: SourceLocationRef | undefined =
-                typeof data.implFile === 'string' && typeof data.implLine === 'number'
-                    ? { uri: data.implFile, line: data.implLine }
+                implUri && typeof data.implLine === 'number'
+                    ? {
+                          uri: implUri,
+                          line: data.implLine,
+                          displayPath: path.basename(data.implFile as string)
+                      }
                     : undefined;
-            const locUri = tracker.resolved?.featureUri ?? tracker.featurePath;
+            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
                     ? { uri: locUri, line: stepLine }
                     : undefined;
-            const err = sanitizeIncomingError(data.error);
+            const rawErr = sanitizeIncomingError(data.error);
             const isMissing = event === 'bdd_step_missing';
+            const rawStatus = typeof data.status === 'string' ? data.status.trim().toLowerCase() : '';
             const status = isMissing
                 ? 'errored'
-                : data.status === 'passed'
+                : rawStatus === 'passed'
                   ? 'passed'
-                  : 'failed';
+                  : rawStatus === 'skipped'
+                    ? 'skipped'
+                    : 'failed';
+            if (status === 'failed' || status === 'errored') {
+                tracker.hadStepFailure = true;
+            }
+            const err: ExecutionError | undefined = rawErr
+                ? {
+                      ...rawErr,
+                      phase: 'call',
+                      failureOrigin: 'step',
+                      ...(implLocation && !rawErr.location ? { location: implLocation } : {})
+                  }
+                : undefined;
 
             out.push({
                 type: 'step_finished',
@@ -781,7 +825,8 @@ export class PytestBddEventNormalizer {
                 started: false,
                 finalized: false,
                 reports: [],
-                hasBddHookActivity: false
+                hasBddHookActivity: false,
+                hadStepFailure: false
             };
             this.trackers.set(nodeid, tracker);
         }
@@ -807,8 +852,8 @@ export class PytestBddEventNormalizer {
                 ...(tracker.resolved?.featureName ?? tracker.featureName
                     ? { featureName: tracker.resolved?.featureName ?? tracker.featureName }
                     : {}),
-                ...(tracker.resolved?.featureUri ?? tracker.featurePath
-                    ? { featureUri: tracker.resolved?.featureUri ?? tracker.featurePath }
+                ...(tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath)
+                    ? { featureUri: tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath) }
                     : {}),
                 ...(tracker.resolved?.scenarioName ?? tracker.scenarioName
                     ? { scenarioName: tracker.resolved?.scenarioName ?? tracker.scenarioName }
@@ -852,6 +897,48 @@ export class PytestBddEventNormalizer {
                   ? 'observed'
                   : 'unavailable';
 
+        const outcomeAnnotation: ExecutionOutcomeAnnotation | undefined =
+            outcome.detail === 'xfail'
+                ? 'xfail'
+                : outcome.detail === 'xpass'
+                  ? 'xpass'
+                  : outcome.detail === 'xpass_strict'
+                    ? 'strict_xpass'
+                    : outcome.detail === 'deselected'
+                      ? 'deselected'
+                      : outcome.detail === 'interrupted'
+                        ? 'interrupted'
+                        : undefined;
+
+        const failurePhase =
+            outcome.detail === 'setup_error'
+                ? 'setup'
+                : outcome.detail === 'teardown_error'
+                  ? 'teardown'
+                  : outcome.detail === 'collection_error'
+                    ? 'collection'
+                    : outcome.detail === 'failed' || outcome.detail === 'xpass_strict'
+                      ? 'call'
+                      : undefined;
+        let failureOrigin: ExecutionFailureOrigin | undefined;
+        if (failurePhase === 'setup') {
+            failureOrigin = 'setup';
+        } else if (failurePhase === 'teardown') {
+            failureOrigin = 'teardown';
+        } else if (failurePhase === 'collection') {
+            failureOrigin = 'collection';
+        } else if (failurePhase === 'call') {
+            failureOrigin = tracker.hadStepFailure ? 'step' : 'scenario_body';
+        }
+
+        const annotatedError: ExecutionError | undefined = outcome.error
+            ? {
+                  ...outcome.error,
+                  ...(failurePhase ? { phase: failurePhase } : {}),
+                  ...(failureOrigin ? { failureOrigin } : {})
+              }
+            : undefined;
+
         return [
             {
                 type: 'scenario_finished',
@@ -861,8 +948,11 @@ export class PytestBddEventNormalizer {
                 ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
                 timingSource,
                 endTime: ts,
-                ...(outcome.error ? { error: outcome.error } : {}),
-                ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {})
+                ...(annotatedError ? { error: annotatedError } : {}),
+                ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {}),
+                ...(outcomeAnnotation ? { outcomeAnnotation } : {}),
+                ...(failurePhase ? { failurePhase } : {}),
+                ...(failureOrigin ? { failureOrigin } : {})
             }
         ];
     }

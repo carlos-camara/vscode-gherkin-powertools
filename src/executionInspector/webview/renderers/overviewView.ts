@@ -422,12 +422,21 @@ export function getOverviewViewScript(): string {
                     : (sc.exampleLabel + ' · ' + sc.featureName))
                 : sc.featureName;
             const maxTitleChars = getOutlineCellMaxChars();
+            const annLabel = outcomeAnnotationLabel(sc.outcomeAnnotation);
+            const nonStepOriginLabel = (sc.failureOrigin && sc.failureOrigin !== 'step')
+                ? failureOriginLabel(sc.failureOrigin, sc.failurePhase)
+                : '';
+            const cardBadgeHtml = annLabel
+                ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;">' + esc(annLabel) + '</span>'
+                : (nonStepOriginLabel
+                    ? '<span class="meta-pill status-errored" style="padding:0 5px;font-size:9.5px;">' + esc(nonStepOriginLabel) + '</span>'
+                    : '');
             return '<button type="button" class="map-list-card ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + '" ' +
                 'data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
                 'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
                 '<span class="map-card-badge ' + safeCssToken(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
-                    '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(cardPrimaryTitle, maxTitleChars)) + '</div>' +
+                    '<div class="map-card-name" title="' + esc(formatBoundedTooltip(formatScenarioTitle(sc))) + '">' + esc(formatBoundedCellText(cardPrimaryTitle, maxTitleChars)) + (cardBadgeHtml ? ' ' + cardBadgeHtml : '') + '</div>' +
                     (showSub ? '<div class="map-card-sub" title="' + esc(formatBoundedTooltip(cardSubText)) + '">' + esc(formatBoundedCellText(cardSubText, 88)) + '</div>' : '') +
                 '</span>' +
                 (sc.durationMs !== undefined

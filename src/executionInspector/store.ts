@@ -599,6 +599,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (validEventDur !== undefined) {
                         existing.durationMs = validEventDur;
                         existing.timingSource = event.timingSource ?? 'framework';
+                    } else if (event.timingSource === 'unavailable') {
+                        existing.durationMs = undefined;
+                        existing.timingSource = 'unavailable';
                     } else {
                         const observedDur = computeObservedElapsedMs(existing.startTime, existing.endTime);
                         if (observedDur !== undefined) {
@@ -662,6 +665,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (validEventDur !== undefined) {
                         computedDuration = validEventDur;
                         stepTimingSource = event.timingSource ?? 'framework';
+                    } else if (event.timingSource === 'unavailable') {
+                        computedDuration = undefined;
+                        stepTimingSource = 'unavailable';
                     } else {
                         const observedDur = computeObservedElapsedMs(event.startTime, event.endTime);
                         if (observedDur !== undefined) {
@@ -790,6 +796,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (validScEventDur !== undefined) {
                     scenario.durationMs = validScEventDur;
                     scenario.timingSource = event.timingSource ?? 'observed';
+                } else if (event.timingSource === 'unavailable') {
+                    scenario.durationMs = undefined;
+                    scenario.timingSource = 'unavailable';
                 } else if ((nextStatus === 'skipped' || nextStatus === 'not_executed') && scenario.steps.length === 0) {
                     scenario.durationMs = undefined;
                     scenario.timingSource = 'unavailable';
@@ -818,6 +827,15 @@ export class ExecutionResultStore implements vscode.Disposable {
                 }
                 if (event.skipReason) {
                     scenario.skipReason = event.skipReason;
+                }
+                if (event.outcomeAnnotation) {
+                    scenario.outcomeAnnotation = event.outcomeAnnotation;
+                }
+                if (event.failurePhase) {
+                    scenario.failurePhase = event.failurePhase;
+                }
+                if (event.failureOrigin) {
+                    scenario.failureOrigin = event.failureOrigin;
                 }
                 if (event.timingComplete !== undefined) {
                     scenario.timingComplete = event.timingComplete;

@@ -227,6 +227,15 @@ function isFrameworkInternalPath(filePath: string): boolean {
         norm.includes('/behave/model.py') ||
         norm.includes('/behave/matchers.py') ||
         norm.includes('/behave/runner.py') ||
+        norm.includes('/site-packages/_pytest/') ||
+        norm.includes('/dist-packages/_pytest/') ||
+        norm.includes('/site-packages/pytest/') ||
+        norm.includes('/dist-packages/pytest/') ||
+        norm.includes('/site-packages/pluggy/') ||
+        norm.includes('/dist-packages/pluggy/') ||
+        norm.includes('/site-packages/pytest_bdd/') ||
+        norm.includes('/dist-packages/pytest_bdd/') ||
+        norm.includes('vscode_pytest_bdd_reporter.py') ||
         norm.startsWith('<frozen') ||
         norm.includes('importlib')
     );
@@ -275,6 +284,14 @@ function extractReliableErrorSource(
                 pyFrames.push({
                     filePath: jsMatch[2].trim(),
                     funcName: jsMatch[1]?.trim()
+                });
+                continue;
+            }
+            const pytestMatch = rawLine.match(/^\s*([^\s:()"']+\.py):\d+:(?:\s*in\s+([^\r\n]+))?/);
+            if (pytestMatch) {
+                pyFrames.push({
+                    filePath: pytestMatch[1].trim(),
+                    funcName: pytestMatch[2]?.trim()
                 });
             }
         }
@@ -342,7 +359,11 @@ const GENERIC_UNCHARACTERIZED_MESSAGES = new Set([
 export function buildFailureSignature(scenario: ScenarioExecution): FailureFingerprint {
     const rawSteps = Array.isArray(scenario.steps) ? scenario.steps : [];
     const failedStep = rawSteps.find(st => st && isFailureStatus(st.status));
-    const err = failedStep?.error || scenario.error;
+    const failureOrigin = scenario.failureOrigin ?? scenario.error?.failureOrigin;
+    const preferScenarioError =
+        Boolean(scenario.error) &&
+        (failureOrigin === 'setup' || failureOrigin === 'teardown' || failureOrigin === 'collection' || !failedStep);
+    const err = preferScenarioError ? scenario.error : (failedStep?.error || scenario.error);
     const rawMsg = stripAnsi(err?.message || '').trim();
     const rawStack = stripAnsi(err?.stackTrace || '').trim();
 
@@ -380,9 +401,12 @@ export function buildFailureSignature(scenario: ScenarioExecution): FailureFinge
         signature = `${signature} — ${scenarioLabel}`.slice(0, 160);
     }
 
+    const originScope =
+        failureOrigin && failureOrigin !== 'step' ? failureOrigin : undefined;
     const canonicalPayload = JSON.stringify({
         v: FAILURE_FINGERPRINT_VERSION,
         status: classifyExecutionStatus(scenario.status),
+        ...(originScope ? { failureOrigin: originScope } : {}),
         exceptionType: (exceptionType ?? '').trim(),
         sourceFrame: (sourceFrame ?? '').trim().toLowerCase(),
         normalizedMessage: truncatedNorm,

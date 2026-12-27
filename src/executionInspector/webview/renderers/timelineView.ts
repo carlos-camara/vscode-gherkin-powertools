@@ -222,7 +222,17 @@ export function getTimelineViewScript(): string {
                 '</div>' +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
                     '<span class="meta-pill status-' + safeCssToken(selected.status) + '">' + esc(statusLabel(selected.status)) + '</span>' +
-                    (typeof selected.durationMs === 'number' ? '<span class="meta-pill">' + esc(fmtMs(selected.durationMs)) + '</span>' : '') +
+                    (outcomeAnnotationLabel(selected.outcomeAnnotation)
+                        ? '<span class="meta-pill" title="Normalized framework outcome annotation">' + esc(outcomeAnnotationLabel(selected.outcomeAnnotation)) + '</span>'
+                        : '') +
+                    (selected.failureOrigin && selected.failureOrigin !== 'step' && failureOriginLabel(selected.failureOrigin, selected.failurePhase)
+                        ? '<span class="meta-pill status-errored" title="Failure occurred outside Gherkin step execution">' + esc(failureOriginLabel(selected.failureOrigin, selected.failurePhase)) + '</span>'
+                        : '') +
+                    (typeof selected.durationMs === 'number'
+                        ? '<span class="meta-pill" title="' + escAttr('Timing provenance: ' + timingProvenanceLabel(selected.timingSource || 'framework')) + '">' + esc(fmtMs(selected.durationMs) + (selected.timingSource ? ' · ' + timingProvenanceLabel(selected.timingSource) : '')) + '</span>'
+                        : (selected.timingSource === 'unavailable'
+                            ? '<span class="meta-pill" title="Framework did not report duration; no synthetic timing fabricated">Timing unavailable</span>'
+                            : '')) +
                     (canRunSc
                         ? '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + escAttr(run.id) + '" data-scenario-id="' + escAttr(selected.id) + '" title="Run this scenario via native TestController">' + svgIcon('play', 11) + '<span>Run</span></button>'
                         : '') +
@@ -251,7 +261,12 @@ export function getTimelineViewScript(): string {
                 ? 'This scenario completed without emitting individual step events.'
                 : 'Step-level execution details are not provided by this framework.';
 
-            if (selected.status === 'skipped') {
+            if (selected.outcomeAnnotation === 'xfail') {
+                emptyHeading = 'Expected Failure (XFAIL)';
+                emptyDesc = selected.skipReason
+                    ? 'Reported expected-failure reason from test runner:'
+                    : 'This scenario failed as expected (marked xfail).';
+            } else if (selected.status === 'skipped') {
                 emptyHeading = 'Scenario Skipped';
                 emptyDesc = selected.skipReason
                     ? 'Reported skip reason from test runner:'
@@ -270,6 +285,15 @@ export function getTimelineViewScript(): string {
             } else if (selected.status === 'cancelled') {
                 emptyHeading = 'Scenario Cancelled';
                 emptyDesc = 'The test run was cancelled before this scenario executed.';
+            } else if (selected.failureOrigin === 'setup' && selected.error) {
+                emptyHeading = 'Setup / Fixture Error (Before Steps Ran)';
+                emptyDesc = 'A fixture or setup hook failed before scenario steps could execute:';
+            } else if (selected.failureOrigin === 'teardown' && selected.error) {
+                emptyHeading = 'Teardown Error';
+                emptyDesc = 'A fixture or teardown hook failed while cleaning up after the scenario:';
+            } else if (selected.failureOrigin === 'scenario_body' && selected.error) {
+                emptyHeading = 'Scenario Body Failure';
+                emptyDesc = 'The scenario test function failed outside a Gherkin step definition:';
             } else if (run.capabilities.stepStatus && selected.status === 'errored' && selected.error) {
                 emptyHeading = 'Failed Before Running Steps';
                 emptyDesc = 'The runner reported an error before any steps in this scenario executed:';
@@ -498,6 +522,14 @@ export function getTimelineViewScript(): string {
             '</section>';
         }
 
-        return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
+        const phaseFailureBanner = (
+            selected.error &&
+            (selected.failureOrigin === 'setup' || selected.failureOrigin === 'teardown' || selected.failureOrigin === 'scenario_body')
+        )
+            ? '<div class="banner error" role="alert" style="margin-bottom:10px;"><div><strong>' + esc(failureOriginLabel(selected.failureOrigin, selected.failurePhase)) + ':</strong> ' + esc(extractErrorHeadline(selected)) + '</div>' +
+                '<button class="btn compact" type="button" data-action="open-failure-scenario" data-scenario-id="' + escAttr(selected.id) + '">Inspect Failure</button></div>'
+            : '';
+
+        return unsupportedStepsBanner + selectorBar + hiddenSelectionBanner + summaryHtml + phaseFailureBanner + '<div class="timeline-split"><div>' + waterfallCard + '</div><div class="timeline-sticky">' + stepDetailCard + '</div></div>';
     }`;
 }

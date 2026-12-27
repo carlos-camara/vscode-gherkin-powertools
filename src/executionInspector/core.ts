@@ -54,6 +54,12 @@ export interface SourceLocationRef {
     displayPath?: string;
 }
 
+export type ExecutionFailurePhase = 'collection' | 'setup' | 'call' | 'teardown';
+
+export type ExecutionFailureOrigin = 'step' | 'setup' | 'teardown' | 'scenario_body' | 'collection' | 'process';
+
+export type ExecutionOutcomeAnnotation = 'xfail' | 'xpass' | 'strict_xpass' | 'deselected' | 'interrupted';
+
 export interface ExecutionError {
     message: string;
     exceptionType?: string;
@@ -62,6 +68,8 @@ export interface ExecutionError {
     actual?: string;
     location?: SourceLocationRef;
     isHookOrProcessError?: boolean;
+    phase?: ExecutionFailurePhase;
+    failureOrigin?: ExecutionFailureOrigin;
     truncated?: boolean;
     omittedChars?: number;
 }
@@ -130,6 +138,12 @@ export interface ScenarioExecution {
     steps: StepExecution[];
     error?: ExecutionError;
     skipReason?: string;
+    /** Optional framework-normalized outcome nuance (e.g. pytest `xfail`, `xpass`, `strict_xpass`). */
+    outcomeAnnotation?: ExecutionOutcomeAnnotation;
+    /** Optional execution phase where failure occurred (e.g. `setup`, `call`, `teardown`, `collection`). */
+    failurePhase?: ExecutionFailurePhase;
+    /** Optional origin distinguishing step errors from setup/teardown fixture errors or scenario-body failures. */
+    failureOrigin?: ExecutionFailureOrigin;
     output: string;
     outputTruncated?: boolean;
     outputOmittedChars?: number;
@@ -816,6 +830,9 @@ export type NormalizedExecutionEvent =
           endTime?: number;
           error?: ExecutionError;
           skipReason?: string;
+          outcomeAnnotation?: ExecutionOutcomeAnnotation;
+          failurePhase?: ExecutionFailurePhase;
+          failureOrigin?: ExecutionFailureOrigin;
           timingComplete?: boolean;
       }
     | {
@@ -1481,6 +1498,15 @@ export function extractStackTraceLocations(stackTrace: string): Array<{ filePath
             const lineNum = parseInt(jsMatch[2], 10);
             if (Number.isFinite(lineNum) && lineNum > 0) {
                 locations.push({ filePath: jsMatch[1], line: lineNum, rawLine });
+            }
+            continue;
+        }
+        // Pytest traceback format: `tests/conftest.py:12: in broken_fixture` or `tests/test_app.py:42: AssertionError`
+        const pytestFrameMatch = rawLine.match(/^\s*([^\s:()"']+\.py):(\d+):/);
+        if (pytestFrameMatch) {
+            const lineNum = parseInt(pytestFrameMatch[2], 10);
+            if (Number.isFinite(lineNum) && lineNum > 0) {
+                locations.push({ filePath: pytestFrameMatch[1].trim(), line: lineNum, rawLine });
             }
         }
     }
