@@ -11,7 +11,7 @@ import { astRepository } from './ast';
 import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
 import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { isLineInsideDocString } from './utils/sourceNavigation';
+import { isLineInsideDocString, isPythonResourceUri } from './utils/sourceNavigation';
 import {
     resolveFeatureStepAtPosition,
     formatDecoratorPreview
@@ -80,7 +80,23 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Hover | undefined> {
-        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
+        if (isPython) {
+            if (!this.pytestBddEditor) {
+                return undefined;
+            }
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested || routing.decision !== 'pytest-bdd') {
+                return undefined;
+            }
+            return this.pytestBddEditor.providePythonHover(document, position, routing.snapshot, token);
+        }
+
+        if (isLineInsideDocString(document, position.line)) {
             return undefined;
         }
 

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { SymbolCache } from './cache';
 import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { isLineInsideDocString } from './utils/sourceNavigation';
+import { isLineInsideDocString, isPythonResourceUri } from './utils/sourceNavigation';
 import { resolveFeatureStepAtPosition } from './utils/providerStepResolution';
 import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
@@ -26,7 +26,23 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Location | vscode.Location[] | null> {
-        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+        if (token?.isCancellationRequested) {
+            return null;
+        }
+
+        const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
+        if (isPython) {
+            if (!this.pytestBddEditor) {
+                return null;
+            }
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested || routing.decision !== 'pytest-bdd') {
+                return null;
+            }
+            return this.pytestBddEditor.providePythonDefinition(document, position, routing.snapshot, token);
+        }
+
+        if (isLineInsideDocString(document, position.line)) {
             return null;
         }
 

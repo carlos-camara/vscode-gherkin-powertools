@@ -11,6 +11,7 @@ import { RuleDiagnostic } from '../rules';
 import { TextSpan } from '../tokenizer';
 import { readTextFileAsync } from '../utils/asyncFs';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { isLineInsideDocString, isPythonResourceUri } from '../utils/sourceNavigation';
 import {
@@ -61,6 +62,13 @@ import {
     resolveModuleVisibilityScope,
     resolveStepInScope
 } from './pytestBddVisibility';
+import {
+    PytestBddFixtureIntelligenceIndex,
+    PytestBddParameterClassification,
+    buildPytestBddFixtureIntelligenceIndex,
+    findPytestBddFixtureReferences,
+    inspectPositionInPythonModule
+} from './pytestBddFixtures';
 
 /**
  * Shared VS Code editor intelligence coordinator for `pytest-bdd` workspaces.
@@ -124,6 +132,7 @@ export interface PytestBddProjectIntelligenceSnapshot {
     readonly explicitFramework: 'auto' | 'behave' | 'pytest-bdd';
     readonly bindingGraph: PytestBddBindingGraph;
     readonly visibilityIndex: PytestBddVisibilityIndex;
+    readonly fixtureIndex: PytestBddFixtureIntelligenceIndex;
     readonly projectDescriptor: FrameworkProjectDescriptor;
     readonly featureAstByCanonicalUri: ReadonlyMap<string, GherkinDocument>;
     readonly featureUriByCanonicalUri: ReadonlyMap<string, vscode.Uri>;
@@ -771,6 +780,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 projectRootUri: rootCanonical,
                 modules: []
             });
+            const emptyFixtureIndex = buildPytestBddFixtureIntelligenceIndex(emptyIndex, new Map());
             return Object.freeze({
                 projectRootUri: rootUri,
                 projectRootCanonicalUri: rootCanonical,
@@ -778,6 +788,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 explicitFramework,
                 bindingGraph: emptyGraph,
                 visibilityIndex: emptyIndex,
+                fixtureIndex: emptyFixtureIndex,
                 projectDescriptor: Object.freeze({
                     projectRootCanonicalUri: rootCanonical,
                     explicitFramework: explicitFramework === 'auto' ? undefined : explicitFramework
@@ -836,6 +847,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     scenarios = extractFeatureIdentitiesFromGherkinDocument(canonical, parsed.document);
                 }
                 featureUriByCanonicalUri.set(canonical, fileUri);
+                featureUriByCanonicalUri.set(canonicalizeResourceUri(canonical), fileUri);
                 features.push({
                     uri: canonical,
                     relativePath: rel,
@@ -860,6 +872,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
                 const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
                 moduleUriByCanonicalUri.set(canonical, fileUri);
+                moduleUriByCanonicalUri.set(canonicalizeResourceUri(canonical), fileUri);
                 modules.push({
                     uri: canonical,
                     relativePath: rel,
@@ -884,6 +897,14 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             modules,
             allowOutlinePlaceholders: true
         });
+        const moduleSourcesByCanonical = new Map<string, string>();
+        for (const m of modules) {
+            moduleSourcesByCanonical.set(m.uri, m.source);
+        }
+        const fixtureIndex = buildPytestBddFixtureIntelligenceIndex(
+            visibilityIndex,
+            moduleSourcesByCanonical
+        );
 
         const staticEvidence: FrameworkOperationResult<ProjectDetectionEvidence>[] = [];
         if (pytestReport) {
@@ -914,6 +935,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             explicitFramework,
             bindingGraph,
             visibilityIndex,
+            fixtureIndex,
             projectDescriptor,
             featureAstByCanonicalUri,
             featureUriByCanonicalUri,
@@ -1458,6 +1480,262 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     }
 
     // -----------------------------------------------------------------------
+    // 3b. Python Fixture Intelligence (Hover, Definition & References)
+    // -----------------------------------------------------------------------
+
+    private formatFixtureClassificationHover(
+        classification: PytestBddParameterClassification,
+        snapshot: PytestBddProjectIntelligenceSnapshot
+    ): vscode.MarkdownString {
+        const md = new vscode.MarkdownString();
+        md.supportThemeIcons = true;
+
+        if (classification.role === 'parser_argument') {
+            const kinds = classification.parserKinds.map(k => `\`pytest-bdd · ${k}\``).join(', ');
+            md.appendMarkdown(`$(symbol-parameter) **Parser Argument** \`${classification.paramName}\` &nbsp;•&nbsp; ${kinds}\n\n`);
+            if (classification.converter) {
+                md.appendMarkdown(
+                    `$(symbol-operator) **Converter:** \`${classification.converter.expression || classification.converter.kind}\` (${classification.converter.kind})\n\n`
+                );
+            }
+            if (classification.stepPatterns.length > 0) {
+                md.appendMarkdown(`Extracted from step pattern: \`${classification.stepPatterns[0]}\``);
+            }
+            return md;
+        }
+
+        if (classification.role === 'gherkin_special') {
+            md.appendMarkdown(`$(table) **Gherkin Special Fixture** \`${classification.paramName}\`\n\n${classification.description}`);
+            return md;
+        }
+
+        if (classification.status === 'resolved') {
+            const p = classification.producer;
+            const meta = classification.producerMetadata;
+            const tf = classification.targetFixtureProducer;
+
+            const badges: string[] = [];
+            if (tf) {
+                badges.push('`target_fixture`');
+            } else if (p.origin === 'builtin') {
+                badges.push('`built-in`');
+            } else {
+                badges.push(`scope: \`${meta?.scope ?? p.scope ?? 'function'}\``);
+                if (meta?.autouse || p.autouse) {
+                    badges.push('`autouse`');
+                }
+                if (meta?.isYieldFixture) {
+                    badges.push('`yield`');
+                }
+                if (meta?.isParametrized) {
+                    badges.push('`parametrized`');
+                }
+                if (meta?.aliasName) {
+                    badges.push(`alias for \`${meta.functionName}\``);
+                }
+            }
+
+            let locationPart = '';
+            if (p.sourceModuleCanonicalUri) {
+                const modUri =
+                    snapshot.moduleUriByCanonicalUri.get(p.sourceModuleCanonicalUri) ??
+                    vscode.Uri.parse(p.sourceModuleCanonicalUri);
+                const line1 =
+                    (tf?.targetFixtureSpan?.startLine ??
+                        meta?.nameSpan.startLine ??
+                        p.functionRange?.startLine ??
+                        p.decoratorRange?.startLine ??
+                        0) + 1;
+                locationPart = ` &nbsp;•&nbsp; $(file) ${SourceLocationPresenter.formatMarkdownLink(modUri, line1)}`;
+            }
+
+            md.appendMarkdown(
+                `$(plug) **pytest Fixture** \`${p.name}\`${locationPart} &nbsp;•&nbsp; ${badges.join(' · ')}\n\n`
+            );
+
+            if (tf) {
+                md.appendMarkdown(
+                    `Produced by \`@${tf.stepType}\` step \`${tf.stepPattern}\` (\`${tf.functionName || 'step_impl'}\`).\n\n`
+                );
+            }
+            if (classification.dependencies.length > 0) {
+                md.appendMarkdown(
+                    `**Depends on:** ${classification.dependencies.map(d => `\`${d}\``).join(', ')}\n\n`
+                );
+            }
+            if (classification.scopeMismatchWarning) {
+                md.appendMarkdown(`> ⚠️ ${classification.scopeMismatchWarning}\n\n`);
+            }
+            if (classification.shadowedDefinitions.length > 0) {
+                const shadowedText = classification.shadowedDefinitions
+                    .map(s =>
+                        s.sourceRelativePath
+                            ? `\`${s.sourceRelativePath}:${(s.functionRange?.startLine ?? 0) + 1}\``
+                            : `\`${s.origin}\``
+                    )
+                    .join(', ');
+                md.appendMarkdown(`_Shadows:_ ${shadowedText}\n\n`);
+            }
+            if (classification.hasDynamicInjection) {
+                md.appendMarkdown(`> ℹ️ Dynamic fixture injection (\`getfixturevalue\` / dynamic \`usefixtures\`) is present; runtime overrides cannot be statically guaranteed.\n`);
+            }
+            return md;
+        }
+
+        if (classification.status === 'unknown_plugin_fixture') {
+            md.appendMarkdown(`$(info) **Uncertain Plugin Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+            return md;
+        }
+
+        if (classification.status === 'uncertain') {
+            md.appendMarkdown(`$(info) **Uncertain Parameter / Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+            return md;
+        }
+
+        md.appendMarkdown(`$(warning) **Unresolved Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+        return md;
+    }
+
+    public async providePythonHover(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.Hover | undefined> {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const inspection = inspectPositionInPythonModule(
+            snapshot.fixtureIndex,
+            canonical,
+            position.line,
+            position.character
+        );
+        if (!inspection) {
+            return undefined;
+        }
+
+        if (inspection.kind === 'parameter') {
+            return new vscode.Hover(
+                this.formatFixtureClassificationHover(inspection.classification, snapshot),
+                spanToVsCodeRange(inspection.classification.paramSpan)
+            );
+        }
+
+        if (inspection.kind === 'usefixtures_reference') {
+            return new vscode.Hover(
+                this.formatFixtureClassificationHover(inspection.classification, snapshot),
+                spanToVsCodeRange(inspection.ref.span)
+            );
+        }
+
+        if (inspection.kind === 'target_fixture_declaration') {
+            const p = inspection.producer;
+            const md = new vscode.MarkdownString();
+            md.supportThemeIcons = true;
+            md.appendMarkdown(
+                `$(plug) **pytest-bdd \`target_fixture\` Producer** \`${p.name}\` &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
+            );
+            md.appendMarkdown(`Injected after \`@${p.stepType}\` step \`${p.stepPattern}\`.\n\n`);
+            if (inspection.shadowedDefinitions.length > 0) {
+                md.appendMarkdown(
+                    `_Overrides:_ ${inspection.shadowedDefinitions.map(s => `\`${s.sourceRelativePath ?? s.origin}\``).join(', ')}`
+                );
+            }
+            return new vscode.Hover(md, spanToVsCodeRange(p.targetFixtureSpan ?? p.decoratorRange));
+        }
+
+        const fx = inspection.fixture;
+        const badges = [`scope: \`${fx.scope}\``];
+        if (fx.autouse) badges.push('`autouse`');
+        if (fx.isYieldFixture) badges.push('`yield`');
+        if (fx.isParametrized) badges.push('`parametrized`');
+        if (fx.aliasName) badges.push(`alias for \`${fx.functionName}\``);
+
+        const md = new vscode.MarkdownString();
+        md.supportThemeIcons = true;
+        md.appendMarkdown(
+            `$(plug) **pytest Fixture Declaration** \`${fx.name}\` &nbsp;•&nbsp; ${badges.join(' · ')} &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
+        );
+        if (fx.dependencies.length > 0) {
+            md.appendMarkdown(`**Depends on:** ${fx.dependencies.map(d => `\`${d}\``).join(', ')}\n\n`);
+        }
+        if (inspection.shadowedDefinitions.length > 0) {
+            md.appendMarkdown(
+                `_Shadows:_ ${inspection.shadowedDefinitions.map(s => `\`${s.sourceRelativePath ?? s.origin}\``).join(', ')}\n\n`
+            );
+        }
+        if (fx.hasDynamicInjection) {
+            md.appendMarkdown(`> ℹ️ Uses dynamic \`request.getfixturevalue(...)\` injection.`);
+        }
+        return new vscode.Hover(md, spanToVsCodeRange(fx.nameSpan));
+    }
+
+    public async providePythonDefinition(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<vscode.Location[] | null> {
+        if (token?.isCancellationRequested) {
+            return null;
+        }
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const inspection = inspectPositionInPythonModule(
+            snapshot.fixtureIndex,
+            canonical,
+            position.line,
+            position.character
+        );
+        if (!inspection) {
+            return null;
+        }
+
+        if (inspection.kind === 'parameter') {
+            const cls = inspection.classification;
+            if (cls.role === 'parser_argument') {
+                return [new vscode.Location(document.uri, spanToVsCodeRange(cls.decoratorRange))];
+            }
+            if (cls.role === 'fixture' && cls.status === 'resolved' && cls.producer.sourceModuleCanonicalUri) {
+                const modUri =
+                    snapshot.moduleUriByCanonicalUri.get(cls.producer.sourceModuleCanonicalUri) ??
+                    vscode.Uri.parse(cls.producer.sourceModuleCanonicalUri);
+                const targetSpan =
+                    cls.targetFixtureProducer?.targetFixtureSpan ??
+                    cls.targetFixtureProducer?.decoratorRange ??
+                    cls.producerMetadata?.nameSpan ??
+                    cls.producer.functionRange ??
+                    cls.producer.decoratorRange;
+                if (targetSpan) {
+                    return [new vscode.Location(modUri, spanToVsCodeRange(targetSpan))];
+                }
+            }
+            return null;
+        }
+
+        if (inspection.kind === 'usefixtures_reference') {
+            const cls = inspection.classification;
+            if (cls.status === 'resolved' && cls.producer.sourceModuleCanonicalUri) {
+                const modUri =
+                    snapshot.moduleUriByCanonicalUri.get(cls.producer.sourceModuleCanonicalUri) ??
+                    vscode.Uri.parse(cls.producer.sourceModuleCanonicalUri);
+                const targetSpan =
+                    cls.targetFixtureProducer?.targetFixtureSpan ??
+                    cls.producerMetadata?.nameSpan ??
+                    cls.producer.functionRange ??
+                    cls.producer.decoratorRange;
+                if (targetSpan) {
+                    return [new vscode.Location(modUri, spanToVsCodeRange(targetSpan))];
+                }
+            }
+            return null;
+        }
+
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
     // 4. Find References Routing (both `.py` and `.feature`)
     // -----------------------------------------------------------------------
 
@@ -1478,6 +1756,55 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
         if (isPython) {
             const modCanonical = ResourceIdentity.getCanonicalUriString(document.uri);
+
+            // First check whether cursor is on a fixture declaration, target_fixture, fixture parameter, or usefixtures ref
+            const inspection = inspectPositionInPythonModule(
+                snapshot.fixtureIndex,
+                modCanonical,
+                position.line,
+                position.character
+            );
+            if (inspection) {
+                let targetFixtureName: string | undefined;
+                let producerModuleCanonical: string | undefined;
+
+                if (inspection.kind === 'fixture_declaration') {
+                    targetFixtureName = inspection.fixture.name;
+                    producerModuleCanonical = inspection.sourceModuleCanonicalUri;
+                } else if (inspection.kind === 'target_fixture_declaration') {
+                    targetFixtureName = inspection.producer.name;
+                    producerModuleCanonical = inspection.producer.sourceModuleCanonicalUri;
+                } else if (
+                    inspection.kind === 'parameter' &&
+                    inspection.classification.role === 'fixture' &&
+                    inspection.classification.status === 'resolved'
+                ) {
+                    targetFixtureName = inspection.classification.producer.name;
+                    producerModuleCanonical = inspection.classification.producer.sourceModuleCanonicalUri;
+                } else if (
+                    inspection.kind === 'usefixtures_reference' &&
+                    inspection.classification.status === 'resolved'
+                ) {
+                    targetFixtureName = inspection.classification.producer.name;
+                    producerModuleCanonical = inspection.classification.producer.sourceModuleCanonicalUri;
+                }
+
+                if (targetFixtureName) {
+                    const fxRefs = findPytestBddFixtureReferences(
+                        snapshot.fixtureIndex,
+                        targetFixtureName,
+                        producerModuleCanonical,
+                        context.includeDeclaration
+                    );
+                    return fxRefs.map(ref => {
+                        const modUri =
+                            snapshot.moduleUriByCanonicalUri.get(ref.moduleCanonicalUri) ??
+                            vscode.Uri.parse(ref.moduleCanonicalUri);
+                        return new vscode.Location(modUri, spanToVsCodeRange(ref.span));
+                    });
+                }
+            }
+
             const indexedMod = snapshot.visibilityIndex.modulesByUri[modCanonical];
             if (!indexedMod) {
                 return null;
