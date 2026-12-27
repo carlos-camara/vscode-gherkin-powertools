@@ -1,0 +1,705 @@
+"""
+Gherkin PowerTools — Structured pytest / pytest-bdd execution reporting plugin.
+
+Loaded explicitly during trusted `python -m pytest` executions via
+`-p vscode_pytest_bdd_reporter` with `GHERKIN_POWERTOOLS_PYTEST_EVENTS`
+pointing to a dedicated mode-0600 NDJSON file channel completely separate from
+stdout/stderr.
+
+Design & security invariants:
+- Never relies on console text; emits versioned NDJSON records on a dedicated
+  channel so arbitrary stdout/stderr noise in user tests cannot corrupt events.
+- Supports pytest phase reports (`setup`, `call`, `teardown`, `collectreport`,
+  `deselected`, `sessionfinish`) AND all optional `pytest-bdd` lifecycle hooks
+  (`pytest_bdd_before_scenario`, `pytest_bdd_after_scenario`,
+  `pytest_bdd_before_step`, `pytest_bdd_after_step`, `pytest_bdd_step_error`,
+  `pytest_bdd_step_func_lookup_error`) via `@pytest.hookimpl(optionalhook=True)`.
+- Strictly protects sensitive execution data (`SEC-006`): NEVER serializes
+  `step_func_args` values, fixture return values, `os.environ`, or raw local
+  variables; redacts tokens, auth headers, private keys, and credentials before
+  writing; enforces hard size bounds per event.
+- Uses `time.perf_counter()` for step/scenario durations and emits `None` when
+  timing is unavailable rather than fabricating zero durations (`INS-005`).
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from importlib import metadata as importlib_metadata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+EVENTS_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_EVENTS"
+SCHEMA_VERSION = 1
+
+MAX_MESSAGE_CHARS = 2000
+MAX_TRACEBACK_CHARS = 8000
+MAX_STACK_FRAMES = 40
+MAX_EVENT_BYTES = 32768
+MAX_DESELECTED_NODEIDS = 2000
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_URL_CRED_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(\b(?:Proxy-)?Authorization[\"']?\s*[:=]\s*['\"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'\"\s\r\n,;}\]]+)|([^'\"\s\r\n,;}\]]+))(['\"]?)",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(\b(?:Set-)?Cookie[\"']?\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n}\]]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"((?:^|[\s:'\",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
+    re.IGNORECASE,
+)
+
+try:
+    import pytest as _pytest_mod  # type: ignore
+
+    _optional_hookimpl = _pytest_mod.hookimpl(optionalhook=True)
+    _trylast_hookimpl = _pytest_mod.hookimpl(trylast=True)
+except Exception:
+    def _optional_hookimpl(fn: Any) -> Any:
+        return fn
+
+    def _trylast_hookimpl(fn: Any) -> Any:
+        return fn
+
+
+def _safe_pkg_version(name: str) -> Optional[str]:
+    try:
+        return importlib_metadata.version(name)
+    except Exception:
+        return None
+
+
+def _redact_text(text: Any, max_chars: int) -> Tuple[str, bool]:
+    raw = str(text or "")
+    cleaned = _ANSI_RE.sub("", raw)
+    if "PRIVATE KEY-----" in cleaned:
+        cleaned = _PEM_BLOCK_RE.sub("<redacted-private-key>", cleaned)
+    cleaned = _URL_CRED_RE.sub(r"\1<redacted>\3", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)} <redacted>{m.group(5)}"
+            if m.group(2)
+            else f"{m.group(1)}<redacted>{m.group(5)}"
+        ),
+        cleaned,
+    )
+    cleaned = _COOKIE_HEADER_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _JWT_RE.sub("<redacted>", cleaned)
+    cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1<redacted>", cleaned)
+    truncated = len(cleaned) > max_chars
+    if truncated:
+        cleaned = cleaned[:max_chars] + "... [truncated]"
+    return cleaned, truncated
+
+
+def _sanitize_duration(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except Exception:
+        return None
+    if f != f or f < 0 or f == float("inf"):
+        return None
+    return f
+
+
+def _resolve_abs_path(raw_path: Any, base_dir: Optional[str]) -> Optional[str]:
+    if not raw_path:
+        return None
+    try:
+        p = Path(str(raw_path))
+        if not p.is_absolute() and base_dir:
+            p = Path(base_dir) / p
+        return str(p.resolve())
+    except Exception:
+        try:
+            return os.path.abspath(str(raw_path))
+        except Exception:
+            return str(raw_path)
+
+
+def _get_pytest_bdd_registry() -> Any:
+    mod = sys.modules.get("pytest_bdd.scenario")
+    if mod is not None:
+        reg = getattr(mod, "scenario_wrapper_template_registry", None)
+        if reg is not None:
+            return reg
+    return None
+
+
+def _is_bdd_item(item: Any) -> bool:
+    if getattr(item, "_pytest_bdd_scenario", None) is not None:
+        return True
+    registry = _get_pytest_bdd_registry()
+    fn = getattr(item, "obj", None) or getattr(item, "function", None)
+    if fn is not None:
+        if getattr(fn, "__scenario__", None) is not None:
+            return True
+        if registry is not None:
+            try:
+                if registry.get(fn) is not None:
+                    return True
+            except Exception:
+                pass
+    callspec = getattr(item, "callspec", None)
+    params = getattr(callspec, "params", None) if callspec is not None else None
+    if isinstance(params, dict) and "_pytest_bdd_example" in params:
+        return True
+    return False
+
+
+def _extract_impl_location(step_func: Any) -> Tuple[Optional[str], Optional[int], Optional[str]]:
+    if step_func is None:
+        return None, None, None
+    target = step_func
+    try:
+        target = inspect.unwrap(step_func)
+    except Exception:
+        pass
+    name = getattr(target, "__name__", None) or getattr(step_func, "__name__", None)
+    impl_file: Optional[str] = None
+    impl_line: Optional[int] = None
+    try:
+        impl_file = inspect.getsourcefile(target) or inspect.getfile(target)
+        if impl_file:
+            impl_file = os.path.abspath(impl_file)
+    except Exception:
+        impl_file = None
+    try:
+        _, impl_line = inspect.getsourcelines(target)
+    except Exception:
+        impl_line = None
+    return impl_file, impl_line, str(name) if name else None
+
+
+def _extract_exception_payload(exc: Any) -> Dict[str, Any]:
+    exc_type = type(exc).__name__ if exc is not None else "Exception"
+    msg, msg_trunc = _redact_text(str(exc) if exc is not None else "", MAX_MESSAGE_CHARS)
+    frames: List[Dict[str, Any]] = []
+    tb_text = ""
+    tb_trunc = False
+    try:
+        tb = getattr(exc, "__traceback__", None)
+        if tb is not None:
+            formatted = "".join(traceback.format_exception(type(exc), exc, tb))
+            tb_text, tb_trunc = _redact_text(formatted, MAX_TRACEBACK_CHARS)
+            for summary in traceback.extract_tb(tb)[-MAX_STACK_FRAMES:]:
+                frames.append(
+                    {
+                        "file": os.path.abspath(summary.filename) if summary.filename else None,
+                        "line": int(summary.lineno) if summary.lineno is not None else None,
+                        "function": summary.name,
+                    }
+                )
+    except Exception:
+        pass
+
+    payload: Dict[str, Any] = {
+        "exceptionType": exc_type,
+        "message": msg or exc_type,
+    }
+    if tb_text:
+        payload["traceback"] = tb_text
+    if frames:
+        payload["frames"] = frames
+    if msg_trunc or tb_trunc:
+        payload["truncated"] = True
+    return payload
+
+
+def _extract_report_error(report: Any) -> Optional[Dict[str, Any]]:
+    longrepr = getattr(report, "longrepr", None)
+    longreprtext = str(getattr(report, "longreprtext", "") or "").strip()
+    if not longreprtext and longrepr is not None:
+        longreprtext = str(longrepr).strip()
+    if not longreprtext:
+        return None
+
+    short_msg = ""
+    for line in reversed(longreprtext.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("E   "):
+            short_msg = stripped[4:].strip()
+            break
+    if not short_msg:
+        non_empty = [ln.strip() for ln in longreprtext.splitlines() if ln.strip()]
+        short_msg = non_empty[-1] if non_empty else longreprtext[:300]
+
+    msg, msg_trunc = _redact_text(short_msg, MAX_MESSAGE_CHARS)
+    tb_text, tb_trunc = _redact_text(longreprtext, MAX_TRACEBACK_CHARS)
+
+    exc_type: Optional[str] = None
+    if ":" in msg:
+        head = msg.split(":", 1)[0].strip()
+        if head and head.isidentifier():
+            exc_type = head
+
+    err: Dict[str, Any] = {
+        "message": msg,
+        "traceback": tb_text,
+    }
+    if exc_type:
+        err["exceptionType"] = exc_type
+    if msg_trunc or tb_trunc:
+        err["truncated"] = True
+    return err
+
+
+def _extract_skip_reason(report: Any) -> Optional[str]:
+    longrepr = getattr(report, "longrepr", None)
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3 and longrepr[2]:
+        reason, _ = _redact_text(longrepr[2], MAX_MESSAGE_CHARS)
+        return reason
+    wasxfail = getattr(report, "wasxfail", None)
+    if isinstance(wasxfail, str) and wasxfail.strip():
+        reason, _ = _redact_text(wasxfail, MAX_MESSAGE_CHARS)
+        return reason
+    return None
+
+
+class _GherkinPowerToolsPytestReporter:
+    def __init__(self, events_path: str) -> None:
+        self.events_path = events_path
+        self.root_path: Optional[str] = None
+        self.ini_path: Optional[str] = None
+        self.pytest_version: Optional[str] = None
+        self.pytest_bdd_version: Optional[str] = None
+        self._fh: Optional[Any] = None
+        self._seq: int = 0
+        self._session_finished: bool = False
+        self._bdd_nodeids: set = set()
+        self._ordinary_nodeids: set = set()
+        self._collection_error_count: int = 0
+        self._scenario_starts: Dict[str, float] = {}
+        self._step_counters: Dict[str, int] = {}
+        self._active_step_starts: Dict[str, Tuple[int, float]] = {}
+
+    def _open_channel(self) -> None:
+        if self._fh is not None:
+            return
+        try:
+            self._fh = open(self.events_path, "w", encoding="utf-8")
+        except Exception as exc:
+            sys.stderr.write(
+                f"[Gherkin PowerTools] Failed to open pytest events channel: {exc}\n"
+            )
+            self._fh = None
+
+    def _emit(self, event_type: str, data: Dict[str, Any]) -> None:
+        if self._fh is None:
+            self._open_channel()
+        if self._fh is None:
+            return
+
+        self._seq += 1
+        envelope: Dict[str, Any] = {
+            "schemaVersion": SCHEMA_VERSION,
+            "seq": self._seq,
+            "ts": int(time.time() * 1000),
+            "event": event_type,
+            "data": data,
+        }
+        try:
+            encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
+                # Trim traceback/longrepr fields if serialized event exceeds hard cap
+                trimmed_data = dict(data)
+                if isinstance(trimmed_data.get("error"), dict):
+                    err_copy = dict(trimmed_data["error"])
+                    if "traceback" in err_copy:
+                        err_copy["traceback"] = str(err_copy["traceback"])[:2000] + "... [truncated]"
+                    err_copy["truncated"] = True
+                    trimmed_data["error"] = err_copy
+                if "longrepr" in trimmed_data:
+                    trimmed_data["longrepr"] = str(trimmed_data["longrepr"])[:2000] + "... [truncated]"
+                trimmed_data["truncated"] = True
+                envelope["data"] = trimmed_data
+                encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
+            self._fh.write(encoded + "\n")
+            self._fh.flush()
+        except Exception as exc:
+            sys.stderr.write(
+                f"[Gherkin PowerTools] Failed to write pytest event '{event_type}': {exc}\n"
+            )
+
+    def _close_channel(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    def pytest_configure(self, config: Any) -> None:
+        rootpath = getattr(config, "rootpath", None) or getattr(config, "rootdir", None)
+        if rootpath is not None:
+            self.root_path = str(rootpath)
+        inipath = getattr(config, "inipath", None)
+        if inipath is not None:
+            self.ini_path = str(inipath)
+        try:
+            import pytest  # type: ignore
+
+            self.pytest_version = getattr(pytest, "__version__", None) or _safe_pkg_version("pytest")
+        except Exception:
+            self.pytest_version = _safe_pkg_version("pytest")
+        self.pytest_bdd_version = _safe_pkg_version("pytest-bdd")
+        self._open_channel()
+
+    def pytest_sessionstart(self, session: Any) -> None:
+        self._emit(
+            "session_start",
+            {
+                "rootPath": self.root_path,
+                "iniPath": self.ini_path,
+                "pytestVersion": self.pytest_version,
+                "pytestBddVersion": self.pytest_bdd_version,
+            },
+        )
+
+    @_trylast_hookimpl
+    def pytest_collection_modifyitems(self, session: Any, config: Any, items: List[Any]) -> None:
+        for item in items:
+            nodeid = str(getattr(item, "nodeid", "") or "")
+            if not nodeid:
+                continue
+            if _is_bdd_item(item):
+                self._bdd_nodeids.add(nodeid)
+            else:
+                self._ordinary_nodeids.add(nodeid)
+
+    def pytest_deselected(self, items: List[Any]) -> None:
+        bdd_ids: List[str] = []
+        ordinary_count = 0
+        for item in items:
+            nodeid = str(getattr(item, "nodeid", "") or "")
+            if _is_bdd_item(item):
+                if len(bdd_ids) < MAX_DESELECTED_NODEIDS:
+                    bdd_ids.append(nodeid)
+            else:
+                ordinary_count += 1
+        self._emit(
+            "deselected",
+            {
+                "count": len(items),
+                "bddCount": len(bdd_ids),
+                "ordinaryCount": ordinary_count,
+                "bddNodeIds": bdd_ids,
+            },
+        )
+
+    def pytest_collectreport(self, report: Any) -> None:
+        if not getattr(report, "failed", False):
+            return
+        self._collection_error_count += 1
+        err = _extract_report_error(report)
+        loc_raw = getattr(report, "location", None)
+        loc_path: Optional[str] = None
+        loc_line: Optional[int] = None
+        if isinstance(loc_raw, (tuple, list)) and len(loc_raw) >= 2:
+            loc_path = str(loc_raw[0])
+            if isinstance(loc_raw[1], int):
+                loc_line = loc_raw[1] + 1
+        self._emit(
+            "collection_error",
+            {
+                "nodeid": str(getattr(report, "nodeid", "") or ""),
+                "locationPath": loc_path,
+                "locationLine": loc_line,
+                "durationSec": _sanitize_duration(getattr(report, "duration", None)),
+                "error": err or {"message": f"Collection failed for {getattr(report, 'nodeid', '<unknown>')}"},
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Optional pytest-bdd Lifecycle Hooks (8.x & 9.x verified signatures)
+    # ------------------------------------------------------------------
+
+    @_optional_hookimpl
+    def pytest_bdd_before_scenario(self, request: Any, feature: Any, scenario: Any) -> None:
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        if nodeid:
+            self._bdd_nodeids.add(nodeid)
+            self._scenario_starts[nodeid] = time.perf_counter()
+            self._step_counters[nodeid] = 0
+        feature_path = _resolve_abs_path(getattr(feature, "filename", None), self.root_path)
+        tags = sorted(
+            str(t).strip()
+            for t in (getattr(scenario, "tags", None) or [])
+            if str(t).strip()
+        )
+        self._emit(
+            "bdd_scenario_start",
+            {
+                "nodeid": nodeid,
+                "featurePath": feature_path,
+                "featureName": getattr(feature, "name", None),
+                "scenarioName": getattr(scenario, "name", None),
+                "scenarioLine": getattr(scenario, "line_number", None),
+                "tags": tags,
+            },
+        )
+
+    @_optional_hookimpl
+    def pytest_bdd_before_step(
+        self, request: Any, feature: Any, scenario: Any, step: Any, step_func: Any
+    ) -> None:
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        idx = self._step_counters.get(nodeid, 0)
+        self._step_counters[nodeid] = idx + 1
+        self._active_step_starts[nodeid] = (idx, time.perf_counter())
+
+        impl_file, impl_line, impl_name = _extract_impl_location(step_func)
+        step_line = getattr(step, "line_number", None)
+        self._emit(
+            "bdd_step_start",
+            {
+                "nodeid": nodeid,
+                "stepIndex": idx,
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
+                "stepText": str(getattr(step, "name", "") or ""),
+                "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                "isBackground": bool(getattr(step, "background", False)),
+                "implFile": impl_file,
+                "implLine": impl_line,
+                "implName": impl_name,
+            },
+        )
+
+    @_optional_hookimpl
+    def pytest_bdd_after_step(
+        self,
+        request: Any,
+        feature: Any,
+        scenario: Any,
+        step: Any,
+        step_func: Any,
+        step_func_args: Any,
+    ) -> None:
+        # Security invariant (`SEC-006`): intentionally ignore `step_func_args` values
+        _ = step_func_args
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        active = self._active_step_starts.pop(nodeid, None)
+        step_idx = active[0] if active is not None else max(0, self._step_counters.get(nodeid, 1) - 1)
+        duration_sec = (
+            _sanitize_duration(time.perf_counter() - active[1])
+            if active is not None
+            else None
+        )
+        impl_file, impl_line, impl_name = _extract_impl_location(step_func)
+        step_line = getattr(step, "line_number", None)
+        self._emit(
+            "bdd_step_end",
+            {
+                "nodeid": nodeid,
+                "stepIndex": step_idx,
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
+                "stepText": str(getattr(step, "name", "") or ""),
+                "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                "status": "passed",
+                "durationSec": duration_sec,
+                "timingSource": "framework" if duration_sec is not None else "unavailable",
+                "implFile": impl_file,
+                "implLine": impl_line,
+                "implName": impl_name,
+            },
+        )
+
+    @_optional_hookimpl
+    def pytest_bdd_step_error(
+        self,
+        request: Any,
+        feature: Any,
+        scenario: Any,
+        step: Any,
+        step_func: Any,
+        step_func_args: Any,
+        exception: Any,
+    ) -> None:
+        # Security invariant (`SEC-006`): intentionally ignore `step_func_args` values
+        _ = step_func_args
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        active = self._active_step_starts.pop(nodeid, None)
+        step_idx = active[0] if active is not None else max(0, self._step_counters.get(nodeid, 1) - 1)
+        duration_sec = (
+            _sanitize_duration(time.perf_counter() - active[1])
+            if active is not None
+            else None
+        )
+        impl_file, impl_line, impl_name = _extract_impl_location(step_func)
+        step_line = getattr(step, "line_number", None)
+        self._emit(
+            "bdd_step_end",
+            {
+                "nodeid": nodeid,
+                "stepIndex": step_idx,
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
+                "stepText": str(getattr(step, "name", "") or ""),
+                "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                "status": "failed",
+                "durationSec": duration_sec,
+                "timingSource": "framework" if duration_sec is not None else "unavailable",
+                "implFile": impl_file,
+                "implLine": impl_line,
+                "implName": impl_name,
+                "error": _extract_exception_payload(exception),
+            },
+        )
+
+    @_optional_hookimpl
+    def pytest_bdd_step_func_lookup_error(
+        self, request: Any, feature: Any, scenario: Any, step: Any, exception: Any
+    ) -> None:
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        idx = self._step_counters.get(nodeid, 0)
+        self._step_counters[nodeid] = idx + 1
+        step_line = getattr(step, "line_number", None)
+        self._emit(
+            "bdd_step_missing",
+            {
+                "nodeid": nodeid,
+                "stepIndex": idx,
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
+                "stepText": str(getattr(step, "name", "") or ""),
+                "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                "durationSec": None,
+                "timingSource": "unavailable",
+                "error": _extract_exception_payload(exception),
+            },
+        )
+
+    @_optional_hookimpl
+    def pytest_bdd_after_scenario(self, request: Any, feature: Any, scenario: Any) -> None:
+        nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
+        start = self._scenario_starts.pop(nodeid, None)
+        duration_sec = (
+            _sanitize_duration(time.perf_counter() - start)
+            if start is not None
+            else None
+        )
+        self._emit(
+            "bdd_scenario_end",
+            {
+                "nodeid": nodeid,
+                "scenarioName": getattr(scenario, "name", None),
+                "durationSec": duration_sec,
+                "timingSource": "framework" if duration_sec is not None else "unavailable",
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Authoritative pytest phase reports (`setup`, `call`, `teardown`)
+    # ------------------------------------------------------------------
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        when = str(getattr(report, "when", "") or "")
+        if when not in ("setup", "call", "teardown"):
+            return
+        nodeid = str(getattr(report, "nodeid", "") or "")
+        outcome = str(getattr(report, "outcome", "") or "")
+        if outcome not in ("passed", "failed", "skipped"):
+            return
+
+        is_bdd = nodeid in self._bdd_nodeids
+        is_ordinary = (nodeid in self._ordinary_nodeids) and not is_bdd
+        duration_sec = _sanitize_duration(getattr(report, "duration", None))
+
+        has_wasxfail = hasattr(report, "wasxfail")
+        wasxfail_val: Optional[str] = None
+        if has_wasxfail:
+            raw_xf = getattr(report, "wasxfail", "")
+            wasxfail_val, _ = _redact_text(raw_xf, MAX_MESSAGE_CHARS)
+
+        error_payload = _extract_report_error(report) if outcome == "failed" else None
+        skip_reason = _extract_skip_reason(report) if outcome == "skipped" else None
+
+        strict_xpass = False
+        if outcome == "failed" and when == "call":
+            if has_wasxfail or (
+                error_payload is not None and "[XPASS(strict)]" in str(error_payload.get("message", ""))
+            ):
+                strict_xpass = True
+
+        data: Dict[str, Any] = {
+            "nodeid": nodeid,
+            "when": when,
+            "outcome": outcome,
+            "durationSec": duration_sec,
+            "isBdd": is_bdd,
+            "isOrdinary": is_ordinary,
+        }
+        if has_wasxfail:
+            data["wasxfail"] = wasxfail_val if wasxfail_val is not None else ""
+        if strict_xpass:
+            data["strictXpass"] = True
+        if skip_reason is not None:
+            data["skipReason"] = skip_reason
+        if error_payload is not None:
+            data["error"] = error_payload
+
+        self._emit("phase_report", data)
+
+    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
+        try:
+            exit_code = int(exitstatus)
+        except Exception:
+            exit_code = 1
+        self._session_finished = True
+        self._emit(
+            "session_finish",
+            {
+                "exitStatus": exit_code,
+                "bddItemCount": len(self._bdd_nodeids),
+                "ordinaryItemCount": len(self._ordinary_nodeids),
+                "collectionErrorCount": self._collection_error_count,
+                "emittedEventCount": self._seq,
+            },
+        )
+        self._close_channel()
+
+    def pytest_unconfigure(self, config: Any) -> None:
+        if not self._session_finished and self._fh is not None:
+            self._emit(
+                "session_finish",
+                {
+                    "exitStatus": 2 if self._collection_error_count > 0 else 1,
+                    "bddItemCount": len(self._bdd_nodeids),
+                    "ordinaryItemCount": len(self._ordinary_nodeids),
+                    "collectionErrorCount": self._collection_error_count,
+                    "emittedEventCount": self._seq,
+                    "uncleanShutdown": True,
+                },
+            )
+        self._close_channel()
+
+
+def pytest_configure(config: Any) -> None:
+    events_path = os.environ.get(EVENTS_ENV_VAR, "").strip()
+    if not events_path:
+        return
+    plugin = _GherkinPowerToolsPytestReporter(events_path)
+    config.pluginmanager.register(plugin, name="gherkin_powertools_pytest_bdd_reporter")
+    plugin.pytest_configure(config)

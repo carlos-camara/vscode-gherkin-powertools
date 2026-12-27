@@ -1,0 +1,489 @@
+import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import {
+    PYTEST_EVENTS_CHANNEL_ENV,
+    PYTEST_REPORTER_PLUGIN_MODULE,
+    PytestBddEventNormalizer,
+    PytestBddEventStreamParser,
+    resolveBundledPytestReporterPath
+} from '../../executionInspector/pytestBddReporter';
+import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
+import { ExecutionResultStore } from '../../executionInspector/store';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../');
+const ASSETS_DIR = path.join(REPO_ROOT, 'assets');
+const PYTEST_BDD_FIXTURE_ROOT = path.join(
+    REPO_ROOT,
+    'src',
+    'test',
+    'fixtures',
+    'python-bdd',
+    'pytest_bdd_project'
+);
+
+interface LocalPytestProbe {
+    readonly pythonExe?: string;
+    readonly hasPytest: boolean;
+    readonly hasPytestBdd: boolean;
+}
+
+function probeLocalPytest(): LocalPytestProbe {
+    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+        const res = cp.spawnSync(
+            candidate,
+            [
+                '-c',
+                'import importlib.util, json; print(json.dumps({"pytest": importlib.util.find_spec("pytest") is not None, "pytest_bdd": importlib.util.find_spec("pytest_bdd") is not None}))'
+            ],
+            {
+                encoding: 'utf8',
+                shell: false,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            }
+        );
+        if (res.status === 0 && res.stdout.trim()) {
+            try {
+                const parsed = JSON.parse(res.stdout.trim()) as { pytest?: boolean; pytest_bdd?: boolean };
+                return {
+                    pythonExe: candidate,
+                    hasPytest: Boolean(parsed.pytest),
+                    hasPytestBdd: Boolean(parsed.pytest_bdd)
+                };
+            } catch {
+                // Continue probing
+            }
+        }
+    }
+    return { hasPytest: false, hasPytestBdd: false };
+}
+
+suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
+    const tempDirs: string[] = [];
+    const localProbe = probeLocalPytest();
+
+    function makeTempDir(prefix: string): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        tempDirs.push(dir);
+        return dir;
+    }
+
+    function writeFile(root: string, rel: string, content: string): string {
+        const full = path.join(root, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, 'utf8');
+        return full;
+    }
+
+    teardown(() => {
+        while (tempDirs.length > 0) {
+            const dir = tempDirs.pop()!;
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            } catch {
+                // Ignore transient Windows cleanup locks
+            }
+        }
+    });
+
+    test('resolves bundled reporter plugin and handles malformed, wrong-schema, oversized, and truncated NDJSON frames safely', () => {
+        const reporterPath = resolveBundledPytestReporterPath(REPO_ROOT);
+        assert.ok(reporterPath && fs.existsSync(reporterPath), 'Bundled vscode_pytest_bdd_reporter.py must exist');
+
+        const parser = new PytestBddEventStreamParser(2048);
+        const oversizedLine = JSON.stringify({
+            schemaVersion: 1,
+            seq: 2,
+            ts: 1000,
+            event: 'session_start',
+            data: { blob: 'x'.repeat(3000) }
+        });
+
+        const validStart = JSON.stringify({
+            schemaVersion: 1,
+            seq: 1,
+            ts: 1000,
+            event: 'session_start',
+            data: { pytestVersion: '9.2.0', pytestBddVersion: '9.0.1' }
+        });
+        const wrongSchema = JSON.stringify({
+            schemaVersion: 99,
+            seq: 3,
+            ts: 1001,
+            event: 'session_start',
+            data: {}
+        });
+        const unknownEvent = JSON.stringify({
+            schemaVersion: 1,
+            seq: 4,
+            ts: 1002,
+            event: 'fabricated_event',
+            data: {}
+        });
+        const validFinish = JSON.stringify({
+            schemaVersion: 1,
+            seq: 5,
+            ts: 1005,
+            event: 'session_finish',
+            data: { exitStatus: 0 }
+        });
+
+        const streamChunk = [
+            validStart,
+            'not valid json at all',
+            oversizedLine,
+            wrongSchema,
+            unknownEvent,
+            validFinish,
+            '{"schemaVersion":1,"seq":6,"event":"phase_report"' // truncated trailing line
+        ].join('\n');
+
+        const parsed = parser.feedChunk(streamChunk);
+        const flushed = parser.flush();
+        assert.strictEqual(parsed.length, 2, 'Only the two valid envelopes should be parsed');
+        assert.strictEqual(flushed.length, 0);
+        assert.strictEqual(parsed[0].event, 'session_start');
+        assert.strictEqual(parsed[1].event, 'session_finish');
+
+        const diags = parser.getDiagnostics();
+        const codes = diags.map(d => d.code);
+        assert.ok(codes.includes('malformed_json'));
+        assert.ok(codes.includes('oversized_event'));
+        assert.ok(codes.includes('unsupported_schema'));
+        assert.ok(codes.includes('invalid_envelope'));
+        assert.ok(codes.includes('truncated_trailing_line'));
+    });
+
+    test('reconciles missing step, setup/teardown failures, xfail/xpass, missing events, and ExecutionResultStore counters accurately', () => {
+        const normalizer = new PytestBddEventNormalizer({
+            runId: 'run-unit-1',
+            expectedCaseCount: 5,
+            resolveNodeId: nodeid => ({
+                scenarioId: `sc:${nodeid}`,
+                featureName: 'Core',
+                scenarioName: nodeid
+            })
+        });
+
+        const store = new ExecutionResultStore();
+        const emitAll = (lines: Array<Record<string, unknown>>) => {
+            const chunk = lines.map((l, idx) => JSON.stringify({ schemaVersion: 1, seq: idx + 1, ts: 1000 + idx * 10, ...l })).join('\n') + '\n';
+            const events = normalizer.feedChunk(chunk);
+            for (const ev of events) {
+                store.applyEvent(ev);
+            }
+            return events;
+        };
+
+        store.applyEvent({
+            type: 'run_started',
+            runId: 'run-unit-1',
+            name: 'pytest-bdd suite',
+            framework: 'pytest-bdd',
+            mode: 'run',
+            workspaceId: 'file:///proj',
+            capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+            totalSelected: 5,
+            timestamp: 900
+        });
+
+        // 1. Missing step definition (`bdd_step_missing` -> timingSource 'unavailable', never fabricated 0ms)
+        const missingEvents = emitAll([
+            { event: 'bdd_scenario_start', data: { nodeid: 'tests/t.py::test_missing', scenarioName: 'Missing step' } },
+            {
+                event: 'bdd_step_missing',
+                data: {
+                    nodeid: 'tests/t.py::test_missing',
+                    stepIndex: 0,
+                    keyword: 'Given',
+                    stepText: 'an unimplemented step',
+                    stepLine: 5,
+                    durationSec: null,
+                    timingSource: 'unavailable',
+                    error: { exceptionType: 'StepDefinitionNotFoundError', message: 'Step definition not found' }
+                }
+            },
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_missing', when: 'setup', outcome: 'passed', durationSec: 0.002, isBdd: true } },
+            {
+                event: 'phase_report',
+                data: {
+                    nodeid: 'tests/t.py::test_missing',
+                    when: 'call',
+                    outcome: 'failed',
+                    durationSec: 0.004,
+                    isBdd: true,
+                    error: { exceptionType: 'StepDefinitionNotFoundError', message: 'Step definition not found' }
+                }
+            },
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_missing', when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true } }
+        ]);
+        const missingStepEv = missingEvents.find(e => e.type === 'step_finished');
+        assert.ok(missingStepEv && missingStepEv.type === 'step_finished');
+        assert.strictEqual(missingStepEv.status, 'errored');
+        assert.strictEqual(missingStepEv.durationMs, undefined, 'Missing step must NOT fabricate 0ms');
+        assert.strictEqual(missingStepEv.timingSource, 'unavailable');
+
+        // 2. Teardown failure AFTER passing call -> MUST NOT emit false passed!
+        emitAll([
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_teardown_boom', when: 'setup', outcome: 'passed', durationSec: 0.01, isBdd: true } },
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_teardown_boom', when: 'call', outcome: 'passed', durationSec: 0.02, isBdd: true } },
+            {
+                event: 'phase_report',
+                data: {
+                    nodeid: 'tests/t.py::test_teardown_boom',
+                    when: 'teardown',
+                    outcome: 'failed',
+                    durationSec: 0.005,
+                    isBdd: true,
+                    error: { exceptionType: 'RuntimeError', message: 'teardown leaked secret password=topsecret123' }
+                }
+            }
+        ]);
+
+        // 3. Setup failure -> errored with setup hook step
+        emitAll([
+            {
+                event: 'phase_report',
+                data: {
+                    nodeid: 'tests/t.py::test_setup_boom',
+                    when: 'setup',
+                    outcome: 'failed',
+                    durationSec: 0.003,
+                    isBdd: true,
+                    error: { exceptionType: 'RuntimeError', message: 'setup failed' }
+                }
+            },
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_setup_boom', when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true } }
+        ]);
+
+        // 4. Strict XPASS -> failed
+        emitAll([
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_xpass_strict', when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true } },
+            {
+                event: 'phase_report',
+                data: {
+                    nodeid: 'tests/t.py::test_xpass_strict',
+                    when: 'call',
+                    outcome: 'failed',
+                    durationSec: 0.005,
+                    isBdd: true,
+                    wasxfail: 'expected to fail',
+                    strictXpass: true,
+                    error: { message: '[XPASS(strict)] expected to fail' }
+                }
+            },
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_xpass_strict', when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true } }
+        ]);
+
+        // 5. Missing call/teardown events (interrupted/dropped) -> MUST become 'unknown', NEVER 'passed'!
+        emitAll([
+            { event: 'phase_report', data: { nodeid: 'tests/t.py::test_missing_phases', when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true } }
+        ]);
+
+        const final = normalizer.finalizeSession({ exitCode: 1 });
+        for (const ev of final.events) {
+            store.applyEvent(ev);
+        }
+
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_teardown_boom'].status, 'errored');
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_teardown_boom'].detail, 'teardown_error');
+        assert.ok(
+            !final.summary.caseOutcomesByNodeId['tests/t.py::test_teardown_boom'].error?.message.includes('topsecret123'),
+            'Secret in teardown error must be redacted'
+        );
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_setup_boom'].detail, 'setup_error');
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_xpass_strict'].detail, 'xpass_strict');
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_missing_phases'].status, 'unknown');
+        assert.strictEqual(final.summary.caseOutcomesByNodeId['tests/t.py::test_missing_phases'].hasMissingEvents, true);
+
+        const run = store.getRun('run-unit-1');
+        assert.ok(run);
+        assert.strictEqual(run.scenarios.length, 5);
+        store.dispose();
+    });
+
+    test('real pytest execution streams structured events on dedicated channel immune to stdout noise and leaks zero secrets/fixture values', function () {
+        this.timeout(25000);
+        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+            return;
+        }
+
+        const root = makeTempDir('gherkin-pytest-reporter-real-');
+        const eventsFile = path.join(root, 'events.ndjson');
+        const secretFixtureToken = 'ghp_1234567890ABCDEFGHIJKLMNOPQRST';
+        const secretEnvMarker = 'SECRET_ENV_SHOULD_NEVER_APPEAR_999';
+
+        // Ordinary pytest sentinel (excluded from BDD scenarios)
+        writeFile(
+            root,
+            'tests/test_ordinary.py',
+            'def test_ordinary_unit():\n    assert 2 + 2 == 4\n'
+        );
+
+        // Real pytest tests simulating BDD items with stdout noise, setup error, teardown error, xfail, strict xpass, and hook calls
+        writeFile(
+            root,
+            'tests/test_bdd_reporting.py',
+            [
+                'import sys',
+                'from types import SimpleNamespace',
+                'import pytest',
+                '',
+                'FEATURE = SimpleNamespace(filename="features/demo.feature", name="Demo")',
+                '',
+                '@pytest.fixture',
+                'def broken_setup_fx():',
+                '    raise RuntimeError("boom in setup fixture")',
+                '',
+                '@pytest.fixture',
+                'def broken_teardown_fx():',
+                '    yield "ok"',
+                '    raise RuntimeError("boom in teardown fixture")',
+                '',
+                '@pytest.fixture',
+                'def secret_fixture():',
+                `    return "${secretFixtureToken}"`,
+                '',
+                'def test_pass_with_stdout_noise(secret_fixture, request):',
+                '    # Heavy misleading stdout & stderr noise must NEVER corrupt dedicated events channel',
+                '    print(\'{"schemaVersion":1,"event":"phase_report","data":{"outcome":"failed"}}\')',
+                '    print("FAILED ERROR traceback fake output", file=sys.stderr)',
+                '    # Also invoke reporter plugin BDD hooks directly with secret step_func_args to verify SEC-006',
+                '    plugin = request.config.pluginmanager.get_plugin("gherkin_powertools_pytest_bdd_reporter")',
+                '    assert plugin is not None',
+                '    sc = SimpleNamespace(name="Pass with noise", line_number=3, tags={"smoke"})',
+                '    st = SimpleNamespace(keyword="Given", name="a noisy step", line_number=4, background=False)',
+                '    def impl_fn(): pass',
+                '    plugin.pytest_bdd_before_scenario(request, FEATURE, sc)',
+                '    plugin.pytest_bdd_before_step(request, FEATURE, sc, st, impl_fn)',
+                '    plugin.pytest_bdd_after_step(request, FEATURE, sc, st, impl_fn, {"secret": secret_fixture})',
+                '    plugin.pytest_bdd_after_scenario(request, FEATURE, sc)',
+                'test_pass_with_stdout_noise.__scenario__ = SimpleNamespace(feature=FEATURE, name="Pass with noise", line_number=3)',
+                '',
+                'def test_fail_with_secret_in_assertion():',
+                `    raise AssertionError("Authorization: Bearer ${secretFixtureToken} rejected")`,
+                'test_fail_with_secret_in_assertion.__scenario__ = SimpleNamespace(feature=FEATURE, name="Fail redacted", line_number=8)',
+                '',
+                'def test_setup_failure(broken_setup_fx):',
+                '    assert True',
+                'test_setup_failure.__scenario__ = SimpleNamespace(feature=FEATURE, name="Setup fail", line_number=12)',
+                '',
+                'def test_teardown_failure(broken_teardown_fx):',
+                '    assert broken_teardown_fx == "ok"',
+                'test_teardown_failure.__scenario__ = SimpleNamespace(feature=FEATURE, name="Teardown fail", line_number=16)',
+                '',
+                '@pytest.mark.xfail(reason="expected issue")',
+                'def test_expected_xfail():',
+                '    assert False',
+                'test_expected_xfail.__scenario__ = SimpleNamespace(feature=FEATURE, name="XFail case", line_number=20)',
+                '',
+                '@pytest.mark.xfail(reason="must fail", strict=True)',
+                'def test_strict_xpass():',
+                '    assert True',
+                'test_strict_xpass.__scenario__ = SimpleNamespace(feature=FEATURE, name="Strict XPass", line_number=24)',
+                ''
+            ].join('\n')
+        );
+
+        const pyPath = process.env.PYTHONPATH
+            ? `${ASSETS_DIR}${path.delimiter}${process.env.PYTHONPATH}`
+            : ASSETS_DIR;
+
+        const res = cp.spawnSync(
+            localProbe.pythonExe,
+            ['-m', 'pytest', '-p', PYTEST_REPORTER_PLUGIN_MODULE, '-s'],
+            {
+                cwd: root,
+                encoding: 'utf8',
+                shell: false,
+                env: {
+                    ...process.env,
+                    PYTHONDONTWRITEBYTECODE: '1',
+                    PYTHONPATH: pyPath,
+                    [PYTEST_EVENTS_CHANNEL_ENV]: eventsFile,
+                    GPT_TEST_SECRET_ENV: secretEnvMarker
+                }
+            }
+        );
+
+        assert.strictEqual(res.status, 1, `Expected pytest exit 1 due to intentional failures, got ${res.status}\nSTDERR:\n${res.stderr}`);
+        assert.ok(fs.existsSync(eventsFile), 'Dedicated NDJSON events channel file must be created');
+
+        const rawNdjson = fs.readFileSync(eventsFile, 'utf8');
+        // Security (`SEC-006`): neither secret fixture value nor secret env var may appear anywhere in the NDJSON channel!
+        assert.ok(!rawNdjson.includes(secretFixtureToken), 'Secret token/fixture value must NEVER appear in NDJSON channel');
+        assert.ok(!rawNdjson.includes(secretEnvMarker), 'Environment variable value must NEVER appear in NDJSON channel');
+        assert.ok(!rawNdjson.includes('fake output'), 'stdout/stderr noise must NEVER pollute dedicated NDJSON channel');
+
+        const normalizer = new PytestBddEventNormalizer({
+            runId: 'real-pytest-run',
+            expectedCaseCount: 6
+        });
+        const emitted = normalizer.feedChunk(rawNdjson);
+        const { summary } = normalizer.finalizeSession({ exitCode: res.status });
+
+        assert.strictEqual(summary.malformedEventCount, 0, `Unexpected stream diagnostics: ${JSON.stringify(summary.streamDiagnostics)}`);
+        assert.strictEqual(summary.sessionFinishedSeen, true);
+        assert.strictEqual(summary.ordinaryItemCount, 1, 'Ordinary pytest test must be excluded from BDD scenarios');
+        assert.strictEqual(summary.bddCaseCount, 6);
+
+        const byNode = summary.caseOutcomesByNodeId;
+        const passKey = Object.keys(byNode).find(k => k.includes('test_pass_with_stdout_noise'))!;
+        const failKey = Object.keys(byNode).find(k => k.includes('test_fail_with_secret_in_assertion'))!;
+        const setupKey = Object.keys(byNode).find(k => k.includes('test_setup_failure'))!;
+        const teardownKey = Object.keys(byNode).find(k => k.includes('test_teardown_failure'))!;
+        const xfailKey = Object.keys(byNode).find(k => k.includes('test_expected_xfail'))!;
+        const xpassKey = Object.keys(byNode).find(k => k.includes('test_strict_xpass'))!;
+
+        assert.strictEqual(byNode[passKey].status, 'passed');
+        assert.strictEqual(byNode[passKey].timingSource, 'framework');
+        assert.strictEqual(byNode[failKey].status, 'failed');
+        assert.ok(byNode[failKey].error?.message.includes('<redacted>'));
+        assert.strictEqual(byNode[setupKey].status, 'errored');
+        assert.strictEqual(byNode[setupKey].detail, 'setup_error');
+        assert.strictEqual(byNode[teardownKey].status, 'errored');
+        assert.strictEqual(byNode[teardownKey].detail, 'teardown_error');
+        assert.strictEqual(byNode[xfailKey].status, 'skipped');
+        assert.strictEqual(byNode[xfailKey].isExpectedFailure, true);
+        assert.strictEqual(byNode[xpassKey].status, 'failed');
+        assert.strictEqual(byNode[xpassKey].isStrictXpass, true);
+
+        // Verify BDD step lifecycle event was emitted with framework timing provenance
+        const stepDone = emitted.find(
+            e => e.type === 'step_finished' && e.text === 'a noisy step'
+        );
+        assert.ok(stepDone && stepDone.type === 'step_finished');
+        assert.strictEqual(stepDone.status, 'passed');
+        assert.strictEqual(stepDone.timingSource, 'framework');
+        assert.ok(typeof stepDone.durationMs === 'number' && stepDone.durationMs >= 0);
+
+        // Optional live check on real committed `pytest_bdd_project` when `pytest-bdd` is installed
+        if (localProbe.hasPytestBdd) {
+            const liveEvents = path.join(root, 'live-bdd-events.ndjson');
+            const liveRun = cp.spawnSync(
+                localProbe.pythonExe,
+                ['-m', 'pytest', '-p', PYTEST_REPORTER_PLUGIN_MODULE, '-q'],
+                {
+                    cwd: PYTEST_BDD_FIXTURE_ROOT,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: liveEvents
+                    }
+                }
+            );
+            assert.ok(fs.existsSync(liveEvents));
+            const liveNorm = new PytestBddEventNormalizer({ runId: 'live-bdd' });
+            liveNorm.feedChunk(fs.readFileSync(liveEvents, 'utf8'));
+            const liveFinal = liveNorm.finalizeSession({ exitCode: liveRun.status });
+            assert.strictEqual(liveFinal.summary.malformedEventCount, 0);
+            assert.strictEqual(liveFinal.summary.ordinaryItemCount, 1);
+            assert.ok(liveFinal.summary.bddCaseCount >= 5);
+        }
+    });
+});
