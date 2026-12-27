@@ -61,6 +61,10 @@ export interface ExecutionRunContext {
     readonly runId: string;
     readonly targetUri: vscode.Uri;
     readonly targetLine?: number;
+    /** Optional exact collected runtime invocation IDs (e.g., pytest nodeids) for adapters that execute by exact collection IDs. */
+    readonly targetNodeIds?: readonly string[];
+    /** Optional enclosing project root URI for nested/monorepo layouts. */
+    readonly projectRootUri?: vscode.Uri;
     readonly workspaceFolder?: vscode.WorkspaceFolder;
     readonly configService: ConfigurationService;
     readonly additionalArgs?: readonly string[];
@@ -71,6 +75,8 @@ export interface ExecutionRunContext {
         line: number | undefined,
         name: string | undefined
     ) => ExecutionScenarioDescriptor | undefined;
+    /** Resolves an executable scenario descriptor by exact collection-local runtime ID without display-name guessing. */
+    readonly resolveNodeId?: (runtimeNodeId: string) => ExecutionScenarioDescriptor | undefined;
     /** Emits a framework-independent normalized event consumed by both native Testing and Inspector. */
     readonly onEvent: (event: NormalizedExecutionEvent) => void;
     /** Emits raw terminal output text for the active target. */
