@@ -33,7 +33,7 @@ export interface TokenizedDecorator {
  * Returns true when a Python f-string body contains unescaped runtime `{expr}` interpolation
  * (escaped `{{` and `}}` represent literal braces and remain statically evaluable).
  */
-function hasFStringInterpolation(text: string): boolean {
+export function hasFStringInterpolation(text: string): boolean {
     const strippedEscapes = text.replace(/\{\{|\}\}/g, '');
     return strippedEscapes.includes('{') || strippedEscapes.includes('}');
 }

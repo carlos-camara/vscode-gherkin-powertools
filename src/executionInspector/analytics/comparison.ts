@@ -44,6 +44,11 @@ export function getScenarioComparisonKey(
 ): string {
     const project = normalizeCanonicalComparisonUri(runContext?.workspaceId ?? sc.workspaceId);
     const framework = (runContext?.framework ?? sc.framework ?? '').trim().toLowerCase();
+
+    if (sc.executionIdentity?.logicalCaseId) {
+        return JSON.stringify(['v2:logical_case', project, framework, sc.executionIdentity.logicalCaseId]);
+    }
+
     const resource = normalizeComparisonResource(sc);
     const rule = (sc.ruleName ?? '').trim();
     const scenario = (sc.scenarioName ?? '').trim();

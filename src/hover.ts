@@ -11,11 +11,12 @@ import { astRepository } from './ast';
 import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
 import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { isLineInsideDocString } from './utils/sourceNavigation';
+import { isLineInsideDocString, isPythonResourceUri } from './utils/sourceNavigation';
 import {
     resolveFeatureStepAtPosition,
     formatDecoratorPreview
 } from './utils/providerStepResolution';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
@@ -60,11 +61,18 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
     private symbolCache: SymbolCache;
     private featureCache: FeatureCache;
     private environmentIndex?: EnvironmentIndexService;
+    private pytestBddEditor?: PytestBddEditorIntelligenceService;
 
-    constructor(symbolCache: SymbolCache, featureCache: FeatureCache, environmentIndex?: EnvironmentIndexService) {
+    constructor(
+        symbolCache: SymbolCache,
+        featureCache: FeatureCache,
+        environmentIndex?: EnvironmentIndexService,
+        pytestBddEditor?: PytestBddEditorIntelligenceService
+    ) {
         this.symbolCache = symbolCache;
         this.featureCache = featureCache;
         this.environmentIndex = environmentIndex;
+        this.pytestBddEditor = pytestBddEditor;
     }
 
     public async provideHover(
@@ -72,7 +80,23 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Hover | undefined> {
-        if (token?.isCancellationRequested || isLineInsideDocString(document, position.line)) {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
+        const isPython = document.languageId === 'python' || isPythonResourceUri(document.uri);
+        if (isPython) {
+            if (!this.pytestBddEditor) {
+                return undefined;
+            }
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested || routing.decision !== 'pytest-bdd') {
+                return undefined;
+            }
+            return this.pytestBddEditor.providePythonHover(document, position, routing.snapshot, token);
+        }
+
+        if (isLineInsideDocString(document, position.line)) {
             return undefined;
         }
 
@@ -155,6 +179,24 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 }
             } catch {
                 // Fall through if AST cannot be parsed
+            }
+        }
+
+        if (this.pytestBddEditor) {
+            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+            if (token?.isCancellationRequested) {
+                return undefined;
+            }
+            if (routing.decision === 'pytest-bdd') {
+                return this.pytestBddEditor.provideHover(document, position, routing.snapshot, token);
+            }
+            if (routing.decision === 'ambiguous') {
+                const md = new vscode.MarkdownString();
+                md.supportThemeIcons = true;
+                md.appendMarkdown(
+                    `$(info) **Ambiguous BDD Framework Ownership** (${routing.candidateFrameworkIds.join(' vs ')}): ${routing.remediation}`
+                );
+                return new vscode.Hover(md, document.lineAt(position.line).range);
             }
         }
 

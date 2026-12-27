@@ -151,7 +151,7 @@ Baseline v1.8.9 coverage stands at `95.11%` lines, `91.50%` functions, and `100%
 Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
 
 ### CLI Build & Conformance Tests
-To bundle the standalone CLI package (`dist-cli/`) and verify CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
+To bundle the self-contained, zero-runtime-dependency standalone CLI package (`dist-cli/`)—verified to require only Node.js built-in modules—and check CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
 npm run build:cli
 node dist-cli/cli.js --version
@@ -188,6 +188,7 @@ The CI/CD pipeline ensures that all code meets our quality and security standard
 To prevent supply-chain attacks, **all third-party GitHub Actions must be pinned to a full 40-character commit SHA**, not a mutable tag or branch (e.g., `@v2` or `@main`).
 This guarantees that the exact execution logic cannot be silently altered by an upstream provider.
 - You must leave a readable comment next to the SHA indicating the intended version/tag (e.g., `# v2.1.0`).
+- `.github/actions/setup-build/action.yml` pins `actions/setup-node` to `v7.2.0` (`node24` runtime) and sets `package-manager-cache: false` on its clean release step (`inputs.use-cache != 'true'`) so automatic caching cannot re-enable during release builds.
 - If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally—the same check is also enforced automatically in CI via `.github/workflows/lint.yml`—to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.
@@ -199,6 +200,11 @@ All workflows enforce:
 - **Isolated PR Concurrency & Safe Deployments**: PR workflows scope concurrency by `${{ github.event.pull_request.number || github.ref }}` so concurrent PRs never cancel each other, multi-trigger workflows cancel only stale PR runs (`github.event_name == 'pull_request'`) while preserving `main` push runs, and deployment workflows (`release.yml`, `pages.yml`) set `cancel-in-progress: false`.
 - **Truthful Canceled-Job & Matrix Status**: Multi-OS matrices set `strategy.fail-fast: false`, every job defines `timeout-minutes`, required failures never use `continue-on-error: true` or shell failure swallowing, and test result publishers guard with `!cancelled() && (success() || failure())` so canceled jobs never post misleading check runs.
 - **Fresh Caches & Traceable Release Artifacts**: The E2E `.vscode-test` cache key hashes both `package-lock.json` and `.vscode-test.js` with zero fallback `restore-keys` so cache misses download cleanly without stale binaries, and `release.yml` binds its candidate artifact to `release-candidate-${{ github.sha }}` with explicit `--expected-commit` verification.
+- **Split-Job Pages Deployment (`pages.yml`)**: Documentation builds run in an unprivileged `build` job (`contents: read`) that uploads the `github-pages` artifact, while a separate `deploy` job (`needs: build`) holds `pages: write` and `id-token: write` to run `actions/deploy-pages`.
+  Separating these jobs prevents back-to-back artifact metadata lookup race conditions and isolates Pages OIDC tokens from Python dependency installation.
+- **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
+  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`—automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
+- **Combined Marketplace + Open VSX Badge (`badges.yml`)**: Runs daily on `main` (and via `workflow_dispatch`) using `scripts/update-download-badge.js` to sum VS Code Marketplace (`install + updateCount`) and Open VSX (`downloadCount`) downloads, publishing `downloads.json` solely to the orphan `badges` branch via `GITHUB_TOKEN` so `main` history stays clean.
 
 ---
 

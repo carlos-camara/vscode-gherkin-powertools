@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 
+import { SymbolCache } from './cache';
 import { dialectService } from './dialect';
 import { discoveryService } from './discovery';
 import { diagnosticRegistry, antiPatternRegistry, RULES_REGISTRY, RuleDiagnostic } from './rules';
@@ -20,7 +21,24 @@ import {
     serializeToPythonString
 } from './utils/stepDefinitionGenerator';
 
+import {
+    buildConvertScenarioToOutlineEdit,
+    escapeGherkinTableCell,
+    extractStepLiterals
+} from './utils/scenarioToOutline';
+import { buildExtractCommonStepsToBackgroundEdit } from './utils/extractToBackground';
+import { buildTableRefactoringActions } from './utils/tableRefactorings';
+import {
+    PytestBddEditorIntelligenceService,
+    buildPytestBddQuickFixStub
+} from './frameworks/pytestBddEditorService';
+
 export {
+    buildConvertScenarioToOutlineEdit,
+    buildExtractCommonStepsToBackgroundEdit,
+    buildTableRefactoringActions,
+    escapeGherkinTableCell,
+    extractStepLiterals,
     buildGeneratedStepDefinition,
     extractGeneratedStepParameters,
     generateStepFunctionName,
@@ -37,8 +55,17 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
     public static readonly providedCodeActionKinds = [
         vscode.CodeActionKind.QuickFix,
         vscode.CodeActionKind.RefactorExtract,
+        vscode.CodeActionKind.RefactorRewrite,
         vscode.CodeActionKind.SourceFixAll
     ];
+
+    private readonly symbolCache?: SymbolCache;
+    private readonly pytestBddEditor?: PytestBddEditorIntelligenceService;
+
+    constructor(symbolCache?: SymbolCache, pytestBddEditor?: PytestBddEditorIntelligenceService) {
+        this.symbolCache = symbolCache;
+        this.pytestBddEditor = pytestBddEditor;
+    }
 
     public provideCodeActions(document: vscode.TextDocument, _range: vscode.Range | vscode.Selection, _context: vscode.CodeActionContext, _token: vscode.CancellationToken): vscode.CodeAction[] {
         if (_token?.isCancellationRequested || document.isClosed) {
@@ -72,6 +99,7 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
         const relevantRichDiagnostics = allRichDiagnostics.filter(d =>
             d.range.start.line <= _range.end.line && d.range.end.line >= _range.start.line
         );
+        let addedBatchUndefinedFix = false;
 
         for (const diagnostic of relevantRichDiagnostics) {
             if (isCancelledOrStale()) {
@@ -190,6 +218,20 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 if (lineIndex < 0 || lineIndex >= document.lineCount) {
                     continue;
                 }
+
+                // When every expected cell is already present and only the closing '|' is missing,
+                // emit a minimal, semantics-preserving closing-pipe Quick Fix.
+                const closingPipeFix = computeSafeMissingClosingPipeEdit(document, lineIndex);
+                if (closingPipeFix && isValidRangeInDocument(document, closingPipeFix.range)) {
+                    const action = new vscode.CodeAction("Insert missing closing '|'", vscode.CodeActionKind.QuickFix);
+                    action.edit = new vscode.WorkspaceEdit();
+                    action.edit.replace(document.uri, closingPipeFix.range, closingPipeFix.replacement);
+                    action.diagnostics = [diagnostic];
+                    action.isPreferred = true;
+                    actions.push(action);
+                    continue;
+                }
+
                 const line = document.lineAt(lineIndex);
                 const lineText = line.text;
                 const fullLineRange = line.range ?? new vscode.Range(lineIndex, 0, lineIndex, lineText.length);
@@ -287,13 +329,50 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     }
                 }
 
-                const action = new vscode.CodeAction('Create empty step definition', vscode.CodeActionKind.QuickFix);
-
-
-                let pyKeyword = dialectService.resolveDocumentLineSemanticType(document, lineIndex);
+                const pyKeyword =
+                    diagnostic.actionPayload?.effectiveKeyword ||
+                    dialectService.resolveDocumentLineSemanticType(document, lineIndex);
 
                 // Extract step text securely without parsing the human-readable message
                 const stepText = diagnostic.actionPayload?.stepText || '';
+
+                if (diagnostic.actionPayload?.framework === 'pytest-bdd') {
+                    const targetCanonical: string | undefined = diagnostic.actionPayload?.targetModuleUri;
+                    const targetRel: string = diagnostic.actionPayload?.targetModuleRelativePath || 'test module';
+                    const targetUri = targetCanonical
+                        ? (this.pytestBddEditor?.resolveModuleUriFromCanonical(targetCanonical) ??
+                              vscode.Uri.parse(targetCanonical))
+                        : undefined;
+                    if (targetUri) {
+                        const openModDoc = vscode.workspace.textDocuments.find(
+                            d => !d.isClosed && d.uri.toString() === targetUri.toString()
+                        );
+                        const existingSource = openModDoc ? openModDoc.getText() : '';
+                        const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
+                        const action = new vscode.CodeAction(
+                            `Create pytest-bdd step definition in '${targetRel}'`,
+                            vscode.CodeActionKind.QuickFix
+                        );
+                        const edit = new vscode.WorkspaceEdit();
+                        if (stub.importStatement) {
+                            edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
+                        }
+                        const insertLine = openModDoc ? openModDoc.lineCount : 999999;
+                        edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
+                        action.edit = edit;
+                        if (!vscode.workspace.isTrusted) {
+                            action.disabled = { reason: 'Workspace Trust is required to modify Python code' };
+                        }
+                        action.diagnostics = [diagnostic];
+                        if (suggestedTypes.length === 0) {
+                            action.isPreferred = true;
+                        }
+                        actions.push(action);
+                    }
+                    continue;
+                }
+
+                const action = new vscode.CodeAction('Create empty step definition', vscode.CodeActionKind.QuickFix);
 
                 action.command = {
                     command: 'gherkinPowerTools.createStepDefinition',
@@ -308,6 +387,25 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                     action.isPreferred = true;
                 }
                 actions.push(action);
+
+                if (!addedBatchUndefinedFix) {
+                    const allMissingSteps = collectUndefinedStepsForDocument(document, allRichDiagnostics);
+                    if (allMissingSteps.length >= 2) {
+                        const batchTitle = `Create all ${allMissingSteps.length} missing step definitions in this file`;
+                        const batchAction = new vscode.CodeAction(batchTitle, vscode.CodeActionKind.QuickFix);
+                        batchAction.command = {
+                            command: 'gherkinPowerTools.createAllMissingStepDefinitions',
+                            title: batchTitle,
+                            arguments: [allMissingSteps, document.uri]
+                        };
+                        if (!vscode.workspace.isTrusted) {
+                            batchAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
+                        }
+                        batchAction.diagnostics = [diagnostic];
+                        actions.push(batchAction);
+                        addedBatchUndefinedFix = true;
+                    }
+                }
             }
         }
 
@@ -345,8 +443,16 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
             }
         }
 
+        const isFeatureDocument =
+            document.languageId === 'feature' ||
+            document.uri.toString().endsWith('.feature');
+
         // Add Refactoring actions if the user selects multiple valid lines in a feature file
-        if (!_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && document.uri.toString().endsWith('.feature')) {
+        const wantsExtractRefactor =
+            !_context.only ||
+            _context.only.contains(vscode.CodeActionKind.RefactorExtract);
+
+        if (wantsExtractRefactor && !_range.isEmpty && _range.start.line !== _range.end.line && isValidRangeInDocument(document, _range) && isFeatureDocument) {
             const extractAction = new vscode.CodeAction('Extract Steps to new definition', vscode.CodeActionKind.RefactorExtract);
             extractAction.command = {
                 command: 'gherkinPowerTools.refactor.extractStep',
@@ -356,6 +462,87 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 extractAction.disabled = { reason: 'Workspace Trust is required to modify Python code' };
             }
             actions.push(extractAction);
+        }
+
+        // Extract shared leading Given steps to Background (in-memory edit, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsExtractRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const bgExtraction = buildExtractCommonStepsToBackgroundEdit(document, _range);
+            if (bgExtraction && !isCancelledOrStale()) {
+                const bgAction = new vscode.CodeAction(
+                    `Extract common steps to '${bgExtraction.backgroundKeyword}'`,
+                    vscode.CodeActionKind.RefactorExtract
+                );
+                bgAction.edit = bgExtraction.edit;
+                actions.push(bgAction);
+            }
+        }
+
+        // Convert plain Scenario to Scenario Outline (in-memory edit, safe in Restricted Mode)
+        const wantsRewriteRefactor =
+            !_context.only ||
+            _context.only.contains(vscode.CodeActionKind.RefactorRewrite);
+        const alreadyHasScenarioWithExamplesFix = actions.some(
+            a => a.kind === vscode.CodeActionKind.QuickFix &&
+                a.diagnostics?.some(d => (d as RuleDiagnostic).ruleId === 'scenario-with-examples')
+        );
+        if (
+            !isCancelledOrStale() &&
+            wantsRewriteRefactor &&
+            !alreadyHasScenarioWithExamplesFix &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const conversion = buildConvertScenarioToOutlineEdit(document, _range, {
+                symbolCache: this.symbolCache
+            });
+            if (conversion && !isCancelledOrStale()) {
+                const convertAction = new vscode.CodeAction(
+                    `Convert to '${conversion.outlineKeyword}'`,
+                    vscode.CodeActionKind.RefactorRewrite
+                );
+                convertAction.edit = conversion.edit;
+                actions.push(convertAction);
+            }
+        }
+
+        // Table quick refactoring actions (Add/Delete column, Duplicate row, Sort rows; in-memory, safe in Restricted Mode)
+        if (
+            !isCancelledOrStale() &&
+            wantsRewriteRefactor &&
+            isFeatureDocument &&
+            isValidRangeInDocument(document, _range)
+        ) {
+            const unusedColumnQuickFixIndices = new Set<number>();
+            for (const existingAction of actions) {
+                if (existingAction.kind !== vscode.CodeActionKind.QuickFix || !existingAction.diagnostics) {
+                    continue;
+                }
+                for (const diag of existingAction.diagnostics) {
+                    const richDiag = diag as RuleDiagnostic;
+                    if (
+                        richDiag.ruleId === 'unused-example-column' &&
+                        typeof richDiag.actionPayload?.columnIndex === 'number'
+                    ) {
+                        unusedColumnQuickFixIndices.add(richDiag.actionPayload.columnIndex);
+                    }
+                }
+            }
+            const tableActions = buildTableRefactoringActions(document, _range, {
+                skipDeleteColumnIndices: unusedColumnQuickFixIndices
+            });
+            for (const ta of tableActions) {
+                if (isCancelledOrStale()) {
+                    return [];
+                }
+                const tableAction = new vscode.CodeAction(ta.title, vscode.CodeActionKind.RefactorRewrite);
+                tableAction.edit = ta.edit;
+                actions.push(tableAction);
+            }
         }
 
         return isCancelledOrStale() ? [] : actions;
@@ -422,11 +609,12 @@ export function generateSafeFixAllEdit(
     }
     const initialVersion = document.version;
 
-    // 1. Filter for safe rules, current document version, and valid in-bounds ranges
+    // 1. Filter for safe rules (plus conditionally-safe closing-pipe table fixes), current document version, and valid in-bounds ranges
     const safeDiagnostics = diagnostics.filter(d => {
         if (d.documentVersion !== document.version) return false;
         const ruleDef = RULES_REGISTRY[d.ruleId];
-        if (!ruleDef || ruleDef.safeFix !== true) return false;
+        if (!ruleDef) return false;
+        if (ruleDef.safeFix !== true && d.ruleId !== 'table-inconsistency') return false;
         return isValidRangeInDocument(document, d.range);
     });
 
@@ -456,6 +644,7 @@ export function generateSafeFixAllEdit(
         ) {
             return undefined;
         }
+        let targetRange = diagnostic.range;
         let replacement: string | undefined;
 
         if (diagnostic.ruleId === 'missing-colon') {
@@ -466,6 +655,12 @@ export function generateSafeFixAllEdit(
             replacement =
                 diagnostic.actionPayload?.replacementText ||
                 dialectService.getPrimaryBlockKeyword(dialectService.getDialect(document), 'scenarioOutline');
+        } else if (diagnostic.ruleId === 'table-inconsistency') {
+            const closingPipeFix = computeSafeMissingClosingPipeEdit(document, diagnostic.range.start.line);
+            if (closingPipeFix && isValidRangeInDocument(document, closingPipeFix.range)) {
+                targetRange = closingPipeFix.range;
+                replacement = closingPipeFix.replacement;
+            }
         }
 
         if (!replacement) {
@@ -473,24 +668,24 @@ export function generateSafeFixAllEdit(
         }
 
         // Skip no-op replacements that would not change document content
-        if (getRangeText(document, diagnostic.range) === replacement) {
+        if (getRangeText(document, targetRange) === replacement) {
             continue;
         }
 
         // Deduplicate identical (range, replacement) candidates
-        const editKey = `${diagnostic.range.start.line}:${diagnostic.range.start.character}-${diagnostic.range.end.line}:${diagnostic.range.end.character}=>${replacement}`;
+        const editKey = `${targetRange.start.line}:${targetRange.start.character}-${targetRange.end.line}:${targetRange.end.character}=>${replacement}`;
         if (seenEdits.has(editKey)) {
             continue;
         }
 
         // Reject edits that overlap or touch any previously accepted edit range
-        if (acceptedRanges.some(existing => rangesOverlapOrTouch(existing, diagnostic.range))) {
+        if (acceptedRanges.some(existing => rangesOverlapOrTouch(existing, targetRange))) {
             continue;
         }
 
         seenEdits.add(editKey);
-        acceptedRanges.push(diagnostic.range);
-        edit.replace(document.uri, diagnostic.range, replacement);
+        acceptedRanges.push(targetRange);
+        edit.replace(document.uri, targetRange, replacement);
         appliedCount++;
     }
 
@@ -884,6 +1079,51 @@ export async function createStepDefinition(
 }
 
 /**
+ * Collects unique, in-order missing step definitions from current-version `undefined-step`
+ * diagnostics for a `.feature` document, resolving dialect continuation keywords (`And`/`But`/`*`)
+ * to their semantic Python Behave decorator types (`given`/`when`/`then`/`step`).
+ */
+export function collectUndefinedStepsForDocument(
+    document: vscode.TextDocument,
+    diagnostics: readonly RuleDiagnostic[]
+): Array<{ text: string; keyword: string }> {
+    const candidates = diagnostics
+        .filter(
+            d =>
+                d.ruleId === 'undefined-step' &&
+                d.documentVersion === document.version &&
+                d.range.start.line >= 0 &&
+                d.range.start.line < document.lineCount &&
+                Boolean(d.actionPayload?.stepText)
+        )
+        .sort((a, b) => {
+            if (a.range.start.line !== b.range.start.line) {
+                return a.range.start.line - b.range.start.line;
+            }
+            return a.range.start.character - b.range.start.character;
+        });
+
+    const uniqueSteps: Array<{ text: string; keyword: string }> = [];
+    const seen = new Set<string>();
+
+    for (const diagnostic of candidates) {
+        const stepText = diagnostic.actionPayload?.stepText || '';
+        if (!stepText) {
+            continue;
+        }
+        const pyKeyword = dialectService.resolveDocumentLineSemanticType(document, diagnostic.range.start.line);
+        const dedupeKey = `${pyKeyword}\0${stepText}`;
+        if (seen.has(dedupeKey)) {
+            continue;
+        }
+        seen.add(dedupeKey);
+        uniqueSteps.push({ text: stepText, keyword: pyKeyword });
+    }
+
+    return uniqueSteps;
+}
+
+/**
  * Handles batch creation of missing Python step definitions.
  */
 export async function batchCreateStepDefinitions(
@@ -1073,6 +1313,81 @@ function computeAppendPosition(fileContent: string, openDocument?: vscode.TextDo
     const lastLine = Math.max(0, lines.length - 1);
     const lastLineLength = lines[lastLine]?.length ?? 0;
     return new vscode.Position(lastLine, lastLineLength);
+}
+
+export interface SafeClosingPipeEdit {
+    readonly range: vscode.Range;
+    readonly replacement: string;
+}
+
+/**
+ * Computes a deterministic, semantics-preserving edit for a Gherkin table body row
+ * whose ONLY structural issue is a missing closing `|` delimiter (all expected cells
+ * matching the closed table header are already present).
+ *
+ * Returns `undefined` when cells are missing or extra, when the row is the table header,
+ * when the header itself is unclosed/malformed, or when the row already ends with an
+ * unescaped `|` (including rows with trailing inline `#` comments after the last pipe).
+ */
+export function computeSafeMissingClosingPipeEdit(
+    document: vscode.TextDocument,
+    lineIndex: number
+): SafeClosingPipeEdit | undefined {
+    if (lineIndex <= 0 || lineIndex >= document.lineCount) {
+        return undefined;
+    }
+
+    const lineText = document.lineAt(lineIndex).text;
+    if (!lineText.trimStart().startsWith('|')) {
+        return undefined;
+    }
+
+    let headerLineIndex = lineIndex;
+    while (headerLineIndex > 0) {
+        const prevLineText = document.lineAt(headerLineIndex - 1).text.trim();
+        if (!prevLineText.startsWith('|')) {
+            break;
+        }
+        headerLineIndex--;
+    }
+
+    if (headerLineIndex === lineIndex) {
+        return undefined;
+    }
+
+    const headerText = document.lineAt(headerLineIndex).text;
+    const { content: headerContent } = splitTrailingTableComment(headerText);
+    const trimmedHeader = headerContent.trimEnd();
+    const expectedPipes = findUnescapedPipes(trimmedHeader);
+    if (
+        expectedPipes.length < 2 ||
+        expectedPipes[expectedPipes.length - 1] !== trimmedHeader.length - 1
+    ) {
+        return undefined;
+    }
+
+    const { content: rowContent } = splitTrailingTableComment(lineText);
+    const trimmedContent = rowContent.trimEnd();
+    const currentPipes = findUnescapedPipes(trimmedContent);
+
+    if (currentPipes.length !== expectedPipes.length - 1) {
+        return undefined;
+    }
+
+    const lastPipeIndex = currentPipes[currentPipes.length - 1];
+    if (lastPipeIndex === undefined || lastPipeIndex === trimmedContent.length - 1) {
+        return undefined;
+    }
+
+    const trailingCell = trimmedContent.slice(lastPipeIndex + 1).trim();
+    if (trailingCell.length === 0) {
+        return undefined;
+    }
+
+    return {
+        range: new vscode.Range(lineIndex, trimmedContent.length, lineIndex, lineText.length),
+        replacement: ' |'
+    };
 }
 
 /**

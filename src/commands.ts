@@ -115,6 +115,11 @@ export const GherkinPowerToolsCommands = {
         title: 'Create Step Definition',
         category: CommandCategory
     },
+    createAllMissingStepDefinitions: {
+        id: 'gherkinPowerTools.createAllMissingStepDefinitions',
+        title: 'Create All Missing Step Definitions',
+        category: CommandCategory
+    },
     internalRecordCompletion: {
         id: 'gherkinPowerTools.internal.recordCompletion',
         title: 'Record Completion',

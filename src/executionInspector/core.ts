@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
+import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
 /**
  * Framework-independent execution domain models and pure helper utilities
@@ -119,6 +120,8 @@ export interface ScenarioExecution {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    /** Deeply frozen normalized identity metadata separating scenario, block/row, binding, nodeid, logical case, and attempt. */
+    readonly executionIdentity?: HistoricalExecutionIdentitySnapshot;
     status: ExecutionStatus;
     startTime?: number;
     endTime?: number;
@@ -733,6 +736,7 @@ export type NormalizedExecutionEvent =
               isOutlineExample: boolean;
               tags?: string[];
               line?: number;
+              executionIdentity?: HistoricalExecutionIdentitySnapshot;
           };
       }
     | {
@@ -759,6 +763,7 @@ export type NormalizedExecutionEvent =
           isOutlineExample?: boolean;
           tags?: string[];
           line?: number;
+          executionIdentity?: HistoricalExecutionIdentitySnapshot;
           timestamp?: number;
       }
     | {
@@ -1032,7 +1037,10 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
     const rawProject = typeof input.project === 'string' ? input.project.trim() : '';
     let project: string | undefined;
     if (rawProject && !SECRET_LIKE_TOKEN_PATTERN.test(rawProject) && !rawProject.includes('://')) {
-        const cleanedProject = rawProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
+        const redactedHomeProject = rawProject
+            .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
+            .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>');
+        const cleanedProject = redactedHomeProject.replace(/[\\/]+/g, ' ').trim().slice(0, 120);
         if (cleanedProject.length > 0) {
             project = cleanedProject;
         }

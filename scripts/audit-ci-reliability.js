@@ -367,6 +367,77 @@ function auditWorkflowReliability(workflowContent, filename = 'workflow.yml') {
     return { passed: violations.length === 0, violations };
 }
 
+/**
+ * Audits a composite GitHub Action YAML file (`.github/actions/<name>/action.yml`)
+ * for deterministic installs (`npm ci`), failure propagation (no `|| true` / `set +e`),
+ * and pinned SHA references.
+ */
+function auditCompositeActionReliability(actionContent, filename = 'action.yml') {
+    const violations = [];
+    if (typeof actionContent !== 'string' || actionContent.trim().length === 0) {
+        return {
+            passed: false,
+            violations: [{ file: filename, code: 'EMPTY_ACTION', message: 'Composite action file is empty.' }]
+        };
+    }
+
+    let doc;
+    try {
+        doc = yaml.load(actionContent);
+    } catch (err) {
+        return {
+            passed: false,
+            violations: [
+                {
+                    file: filename,
+                    code: 'YAML_PARSE_ERROR',
+                    message: `Failed to parse composite action YAML: ${err.message}`
+                }
+            ]
+        };
+    }
+
+    const steps = doc && doc.runs && Array.isArray(doc.runs.steps) ? doc.runs.steps : [];
+    for (const step of steps) {
+        if (!step || typeof step !== 'object') {
+            continue;
+        }
+        const stepName = step.name || step.uses || 'unnamed step';
+        if (typeof step.run === 'string') {
+            if (/\bnpm\s+install\b(?!\s+--no-save\b)/i.test(step.run) && !/\bnpm\s+ci\b/i.test(step.run)) {
+                violations.push({
+                    file: filename,
+                    step: stepName,
+                    code: 'NONDETERMINISTIC_NPM_INSTALL',
+                    message: `Composite action step '${stepName}' uses 'npm install' instead of deterministic 'npm ci'.`
+                });
+            }
+            for (const p of FAILURE_SWALLOWING_PATTERNS) {
+                if (p.regex.test(step.run)) {
+                    violations.push({
+                        file: filename,
+                        step: stepName,
+                        code: 'SWALLOWED_STEP_FAILURE',
+                        message: `Composite action step '${stepName}' suppresses command failure via '${p.label}'.`
+                    });
+                }
+            }
+        }
+        if (typeof step.uses === 'string' && !step.uses.startsWith('./')) {
+            if (!/@[0-9a-f]{40}$/i.test(step.uses)) {
+                violations.push({
+                    file: filename,
+                    step: stepName,
+                    code: 'UNPINNED_ACTION_REF',
+                    message: `Composite action step '${stepName}' uses unpinned action reference '${step.uses}'.`
+                });
+            }
+        }
+    }
+
+    return { passed: violations.length === 0, violations };
+}
+
 function auditAllWorkflowsReliability(repoRoot = REPO_ROOT) {
     const workflowsDir = path.join(repoRoot, '.github', 'workflows');
     if (!fs.existsSync(workflowsDir)) {
@@ -397,9 +468,30 @@ function auditAllWorkflowsReliability(repoRoot = REPO_ROOT) {
         violations.push(...res.violations);
     }
 
+    let compositeActionsScanned = 0;
+    const actionsDir = path.join(repoRoot, '.github', 'actions');
+    if (fs.existsSync(actionsDir)) {
+        for (const entry of fs.readdirSync(actionsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            if (!entry.isDirectory()) {
+                continue;
+            }
+            const actionFile = ['action.yml', 'action.yaml']
+                .map((name) => path.join(actionsDir, entry.name, name))
+                .find((p) => fs.existsSync(p));
+            if (actionFile) {
+                compositeActionsScanned++;
+                const rel = path.relative(repoRoot, actionFile).replace(/\\/g, '/');
+                const content = fs.readFileSync(actionFile, 'utf8');
+                const res = auditCompositeActionReliability(content, rel);
+                violations.push(...res.violations);
+            }
+        }
+    }
+
     return {
         passed: violations.length === 0,
         scannedCount: files.length,
+        compositeActionsScanned,
         violations
     };
 }
@@ -418,7 +510,7 @@ function main() {
     }
 
     console.log(
-        `[CI Reliability] PASS: all ${result.scannedCount} GitHub Actions workflow(s) passed concurrency, matrix, cache, cancellation, failure-propagation, and artifact-traceability checks.`
+        `[CI Reliability] PASS: all ${result.scannedCount} GitHub Actions workflow(s) and ${result.compositeActionsScanned || 0} composite action(s) passed concurrency, matrix, cache, cancellation, failure-propagation, and artifact-traceability checks.`
     );
 }
 
@@ -430,6 +522,7 @@ module.exports = {
     DEPLOYMENT_WORKFLOWS,
     simulateConcurrencyEvaluation,
     auditWorkflowReliability,
+    auditCompositeActionReliability,
     auditAllWorkflowsReliability,
     main
 };

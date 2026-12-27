@@ -47,6 +47,9 @@ jobs:
           npm run check:reproducible-build
           npm run check:ci-reliability
           npm run check:release-notes
+          npm run check:media
+          npm run check:marketplace
+          npm run check:recovery
 
       - name: 🔐 Run Supply-Chain & Security Policy Gates
         run: |
@@ -59,6 +62,7 @@ jobs:
         run: |
           npm run test:analytics
           xvfb-run -a npm run test
+          xvfb-run -a npm run test:stable
           xvfb-run -a npm run test:e2e
 
       - name: 🖥️ Build & Smoke-Test Standalone CLI
@@ -87,6 +91,7 @@ jobs:
             --mode smoke \
             --artifact-dir . \
             --expected-commit "${{ github.sha }}" \
+            --require-vscode-cli \
             --write-report
 
       - name: 📤 Upload Release Candidate Artifacts

@@ -449,7 +449,8 @@ suite('End-to-End Release Acceptance Test Suite', function () {
             assert.strictEqual(metrics.totalScenarios, 4);
             const engine = new AntiPatternEngine();
             const recs = engine.generateAntiPatterns(graph, metrics, {});
-            const dashboardHtml = getDashboardHtml(metrics, recs, '1.8.9', [], 0);
+            const pkgVersion = String(JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8')).version || '1.9.0');
+            const dashboardHtml = getDashboardHtml(metrics, recs, pkgVersion, [], 0);
             assert.ok(dashboardHtml.includes('Gherkin Health'));
             assert.strictEqual(
                 dashboardHtml.includes('expected total 42, got 99'),

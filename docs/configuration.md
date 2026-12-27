@@ -47,6 +47,18 @@ Individual settings (like `indentation.steps`) always override the profile defau
 - **Type:** `string` (`"custom"`, `"strict"`, `"team"`, `"minimal"`, `"legacy"`)
 - **Default:** `"custom"`
 
+### `gherkinPowerTools.framework`
+- **Purpose:** Project-scoped Python BDD framework override for a workspace folder. Use `"auto"` (default) to let static detection resolve ownership without executing code, `"behave"` to force Behave, or `"pytest-bdd"` to route explicitly to `pytest-bdd` without falling back to Behave.
+- **Scope:** `resource` (independent per workspace folder in multi-root workspaces)
+- **Type:** `string` (`"auto"`, `"behave"`, `"pytest-bdd"`)
+- **Default:** `"auto"`
+
+### `gherkinPowerTools.featureRoots`
+- **Purpose:** Optional workspace-relative directories containing `.feature` files (for example `["features", "tests/features"]`). When empty (default), legacy `**/*.feature` discovery remains unchanged.
+- **Scope:** `resource`
+- **Type:** `array` of workspace-relative directory paths
+- **Default:** `[]`
+
 ---
 
 ## Formatting Settings
@@ -259,6 +271,37 @@ When launching Behave, the extension resolves the executable in strict order and
 
 ### Native Behave Config Auto-Discovery (`behave.ini` / `pyproject.toml`)
 Gherkin PowerTools automatically reads native Behave configuration files (`behave.ini`, `.behaverc`, `setup.cfg` `[behave]`, or `pyproject.toml` `[tool.behave]`) in your workspace root. Any custom feature `paths` declared there automatically enrich Python step discovery (`<path>/steps/**/*.py`) and appear in the **Diagnose Workspace** report.
+
+---
+
+## pytest-bdd Project Configuration Settings
+
+All `pytest` settings are resource-scoped (isolated per workspace folder in multi-root workspaces) and follow the standard precedence pipeline (`.gherkin-powertoolsrc.json` > Workspace/Folder settings > User settings > Defaults).
+Behave arguments (`behave.additionalArguments`) are never copied into `pytest` invocations, and execution-sensitive `pytest.*` keys are withheld in Restricted Mode (untrusted workspaces).
+
+### `gherkinPowerTools.pytest.rootDir`
+- **Purpose:** Optional workspace-relative root directory used as the working directory for `pytest-bdd` collection and execution (for example `"backend"` or `"tests"`). Leave empty to use the workspace folder root.
+- **Scope:** `resource` (restricted in untrusted workspaces)
+- **Type:** `string`
+- **Default:** `""`
+
+### `gherkinPowerTools.pytest.configFile`
+- **Purpose:** Optional workspace-relative pytest configuration file (`pyproject.toml`, `pytest.ini`, or `setup.cfg`). Leave empty to let pytest discover configuration automatically.
+- **Scope:** `resource` (restricted in untrusted workspaces)
+- **Type:** `string`
+- **Default:** `""`
+
+### `gherkinPowerTools.pytest.pythonInterpreter`
+- **Purpose:** Optional project-scoped Python interpreter override for `pytest-bdd` operations in this workspace folder. Leave empty to use the active VS Code Python interpreter or local virtual environment.
+- **Scope:** `resource` (restricted in untrusted workspaces)
+- **Type:** `string`
+- **Default:** `""`
+
+### `gherkinPowerTools.pytest.additionalArguments`
+- **Purpose:** Extra CLI flags appended only to `pytest-bdd` invocations for this workspace folder (for example `["-v", "--tb=short"]`). Never shared with or copied from `gherkinPowerTools.behave.additionalArguments`.
+- **Scope:** `resource` (restricted in untrusted workspaces)
+- **Type:** `array` of strings
+- **Default:** `[]`
 
 ---
 

@@ -24,6 +24,8 @@ import { WorkspaceGraph } from './graph';
 import { metricsLogger } from './metrics';
 import { discoveryService } from './discovery';
 import { featureDiscoveryService } from './featureDiscovery';
+import { PytestBddDiscoveryService } from './frameworks/pytestBddDiscovery';
+import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 import { registerExecutionListeners, disposeAllActiveExecutions } from './execution';
 import { showDiagnosticsReport, disposeDiagnosticsChannel } from './diagnostics';
 import { FirstRunExperience, runDeferredOnboarding } from './onboarding';
@@ -201,6 +203,21 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         discoveryService.eventBus = eventBus;
         featureDiscoveryService.configService = configService;
         featureDiscoveryService.eventBus = eventBus;
+        const pytestBddDiscovery = new PytestBddDiscoveryService();
+        pytestBddDiscovery.configService = configService;
+        pytestBddDiscovery.eventBus = eventBus;
+        if (!lifecycle.register(pytestBddDiscovery)) {
+            return;
+        }
+
+        const pytestBddEditor = new PytestBddEditorIntelligenceService(
+            configService,
+            pytestBddDiscovery,
+            eventBus
+        );
+        if (!lifecycle.register(pytestBddEditor)) {
+            return;
+        }
 
         const executionStore = new ExecutionResultStore();
         if (!lifecycle.register(executionStore)) {
@@ -310,7 +327,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         // 4. Action Services & Command Modules
         const refactoringService = new StepRefactoringService(workspaceGraph, symbolCache);
         const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph);
-        const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache);
+        const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache, pytestBddEditor);
         const impactCodeLensProvider = new ImpactCodeLensProvider(workspaceGraph);
         const formatter = new GherkinFormattingEditProvider(configService);
         const symbolProvider = new GherkinDocumentSymbolProvider();
@@ -448,7 +465,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         }
 
         // 7. Providers Initialization
-        const linter = new GherkinLinter(symbolCache, configService);
+        const linter = new GherkinLinter(symbolCache, configService, pytestBddEditor);
         linter.setWorkspaceGraph(workspaceGraph);
         linter.setEventBus(eventBus);
 
@@ -472,6 +489,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             linter,
             antiPatternDiagnostics,
             executionStore,
+            pytestBddDiscovery,
             eventBus
         });
         if (!lifecycle.register(fileLifecycle)) {
@@ -563,8 +581,19 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
+        const definitionProvider = new GherkinDefinitionProvider(symbolCache, environmentIndex, pytestBddEditor);
+        const hoverProvider = new GherkinHoverProvider(symbolCache, featureCache, environmentIndex, pytestBddEditor);
+        const completionProvider = new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex, pytestBddEditor);
+        const codeActionProvider = new GherkinCodeActionProvider(symbolCache, pytestBddEditor);
         const inlayHintsProvider = new GherkinInlayHintsProvider(symbolCache);
         const foldingRangeProvider = new GherkinFoldingRangeProvider();
+
+        if (!lifecycle.register(
+            vscode.languages.registerDefinitionProvider({ language: 'python' }, definitionProvider),
+            vscode.languages.registerHoverProvider({ language: 'python' }, hoverProvider)
+        )) {
+            return;
+        }
 
         for (const language of GHERKIN_LANGUAGES) {
             if (!lifecycle.register(
@@ -573,10 +602,10 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 vscode.languages.registerOnTypeFormattingEditProvider({ language }, formatter, '|', '\n'),
                 vscode.languages.registerDocumentSymbolProvider({ language }, symbolProvider),
                 vscode.languages.registerFoldingRangeProvider({ language }, foldingRangeProvider),
-                vscode.languages.registerDefinitionProvider({ language }, new GherkinDefinitionProvider(symbolCache, environmentIndex)),
-                vscode.languages.registerCompletionItemProvider({ language }, new GherkinCompletionProvider(symbolCache, rankingService, completionContextCache, featureCache, environmentIndex), ' ', '<', '@'),
-                vscode.languages.registerHoverProvider({ language }, new GherkinHoverProvider(symbolCache, featureCache, environmentIndex)),
-                vscode.languages.registerCodeActionsProvider({ language }, new GherkinCodeActionProvider(), { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
+                vscode.languages.registerDefinitionProvider({ language }, definitionProvider),
+                vscode.languages.registerCompletionItemProvider({ language }, completionProvider, ' ', '<', '@'),
+                vscode.languages.registerHoverProvider({ language }, hoverProvider),
+                vscode.languages.registerCodeActionsProvider({ language }, codeActionProvider, { providedCodeActionKinds: GherkinCodeActionProvider.providedCodeActionKinds }),
                 vscode.languages.registerRenameProvider({ language }, renameProvider),
                 vscode.languages.registerReferenceProvider({ language }, referenceProvider),
                 vscode.languages.registerInlayHintsProvider({ language }, inlayHintsProvider)

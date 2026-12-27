@@ -346,6 +346,24 @@ function auditCompositeAction(file, doc, violations) {
         message: `Composite action '${file}' must gate actions/setup-node 'cache' behind "inputs.use-cache == 'true'".`,
       });
     }
+    const cleanNodeStep = steps.find(
+      (s) =>
+        s &&
+        typeof s.uses === 'string' &&
+        /^actions\/setup-node@/i.test(s.uses) &&
+        typeof s.if === 'string' &&
+        /inputs\.use-cache\s*!=\s*'true'/.test(s.if)
+    );
+    if (cleanNodeStep) {
+      const pmCache = cleanNodeStep.with && cleanNodeStep.with['package-manager-cache'];
+      if (pmCache !== false && pmCache !== 'false') {
+        violations.push({
+          file,
+          rule: 'cache-poisoning',
+          message: `Composite action '${file}' uncached actions/setup-node step must set 'package-manager-cache: false' to prevent automatic v6+/v7 caching in release builds.`,
+        });
+      }
+    }
   }
 }
 

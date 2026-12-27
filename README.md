@@ -12,9 +12,10 @@
 </p>
 
 <div align="center">
-  <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/badge/VS%20Code%20Marketplace-Install%20Now-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="Install from Marketplace" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/badge/VS%20Code%20Marketplace-Install%20Now-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="Install from VS Code Marketplace" /></a>
+  <a href="https://open-vsx.org/extension/carloscamara/vscode-gherkin-powertools"><img src="https://img.shields.io/badge/Open%20VSX-Install%20Now-A60EE5?style=flat-square&logo=eclipseide&logoColor=white" alt="Install from Open VSX Registry" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://vsmarketplacebadges.dev/version-short/carloscamara.vscode-gherkin-powertools.svg?style=flat-square&color=007ACC" alt="Version" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://vsmarketplacebadges.dev/downloads-short/carloscamara.vscode-gherkin-powertools.svg?style=flat-square&color=007ACC" alt="Downloads" /></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcarlos-camara%2Fvscode-gherkin-powertools%2Fbadges%2Fdownloads.json&style=flat-square" alt="Combined Downloads (VS Code Marketplace + Open VSX)" /></a>
   <a href="https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html"><img src="https://img.shields.io/badge/CLI-%40carlos--camara%2Fgherkin--pt-CB3837?style=flat-square&logo=npm&logoColor=white" alt="Standalone CLI (@carlos-camara/gherkin-pt)" /></a>
   <br />
   <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/carlos-camara/vscode-gherkin-powertools/test.yml?branch=main&style=flat-square&label=CI%20Tests&logo=githubactions&logoColor=white" alt="CI Tests" /></a>
@@ -40,7 +41,7 @@
 
 ## ⚡ Quick Start
 
-1. **Install** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools).
+1. **Install** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools) or [Open VSX Registry](https://open-vsx.org/extension/carloscamara/vscode-gherkin-powertools) (for Cursor, Windsurf, VSCodium, and Antigravity).
 2. **Open** any `.feature` file to activate AST formatting, live table alignment, syntax highlighting, and linting immediately (no Python required).
 3. *(Optional, Python Behave)* Open the **Testing** sidebar to run scenarios, or follow the built-in **Getting Started** and **Gherkin PowerTools: Execution Inspector** walkthroughs.
 

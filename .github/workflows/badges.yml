@@ -1,0 +1,79 @@
+---
+name: 📊 Update Download Badge
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-badge:
+    name: 📊 Update Combined Downloads Badge
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write # Scoped exclusively to orphan 'badges' branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 🔍 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🟢 Setup Node.js
+        # v7.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: 📈 Fetch Combined Marketplace & Open VSX Stats
+        run: node scripts/update-download-badge.js --out /tmp/downloads.json
+
+      - name: 🚀 Publish Badge JSON to Orphan badges Branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REMOTE_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          git -C "$WORK_DIR" init -q
+          git -C "$WORK_DIR" config user.name "github-actions[bot]"
+          git -C "$WORK_DIR" config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git -C "$WORK_DIR" \
+            -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "$REMOTE_URL" badges >/dev/null 2>&1
+          then
+            git -C "$WORK_DIR" \
+              -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+              fetch --depth=1 "$REMOTE_URL" badges
+            git -C "$WORK_DIR" checkout -q -B badges FETCH_HEAD
+          else
+            git -C "$WORK_DIR" checkout -q --orphan badges
+          fi
+
+          cp /tmp/downloads.json "$WORK_DIR/downloads.json"
+          git -C "$WORK_DIR" add downloads.json
+
+          if git -C "$WORK_DIR" diff --cached --quiet; then
+            echo "No change in combined download count; skipping push."
+            exit 0
+          fi
+
+          git -C "$WORK_DIR" commit -q -m "chore(badges): update downloads.json"
+          git -C "$WORK_DIR" \
+            -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            push "$REMOTE_URL" HEAD:refs/heads/badges
