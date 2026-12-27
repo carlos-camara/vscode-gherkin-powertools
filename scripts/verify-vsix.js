@@ -18,13 +18,15 @@ const CONFIG = {
         'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
         'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py',
         'extension/assets/vendor/chart.umd.min.js',
         'extension/gherkin-powertools.schema.json',
         'extension/schemas/suppressions.schema.json'
     ],
     allowedPythonFiles: [
         'extension/assets/vscode_behave_formatter.py',
-        'extension/assets/vscode_pytest_bdd_collector.py'
+        'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py'
     ],
     allowedWebviewAssets: [
         'extension/assets/vendor/chart.umd.min.js'
@@ -50,6 +52,7 @@ const CONFIG = {
         'extension/assets/execution-inspector.svg',
         'extension/assets/vscode_behave_formatter.py',
         'extension/assets/vscode_pytest_bdd_collector.py',
+        'extension/assets/vscode_pytest_bdd_reporter.py',
         'extension/assets/vendor/chart.umd.min.js'
     ],
     forbiddenPatterns: [

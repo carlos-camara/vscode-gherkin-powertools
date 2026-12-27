@@ -1,0 +1,869 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import {
+    ExecutionError,
+    NormalizedExecutionEvent,
+    SourceLocationRef,
+    TimingProvenance,
+    sanitizeExecutionError
+} from './core';
+import { redactSensitiveFailureText } from './analytics/grouping';
+import {
+    NormalizedPytestCaseOutcome,
+    NormalizedPytestRunOutcome,
+    PytestCollectionReport,
+    PytestExecutionPhase,
+    PytestPhaseReport,
+    PytestRawOutcome,
+    normalizePytestCaseOutcome,
+    normalizePytestRunOutcome
+} from './pytestOutcomes';
+
+/**
+ * Pure, bounded structured event parser and authoritative normalizer for
+ * `assets/vscode_pytest_bdd_reporter.py`.
+ *
+ * Guarantees:
+ * - Reads strictly from the dedicated NDJSON event channel (`GHERKIN_POWERTOOLS_PYTEST_EVENTS`),
+ *   never treating console stdout/stderr text as authoritative execution state.
+ * - Bounds line length and handles malformed JSON, unsupported schema versions,
+ *   truncated trailing frames, and missing events explicitly without crashing or
+ *   fabricating false passes (`INS-005`, `INS-006`).
+ * - Sanitizes and redacts every incoming error message/stack frame (`SEC-006`)
+ *   and never expects or stores fixture values or environment dumps.
+ * - Reconciles `pytest-bdd` scenario/step lifecycle hooks with pytest's authoritative
+ *   `setup` / `call` / `teardown` phase reports via `pytestOutcomes.ts`, finalizing
+ *   each scenario ONLY once `teardown` arrives (or at session end) so teardown failures
+ *   after a passing call never emit a false `passed` scenario.
+ */
+
+export const PYTEST_EVENTS_CHANNEL_ENV = 'GHERKIN_POWERTOOLS_PYTEST_EVENTS';
+export const PYTEST_REPORTER_PLUGIN_MODULE = 'vscode_pytest_bdd_reporter';
+export const PYTEST_REPORTER_SCHEMA_VERSION = 1;
+export const MAX_PYTEST_EVENT_LINE_BYTES = 65_536;
+
+export type PytestBddReporterEventType =
+    | 'session_start'
+    | 'collection_error'
+    | 'deselected'
+    | 'bdd_scenario_start'
+    | 'bdd_step_start'
+    | 'bdd_step_end'
+    | 'bdd_step_missing'
+    | 'bdd_scenario_end'
+    | 'phase_report'
+    | 'session_finish';
+
+export interface PytestBddRawEventEnvelope {
+    readonly schemaVersion: number;
+    readonly seq: number;
+    readonly ts: number;
+    readonly event: PytestBddReporterEventType;
+    readonly data: Readonly<Record<string, unknown>>;
+}
+
+export type PytestBddStreamDiagnosticCode =
+    | 'malformed_json'
+    | 'unsupported_schema'
+    | 'invalid_envelope'
+    | 'oversized_event'
+    | 'truncated_trailing_line';
+
+export interface PytestBddStreamDiagnostic {
+    readonly code: PytestBddStreamDiagnosticCode;
+    readonly lineNumber: number;
+    readonly message: string;
+}
+
+export interface PytestBddResolvedScenarioTarget {
+    readonly scenarioId: string;
+    readonly testItemId?: string;
+    readonly featureId?: string;
+    readonly featureName?: string;
+    readonly featureUri?: string;
+    readonly scenarioName?: string;
+    readonly line?: number;
+    readonly isOutlineExample?: boolean;
+    readonly exampleLabel?: string;
+    readonly tags?: string[];
+}
+
+export interface PytestBddNormalizerOptions {
+    readonly runId: string;
+    /**
+     * Resolves an exact pytest `nodeid` to a known scenario target (e.g., via
+     * `CollectionIdentityMap`). Never guesses from display names.
+     */
+    readonly resolveNodeId?: (nodeid: string) => PytestBddResolvedScenarioTarget | undefined;
+    /**
+     * When `false` (default), `phase_report` items marked `isOrdinary: true` (and
+     * not recognized as BDD) are excluded from emitted scenario events and tracked
+     * strictly under `ordinaryItemCount`.
+     */
+    readonly includeOrdinaryPytestItems?: boolean;
+    readonly expectedCaseCount?: number;
+}
+
+export interface PytestBddNormalizedSessionSummary {
+    readonly pytestVersion?: string;
+    readonly pytestBddVersion?: string;
+    readonly sessionExitStatus?: number;
+    readonly sessionFinishedSeen: boolean;
+    readonly totalRawEvents: number;
+    readonly malformedEventCount: number;
+    readonly streamDiagnostics: readonly PytestBddStreamDiagnostic[];
+    readonly bddCaseCount: number;
+    readonly ordinaryItemCount: number;
+    readonly deselectedBddCount: number;
+    readonly deselectedOrdinaryCount: number;
+    readonly collectionErrors: readonly PytestCollectionReport[];
+    readonly caseOutcomesByNodeId: Readonly<Record<string, NormalizedPytestCaseOutcome>>;
+    readonly runOutcome: NormalizedPytestRunOutcome;
+}
+
+const KNOWN_EVENT_TYPES = new Set<string>([
+    'session_start',
+    'collection_error',
+    'deselected',
+    'bdd_scenario_start',
+    'bdd_step_start',
+    'bdd_step_end',
+    'bdd_step_missing',
+    'bdd_scenario_end',
+    'phase_report',
+    'session_finish'
+]);
+
+/**
+ * Resolves the bundled `assets/vscode_pytest_bdd_reporter.py` path from either
+ * an explicit `extensionPath`, compiled `out/` layout, or bundled `dist/` layout.
+ */
+export function resolveBundledPytestReporterPath(extensionPath?: string): string | undefined {
+    const candidates: string[] = [];
+    if (extensionPath) {
+        candidates.push(path.join(extensionPath, 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+    }
+    candidates.push(path.resolve(__dirname, '..', '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+    candidates.push(path.resolve(__dirname, '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+
+    for (const candidate of candidates) {
+        try {
+            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                return candidate;
+            }
+        } catch {
+            // Try next candidate
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Incremental, bounded NDJSON parser for the dedicated pytest-bdd event channel.
+ * Rejects oversized, non-JSON, invalid-envelope, or wrong-schema lines cleanly
+ * without throwing or allowing corrupt frames to halt subsequent valid events.
+ */
+export class PytestBddEventStreamParser {
+    private buffer = '';
+    private lineCounter = 0;
+    private readonly diagnostics: PytestBddStreamDiagnostic[] = [];
+    private readonly maxLineBytes: number;
+
+    constructor(maxLineBytes: number = MAX_PYTEST_EVENT_LINE_BYTES) {
+        this.maxLineBytes = Math.max(1024, maxLineBytes);
+    }
+
+    public getDiagnostics(): readonly PytestBddStreamDiagnostic[] {
+        return Object.freeze([...this.diagnostics]);
+    }
+
+    public feedChunk(chunk: string): PytestBddRawEventEnvelope[] {
+        if (!chunk) {
+            return [];
+        }
+        this.buffer += chunk;
+        const events: PytestBddRawEventEnvelope[] = [];
+        let nlIdx: number;
+        while ((nlIdx = this.buffer.indexOf('\n')) !== -1) {
+            const rawLine = this.buffer.slice(0, nlIdx).replace(/\r$/, '');
+            this.buffer = this.buffer.slice(nlIdx + 1);
+            const parsed = this.parseLine(rawLine);
+            if (parsed) {
+                events.push(parsed);
+            }
+        }
+        // Guard against unbounded memory growth if a malformed line has no newline
+        if (Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes * 2) {
+            this.lineCounter++;
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'oversized_event',
+                    lineNumber: this.lineCounter,
+                    message: `Dropped unterminated event stream buffer exceeding ${this.maxLineBytes * 2} bytes.`
+                })
+            );
+            this.buffer = '';
+        }
+        return events;
+    }
+
+    public flush(): PytestBddRawEventEnvelope[] {
+        const trailing = this.buffer.trim();
+        this.buffer = '';
+        if (!trailing) {
+            return [];
+        }
+        const parsed = this.parseLine(trailing);
+        if (parsed) {
+            return [parsed];
+        }
+        // If parseLine already logged malformed_json, replace or augment with truncated_trailing_line
+        const last = this.diagnostics[this.diagnostics.length - 1];
+        if (last && last.code === 'malformed_json') {
+            this.diagnostics[this.diagnostics.length - 1] = Object.freeze({
+                code: 'truncated_trailing_line',
+                lineNumber: last.lineNumber,
+                message: 'Trailing event line was truncated or incomplete at stream end.'
+            });
+        }
+        return [];
+    }
+
+    public parseLine(rawLine: string): PytestBddRawEventEnvelope | undefined {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+            return undefined;
+        }
+        this.lineCounter++;
+
+        const byteLen = Buffer.byteLength(trimmed, 'utf8');
+        if (byteLen > this.maxLineBytes) {
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'oversized_event',
+                    lineNumber: this.lineCounter,
+                    message: `Event line ${this.lineCounter} exceeded ${this.maxLineBytes} bytes (${byteLen} bytes) and was dropped.`
+                })
+            );
+            return undefined;
+        }
+
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch (err) {
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'malformed_json',
+                    lineNumber: this.lineCounter,
+                    message: `Malformed JSON on event line ${this.lineCounter}: ${err instanceof Error ? err.message : String(err)}`
+                })
+            );
+            return undefined;
+        }
+
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'invalid_envelope',
+                    lineNumber: this.lineCounter,
+                    message: `Event line ${this.lineCounter} is not a JSON object.`
+                })
+            );
+            return undefined;
+        }
+
+        const obj = parsed as Record<string, unknown>;
+        if (obj.schemaVersion !== PYTEST_REPORTER_SCHEMA_VERSION) {
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'unsupported_schema',
+                    lineNumber: this.lineCounter,
+                    message: `Unsupported schemaVersion '${String(obj.schemaVersion)}' on event line ${this.lineCounter}.`
+                })
+            );
+            return undefined;
+        }
+
+        if (
+            typeof obj.event !== 'string' ||
+            !KNOWN_EVENT_TYPES.has(obj.event) ||
+            !obj.data ||
+            typeof obj.data !== 'object' ||
+            Array.isArray(obj.data)
+        ) {
+            this.diagnostics.push(
+                Object.freeze({
+                    code: 'invalid_envelope',
+                    lineNumber: this.lineCounter,
+                    message: `Invalid event envelope or unknown event type '${String(obj.event)}' on line ${this.lineCounter}.`
+                })
+            );
+            return undefined;
+        }
+
+        const seq = typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? obj.seq : this.lineCounter;
+        const ts = typeof obj.ts === 'number' && Number.isFinite(obj.ts) ? obj.ts : Date.now();
+
+        return Object.freeze({
+            schemaVersion: PYTEST_REPORTER_SCHEMA_VERSION,
+            seq,
+            ts,
+            event: obj.event as PytestBddReporterEventType,
+            data: Object.freeze(obj.data as Record<string, unknown>)
+        });
+    }
+}
+
+function sanitizeIncomingError(raw: unknown): ExecutionError | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return undefined;
+    }
+    const obj = raw as Record<string, unknown>;
+    const rawMessage = typeof obj.message === 'string' ? obj.message : '';
+    const exceptionType = typeof obj.exceptionType === 'string' ? obj.exceptionType : undefined;
+    const rawTraceback = typeof obj.traceback === 'string' ? obj.traceback : undefined;
+    const message = redactSensitiveFailureText(rawMessage || exceptionType || 'pytest failure');
+    const traceback = rawTraceback ? redactSensitiveFailureText(rawTraceback) : undefined;
+    const frames = Array.isArray(obj.frames)
+        ? obj.frames
+              .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+              .map(f => ({
+                  file: typeof f.file === 'string' ? f.file : undefined,
+                  line: typeof f.line === 'number' ? f.line : undefined,
+                  functionName: typeof f.function === 'string' ? f.function : undefined
+              }))
+        : undefined;
+
+    return sanitizeExecutionError({
+        message,
+        ...(exceptionType ? { exceptionType } : {}),
+        ...(traceback ? { stackTrace: traceback } : {}),
+        ...(frames && frames.length > 0
+            ? {
+                  stackFrames: frames.map(fr => ({
+                      uri: fr.file,
+                      line: fr.line,
+                      functionName: fr.functionName,
+                      raw: redactSensitiveFailureText(
+                          `${fr.file ?? '<unknown>'}:${fr.line ?? 0} in ${fr.functionName ?? '<module>'}`
+                      )
+                  }))
+              }
+            : {})
+    });
+}
+
+function sanitizeDurationSec(raw: unknown): number | undefined {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+        return undefined;
+    }
+    return raw;
+}
+
+interface NodeCaseTracker {
+    readonly nodeid: string;
+    readonly scenarioId: string;
+    readonly resolved?: PytestBddResolvedScenarioTarget;
+    started: boolean;
+    finalized: boolean;
+    featurePath?: string;
+    featureName?: string;
+    scenarioName?: string;
+    scenarioLine?: number;
+    tags?: string[];
+    startTs?: number;
+    reports: PytestPhaseReport[];
+    hasBddHookActivity: boolean;
+}
+
+/**
+ * Stateful per-run translator converting versioned `vscode_pytest_bdd_reporter`
+ * NDJSON events into framework-independent `NormalizedExecutionEvent`s reconciled
+ * against pytest's authoritative `setup`/`call`/`teardown` phase reports.
+ */
+export class PytestBddEventNormalizer {
+    private readonly runId: string;
+    private readonly resolveNodeId?: (nodeid: string) => PytestBddResolvedScenarioTarget | undefined;
+    private readonly includeOrdinaryPytestItems: boolean;
+    private readonly expectedCaseCount: number;
+
+    private readonly parser = new PytestBddEventStreamParser();
+    private readonly trackers = new Map<string, NodeCaseTracker>();
+    private readonly finalizedOutcomes = new Map<string, NormalizedPytestCaseOutcome>();
+    private readonly collectionErrors: PytestCollectionReport[] = [];
+    private readonly ordinaryNodeIds = new Set<string>();
+    private readonly deselectedBddNodeIds = new Set<string>();
+
+    private pytestVersion?: string;
+    private pytestBddVersion?: string;
+    private sessionExitStatus?: number;
+    private sessionFinishedSeen = false;
+    private totalRawEvents = 0;
+    private deselectedOrdinaryCount = 0;
+
+    constructor(options: PytestBddNormalizerOptions) {
+        this.runId = options.runId;
+        this.resolveNodeId = options.resolveNodeId;
+        this.includeOrdinaryPytestItems = Boolean(options.includeOrdinaryPytestItems);
+        this.expectedCaseCount = options.expectedCaseCount ?? 0;
+    }
+
+    /**
+     * Feeds a raw NDJSON chunk from the dedicated events channel and returns all
+     * emitted `NormalizedExecutionEvent`s.
+     */
+    public feedChunk(chunk: string): NormalizedExecutionEvent[] {
+        const envelopes = this.parser.feedChunk(chunk);
+        const emitted: NormalizedExecutionEvent[] = [];
+        for (const env of envelopes) {
+            emitted.push(...this.processEnvelope(env));
+        }
+        return emitted;
+    }
+
+    /**
+     * Processes a single parsed `PytestBddRawEventEnvelope` and returns zero or
+     * more `NormalizedExecutionEvent`s.
+     */
+    public processEnvelope(envelope: PytestBddRawEventEnvelope): NormalizedExecutionEvent[] {
+        this.totalRawEvents++;
+        const { event, data, ts } = envelope;
+        const out: NormalizedExecutionEvent[] = [];
+
+        if (event === 'session_start') {
+            if (typeof data.pytestVersion === 'string') {
+                this.pytestVersion = data.pytestVersion;
+            }
+            if (typeof data.pytestBddVersion === 'string') {
+                this.pytestBddVersion = data.pytestBddVersion;
+            }
+            const verSummary = this.pytestBddVersion
+                ? `pytest-bdd ${this.pytestBddVersion}${this.pytestVersion ? ` / pytest ${this.pytestVersion}` : ''}`
+                : this.pytestVersion
+                  ? `pytest ${this.pytestVersion}`
+                  : undefined;
+            if (verSummary) {
+                out.push({
+                    type: 'run_metadata_updated',
+                    runId: this.runId,
+                    frameworkVersion: verSummary
+                });
+            }
+            return out;
+        }
+
+        if (event === 'collection_error') {
+            const nodeid = typeof data.nodeid === 'string' ? data.nodeid : '';
+            const err = sanitizeIncomingError(data.error) ?? {
+                message: `Collection failed for ${nodeid || '<unknown>'}`,
+                isHookOrProcessError: true
+            };
+            this.collectionErrors.push(
+                Object.freeze({
+                    nodeid,
+                    outcome: 'failed',
+                    durationSec: sanitizeDurationSec(data.durationSec) ?? null,
+                    error: { ...err, isHookOrProcessError: true }
+                })
+            );
+            return out;
+        }
+
+        if (event === 'deselected') {
+            if (Array.isArray(data.bddNodeIds)) {
+                for (const id of data.bddNodeIds) {
+                    if (typeof id === 'string' && id.trim()) {
+                        this.deselectedBddNodeIds.add(id.trim());
+                    }
+                }
+            }
+            if (typeof data.ordinaryCount === 'number' && data.ordinaryCount > 0) {
+                this.deselectedOrdinaryCount += Math.floor(data.ordinaryCount);
+            }
+            return out;
+        }
+
+        if (event === 'bdd_scenario_start') {
+            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            if (!nodeid) {
+                return out;
+            }
+            const tracker = this.getOrCreateTracker(nodeid);
+            tracker.hasBddHookActivity = true;
+            if (typeof data.featurePath === 'string') {
+                tracker.featurePath = data.featurePath;
+            }
+            if (typeof data.featureName === 'string') {
+                tracker.featureName = data.featureName;
+            }
+            if (typeof data.scenarioName === 'string') {
+                tracker.scenarioName = data.scenarioName;
+            }
+            if (typeof data.scenarioLine === 'number' && data.scenarioLine > 0) {
+                tracker.scenarioLine = data.scenarioLine;
+            }
+            if (Array.isArray(data.tags)) {
+                tracker.tags = data.tags.map(t => String(t));
+            }
+            out.push(...this.ensureScenarioStarted(tracker, ts));
+            return out;
+        }
+
+        if (event === 'bdd_step_start') {
+            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            if (!nodeid) {
+                return out;
+            }
+            const tracker = this.getOrCreateTracker(nodeid);
+            tracker.hasBddHookActivity = true;
+            out.push(...this.ensureScenarioStarted(tracker, ts));
+            const stepIndex = typeof data.stepIndex === 'number' ? data.stepIndex : 0;
+            const stepText = typeof data.stepText === 'string' ? data.stepText : '';
+            const keyword = typeof data.keyword === 'string' ? data.keyword : undefined;
+            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? data.stepLine : undefined;
+            const locUri = tracker.resolved?.featureUri ?? tracker.featurePath;
+            const location: SourceLocationRef | undefined =
+                locUri && stepLine !== undefined
+                    ? { uri: locUri, line: stepLine }
+                    : undefined;
+            out.push({
+                type: 'step_started',
+                runId: this.runId,
+                scenarioId: tracker.scenarioId,
+                stepId: `${tracker.scenarioId}#step:${stepIndex}`,
+                index: stepIndex,
+                ...(keyword ? { keyword } : {}),
+                text: stepText,
+                ...(location ? { location } : {}),
+                timestamp: ts,
+                isBackground: Boolean(data.isBackground)
+            });
+            return out;
+        }
+
+        if (event === 'bdd_step_end' || event === 'bdd_step_missing') {
+            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            if (!nodeid) {
+                return out;
+            }
+            const tracker = this.getOrCreateTracker(nodeid);
+            tracker.hasBddHookActivity = true;
+            out.push(...this.ensureScenarioStarted(tracker, ts));
+            const stepIndex = typeof data.stepIndex === 'number' ? data.stepIndex : 0;
+            const stepText = typeof data.stepText === 'string' ? data.stepText : '';
+            const keyword = typeof data.keyword === 'string' ? data.keyword : undefined;
+            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? data.stepLine : undefined;
+            const durationSec = sanitizeDurationSec(data.durationSec);
+            const durationMs = durationSec !== undefined ? Math.round(durationSec * 1000) : undefined;
+            const timingSource: TimingProvenance =
+                durationMs !== undefined ? 'framework' : 'unavailable';
+
+            const implLocation: SourceLocationRef | undefined =
+                typeof data.implFile === 'string' && typeof data.implLine === 'number'
+                    ? { uri: data.implFile, line: data.implLine }
+                    : undefined;
+            const locUri = tracker.resolved?.featureUri ?? tracker.featurePath;
+            const location: SourceLocationRef | undefined =
+                locUri && stepLine !== undefined
+                    ? { uri: locUri, line: stepLine }
+                    : undefined;
+            const err = sanitizeIncomingError(data.error);
+            const isMissing = event === 'bdd_step_missing';
+            const status = isMissing
+                ? 'errored'
+                : data.status === 'passed'
+                  ? 'passed'
+                  : 'failed';
+
+            out.push({
+                type: 'step_finished',
+                runId: this.runId,
+                scenarioId: tracker.scenarioId,
+                stepId: `${tracker.scenarioId}#step:${stepIndex}`,
+                index: stepIndex,
+                ...(keyword ? { keyword } : {}),
+                text: stepText,
+                status,
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                timingSource,
+                endTime: ts,
+                ...(location ? { location } : {}),
+                ...(implLocation ? { implementationLocation: implLocation } : {}),
+                ...(typeof data.implName === 'string' ? { implementationName: data.implName } : {}),
+                ...(err ? { error: err } : {})
+            });
+            return out;
+        }
+
+        if (event === 'bdd_scenario_end') {
+            // Do NOT prematurely finalize `scenario_finished` here: pytest's authoritative
+            // `call` + `teardown` phase reports determine the final scenario outcome!
+            return out;
+        }
+
+        if (event === 'phase_report') {
+            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            const when = data.when as PytestExecutionPhase;
+            const outcome = data.outcome as PytestRawOutcome;
+            if (!nodeid || (when !== 'setup' && when !== 'call' && when !== 'teardown')) {
+                return out;
+            }
+            if (outcome !== 'passed' && outcome !== 'failed' && outcome !== 'skipped') {
+                return out;
+            }
+
+            const isOrdinary = Boolean(data.isOrdinary) && !Boolean(data.isBdd);
+            const existingTracker = this.trackers.get(nodeid);
+            const resolved = existingTracker?.resolved ?? this.resolveNodeId?.(nodeid);
+            const isTrackedBdd = Boolean(
+                existingTracker?.hasBddHookActivity || Boolean(data.isBdd) || resolved
+            );
+
+            if (!isTrackedBdd && (isOrdinary || !this.includeOrdinaryPytestItems)) {
+                this.ordinaryNodeIds.add(nodeid);
+                return out;
+            }
+
+            const tracker = this.getOrCreateTracker(nodeid);
+            out.push(...this.ensureScenarioStarted(tracker, ts));
+
+            const error = outcome === 'failed' ? sanitizeIncomingError(data.error) : undefined;
+            const phaseReport: PytestPhaseReport = {
+                when,
+                outcome,
+                durationSec: sanitizeDurationSec(data.durationSec) ?? null,
+                ...(typeof data.wasxfail === 'string'
+                    ? { wasxfail: redactSensitiveFailureText(data.wasxfail) }
+                    : {}),
+                ...(data.strictXpass === true ? { strictXpass: true } : {}),
+                ...(typeof data.skipReason === 'string'
+                    ? { skipReason: redactSensitiveFailureText(data.skipReason) }
+                    : {}),
+                ...(error ? { error } : {})
+            };
+            tracker.reports.push(phaseReport);
+
+            // Emit hook step event for failed setup/teardown phases so Inspector & Timeline surface them clearly
+            if ((when === 'setup' || when === 'teardown') && outcome === 'failed') {
+                const durMs =
+                    phaseReport.durationSec !== null && phaseReport.durationSec !== undefined
+                        ? Math.round(phaseReport.durationSec * 1000)
+                        : undefined;
+                const hookStepId = `${tracker.scenarioId}#hook:${when}`;
+                const hookText = when === 'setup' ? 'Fixture setup' : 'Fixture teardown';
+                out.push({
+                    type: 'step_started',
+                    runId: this.runId,
+                    scenarioId: tracker.scenarioId,
+                    stepId: hookStepId,
+                    text: hookText,
+                    timestamp: ts,
+                    isHook: true,
+                    hookKind: when
+                });
+                out.push({
+                    type: 'step_finished',
+                    runId: this.runId,
+                    scenarioId: tracker.scenarioId,
+                    stepId: hookStepId,
+                    text: hookText,
+                    status: 'errored',
+                    ...(durMs !== undefined ? { durationMs: durMs } : {}),
+                    timingSource: durMs !== undefined ? 'framework' : 'unavailable',
+                    endTime: ts,
+                    error: {
+                        ...(error ?? { message: `${hookText} failed.` }),
+                        isHookOrProcessError: true
+                    },
+                    isHook: true,
+                    hookKind: when
+                });
+            }
+
+            // Finalize the scenario ONLY once `teardown` report arrives so teardown errors
+            // after a passing `call` ALWAYS produce an authoritative `'errored'` scenario outcome.
+            if (when === 'teardown' && !tracker.finalized) {
+                out.push(...this.finalizeTracker(tracker, ts));
+            }
+            return out;
+        }
+
+        if (event === 'session_finish') {
+            this.sessionFinishedSeen = true;
+            if (typeof data.exitStatus === 'number') {
+                this.sessionExitStatus = data.exitStatus;
+            }
+            return out;
+        }
+
+        return out;
+    }
+
+    /**
+     * Flushes any trailing buffered frame, finalizes any unclosed scenarios (marking
+     * missing phases truthfully as `unknown` / `cancelled`, NEVER false `passed`),
+     * and returns the reconciled session summary + final emitted events.
+     */
+    public finalizeSession(options: {
+        readonly exitCode: number | null;
+        readonly wasCancelled?: boolean;
+        readonly wasInterrupted?: boolean;
+        readonly processError?: ExecutionError;
+    }): {
+        readonly events: readonly NormalizedExecutionEvent[];
+        readonly summary: PytestBddNormalizedSessionSummary;
+    } {
+        const events: NormalizedExecutionEvent[] = [];
+        for (const trailing of this.parser.flush()) {
+            events.push(...this.processEnvelope(trailing));
+        }
+
+        const now = Date.now();
+        for (const tracker of this.trackers.values()) {
+            if (!tracker.finalized) {
+                events.push(
+                    ...this.finalizeTracker(tracker, now, {
+                        cancelled: options.wasCancelled,
+                        interrupted: options.wasInterrupted
+                    })
+                );
+            }
+        }
+
+        const caseOutcomesList = Array.from(this.finalizedOutcomes.values());
+        const effectiveExitCode = options.exitCode ?? this.sessionExitStatus ?? null;
+        const runOutcome = normalizePytestRunOutcome({
+            exitCode: effectiveExitCode,
+            expectedCaseCount: this.expectedCaseCount,
+            cases: caseOutcomesList,
+            collectionErrors: this.collectionErrors,
+            deselectedCount: this.deselectedBddNodeIds.size,
+            wasCancelled: options.wasCancelled,
+            wasInterrupted: options.wasInterrupted,
+            processError: options.processError
+        });
+
+        const diagnostics = this.parser.getDiagnostics();
+        const outcomesRecord: Record<string, NormalizedPytestCaseOutcome> = {};
+        for (const [k, v] of this.finalizedOutcomes.entries()) {
+            outcomesRecord[k] = v;
+        }
+
+        const summary: PytestBddNormalizedSessionSummary = Object.freeze({
+            ...(this.pytestVersion ? { pytestVersion: this.pytestVersion } : {}),
+            ...(this.pytestBddVersion ? { pytestBddVersion: this.pytestBddVersion } : {}),
+            ...(this.sessionExitStatus !== undefined ? { sessionExitStatus: this.sessionExitStatus } : {}),
+            sessionFinishedSeen: this.sessionFinishedSeen,
+            totalRawEvents: this.totalRawEvents,
+            malformedEventCount: diagnostics.length,
+            streamDiagnostics: diagnostics,
+            bddCaseCount: this.finalizedOutcomes.size,
+            ordinaryItemCount: this.ordinaryNodeIds.size,
+            deselectedBddCount: this.deselectedBddNodeIds.size,
+            deselectedOrdinaryCount: this.deselectedOrdinaryCount,
+            collectionErrors: Object.freeze([...this.collectionErrors]),
+            caseOutcomesByNodeId: Object.freeze(outcomesRecord),
+            runOutcome
+        });
+
+        return { events: Object.freeze(events), summary };
+    }
+
+    private getOrCreateTracker(nodeid: string): NodeCaseTracker {
+        let tracker = this.trackers.get(nodeid);
+        if (!tracker) {
+            const resolved = this.resolveNodeId?.(nodeid);
+            tracker = {
+                nodeid,
+                scenarioId: resolved?.scenarioId ?? nodeid,
+                resolved,
+                started: false,
+                finalized: false,
+                reports: [],
+                hasBddHookActivity: false
+            };
+            this.trackers.set(nodeid, tracker);
+        }
+        return tracker;
+    }
+
+    private ensureScenarioStarted(
+        tracker: NodeCaseTracker,
+        ts: number
+    ): NormalizedExecutionEvent[] {
+        if (tracker.started) {
+            return [];
+        }
+        tracker.started = true;
+        tracker.startTs = ts;
+        return [
+            {
+                type: 'scenario_started',
+                runId: this.runId,
+                scenarioId: tracker.scenarioId,
+                ...(tracker.resolved?.testItemId ? { testItemId: tracker.resolved.testItemId } : {}),
+                ...(tracker.resolved?.featureId ? { featureId: tracker.resolved.featureId } : {}),
+                ...(tracker.resolved?.featureName ?? tracker.featureName
+                    ? { featureName: tracker.resolved?.featureName ?? tracker.featureName }
+                    : {}),
+                ...(tracker.resolved?.featureUri ?? tracker.featurePath
+                    ? { featureUri: tracker.resolved?.featureUri ?? tracker.featurePath }
+                    : {}),
+                ...(tracker.resolved?.scenarioName ?? tracker.scenarioName
+                    ? { scenarioName: tracker.resolved?.scenarioName ?? tracker.scenarioName }
+                    : {}),
+                ...(tracker.resolved?.line ?? tracker.scenarioLine
+                    ? { line: tracker.resolved?.line ?? tracker.scenarioLine }
+                    : {}),
+                ...(tracker.resolved?.isOutlineExample !== undefined
+                    ? { isOutlineExample: tracker.resolved.isOutlineExample }
+                    : {}),
+                ...(tracker.resolved?.exampleLabel ? { exampleLabel: tracker.resolved.exampleLabel } : {}),
+                ...(tracker.resolved?.tags ?? tracker.tags
+                    ? { tags: tracker.resolved?.tags ?? tracker.tags }
+                    : {}),
+                timestamp: ts
+            }
+        ];
+    }
+
+    private finalizeTracker(
+        tracker: NodeCaseTracker,
+        ts: number,
+        flags?: { readonly cancelled?: boolean; readonly interrupted?: boolean }
+    ): NormalizedExecutionEvent[] {
+        if (tracker.finalized) {
+            return [];
+        }
+        tracker.finalized = true;
+
+        const outcome = normalizePytestCaseOutcome({
+            reports: tracker.reports,
+            cancelled: flags?.cancelled,
+            interrupted: flags?.interrupted
+        });
+        this.finalizedOutcomes.set(tracker.nodeid, outcome);
+
+        const timingSource: TimingProvenance =
+            outcome.timingSource === 'framework'
+                ? 'framework'
+                : outcome.timingSource === 'observed'
+                  ? 'observed'
+                  : 'unavailable';
+
+        return [
+            {
+                type: 'scenario_finished',
+                runId: this.runId,
+                scenarioId: tracker.scenarioId,
+                status: outcome.status,
+                ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
+                timingSource,
+                endTime: ts,
+                ...(outcome.error ? { error: outcome.error } : {}),
+                ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {})
+            }
+        ];
+    }
+}
