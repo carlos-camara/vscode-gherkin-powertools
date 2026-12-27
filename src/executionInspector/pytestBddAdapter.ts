@@ -32,6 +32,10 @@ import {
     PytestBddEventNormalizer,
     resolveBundledPytestReporterPath
 } from './pytestBddReporter';
+import {
+    buildPytestFilterConflictMessage,
+    inspectPytestUserFilters
+} from '../frameworks/pytestBddSelection';
 
 /**
  * `pytest-bdd` execution adapter implementing `ExecutionAdapter`.
@@ -130,6 +134,16 @@ export function buildPytestExecutionArgv(options: {
             };
         }
         filteredExtra.push(arg);
+    }
+
+    const filterInspection = inspectPytestUserFilters(filteredExtra);
+    if (filterInspection.strayPositionalArgs.length > 0) {
+        return {
+            ok: false,
+            error:
+                `pytest.additionalArguments cannot contain positional test path(s) (${filterInspection.strayPositionalArgs.map(redactCommandLogText).join(', ')}): ` +
+                'only exact collected pytest-bdd nodeids may be targeted.'
+        };
     }
 
     const args: string[] = [
@@ -242,10 +256,12 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         }
 
         // 3. Strictly validate exact collected nodeids and pytest argv (zero broad fallback)
+        const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
+        const userFilterInspection = inspectPytestUserFilters(effectiveExtraArgs);
         const argvResult = buildPytestExecutionArgv({
             nodeIds: context.targetNodeIds ?? [],
             configFile: effectiveConfig?.resolvedConfigFile,
-            additionalArguments: context.additionalArgs ?? effectiveConfig?.additionalArguments
+            additionalArguments: effectiveExtraArgs
         });
         if (!argvResult.ok) {
             context.onDiagnostic?.({ kind: 'invalid_arguments', message: argvResult.error, priority: 'startup' });
@@ -494,12 +510,56 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             }
 
             const runOutcome = finalized.summary.runOutcome;
+            const requestedCount = context.targetNodeIds?.length ?? 0;
+
+            if (
+                proc.exitCode === PYTEST_EXIT_CODE.USAGE_ERROR &&
+                /ERROR:\s*(?:not found|file or directory not found):/i.test(stderrBuf)
+            ) {
+                const msg =
+                    'One or more selected pytest-bdd nodeids no longer exist (stale collection). ' +
+                    'Refresh Testing Explorer to recollect exact nodeids; refusing to broaden scope.';
+                context.onDiagnostic?.({ kind: 'stale_nodeid', message: msg, priority: 'runner_environment' });
+                return {
+                    exitCode: proc.exitCode,
+                    executionEventsEmitted: emittedMeaningfulEvents,
+                    classifiedFailureMessage: msg
+                };
+            }
+
             if (proc.exitCode === PYTEST_EXIT_CODE.NO_TESTS_COLLECTED) {
+                if (userFilterInspection.activeFilters.length > 0) {
+                    const msg = buildPytestFilterConflictMessage({
+                        activeFilters: userFilterInspection.activeFilters,
+                        requestedNodeCount: requestedCount,
+                        deselectedBddCount: finalized.summary.deselectedBddCount,
+                        executedBddCount: finalized.summary.bddCaseCount
+                    });
+                    context.onDiagnostic?.({ kind: 'filter_conflict', message: msg, priority: 'runner_environment' });
+                    return {
+                        exitCode: proc.exitCode,
+                        executionEventsEmitted: emittedMeaningfulEvents,
+                        classifiedFailureMessage: msg
+                    };
+                }
                 return {
                     exitCode: proc.exitCode,
                     executionEventsEmitted: emittedMeaningfulEvents,
                     classifiedFailureMessage: runOutcome.summaryMessage
                 };
+            }
+
+            if (
+                userFilterInspection.activeFilters.length > 0 &&
+                finalized.summary.deselectedBddCount > 0
+            ) {
+                const msg = buildPytestFilterConflictMessage({
+                    activeFilters: userFilterInspection.activeFilters,
+                    requestedNodeCount: requestedCount,
+                    deselectedBddCount: finalized.summary.deselectedBddCount,
+                    executedBddCount: finalized.summary.bddCaseCount
+                });
+                context.onDiagnostic?.({ kind: 'filter_conflict', message: msg, priority: 'runner_environment' });
             }
 
             if (runOutcome.missingEvents && proc.exitCode === PYTEST_EXIT_CODE.OK) {

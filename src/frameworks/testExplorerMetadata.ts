@@ -10,6 +10,7 @@ import type {
     PytestBddCollectedItem,
     PytestBddCollectionReport
 } from './pytestBddCollection';
+import { resolvePytestBddRowItems } from './pytestBddSelection';
 
 /**
  * Pure framework-aware Test Explorer metadata & state classifier.
@@ -56,6 +57,12 @@ export interface TestItemFrameworkMetadata {
     readonly dynamicBindingPossible: boolean;
     /** True when one or more matched collected items had unresolved dynamic metadata. */
     readonly hasUnresolvedDynamicMetadata: boolean;
+    /** True when workspace edits invalidated the cached collection for this root. */
+    readonly stale?: boolean;
+    /** Distinct Python binding count matched for this item (when collected). */
+    readonly bindingCount?: number;
+    /** Parametrized fixture invocation multiplier per Gherkin row (when > 1). */
+    readonly fixtureMultiplicationFactor?: number;
     /** Explicit remediation when `frameworkId === 'ambiguous'`. */
     readonly ambiguityRemediation?: string;
 }
@@ -145,8 +152,16 @@ export function classifyPytestBddFeatureForTree(options: {
     readonly projectRootCanonicalUri: string;
     readonly bindingGraph: PytestBddBindingGraph;
     readonly collectionReport?: PytestBddCollectionReport;
+    readonly isCollectionStale?: boolean;
 }): PytestBddFeatureTreeSummary {
-    const { fileName, featureCanonicalUri, projectRootCanonicalUri, bindingGraph, collectionReport } = options;
+    const {
+        fileName,
+        featureCanonicalUri,
+        projectRootCanonicalUri,
+        bindingGraph,
+        collectionReport,
+        isCollectionStale = false
+    } = options;
     const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
     const featureState =
         getFeatureBindingState(bindingGraph, featureCanonicalUri) ??
@@ -193,15 +208,17 @@ export function classifyPytestBddFeatureForTree(options: {
             collectedNodeIds: Object.freeze(collectedNodeIds),
             customParameterIds: Object.freeze(customParameterIds),
             ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            ...(isCollectionStale ? { stale: true } : {}),
             dynamicBindingPossible,
             hasUnresolvedDynamicMetadata
         });
+        const staleSuffix = isCollectionStale ? ' · stale' : '';
         return Object.freeze({
             metadata,
             fileDescription: modHint
-                ? `${fileName} · pytest-bdd (${modHint})`
-                : `${fileName} · pytest-bdd`,
-            featureDescription: `Feature · pytest-bdd (${collectedNodeIds.length} collected)`
+                ? `${fileName} · pytest-bdd (${modHint}${staleSuffix})`
+                : `${fileName} · pytest-bdd${isCollectionStale ? ' (stale)' : ''}`,
+            featureDescription: `Feature · pytest-bdd (${collectedNodeIds.length} collected${staleSuffix})`
         });
     }
 
@@ -281,32 +298,12 @@ export function classifyPytestBddFeatureForTree(options: {
     });
 }
 
-function exampleParamsMatchRow(
-    exampleParams: Readonly<Record<string, string>> | undefined,
-    columns: readonly string[],
-    values: readonly string[]
-): boolean {
-    if (!exampleParams) {
-        return false;
-    }
-    const keys = Object.keys(exampleParams);
-    if (keys.length === 0 || columns.length === 0) {
-        return false;
-    }
-    for (let i = 0; i < columns.length && i < values.length; i++) {
-        const col = columns[i];
-        if (col in exampleParams && exampleParams[col] !== values[i]) {
-            return false;
-        }
-    }
-    return columns.some(col => col in exampleParams);
-}
-
 /**
  * Classifies a `pytest-bdd` Scenario, Scenario Outline, or Examples row TestItem
  * using static bindings plus exact collected pytest `nodeid`s (matching by exact
- * `(featureCanonicalUri, scenarioLine)` first, falling back to exact `(featureCanonicalUri, scenarioName)`
- * only when scenario line metadata is absent—never guessing across features).
+ * `(featureCanonicalUri, scenarioLine)` first, preserving duplicate bindings,
+ * duplicate Examples rows, custom parameter IDs, and parametrized fixture
+ * multiplication—and refusing ambiguous mappings rather than broadening scope).
  */
 export function classifyPytestBddScenarioOrExampleForTree(options: {
     readonly kind: 'scenario' | 'outline' | 'example';
@@ -317,10 +314,14 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     readonly scenarioOrdinal: number;
     readonly bindingGraph: PytestBddBindingGraph;
     readonly collectionReport?: PytestBddCollectionReport;
+    readonly isCollectionStale?: boolean;
     readonly exampleRow?: {
         readonly columns: readonly string[];
         readonly values: readonly string[];
         readonly rowIndexInOutline: number;
+        readonly totalOutlineRows?: number;
+        readonly duplicateOccurrenceIndex?: number;
+        readonly totalDuplicateOccurrences?: number;
     };
 }): PytestBddScenarioTreeClassification {
     const {
@@ -332,6 +333,7 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         scenarioOrdinal,
         bindingGraph,
         collectionReport,
+        isCollectionStale = false,
         exampleRow
     } = options;
 
@@ -364,36 +366,58 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         );
     }
 
-    // For an individual Scenario Outline example row, narrow strictly to matching example row items
-    if (kind === 'example' && exampleRow && matchedCollected.length > 0) {
-        const valueMatches = matchedCollected.filter(item =>
-            exampleParamsMatchRow(item.exampleParams, exampleRow.columns, exampleRow.values)
-        );
-        if (valueMatches.length > 0) {
-            // Preserve duplicate rows deterministically using rowIndexInOutline when multiple rows share identical values
-            if (valueMatches.length > 1) {
-                const sameValueRowsBefore = matchedCollected.filter((item, idx) =>
-                    idx < exampleRow.rowIndexInOutline &&
-                    exampleParamsMatchRow(item.exampleParams, exampleRow.columns, exampleRow.values)
-                ).length;
-                matchedCollected =
-                    sameValueRowsBefore < valueMatches.length
-                        ? [valueMatches[sameValueRowsBefore]]
-                        : valueMatches;
-            } else {
-                matchedCollected = valueMatches;
-            }
-        } else if (exampleRow.rowIndexInOutline < matchedCollected.length) {
-            // Exact positional fallback only when all collected items are outline items without exampleParams
-            const allOutlineNoParams = matchedCollected.every(i => i.isOutline && !i.exampleParams);
-            matchedCollected = allOutlineNoParams ? [matchedCollected[exampleRow.rowIndexInOutline]] : [];
-        } else {
-            matchedCollected = [];
-        }
-    }
-
     const baseLabel = kind === 'outline' ? 'Scenario Outline' : kind === 'example' ? 'Example' : 'Scenario';
     const dynamicBindingPossible = bindingGraph.hasDynamicBindings;
+
+    let bindingCount: number | undefined;
+    let fixtureMultiplicationFactor: number | undefined;
+
+    // For an individual Scenario Outline example row, narrow strictly via exact
+    // duplicate-aware & fixture-multiplication-aware row resolution.
+    if (kind === 'example' && exampleRow && matchedCollected.length > 0) {
+        const rowRes = resolvePytestBddRowItems(matchedCollected, exampleRow);
+        if (rowRes.status === 'ambiguous') {
+            const metadata: TestItemFrameworkMetadata = Object.freeze({
+                frameworkId: 'pytest-bdd',
+                projectRootCanonicalUri,
+                state: 'static_uncollected',
+                runnable: false,
+                nonRunnableReason:
+                    rowRes.reason ||
+                    `Cannot unambiguously map Examples row #${exampleRow.rowIndexInOutline + 1}; refusing to broaden scope.`,
+                bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+                bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+                bindingSymbolNames: Object.freeze(bindingSymbolNames),
+                collectedNodeIds: Object.freeze([]),
+                customParameterIds: Object.freeze([]),
+                ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+                ...(isCollectionStale ? { stale: true } : {}),
+                dynamicBindingPossible,
+                hasUnresolvedDynamicMetadata: true
+            });
+            return Object.freeze({
+                metadata,
+                description: `${baseLabel} · pytest-bdd (ambiguous)`
+            });
+        }
+        matchedCollected = [...rowRes.items];
+        bindingCount = rowRes.bindingCount;
+        fixtureMultiplicationFactor = rowRes.fixtureMultiplicationFactor;
+    } else if (matchedCollected.length > 0) {
+        const distinctBindings = new Set(
+            matchedCollected.map(
+                i => `${i.moduleCanonicalUri || i.modulePath || i.moduleRelPath || ''}::${i.functionName}`
+            )
+        );
+        bindingCount = distinctBindings.size;
+        if (
+            kind === 'scenario' &&
+            distinctBindings.size > 0 &&
+            matchedCollected.length > distinctBindings.size
+        ) {
+            fixtureMultiplicationFactor = Math.ceil(matchedCollected.length / distinctBindings.size);
+        }
+    }
 
     if (matchedCollected.length > 0) {
         const collectedNodeIds = matchedCollected.map(i => i.nodeid);
@@ -416,8 +440,16 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         if (modHint) {
             descParts.push(modHint);
         }
+        if (bindingCount && bindingCount > 1) {
+            descParts.push(`${bindingCount} bindings`);
+        }
         if (paramHint) {
             descParts.push(paramHint);
+        } else if (fixtureMultiplicationFactor && fixtureMultiplicationFactor > 1) {
+            descParts.push(`${collectedNodeIds.length} invocations`);
+        }
+        if (isCollectionStale) {
+            descParts.push('stale');
         }
 
         const metadata: TestItemFrameworkMetadata = Object.freeze({
@@ -434,6 +466,9 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
             ...(matchedCollected.length === 1 && matchedCollected[0].logicalCase
                 ? { logicalCaseId: matchedCollected[0].logicalCase.id }
                 : {}),
+            ...(isCollectionStale ? { stale: true } : {}),
+            ...(bindingCount !== undefined ? { bindingCount } : {}),
+            ...(fixtureMultiplicationFactor !== undefined ? { fixtureMultiplicationFactor } : {}),
             dynamicBindingPossible,
             hasUnresolvedDynamicMetadata: matchedCollected.some(i => i.dynamicMetadataUnresolved)
         });
