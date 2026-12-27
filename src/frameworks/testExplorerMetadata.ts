@@ -1,0 +1,513 @@
+import * as path from 'path';
+import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
+import {
+    PytestBddBindingGraph,
+    PytestBddResolvedScenarioBinding,
+    getFeatureBindingState,
+    getScenarioBindings
+} from './pytestBddBindings';
+import type {
+    PytestBddCollectedItem,
+    PytestBddCollectionReport
+} from './pytestBddCollection';
+
+/**
+ * Pure framework-aware Test Explorer metadata & state classifier.
+ *
+ * Keeps Behave TestItems completely untouched while giving `pytest-bdd` and
+ * ambiguous-ownership nodes explicit framework identity, static binding info,
+ * trusted collection state (`collected` vs `static_uncollected` vs `unbound`
+ * vs `collection_error`), exact pytest `nodeid` mappings, and capability-gated
+ * runnability decisions—without ever importing `vscode` or fabricating ordinary
+ * pytest items owned by the Python extension.
+ */
+
+export type TestItemFrameworkKind = 'behave' | 'pytest-bdd' | 'ambiguous';
+
+export type PytestBddTreeItemState =
+    | 'collected'
+    | 'static_uncollected'
+    | 'unbound'
+    | 'collection_error';
+
+export interface TestItemFrameworkMetadata {
+    readonly frameworkId: TestItemFrameworkKind;
+    readonly projectRootCanonicalUri?: string;
+    readonly state?: PytestBddTreeItemState;
+    /** True ONLY when the item can be safely executed (Behave, or pytest-bdd with exact collected nodeids). */
+    readonly runnable: boolean;
+    /** Human-readable reason when `runnable` is `false`. */
+    readonly nonRunnableReason?: string;
+    /** Relative paths of Python test modules statically binding this feature/scenario. */
+    readonly bindingModuleRelativePaths: readonly string[];
+    /** Canonical URIs of Python test modules statically binding this feature/scenario. */
+    readonly bindingModuleCanonicalUris: readonly string[];
+    /** Python test function symbol name(s) binding this scenario, when known. */
+    readonly bindingSymbolNames: readonly string[];
+    /** Exact pytest `nodeid`s mapped from trusted collection (empty until collected). */
+    readonly collectedNodeIds: readonly string[];
+    /** Optional custom pytest `callspec.id`s mapped for this item. */
+    readonly customParameterIds: readonly string[];
+    /** Optional `collectionId` from the trusted collection pass that produced `collectedNodeIds`. */
+    readonly collectionId?: string;
+    /** Optional cross-run `logicalCaseId` when mapped to a single logical case. */
+    readonly logicalCaseId?: string;
+    /** True when the project has dynamic `@scenario`/`scenarios()` calls that require trusted collection. */
+    readonly dynamicBindingPossible: boolean;
+    /** True when one or more matched collected items had unresolved dynamic metadata. */
+    readonly hasUnresolvedDynamicMetadata: boolean;
+    /** Explicit remediation when `frameworkId === 'ambiguous'`. */
+    readonly ambiguityRemediation?: string;
+}
+
+export interface PytestBddFeatureTreeSummary {
+    readonly metadata: TestItemFrameworkMetadata;
+    readonly fileDescription: string;
+    readonly featureDescription: string;
+    readonly errorMessage?: string;
+}
+
+export interface PytestBddScenarioTreeClassification {
+    readonly metadata: TestItemFrameworkMetadata;
+    readonly description: string;
+}
+
+export function createBehaveItemMetadata(
+    projectRootCanonicalUri?: string
+): TestItemFrameworkMetadata {
+    return Object.freeze({
+        frameworkId: 'behave',
+        ...(projectRootCanonicalUri ? { projectRootCanonicalUri } : {}),
+        runnable: true,
+        bindingModuleRelativePaths: Object.freeze([]),
+        bindingModuleCanonicalUris: Object.freeze([]),
+        bindingSymbolNames: Object.freeze([]),
+        collectedNodeIds: Object.freeze([]),
+        customParameterIds: Object.freeze([]),
+        dynamicBindingPossible: false,
+        hasUnresolvedDynamicMetadata: false
+    });
+}
+
+export function createAmbiguousItemMetadata(
+    candidateFrameworkIds: readonly string[],
+    remediation: string,
+    projectRootCanonicalUri?: string
+): TestItemFrameworkMetadata {
+    const label = candidateFrameworkIds.length > 0 ? candidateFrameworkIds.join(' vs ') : 'behave vs pytest-bdd';
+    return Object.freeze({
+        frameworkId: 'ambiguous',
+        ...(projectRootCanonicalUri ? { projectRootCanonicalUri } : {}),
+        runnable: false,
+        nonRunnableReason: `Cannot run tests while BDD framework ownership is ambiguous (${label}). ${remediation}`,
+        bindingModuleRelativePaths: Object.freeze([]),
+        bindingModuleCanonicalUris: Object.freeze([]),
+        bindingSymbolNames: Object.freeze([]),
+        collectedNodeIds: Object.freeze([]),
+        customParameterIds: Object.freeze([]),
+        dynamicBindingPossible: false,
+        hasUnresolvedDynamicMetadata: false,
+        ambiguityRemediation: remediation
+    });
+}
+
+function getCollectedItemsForFeature(
+    report: PytestBddCollectionReport | undefined,
+    featureCanonicalUri: string
+): readonly PytestBddCollectedItem[] {
+    if (!report) {
+        return [];
+    }
+    const target = canonicalizeResourceUri(featureCanonicalUri);
+    return report.items.filter(
+        item => item.featureCanonicalUri && canonicalizeResourceUri(item.featureCanonicalUri) === target
+    );
+}
+
+function formatBindingModulesShort(relPaths: readonly string[]): string {
+    if (relPaths.length === 0) {
+        return '';
+    }
+    const baseNames = Array.from(new Set(relPaths.map(p => path.posix.basename(p.replace(/\\/g, '/')))));
+    if (baseNames.length === 1) {
+        return baseNames[0];
+    }
+    return `${baseNames[0]} +${baseNames.length - 1}`;
+}
+
+/**
+ * Classifies a `pytest-bdd` `.feature` file node from static binding evidence
+ * plus any cached trusted collection report.
+ */
+export function classifyPytestBddFeatureForTree(options: {
+    readonly fileName: string;
+    readonly featureCanonicalUri: string;
+    readonly projectRootCanonicalUri: string;
+    readonly bindingGraph: PytestBddBindingGraph;
+    readonly collectionReport?: PytestBddCollectionReport;
+}): PytestBddFeatureTreeSummary {
+    const { fileName, featureCanonicalUri, projectRootCanonicalUri, bindingGraph, collectionReport } = options;
+    const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
+    const featureState =
+        getFeatureBindingState(bindingGraph, featureCanonicalUri) ??
+        getFeatureBindingState(bindingGraph, normalizedFeature);
+
+    const staticBindings: readonly PytestBddResolvedScenarioBinding[] = featureState?.bindings ?? [];
+    const bindingModuleRelativePaths = Array.from(
+        new Set(staticBindings.map(b => b.moduleRelativePath))
+    ).sort();
+    const bindingModuleCanonicalUris = Array.from(
+        new Set(staticBindings.map(b => b.moduleCanonicalUri))
+    ).sort();
+    const bindingSymbolNames = Array.from(
+        new Set(staticBindings.map(b => b.functionName).filter((n): n is string => Boolean(n)))
+    ).sort();
+
+    const collectedForFeature = getCollectedItemsForFeature(collectionReport, normalizedFeature);
+    const collectedNodeIds = collectedForFeature.map(i => i.nodeid);
+    const customParameterIds = Array.from(
+        new Set(collectedForFeature.map(i => i.callspecId).filter((id): id is string => Boolean(id)))
+    );
+    const hasUnresolvedDynamicMetadata = collectedForFeature.some(i => i.dynamicMetadataUnresolved);
+    const dynamicBindingPossible = Boolean(
+        featureState?.mayBeBoundDynamically || bindingGraph.hasDynamicBindings
+    );
+    const hasCollectionErrors = Boolean(
+        collectionReport && collectionReport.collectionErrors.length > 0 && collectedNodeIds.length === 0
+    );
+
+    if (collectedNodeIds.length > 0) {
+        const modHint = formatBindingModulesShort(
+            bindingModuleRelativePaths.length > 0
+                ? bindingModuleRelativePaths
+                : collectedForFeature.map(i => i.moduleRelPath || i.modulePath || '').filter(Boolean)
+        );
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'collected',
+            runnable: true,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze(collectedNodeIds),
+            customParameterIds: Object.freeze(customParameterIds),
+            ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata
+        });
+        return Object.freeze({
+            metadata,
+            fileDescription: modHint
+                ? `${fileName} · pytest-bdd (${modHint})`
+                : `${fileName} · pytest-bdd`,
+            featureDescription: `Feature · pytest-bdd (${collectedNodeIds.length} collected)`
+        });
+    }
+
+    if (hasCollectionErrors && collectionReport) {
+        const firstErr = collectionReport.collectionErrors[0]?.message || 'pytest collection failed';
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'collection_error',
+            runnable: false,
+            nonRunnableReason: `pytest-bdd collection failed (${collectionReport.collectionErrors.length} error(s)): ${firstErr}`,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            ...(collectionReport.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            fileDescription: `${fileName} · pytest-bdd (collection error)`,
+            featureDescription: 'Feature · pytest-bdd (collection error)',
+            errorMessage: metadata.nonRunnableReason
+        });
+    }
+
+    if (staticBindings.length > 0) {
+        const modHint = formatBindingModulesShort(bindingModuleRelativePaths);
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'static_uncollected',
+            runnable: false,
+            nonRunnableReason:
+                'pytest-bdd feature has static Python bindings but exact pytest nodeids have not been collected yet. Refresh Testing Explorer in a trusted workspace before running.',
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            fileDescription: modHint
+                ? `${fileName} · pytest-bdd (uncollected · ${modHint})`
+                : `${fileName} · pytest-bdd (uncollected)`,
+            featureDescription: 'Feature · pytest-bdd (uncollected)'
+        });
+    }
+
+    const metadata: TestItemFrameworkMetadata = Object.freeze({
+        frameworkId: 'pytest-bdd',
+        projectRootCanonicalUri,
+        state: 'unbound',
+        runnable: false,
+        nonRunnableReason: dynamicBindingPossible
+            ? 'This pytest-bdd feature has no static @scenario/scenarios() binding. Dynamic bindings exist; run trusted Refresh in Testing Explorer to collect runnable nodeids.'
+            : 'This pytest-bdd feature is not bound by any @scenario(...) decorator or scenarios(...) call and cannot be run until bound.',
+        bindingModuleRelativePaths: Object.freeze([]),
+        bindingModuleCanonicalUris: Object.freeze([]),
+        bindingSymbolNames: Object.freeze([]),
+        collectedNodeIds: Object.freeze([]),
+        customParameterIds: Object.freeze([]),
+        dynamicBindingPossible,
+        hasUnresolvedDynamicMetadata: false
+    });
+    return Object.freeze({
+        metadata,
+        fileDescription: dynamicBindingPossible
+            ? `${fileName} · pytest-bdd (unbound · dynamic possible)`
+            : `${fileName} · pytest-bdd (unbound)`,
+        featureDescription: 'Feature · pytest-bdd (unbound)'
+    });
+}
+
+function exampleParamsMatchRow(
+    exampleParams: Readonly<Record<string, string>> | undefined,
+    columns: readonly string[],
+    values: readonly string[]
+): boolean {
+    if (!exampleParams) {
+        return false;
+    }
+    const keys = Object.keys(exampleParams);
+    if (keys.length === 0 || columns.length === 0) {
+        return false;
+    }
+    for (let i = 0; i < columns.length && i < values.length; i++) {
+        const col = columns[i];
+        if (col in exampleParams && exampleParams[col] !== values[i]) {
+            return false;
+        }
+    }
+    return columns.some(col => col in exampleParams);
+}
+
+/**
+ * Classifies a `pytest-bdd` Scenario, Scenario Outline, or Examples row TestItem
+ * using static bindings plus exact collected pytest `nodeid`s (matching by exact
+ * `(featureCanonicalUri, scenarioLine)` first, falling back to exact `(featureCanonicalUri, scenarioName)`
+ * only when scenario line metadata is absent—never guessing across features).
+ */
+export function classifyPytestBddScenarioOrExampleForTree(options: {
+    readonly kind: 'scenario' | 'outline' | 'example';
+    readonly featureCanonicalUri: string;
+    readonly projectRootCanonicalUri: string;
+    readonly scenarioName: string;
+    readonly scenarioLine: number;
+    readonly scenarioOrdinal: number;
+    readonly bindingGraph: PytestBddBindingGraph;
+    readonly collectionReport?: PytestBddCollectionReport;
+    readonly exampleRow?: {
+        readonly columns: readonly string[];
+        readonly values: readonly string[];
+        readonly rowIndexInOutline: number;
+    };
+}): PytestBddScenarioTreeClassification {
+    const {
+        kind,
+        featureCanonicalUri,
+        projectRootCanonicalUri,
+        scenarioName,
+        scenarioLine,
+        scenarioOrdinal,
+        bindingGraph,
+        collectionReport,
+        exampleRow
+    } = options;
+
+    const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
+    const staticBindings = getScenarioBindings(
+        bindingGraph,
+        normalizedFeature,
+        scenarioName,
+        scenarioOrdinal
+    );
+
+    const bindingModuleRelativePaths = Array.from(
+        new Set(staticBindings.map(b => b.moduleRelativePath))
+    ).sort();
+    const bindingModuleCanonicalUris = Array.from(
+        new Set(staticBindings.map(b => b.moduleCanonicalUri))
+    ).sort();
+    const bindingSymbolNames = Array.from(
+        new Set(staticBindings.map(b => b.functionName).filter((n): n is string => Boolean(n)))
+    ).sort();
+
+    const collectedForFeature = getCollectedItemsForFeature(collectionReport, normalizedFeature);
+    // Match scenario items strictly by exact 1-based scenarioLine when available
+    let matchedCollected = collectedForFeature.filter(
+        item => item.scenarioLine === scenarioLine && item.scenarioName === scenarioName
+    );
+    if (matchedCollected.length === 0) {
+        matchedCollected = collectedForFeature.filter(
+            item => item.scenarioLine === scenarioLine
+        );
+    }
+
+    // For an individual Scenario Outline example row, narrow strictly to matching example row items
+    if (kind === 'example' && exampleRow && matchedCollected.length > 0) {
+        const valueMatches = matchedCollected.filter(item =>
+            exampleParamsMatchRow(item.exampleParams, exampleRow.columns, exampleRow.values)
+        );
+        if (valueMatches.length > 0) {
+            // Preserve duplicate rows deterministically using rowIndexInOutline when multiple rows share identical values
+            if (valueMatches.length > 1) {
+                const sameValueRowsBefore = matchedCollected.filter((item, idx) =>
+                    idx < exampleRow.rowIndexInOutline &&
+                    exampleParamsMatchRow(item.exampleParams, exampleRow.columns, exampleRow.values)
+                ).length;
+                matchedCollected =
+                    sameValueRowsBefore < valueMatches.length
+                        ? [valueMatches[sameValueRowsBefore]]
+                        : valueMatches;
+            } else {
+                matchedCollected = valueMatches;
+            }
+        } else if (exampleRow.rowIndexInOutline < matchedCollected.length) {
+            // Exact positional fallback only when all collected items are outline items without exampleParams
+            const allOutlineNoParams = matchedCollected.every(i => i.isOutline && !i.exampleParams);
+            matchedCollected = allOutlineNoParams ? [matchedCollected[exampleRow.rowIndexInOutline]] : [];
+        } else {
+            matchedCollected = [];
+        }
+    }
+
+    const baseLabel = kind === 'outline' ? 'Scenario Outline' : kind === 'example' ? 'Example' : 'Scenario';
+    const dynamicBindingPossible = bindingGraph.hasDynamicBindings;
+
+    if (matchedCollected.length > 0) {
+        const collectedNodeIds = matchedCollected.map(i => i.nodeid);
+        const customParameterIds = Array.from(
+            new Set(matchedCollected.map(i => i.callspecId).filter((id): id is string => Boolean(id)))
+        );
+        const modHint = formatBindingModulesShort(
+            bindingModuleRelativePaths.length > 0
+                ? bindingModuleRelativePaths
+                : matchedCollected.map(i => i.moduleRelPath || i.modulePath || '').filter(Boolean)
+        );
+        const paramHint =
+            customParameterIds.length === 1
+                ? `[${customParameterIds[0]}]`
+                : customParameterIds.length > 1
+                  ? `${customParameterIds.length} variants`
+                  : '';
+
+        const descParts = [baseLabel, 'pytest-bdd'];
+        if (modHint) {
+            descParts.push(modHint);
+        }
+        if (paramHint) {
+            descParts.push(paramHint);
+        }
+
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'collected',
+            runnable: true,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze(collectedNodeIds),
+            customParameterIds: Object.freeze(customParameterIds),
+            ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            ...(matchedCollected.length === 1 && matchedCollected[0].logicalCase
+                ? { logicalCaseId: matchedCollected[0].logicalCase.id }
+                : {}),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: matchedCollected.some(i => i.dynamicMetadataUnresolved)
+        });
+        return Object.freeze({
+            metadata,
+            description: descParts.join(' · ')
+        });
+    }
+
+    if (collectionReport && collectionReport.collectionErrors.length > 0) {
+        const firstErr = collectionReport.collectionErrors[0]?.message || 'pytest collection failed';
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'collection_error',
+            runnable: false,
+            nonRunnableReason: `Cannot run "${scenarioName}" because pytest-bdd collection failed: ${firstErr}`,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            ...(collectionReport.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            description: `${baseLabel} · pytest-bdd (collection error)`
+        });
+    }
+
+    if (staticBindings.length > 0) {
+        const modHint = formatBindingModulesShort(bindingModuleRelativePaths);
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'static_uncollected',
+            runnable: false,
+            nonRunnableReason: `Cannot run "${scenarioName}" until exact pytest nodeids are collected. Click Refresh in Testing Explorer (in a trusted workspace) to collect pytest-bdd scenarios.`,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            description: modHint
+                ? `${baseLabel} · pytest-bdd (uncollected · ${modHint})`
+                : `${baseLabel} · pytest-bdd (uncollected)`
+        });
+    }
+
+    const metadata: TestItemFrameworkMetadata = Object.freeze({
+        frameworkId: 'pytest-bdd',
+        projectRootCanonicalUri,
+        state: 'unbound',
+        runnable: false,
+        nonRunnableReason: dynamicBindingPossible
+            ? `Scenario "${scenarioName}" has no static pytest-bdd binding. Dynamic bindings exist; refresh Testing Explorer in a trusted workspace to collect exact nodeids.`
+            : `Scenario "${scenarioName}" is not bound by any @scenario(...) decorator or scenarios(...) call and cannot be run.`,
+        bindingModuleRelativePaths: Object.freeze([]),
+        bindingModuleCanonicalUris: Object.freeze([]),
+        bindingSymbolNames: Object.freeze([]),
+        collectedNodeIds: Object.freeze([]),
+        customParameterIds: Object.freeze([]),
+        dynamicBindingPossible,
+        hasUnresolvedDynamicMetadata: false
+    });
+    return Object.freeze({
+        metadata,
+        description: `${baseLabel} · pytest-bdd (unbound)`
+    });
+}
