@@ -32,6 +32,7 @@ import {
     PytestBddEditorIntelligenceService,
     buildPytestBddQuickFixStub
 } from './frameworks/pytestBddEditorService';
+import { planPytestBddStepGeneration } from './frameworks/pytestBddRefactoring';
 
 export {
     buildConvertScenarioToOutlineEdit,
@@ -343,22 +344,58 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                         ? (this.pytestBddEditor?.resolveModuleUriFromCanonical(targetCanonical) ??
                               vscode.Uri.parse(targetCanonical))
                         : undefined;
-                    if (targetUri) {
-                        const openModDoc = vscode.workspace.textDocuments.find(
-                            d => !d.isClosed && d.uri.toString() === targetUri.toString()
-                        );
-                        const existingSource = openModDoc ? openModDoc.getText() : '';
-                        const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
+                    if (targetUri && targetCanonical) {
+                        const singleBuilt = this.pytestBddEditor?.buildStepGenerationWorkspaceEdit({
+                            steps: [{ stepText, semanticType: pyKeyword }],
+                            targetModuleCanonicalUri: targetCanonical,
+                            targetModuleRelativePath: targetRel
+                        });
+
+                        let edit = singleBuilt?.edit;
+                        if (!edit) {
+                            const openModDoc = vscode.workspace.textDocuments.find(
+                                d => !d.isClosed && d.uri.toString() === targetUri.toString()
+                            );
+                            const existingSource = openModDoc ? openModDoc.getText() : '';
+                            const fallbackPlan = planPytestBddStepGeneration({
+                                steps: [{ stepText, semanticType: pyKeyword }],
+                                targetModuleCanonicalUri: targetCanonical,
+                                targetModuleRelativePath: targetRel,
+                                targetModuleSource: existingSource
+                            });
+                            if (fallbackPlan.ok && fallbackPlan.edits.length > 0) {
+                                edit = new vscode.WorkspaceEdit();
+                                for (const planned of fallbackPlan.edits) {
+                                    edit.replace(
+                                        targetUri,
+                                        new vscode.Range(
+                                            planned.range.startLine,
+                                            planned.range.startCol,
+                                            planned.range.endLine,
+                                            planned.range.endCol
+                                        ),
+                                        planned.newText,
+                                        {
+                                            needsConfirmation: planned.needsConfirmation,
+                                            label: planned.label
+                                        }
+                                    );
+                                }
+                            } else {
+                                const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
+                                edit = new vscode.WorkspaceEdit();
+                                if (stub.importStatement) {
+                                    edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
+                                }
+                                const insertLine = openModDoc ? openModDoc.lineCount : 999999;
+                                edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
+                            }
+                        }
+
                         const action = new vscode.CodeAction(
                             `Create pytest-bdd step definition in '${targetRel}'`,
                             vscode.CodeActionKind.QuickFix
                         );
-                        const edit = new vscode.WorkspaceEdit();
-                        if (stub.importStatement) {
-                            edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
-                        }
-                        const insertLine = openModDoc ? openModDoc.lineCount : 999999;
-                        edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
                         action.edit = edit;
                         if (!vscode.workspace.isTrusted) {
                             action.disabled = { reason: 'Workspace Trust is required to modify Python code' };
@@ -368,6 +405,49 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                             action.isPreferred = true;
                         }
                         actions.push(action);
+
+                        if (!addedBatchUndefinedFix) {
+                            const batchDiagnostics = allRichDiagnostics.filter(
+                                d =>
+                                    d.ruleId === 'undefined-step' &&
+                                    d.documentVersion === document.version &&
+                                    d.actionPayload?.framework === 'pytest-bdd' &&
+                                    d.actionPayload?.targetModuleUri === targetCanonical &&
+                                    typeof d.actionPayload?.stepText === 'string' &&
+                                    d.actionPayload.stepText.trim().length > 0
+                            );
+                            if (batchDiagnostics.length >= 2) {
+                                const batchSteps = batchDiagnostics.map(d => ({
+                                    stepText: String(d.actionPayload?.stepText ?? ''),
+                                    semanticType: (d.actionPayload?.effectiveKeyword ||
+                                        dialectService.resolveDocumentLineSemanticType(
+                                            document,
+                                            d.range.start.line
+                                        )) as 'given' | 'when' | 'then' | 'step'
+                                }));
+                                const batchBuilt = this.pytestBddEditor?.buildStepGenerationWorkspaceEdit({
+                                    steps: batchSteps,
+                                    targetModuleCanonicalUri: targetCanonical,
+                                    targetModuleRelativePath: targetRel,
+                                    needsConfirmation: true
+                                });
+                                if (batchBuilt && batchBuilt.plan.generatedStubs.length >= 2) {
+                                    const batchAction = new vscode.CodeAction(
+                                        `Create all ${batchBuilt.plan.generatedStubs.length} missing pytest-bdd step definitions in '${targetRel}'`,
+                                        vscode.CodeActionKind.QuickFix
+                                    );
+                                    batchAction.edit = batchBuilt.edit;
+                                    if (!vscode.workspace.isTrusted) {
+                                        batchAction.disabled = {
+                                            reason: 'Workspace Trust is required to modify Python code'
+                                        };
+                                    }
+                                    batchAction.diagnostics = batchDiagnostics;
+                                    actions.push(batchAction);
+                                    addedBatchUndefinedFix = true;
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
