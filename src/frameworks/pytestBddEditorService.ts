@@ -114,8 +114,43 @@ const IGNORED_SCAN_DIRS = new Set([
     'build',
     'site-packages',
     'dist-packages',
-    '.eggs'
+    '.eggs',
+    '.vscode-test',
+    'test-results',
+    'coverage'
 ]);
+
+const NESTED_PROJECT_FILE_MARKERS = [
+    'pyproject.toml',
+    'pytest.ini',
+    'setup.cfg',
+    'tox.ini',
+    'behave.ini',
+    '.behaverc',
+    'behave.toml'
+] as const;
+
+async function pathExistsAsync(fsPath: string): Promise<boolean> {
+    try {
+        await fs.promises.access(fsPath);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function hasNestedProjectMarkerAsync(dirFsPath: string): Promise<boolean> {
+    for (const marker of NESTED_PROJECT_FILE_MARKERS) {
+        if (await pathExistsAsync(path.join(dirFsPath, marker))) {
+            return true;
+        }
+    }
+    // Standard Behave project layout (`<project>/features/steps`)
+    if (await pathExistsAsync(path.join(dirFsPath, 'features', 'steps'))) {
+        return true;
+    }
+    return false;
+}
 
 const PYTEST_CONFIG_FILENAMES = new Set([
     'pyproject.toml',
@@ -546,11 +581,25 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             } else if (e.type === 'textDocumentChanged') {
                 const uri = e.event.document.uri;
                 if (isPythonResourceUri(uri) || uri.fsPath.toLowerCase().endsWith('.feature')) {
-                    const root = this.resolveProjectRootUri(uri);
-                    if (root) {
-                        this.invalidateProject(ResourceIdentity.getCanonicalUriString(root));
-                    } else {
-                        this.invalidateAll();
+                    const targetFs = path.resolve(uri.fsPath).toLowerCase();
+                    let invalidatedAny = false;
+                    for (const [rootCanonical, snap] of Array.from(this.snapshotsByRoot.entries())) {
+                        const snapRootFs = path.resolve(snap.projectRootUri.fsPath).toLowerCase();
+                        if (
+                            targetFs === snapRootFs ||
+                            targetFs.startsWith(snapRootFs + path.sep)
+                        ) {
+                            this.invalidateProject(rootCanonical);
+                            invalidatedAny = true;
+                        }
+                    }
+                    if (!invalidatedAny) {
+                        const root = this.resolveProjectRootUri(uri);
+                        if (root) {
+                            this.invalidateProject(ResourceIdentity.getCanonicalUriString(root));
+                        } else {
+                            this.invalidateAll();
+                        }
                     }
                 }
             }
@@ -588,6 +637,52 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     }
 
     /**
+     * Resolves the nearest enclosing project root for `uri` bounded by its workspace
+     * folder (or `overrideRootUri`), so nested Behave and `pytest-bdd` projects inside
+     * a monorepo do not contaminate each other with false ambiguity while co-located
+     * mixed projects in the same root still resolve as `ambiguous`.
+     */
+    private async resolveEnclosingProjectRootUri(
+        uri: vscode.Uri,
+        overrideRootUri?: vscode.Uri
+    ): Promise<vscode.Uri | undefined> {
+        if (overrideRootUri) {
+            return overrideRootUri;
+        }
+        const wsRoot = resolveWorkspaceRootForUri(uri);
+        if (!wsRoot) {
+            return undefined;
+        }
+        if (uri.scheme !== 'file' || wsRoot.scheme !== 'file') {
+            return wsRoot;
+        }
+
+        const wsRootResolved = path.resolve(wsRoot.fsPath);
+        const wsRootCmp = process.platform === 'win32' ? wsRootResolved.toLowerCase() : wsRootResolved;
+        let current = path.resolve(path.dirname(uri.fsPath));
+
+        for (let depth = 0; depth < MAX_SCAN_DEPTH; depth++) {
+            const curCmp = process.platform === 'win32' ? current.toLowerCase() : current;
+            if (curCmp === wsRootCmp) {
+                return wsRoot;
+            }
+            if (!curCmp.startsWith(wsRootCmp + path.sep)) {
+                return wsRoot;
+            }
+            if (await hasNestedProjectMarkerAsync(current)) {
+                return vscode.Uri.file(current);
+            }
+            const parent = path.dirname(current);
+            if (parent === current) {
+                break;
+            }
+            current = parent;
+        }
+
+        return wsRoot;
+    }
+
+    /**
      * Resolves framework routing for `uri` using explicit configuration, static
      * detection evidence, and static `pytest-bdd` bindings through `resolveFeatureFrameworkOwnership`.
      */
@@ -600,8 +695,8 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return { decision: 'behave' };
         }
 
-        const rootUri = this.resolveProjectRootUri(uri, options?.overrideRootUri);
-        if (!rootUri) {
+        const rootUri = await this.resolveEnclosingProjectRootUri(uri, options?.overrideRootUri);
+        if (!rootUri || token?.isCancellationRequested) {
             return { decision: 'behave' };
         }
 

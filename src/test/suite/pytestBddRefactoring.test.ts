@@ -831,4 +831,31 @@ suite('pytest-bdd Step Generation & Safe Refactoring', () => {
         const posOutside = resolvePytestBddPatternAtPosition('def plain():\n    pass\n', 0, 4);
         assert.strictEqual(posOutside.kind, 'outside');
     });
+
+    test('isolates nested Behave and pytest-bdd subprojects inside the same workspace without false ambiguity', async () => {
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+
+        const behaveHelloUri = vscode.Uri.file(
+            path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'behave', 'features', 'hello.feature')
+        );
+        const pytestCoreUri = vscode.Uri.file(
+            path.join(PYTEST_BDD_FIXTURE_ROOT, 'features', 'core_parity.feature')
+        );
+
+        // Resolving WITHOUT overrideRootUri inside the monorepo must route each nested fixture cleanly
+        const behaveRouting = await service.resolveRoutingForUri(behaveHelloUri);
+        assert.strictEqual(
+            behaveRouting.decision,
+            'behave',
+            'Nested Behave fixture inside monorepo must route to behave, not ambiguous'
+        );
+
+        const pytestRouting = await service.resolveRoutingForUri(pytestCoreUri);
+        assert.strictEqual(
+            pytestRouting.decision,
+            'pytest-bdd',
+            'Nested pytest-bdd fixture inside monorepo must route to pytest-bdd, not ambiguous'
+        );
+    });
 });
