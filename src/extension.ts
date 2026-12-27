@@ -230,7 +230,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             configService,
             undefined,
             executionStore,
-            executionAdapters
+            executionAdapters,
+            pytestBddEditor
         );
         testController.setEventBus(eventBus);
         if (!lifecycle.register(testController)) {

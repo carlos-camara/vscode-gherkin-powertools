@@ -35,7 +35,38 @@ import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
 import { probeFileStat, readFileBufferAsync, readTextFileAsync } from './utils/asyncFs';
 import { buildSafeMarkdownErrorMessage } from './webview/security';
 import { requireWorkspaceTrust } from './utils/workspaceTrust';
+import { canonicalizeResourceUri } from './utils/uriCanonicalizer';
 import { mergeUniqueTags } from './scenarioExpansion';
+import type { PytestBddBindingGraph } from './frameworks/pytestBddBindings';
+import {
+    PytestBddEditorIntelligenceService,
+    PytestBddRoutingResult
+} from './frameworks/pytestBddEditorService';
+import {
+    PytestBddCollectionOptions,
+    PytestBddCollectionReport,
+    PytestBddCollectionResult,
+    collectPytestBddScenarios
+} from './frameworks/pytestBddCollection';
+import {
+    TestItemFrameworkMetadata,
+    classifyPytestBddFeatureForTree,
+    classifyPytestBddScenarioOrExampleForTree,
+    createAmbiguousItemMetadata,
+    createBehaveItemMetadata
+} from './frameworks/testExplorerMetadata';
+import { PYTEST_BDD_EXECUTION_CAPABILITIES } from './executionInspector/pytestOutcomes';
+
+function isTestItemKind(
+    item: Pick<vscode.TestItem, 'description'> | undefined,
+    kind: 'Feature' | 'Rule' | 'Scenario' | 'Scenario Outline' | 'Examples' | 'Example'
+): boolean {
+    const desc = item?.description;
+    if (!desc) {
+        return false;
+    }
+    return desc === kind || desc.startsWith(`${kind} ·`);
+}
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -80,10 +111,16 @@ export class GherkinTestController {
     private configService: ConfigurationService;
     private executionStore?: ExecutionResultStore;
     private adapterRegistry: ExecutionAdapterRegistry;
+    private readonly pytestBddEditor?: PytestBddEditorIntelligenceService;
+    private readonly pytestBddCollector: (
+        options: PytestBddCollectionOptions
+    ) => Promise<PytestBddCollectionResult>;
     private eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private fileParseGeneration = new Map<string, number>();
+    private testItemFrameworkMetaById = new Map<string, TestItemFrameworkMetadata>();
+    private pytestBddCollectionReportsByRoot = new Map<string, PytestBddCollectionReport>();
     private activeStepDecoration: vscode.TextEditorDecorationType;
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
@@ -110,11 +147,17 @@ export class GherkinTestController {
         configService: ConfigurationService,
         testControllerId?: string,
         executionStore?: ExecutionResultStore,
-        adapterRegistry?: ExecutionAdapterRegistry
+        adapterRegistry?: ExecutionAdapterRegistry,
+        pytestBddEditor?: PytestBddEditorIntelligenceService,
+        pytestBddCollector?: (
+            options: PytestBddCollectionOptions
+        ) => Promise<PytestBddCollectionResult>
     ) {
         this.configService = configService;
         this.executionStore = executionStore;
         this.adapterRegistry = adapterRegistry ?? createDefaultExecutionAdapterRegistry();
+        this.pytestBddEditor = pytestBddEditor;
+        this.pytestBddCollector = pytestBddCollector ?? collectPytestBddScenarios;
         const cid = testControllerId || 'gherkin-tests';
         this.controller = vscode.tests.createTestController(cid, 'Gherkin Tests');
 
@@ -179,6 +222,10 @@ export class GherkinTestController {
             }
         };
 
+        this.controller.refreshHandler = async (token) => {
+            await this.refreshTestExplorer(token, { collectTrustedPytestBdd: true });
+        };
+
         // --- Run profile ---
         this.controller.createRunProfile(
             '▶ Run',
@@ -216,6 +263,21 @@ export class GherkinTestController {
                 this.removeFile(e.uri);
             } else if (e.type === 'featureDiscoveryConfigChanged') {
                 void this.discoverAllFilesInWorkspace();
+            } else if (e.type === 'pytestBddScopeInvalidated') {
+                const invalidatedRoot = canonicalizeResourceUri(e.projectRootCanonicalUri);
+                this.pytestBddCollectionReportsByRoot.delete(invalidatedRoot);
+                const toRefresh: vscode.TestItem[] = [];
+                this.controller.items.forEach(item => {
+                    if (
+                        item.uri &&
+                        ResourceIdentity.isUriUnderRoot(item.uri, e.projectRootCanonicalUri)
+                    ) {
+                        toRefresh.push(item);
+                    }
+                });
+                for (const item of toRefresh) {
+                    void this.parseTestsInFileContents(item);
+                }
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!isFeatureResourceUri(doc.uri)) { return; }
@@ -271,6 +333,7 @@ export class GherkinTestController {
         }
         this.controller.items.delete(canonicalId);
         this.clearExampleMetadataForFile(canonicalId);
+        this.clearFrameworkMetadataForFile(canonicalId);
         this.clearStepDurationDecorations(uri);
         this.clearActiveStepDecoration(uri);
     }
@@ -316,6 +379,13 @@ export class GherkinTestController {
             this.bumpFileParseGeneration(id);
             this.controller.items.delete(id);
             this.clearExampleMetadataForFile(id);
+            this.clearFrameworkMetadataForFile(id);
+        }
+        const normalizedRoot = canonicalizeResourceUri(canonicalRoot);
+        for (const cachedRoot of Array.from(this.pytestBddCollectionReportsByRoot.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(cachedRoot, normalizedRoot) || cachedRoot === normalizedRoot) {
+                this.pytestBddCollectionReportsByRoot.delete(cachedRoot);
+            }
         }
         for (const [key, timer] of Array.from(this.debounceTimers.entries())) {
             if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
@@ -428,6 +498,8 @@ export class GherkinTestController {
         }
         this.activeCancellationSources.clear();
         this.exampleMetaById.clear();
+        this.testItemFrameworkMetaById.clear();
+        this.pytestBddCollectionReportsByRoot.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this.eventBus = undefined;
@@ -783,6 +855,131 @@ export class GherkinTestController {
         }
     }
 
+    private clearFrameworkMetadataForFile(fileCanonicalId: string) {
+        this.testItemFrameworkMetaById.delete(fileCanonicalId);
+        const prefix = `${fileCanonicalId}#`;
+        for (const key of Array.from(this.testItemFrameworkMetaById.keys())) {
+            if (key.startsWith(prefix)) {
+                this.testItemFrameworkMetaById.delete(key);
+            }
+        }
+    }
+
+    /**
+     * Returns framework ownership, static binding, and trusted collection metadata
+     * for a TestItem (walking up to its owning file item if needed).
+     */
+    public getTestItemFrameworkMetadata(itemIdOrItem: string | vscode.TestItem): TestItemFrameworkMetadata | undefined {
+        if (typeof itemIdOrItem === 'string') {
+            return this.testItemFrameworkMetaById.get(itemIdOrItem);
+        }
+        let cursor: vscode.TestItem | undefined = itemIdOrItem;
+        while (cursor) {
+            const meta = this.testItemFrameworkMetaById.get(cursor.id);
+            if (meta) {
+                return meta;
+            }
+            cursor = cursor.parent;
+        }
+        return undefined;
+    }
+
+    /**
+     * Applies a trusted `PytestBddCollectionReport` to all TestItems residing under
+     * `projectRootUri` without mutating sibling Behave roots or introducing ordinary
+     * pytest unit test nodes owned by the Python extension.
+     */
+    public async applyPytestBddCollectionReport(
+        projectRootUri: vscode.Uri,
+        report: PytestBddCollectionReport
+    ): Promise<void> {
+        if (this.disposed) {
+            return;
+        }
+        const rootCanonical = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(projectRootUri));
+        this.pytestBddCollectionReportsByRoot.set(rootCanonical, report);
+
+        const matchingItems: vscode.TestItem[] = [];
+        this.controller.items.forEach(item => {
+            if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, rootCanonical)) {
+                matchingItems.push(item);
+            }
+        });
+        for (const item of matchingItems) {
+            if (this.disposed) {
+                return;
+            }
+            await this.parseTestsInFileContents(item);
+        }
+    }
+
+    /**
+     * Refreshes the shared Test Explorer tree. When `collectTrustedPytestBdd` is
+     * enabled and the workspace is trusted, runs explicit trusted `pytest --collect-only`
+     * collection per `pytest-bdd` project root to bind exact pytest `nodeid`s while
+     * keeping Behave roots untouched and excluding ordinary pytest unit tests.
+     */
+    public async refreshTestExplorer(
+        token?: vscode.CancellationToken,
+        options?: {
+            readonly collectTrustedPytestBdd?: boolean;
+            readonly explicitInterpreter?: string;
+            readonly extensionPath?: string;
+        }
+    ): Promise<void> {
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        this.pytestBddEditor?.invalidateAll();
+
+        if (
+            options?.collectTrustedPytestBdd &&
+            vscode.workspace.isTrusted &&
+            this.pytestBddEditor
+        ) {
+            const files = await featureDiscoveryService.getFeatureFiles();
+            if (this.disposed || token?.isCancellationRequested) {
+                return;
+            }
+            const pytestProjectRoots = new Map<string, vscode.Uri>();
+            for (const fileUri of files) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
+                const routing = await this.pytestBddEditor.resolveRoutingForUri(fileUri, token);
+                if (routing.decision === 'pytest-bdd') {
+                    const rootCanon = canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri);
+                    if (!pytestProjectRoots.has(rootCanon)) {
+                        pytestProjectRoots.set(rootCanon, routing.snapshot.projectRootUri);
+                    }
+                }
+            }
+
+            for (const [rootCanon, rootUri] of pytestProjectRoots.entries()) {
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
+                const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
+                const result = await this.pytestBddCollector({
+                    trusted: true,
+                    trigger: 'test_refresh',
+                    workspaceFolder: wsFolder,
+                    projectRootUri: rootUri,
+                    projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
+                    configService: this.configService,
+                    explicitInterpreter: options.explicitInterpreter,
+                    extensionPath: options.extensionPath,
+                    token
+                });
+                if (result.report) {
+                    this.pytestBddCollectionReportsByRoot.set(rootCanon, result.report);
+                }
+            }
+        }
+
+        await this.discoverAllFilesInWorkspace();
+    }
+
     private async parseTestsInDocumentContent(
         fileItem: vscode.TestItem,
         document: vscode.TextDocument,
@@ -800,8 +997,57 @@ export class GherkinTestController {
             ) {
                 return;
             }
+
+            let routing: PytestBddRoutingResult = { decision: 'behave' };
+            if (this.pytestBddEditor) {
+                routing = await this.pytestBddEditor.resolveRoutingForUri(fileItem.uri);
+                if (
+                    this.disposed ||
+                    this.fileParseGeneration.get(targetKey) !== parseGen ||
+                    this.controller.items.get(targetKey) !== fileItem
+                ) {
+                    return;
+                }
+            }
+
             this.clearExampleMetadataForFile(fileItem.id);
+            this.clearFrameworkMetadataForFile(fileItem.id);
             fileItem.children.replace([]);
+            fileItem.error = undefined;
+
+            const fileName = getUriBaseName(fileItem.uri);
+            const featureCanonical = canonicalizeResourceUri(targetKey);
+            let pytestCollectionReport: PytestBddCollectionReport | undefined;
+
+            if (routing.decision === 'ambiguous') {
+                const ambMeta = createAmbiguousItemMetadata(
+                    routing.candidateFrameworkIds,
+                    routing.remediation,
+                    routing.snapshot.projectRootCanonicalUri
+                );
+                fileItem.description = `${fileName} · Ambiguous (${routing.candidateFrameworkIds.join(' vs ')})`;
+                fileItem.error = ambMeta.nonRunnableReason;
+                this.testItemFrameworkMetaById.set(fileItem.id, ambMeta);
+            } else if (routing.decision === 'pytest-bdd') {
+                const rootCanon = canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri);
+                pytestCollectionReport = this.pytestBddCollectionReportsByRoot.get(rootCanon);
+                const featureSummary = classifyPytestBddFeatureForTree({
+                    fileName,
+                    featureCanonicalUri: featureCanonical,
+                    projectRootCanonicalUri: rootCanon,
+                    bindingGraph: routing.snapshot.bindingGraph,
+                    collectionReport: pytestCollectionReport
+                });
+                fileItem.description = featureSummary.fileDescription;
+                if (featureSummary.errorMessage) {
+                    fileItem.error = featureSummary.errorMessage;
+                }
+                this.testItemFrameworkMetaById.set(fileItem.id, featureSummary.metadata);
+            } else {
+                fileItem.description = fileName;
+                this.testItemFrameworkMetaById.set(fileItem.id, createBehaveItemMetadata());
+            }
+
             if (!docAST?.feature) { return; }
 
             const feature = docAST.feature;
@@ -810,7 +1056,27 @@ export class GherkinTestController {
                 feature.name || 'Unnamed Feature',
                 fileItem.uri
             );
-            featureItem.description = 'Feature';
+            const fileMeta = this.testItemFrameworkMetaById.get(fileItem.id);
+            if (routing.decision === 'pytest-bdd') {
+                const rootCanon = canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri);
+                const featureSummary = classifyPytestBddFeatureForTree({
+                    fileName,
+                    featureCanonicalUri: featureCanonical,
+                    projectRootCanonicalUri: rootCanon,
+                    bindingGraph: routing.snapshot.bindingGraph,
+                    collectionReport: pytestCollectionReport
+                });
+                featureItem.description = featureSummary.featureDescription;
+                this.testItemFrameworkMetaById.set(featureItem.id, featureSummary.metadata);
+            } else if (routing.decision === 'ambiguous' && fileMeta) {
+                featureItem.description = 'Feature · Ambiguous';
+                this.testItemFrameworkMetaById.set(featureItem.id, fileMeta);
+            } else {
+                featureItem.description = 'Feature';
+                if (fileMeta) {
+                    this.testItemFrameworkMetaById.set(featureItem.id, fileMeta);
+                }
+            }
             featureItem.sortText = String(feature.location.line).padStart(5, '0');
             const featureTags: string[] = (feature.tags && Array.isArray(feature.tags))
                 ? feature.tags.map((t: any) => t.name)
@@ -823,10 +1089,35 @@ export class GherkinTestController {
             fileItem.children.add(featureItem);
 
             const featureLanguage = typeof feature.language === 'string' ? feature.language : undefined;
+            const scenarioOrdByScope = new Map<string, number>();
+            const ruleOrdByName = new Map<string, number>();
+            const nextScenarioOrdinal = (ruleName: string | undefined, ruleOrd: number, scenarioName: string): number => {
+                const key = JSON.stringify([ruleName ?? '', ruleOrd, scenarioName.trim()]);
+                const ord = scenarioOrdByScope.get(key) ?? 0;
+                scenarioOrdByScope.set(key, ord + 1);
+                return ord;
+            };
+
+            const routingCtx =
+                routing.decision === 'pytest-bdd'
+                    ? {
+                          kind: 'pytest-bdd' as const,
+                          projectRootCanonicalUri: canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri),
+                          bindingGraph: routing.snapshot.bindingGraph,
+                          collectionReport: pytestCollectionReport
+                      }
+                    : routing.decision === 'ambiguous' && fileMeta
+                      ? { kind: 'ambiguous' as const, meta: fileMeta }
+                      : { kind: 'behave' as const };
+
             for (const child of feature.children) {
                 if (child.scenario) {
-                    this.addScenario(featureItem, child.scenario, fileItem.uri, featureTags, featureLanguage);
+                    const scOrd = nextScenarioOrdinal(undefined, 0, String(child.scenario.name ?? ''));
+                    this.addScenario(featureItem, child.scenario, fileItem.uri, featureTags, featureLanguage, scOrd, routingCtx);
                 } else if (child.rule) {
+                    const ruleName = String(child.rule.name ?? '').trim();
+                    const ruleOrd = ruleOrdByName.get(ruleName) ?? 0;
+                    ruleOrdByName.set(ruleName, ruleOrd + 1);
                     const ruleItem = this.controller.createTestItem(
                         `${fileItem.id}#rule:${child.rule.location.line}`,
                         child.rule.name || 'Unnamed Rule',
@@ -846,7 +1137,8 @@ export class GherkinTestController {
                     featureItem.children.add(ruleItem);
                     for (const ruleChild of child.rule.children) {
                         if (ruleChild.scenario) {
-                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri, ruleEffectiveTags, featureLanguage);
+                            const scOrd = nextScenarioOrdinal(ruleName || undefined, ruleOrd, String(ruleChild.scenario.name ?? ''));
+                            this.addScenario(ruleItem, ruleChild.scenario, fileItem.uri, ruleEffectiveTags, featureLanguage, scOrd, routingCtx);
                         }
                     }
                 }
@@ -856,18 +1148,56 @@ export class GherkinTestController {
         }
     }
 
-    private addScenario(parentItem: vscode.TestItem, scenario: any, uri: vscode.Uri, inheritedTags: string[] = [], featureLanguage?: string) {
+    private addScenario(
+        parentItem: vscode.TestItem,
+        scenario: any,
+        uri: vscode.Uri,
+        inheritedTags: string[] = [],
+        featureLanguage?: string,
+        scenarioOrdinal: number = 0,
+        routingCtx?:
+            | { readonly kind: 'behave' }
+            | { readonly kind: 'ambiguous'; readonly meta: TestItemFrameworkMetadata }
+            | {
+                  readonly kind: 'pytest-bdd';
+                  readonly projectRootCanonicalUri: string;
+                  readonly bindingGraph: PytestBddBindingGraph;
+                  readonly collectionReport?: PytestBddCollectionReport;
+              }
+    ) {
         const line = scenario.location.line;
         const isOutline =
             dialectService.isScenarioOutlineKeyword(scenario.keyword, featureLanguage) ||
             (Array.isArray(scenario.examples) && scenario.examples.length > 0);
-        
+        const canonicalFile = getCanonicalId(uri);
+        const featureCanonical = canonicalizeResourceUri(canonicalFile);
+        const scenarioName = String(scenario.name || '').trim();
+
         const scenarioItem = this.controller.createTestItem(
-            `${getCanonicalId(uri)}#scenario:${line}`,
+            `${canonicalFile}#scenario:${line}`,
             scenario.name || `Unnamed ${isOutline ? 'Outline' : 'Scenario'}`,
             uri
         );
-        scenarioItem.description = isOutline ? 'Scenario Outline' : 'Scenario';
+        if (routingCtx?.kind === 'pytest-bdd') {
+            const cls = classifyPytestBddScenarioOrExampleForTree({
+                kind: isOutline ? 'outline' : 'scenario',
+                featureCanonicalUri: featureCanonical,
+                projectRootCanonicalUri: routingCtx.projectRootCanonicalUri,
+                scenarioName,
+                scenarioLine: line,
+                scenarioOrdinal,
+                bindingGraph: routingCtx.bindingGraph,
+                collectionReport: routingCtx.collectionReport
+            });
+            scenarioItem.description = cls.description;
+            this.testItemFrameworkMetaById.set(scenarioItem.id, cls.metadata);
+        } else if (routingCtx?.kind === 'ambiguous') {
+            scenarioItem.description = `${isOutline ? 'Scenario Outline' : 'Scenario'} · Ambiguous`;
+            this.testItemFrameworkMetaById.set(scenarioItem.id, routingCtx.meta);
+        } else {
+            scenarioItem.description = isOutline ? 'Scenario Outline' : 'Scenario';
+            this.testItemFrameworkMetaById.set(scenarioItem.id, createBehaveItemMetadata());
+        }
         scenarioItem.sortText = String(line).padStart(5, '0');
         
         const scenarioOwnTags: string[] = (scenario.tags && Array.isArray(scenario.tags))
@@ -888,6 +1218,7 @@ export class GherkinTestController {
             const shouldGroupExamples =
                 scenario.examples.length > 1 ||
                 scenario.examples.some((ex: any) => Boolean(ex.name && ex.name.trim()));
+            let rowIndexInOutline = 0;
 
             for (let exIdx = 0; exIdx < scenario.examples.length; exIdx++) {
                 const examplesBlock = scenario.examples[exIdx];
@@ -905,7 +1236,7 @@ export class GherkinTestController {
                 let rowParent: vscode.TestItem = scenarioItem;
                 if (shouldGroupExamples) {
                     const examplesItem = this.controller.createTestItem(
-                        `${getCanonicalId(uri)}#examples:${exLine}`,
+                        `${canonicalFile}#examples:${exLine}`,
                         exGroupName,
                         uri
                     );
@@ -932,11 +1263,36 @@ export class GherkinTestController {
                         .map((v, i) => `${orderedColumns[i] ?? `col${i + 1}`}=${v}`)
                         .join(' | ');
                     const exampleItem = this.controller.createTestItem(
-                        `${getCanonicalId(uri)}#scenario:${rowLine}`,
+                        `${canonicalFile}#scenario:${rowLine}`,
                         preview || `Row ${rowLine}`,
                         uri
                     );
-                    exampleItem.description = 'Example';
+                    if (routingCtx?.kind === 'pytest-bdd') {
+                        const rowCls = classifyPytestBddScenarioOrExampleForTree({
+                            kind: 'example',
+                            featureCanonicalUri: featureCanonical,
+                            projectRootCanonicalUri: routingCtx.projectRootCanonicalUri,
+                            scenarioName,
+                            scenarioLine: line,
+                            scenarioOrdinal,
+                            bindingGraph: routingCtx.bindingGraph,
+                            collectionReport: routingCtx.collectionReport,
+                            exampleRow: {
+                                columns: orderedColumns,
+                                values: cellValues,
+                                rowIndexInOutline
+                            }
+                        });
+                        exampleItem.description = rowCls.description;
+                        this.testItemFrameworkMetaById.set(exampleItem.id, rowCls.metadata);
+                    } else if (routingCtx?.kind === 'ambiguous') {
+                        exampleItem.description = 'Example · Ambiguous';
+                        this.testItemFrameworkMetaById.set(exampleItem.id, routingCtx.meta);
+                    } else {
+                        exampleItem.description = 'Example';
+                        this.testItemFrameworkMetaById.set(exampleItem.id, createBehaveItemMetadata());
+                    }
+                    rowIndexInOutline++;
                     exampleItem.sortText = String(rowLine).padStart(5, '0');
                     if (effectiveExampleTags.length > 0) {
                         exampleItem.tags = effectiveExampleTags.map(name => new vscode.TestTag(name));
@@ -1156,6 +1512,11 @@ export class GherkinTestController {
         }
 
         const target = resolved.item;
+        const frameworkBlock = this.checkFrameworkExecutionGate(target, mode);
+        if (frameworkBlock) {
+            vscode.window.showWarningMessage(frameworkBlock);
+            return { executed: false, reason: frameworkBlock };
+        }
         const targetFolder = target.uri ? vscode.workspace.getWorkspaceFolder(target.uri) : vscode.workspace.getWorkspaceFolder(uri);
         const adapter = this.adapterRegistry.resolve(target.uri ?? uri, targetFolder);
 
@@ -1164,7 +1525,7 @@ export class GherkinTestController {
             vscode.window.showWarningMessage(reason);
             return { executed: false, reason };
         }
-        if (target.description === 'Example' && !adapter.capabilities.outlineExampleGranularity) {
+        if (isTestItemKind(target, 'Example') && !adapter.capabilities.outlineExampleGranularity) {
             const reason = `Scenario Outline example row execution is not supported by the "${adapter.displayName}" execution adapter.`;
             vscode.window.showWarningMessage(reason);
             return { executed: false, reason };
@@ -1231,7 +1592,7 @@ export class GherkinTestController {
             if (realChildren.length === 0) {
                 if (
                     node.id.includes('#scenario:') &&
-                    node.description !== 'Scenario Outline' &&
+                    !isTestItemKind(node, 'Scenario Outline') &&
                     !seen.has(node.id)
                 ) {
                     seen.add(node.id);
@@ -1261,9 +1622,44 @@ export class GherkinTestController {
         return this.adapterRegistry.resolve(uri, workspaceFolder);
     }
 
+    private checkFrameworkExecutionGate(
+        item: vscode.TestItem,
+        mode: 'run' | 'debug'
+    ): string | undefined {
+        const meta = this.getTestItemFrameworkMetadata(item);
+        if (!meta || meta.frameworkId === 'behave') {
+            return undefined;
+        }
+        if (meta.frameworkId === 'ambiguous') {
+            return (
+                meta.nonRunnableReason ||
+                'Cannot run tests while BDD framework ownership is ambiguous. Select an explicit framework in gherkinPowerTools.framework.'
+            );
+        }
+        if (mode === 'debug') {
+            const pytestAdapter = this.adapterRegistry.resolveByFrameworkKey('pytest-bdd');
+            const supportsDebug =
+                pytestAdapter?.capabilities.debugging ?? PYTEST_BDD_EXECUTION_CAPABILITIES.debugging;
+            if (!supportsDebug || typeof pytestAdapter?.debugTarget !== 'function') {
+                return 'Debugging is not supported for pytest-bdd yet. Run pytest-bdd scenarios or switch to a supported debugging adapter.';
+            }
+        }
+        if (!meta.runnable || meta.collectedNodeIds.length === 0) {
+            return (
+                meta.nonRunnableReason ||
+                'Cannot run pytest-bdd scenario before exact pytest nodeid mapping is collected. Refresh Testing Explorer in a trusted workspace first.'
+            );
+        }
+        const pytestAdapter = this.adapterRegistry.resolveByFrameworkKey('pytest-bdd');
+        if (!pytestAdapter) {
+            return `Exact pytest-bdd nodeid mapping is ready (${meta.collectedNodeIds.length} nodeid(s)), but no pytest-bdd execution adapter is registered yet. Refusing to fall back to Behave.`;
+        }
+        return undefined;
+    }
+
     private describeExecutableItem(item: vscode.TestItem): ExecutionScenarioDescriptor {
         const line = extractLineFromId(item.id);
-        const isOutlineExample = item.description === 'Example';
+        const isOutlineExample = isTestItemKind(item, 'Example');
 
         let featureName = item.uri ? getUriBaseName(item.uri) : 'Feature';
         let featureId = item.uri ? getCanonicalId(item.uri) : item.id;
@@ -1297,16 +1693,16 @@ export class GherkinTestController {
 
         let cursor: vscode.TestItem | undefined = item.parent;
         while (cursor) {
-            if (isOutlineExample && cursor.description === 'Examples') {
+            if (isOutlineExample && isTestItemKind(cursor, 'Examples')) {
                 if (!exampleGroup) {
                     exampleGroup = cursor.label;
                 }
-            } else if (isOutlineExample && cursor.description === 'Scenario Outline') {
+            } else if (isOutlineExample && isTestItemKind(cursor, 'Scenario Outline')) {
                 scenarioName = cursor.label;
                 scenarioId = cursor.id;
-            } else if (cursor.description === 'Rule') {
+            } else if (isTestItemKind(cursor, 'Rule')) {
                 ruleName = cursor.label;
-            } else if (cursor.description === 'Feature') {
+            } else if (isTestItemKind(cursor, 'Feature')) {
                 featureName = cursor.label;
                 featureId = cursor.id;
             }
@@ -1344,8 +1740,8 @@ export class GherkinTestController {
     private buildRunDisplayName(itemsToRun: vscode.TestItem[], leafItems: vscode.TestItem[]): string {
         if (itemsToRun.length === 1) {
             const single = itemsToRun[0];
-            if (single.description === 'Example' && single.parent) {
-                const outline = single.parent.description === 'Examples' && single.parent.parent
+            if (isTestItemKind(single, 'Example') && single.parent) {
+                const outline = isTestItemKind(single.parent, 'Examples') && single.parent.parent
                     ? single.parent.parent
                     : single.parent;
                 return `${outline.label} (${single.label})`;
@@ -1411,7 +1807,7 @@ export class GherkinTestController {
                 return;
             }
 
-            if (node.description === 'Scenario Outline') {
+            if (isTestItemKind(node, 'Scenario Outline')) {
                 const outlineLeaves = this.collectExecutableLeafItems([node]);
                 if (outlineLeaves.length === 0) {
                     return; // Empty Examples table(s): no executable rows
@@ -1480,14 +1876,30 @@ export class GherkinTestController {
         if (mode === 'run') {
             const supportedItems: vscode.TestItem[] = [];
             let unsupportedOutlineAdapterName: string | undefined;
+            let firstFrameworkBlockReason: string | undefined;
             for (const item of executionItems) {
+                const frameworkBlock = this.checkFrameworkExecutionGate(item, 'run');
+                if (frameworkBlock) {
+                    if (!firstFrameworkBlockReason) {
+                        firstFrameworkBlockReason = frameworkBlock;
+                    }
+                    continue;
+                }
                 const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
-                const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
-                if (item.description === 'Example' && !itemAdapter.capabilities.outlineExampleGranularity) {
+                const itemMeta = this.getTestItemFrameworkMetadata(item);
+                const itemAdapter =
+                    itemMeta?.frameworkId === 'pytest-bdd'
+                        ? this.adapterRegistry.resolveByFrameworkKey('pytest-bdd') ?? this.adapterRegistry.resolve(item.uri, itemFolder)
+                        : this.adapterRegistry.resolve(item.uri, itemFolder);
+                if (isTestItemKind(item, 'Example') && !itemAdapter.capabilities.outlineExampleGranularity) {
                     unsupportedOutlineAdapterName = itemAdapter.displayName;
                     continue;
                 }
                 supportedItems.push(item);
+            }
+            if (supportedItems.length === 0 && firstFrameworkBlockReason) {
+                vscode.window.showWarningMessage(firstFrameworkBlockReason);
+                return false;
             }
             if (supportedItems.length === 0 && unsupportedOutlineAdapterName) {
                 vscode.window.showWarningMessage(
@@ -1566,6 +1978,11 @@ export class GherkinTestController {
 
         if (mode === 'debug') {
             const debugTarget = liveExecutionItems[0];
+            const debugFrameworkBlock = this.checkFrameworkExecutionGate(debugTarget, 'debug');
+            if (debugFrameworkBlock) {
+                vscode.window.showWarningMessage(debugFrameworkBlock);
+                return false;
+            }
             const debugFolder = debugTarget.uri ? vscode.workspace.getWorkspaceFolder(debugTarget.uri) : undefined;
             const debugAdapter = this.adapterRegistry.resolve(debugTarget.uri, debugFolder);
             if (!debugAdapter.capabilities.debugging || typeof debugAdapter.debugTarget !== 'function') {
@@ -1574,7 +1991,7 @@ export class GherkinTestController {
                 );
                 return false;
             }
-            if (debugTarget.description === 'Example' && !debugAdapter.capabilities.outlineExampleGranularity) {
+            if (isTestItemKind(debugTarget, 'Example') && !debugAdapter.capabilities.outlineExampleGranularity) {
                 vscode.window.showWarningMessage(
                     `Scenario Outline example row debugging is not supported by the "${debugAdapter.displayName}" execution adapter.`
                 );
@@ -1605,7 +2022,11 @@ export class GherkinTestController {
                 continue;
             }
             const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
-            const itemAdapter = this.adapterRegistry.resolve(item.uri, itemFolder);
+            const itemMeta = this.getTestItemFrameworkMetadata(item);
+            const itemAdapter =
+                itemMeta?.frameworkId === 'pytest-bdd'
+                    ? this.adapterRegistry.resolveByFrameworkKey('pytest-bdd') ?? this.adapterRegistry.resolve(item.uri, itemFolder)
+                    : this.adapterRegistry.resolve(item.uri, itemFolder);
             itemAdapterMap.set(item, itemAdapter);
             launchAdditionalArgsByItem.set(
                 item,
@@ -1656,7 +2077,12 @@ export class GherkinTestController {
             if (node.id.includes('#error:') || !node.id.includes('#scenario:')) {
                 return false;
             }
-            if (node.description === 'Scenario Outline' || node.description === 'Examples' || node.description === 'Feature' || node.description === 'Rule') {
+            if (
+                isTestItemKind(node, 'Scenario Outline') ||
+                isTestItemKind(node, 'Examples') ||
+                isTestItemKind(node, 'Feature') ||
+                isTestItemKind(node, 'Rule')
+            ) {
                 return false;
             }
             let hasRealChild = false;
