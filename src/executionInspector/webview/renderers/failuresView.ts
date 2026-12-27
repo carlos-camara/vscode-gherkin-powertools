@@ -141,6 +141,9 @@ export function getFailuresViewScript(): string {
             erroredScenarios.some(s =>
                 !s.steps ||
                 s.steps.length === 0 ||
+                s.failureOrigin === 'setup' ||
+                s.failureOrigin === 'teardown' ||
+                s.failureOrigin === 'collection' ||
                 s.steps.some(st => st.isHook && isFail(st.status))
             )
         );
@@ -244,12 +247,18 @@ export function getFailuresViewScript(): string {
                         const active = selected && sc.id === selected.id;
                         const errLine = extractErrorHeadline(sc);
                         const isReg = regressionIds.has(sc.id);
+                        const navOriginLabel = (sc.failureOrigin && sc.failureOrigin !== 'step')
+                            ? failureOriginLabel(sc.failureOrigin, sc.failurePhase)
+                            : '';
+                        const navAnnLabel = outcomeAnnotationLabel(sc.outcomeAnnotation);
                         const metaSub = sc.featureName + (typeof sc.durationMs === 'number' ? ' · ' + fmtMs(sc.durationMs) : '');
                         return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
                             '<span class="failure-nav-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                             '<span class="failure-nav-body">' +
                                 '<div class="failure-nav-title">' +
                                     '<span>' + esc(formatBoundedCellText(formatScenarioTitle(sc), 120)) + '</span>' +
+                                    (navOriginLabel ? '<span class="meta-pill status-errored" style="padding:0 5px;font-size:9.5px;">' + esc(navOriginLabel) + '</span>' : '') +
+                                    (navAnnLabel ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;">' + esc(navAnnLabel) + '</span>' : '') +
                                     (isReg ? '<span class="meta-pill delta-bad" style="padding:0 5px;font-size:9.5px;">Regression</span>' : '') +
                                 '</div>' +
                                 '<div class="failure-nav-meta">' + esc(formatBoundedCellText(metaSub, 100)) + '</div>' +
@@ -262,7 +271,14 @@ export function getFailuresViewScript(): string {
         '</aside>';
 
         const failedStep = selected.steps.find(st => isFail(st.status));
-        const activeError = (failedStep && failedStep.error) || selected.error;
+        const selectedOrigin = selected.failureOrigin || (selected.error && selected.error.failureOrigin) || (failedStep ? 'step' : undefined);
+        const preferScenarioPhaseError = Boolean(
+            selected.error &&
+            (selectedOrigin === 'setup' || selectedOrigin === 'teardown' || selectedOrigin === 'collection' || !failedStep)
+        );
+        const activeError = preferScenarioPhaseError ? selected.error : ((failedStep && failedStep.error) || selected.error);
+        const activeOriginLabel = failureOriginLabel(selectedOrigin, selected.failurePhase || (activeError && activeError.phase));
+        const activeAnnLabel = outcomeAnnotationLabel(selected.outcomeAnnotation);
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
         const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
         const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
@@ -334,6 +350,8 @@ export function getFailuresViewScript(): string {
             ? '<div class="failure-error-callout">' +
                 '<div class="failure-error-head">' +
                     '<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;">' +
+                        (activeOriginLabel ? '<span class="meta-pill ' + (selectedOrigin === 'step' ? 'status-failed' : 'status-errored') + '" style="padding:1px 7px;font-size:10.5px;">' + esc(activeOriginLabel) + '</span>' : '') +
+                        (activeAnnLabel ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;">' + esc(activeAnnLabel) + '</span>' : '') +
                         (activeError.exceptionType ? '<span class="meta-pill status-failed" style="padding:1px 7px;font-size:10.5px;">' + esc(activeError.exceptionType) + '</span>' : '') +
                         (activeError.truncated ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;color:var(--ei-warning);">Error truncated to fit memory budget</span>' : '') +
                         '<span class="failure-error-headline">' + esc(displayErrHeadline) + '</span>' +
@@ -386,16 +404,28 @@ export function getFailuresViewScript(): string {
         const isHookOrProcessFailure = Boolean((activeError && activeError.isHookOrProcessError) || selected.status === 'errored');
         const noStepsHeading = isParseErr
             ? 'Feature Parse Error (Before Steps Executed)'
-            : (!run.capabilities.stepStatus
-                ? 'Step Details Unsupported'
-                : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded'));
+            : (selectedOrigin === 'setup'
+                ? 'Setup / Fixture Error (Before Steps Executed)'
+                : (selectedOrigin === 'teardown'
+                    ? 'Teardown Error (After Scenario Execution)'
+                    : (selectedOrigin === 'scenario_body'
+                        ? 'Scenario Body Failure (Outside Step Definitions)'
+                        : (!run.capabilities.stepStatus
+                            ? 'Step Details Unsupported'
+                            : (isHookOrProcessFailure ? 'Failed Outside Gherkin Steps' : 'No Step Events Recorded')))));
         const noStepsBody = isParseErr
             ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
-            : (!run.capabilities.stepStatus
-                ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
-                : (isHookOrProcessFailure
-                    ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
-                    : 'The runner reported a scenario failure without emitting individual step events.'));
+            : (selectedOrigin === 'setup'
+                ? 'A pytest fixture or setup hook raised an error before any Gherkin step executed. Inspect the stack trace and conftest/test links above.'
+                : (selectedOrigin === 'teardown'
+                    ? 'A pytest fixture or teardown hook failed during cleanup after the scenario body completed.'
+                    : (selectedOrigin === 'scenario_body'
+                        ? 'The scenario test function raised an exception outside a Gherkin step definition.'
+                        : (!run.capabilities.stepStatus
+                            ? 'Step-level trail is not provided by this framework. Inspect the reported error message above for failure details.'
+                            : (isHookOrProcessFailure
+                                ? 'This failure was reported outside a Gherkin step (such as a lifecycle hook or runner process error).'
+                                : 'The runner reported a scenario failure without emitting individual step events.')))));
         const stepSeqHtml = selected.steps.length > 0
             ? '<div style="margin-top:14px;"><div class="section-title" style="margin-bottom:8px;">Step Trail <span style="font-weight:400;text-transform:none;letter-spacing:0;">(click any step to inspect in Timeline)</span></div>' +
                 '<div class="step-trail">' + selected.steps.map(st => {

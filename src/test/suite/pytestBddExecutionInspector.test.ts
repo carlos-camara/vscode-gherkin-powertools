@@ -1,0 +1,517 @@
+import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { ConfigurationService } from '../../configuration';
+import { computeExecutionCounts, computeFailureClusters } from '../../executionInspector/models';
+import { createPytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import { PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
+import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
+import { ExecutionResultStore } from '../../executionInspector/store';
+import { getExecutionInspectorScript } from '../../executionInspector/webview/htmlTemplate';
+import { buildInspectorSnapshot, resolveSelectionForRun } from '../../executionInspector/webview/viewModels';
+import { isAllowedOpenFileUri } from '../../webview/security';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../');
+
+interface LocalPytestProbe {
+    readonly pythonExe?: string;
+    readonly hasPytest: boolean;
+}
+
+function probeLocalPytest(): LocalPytestProbe {
+    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+        const res = cp.spawnSync(
+            candidate,
+            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
+            {
+                encoding: 'utf8',
+                shell: false,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            }
+        );
+        if (res.status === 0 && res.stdout.trim() === 'True') {
+            return { pythonExe: candidate, hasPytest: true };
+        }
+    }
+    return { hasPytest: false };
+}
+
+suite('pytest-bdd Execution Inspector Integration', () => {
+    const tempDirs: string[] = [];
+    const disposables: vscode.Disposable[] = [];
+    const localProbe = probeLocalPytest();
+
+    function makeTempDir(prefix: string): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        tempDirs.push(dir);
+        return dir;
+    }
+
+    function writeFile(root: string, rel: string, content: string): string {
+        const full = path.join(root, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, 'utf8');
+        return full;
+    }
+
+    function createConfigService(): ConfigurationService {
+        const diag = vscode.languages.createDiagnosticCollection('pytest-bdd-inspector-test');
+        disposables.push(diag);
+        return new ConfigurationService(diag, { async load() { return null; } });
+    }
+
+    teardown(() => {
+        while (disposables.length > 0) {
+            disposables.pop()?.dispose();
+        }
+        while (tempDirs.length > 0) {
+            const dir = tempDirs.pop()!;
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            } catch {
+                // Ignore transient Windows lock on cleanup
+            }
+        }
+    });
+
+    test('real pytest execution projects framework, setup/teardown/body failures, xfail/xpass, source links, and distinct failure clusters into Execution Inspector', async function () {
+        this.timeout(30000);
+        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+            return;
+        }
+
+        const root = makeTempDir('gherkin-pytest-inspector-real-');
+        const rootUri = vscode.Uri.file(root);
+        const featPath = writeFile(
+            root,
+            'features/inspector.feature',
+            [
+                'Feature: Inspector Parity',
+                '  Scenario: Pass',
+                '    Given ok',
+                '  Scenario: Body fail',
+                '    Given fail body',
+                '  Scenario: Setup fixture error',
+                '    Given broken setup',
+                '  Scenario: Teardown fixture error',
+                '    Given broken teardown',
+                '  Scenario: Expected failure',
+                '    Given xfail step',
+                '  Scenario: Strict xpass',
+                '    Given strict xpass step',
+                '  Scenario: Non-strict xpass',
+                '    Given non-strict xpass step'
+            ].join('\n')
+        );
+        const featUri = vscode.Uri.file(featPath).toString();
+
+        writeFile(
+            root,
+            'tests/conftest.py',
+            [
+                'import pytest',
+                '',
+                '@pytest.fixture',
+                'def broken_setup():',
+                '    raise RuntimeError("shared fixture failure")',
+                '',
+                '@pytest.fixture',
+                'def broken_teardown():',
+                '    yield "ok"',
+                '    raise RuntimeError("shared fixture failure")',
+                ''
+            ].join('\n')
+        );
+
+        writeFile(
+            root,
+            'tests/test_inspector.py',
+            [
+                'from types import SimpleNamespace',
+                'import pytest',
+                '',
+                `FEATURE = SimpleNamespace(filename=r"${featPath}", name="Inspector Parity")`,
+                '',
+                'def test_pass():',
+                '    assert True',
+                'test_pass.__scenario__ = SimpleNamespace(feature=FEATURE, name="Pass", line_number=2)',
+                '',
+                'def test_body_fail():',
+                '    raise RuntimeError("shared fixture failure")',
+                'test_body_fail.__scenario__ = SimpleNamespace(feature=FEATURE, name="Body fail", line_number=4)',
+                '',
+                'def test_setup_error(broken_setup):',
+                '    assert broken_setup',
+                'test_setup_error.__scenario__ = SimpleNamespace(feature=FEATURE, name="Setup fixture error", line_number=6)',
+                '',
+                'def test_teardown_error(broken_teardown):',
+                '    assert broken_teardown == "ok"',
+                'test_teardown_error.__scenario__ = SimpleNamespace(feature=FEATURE, name="Teardown fixture error", line_number=8)',
+                '',
+                '@pytest.mark.xfail(reason="Known issue #42")',
+                'def test_xfail_case():',
+                '    assert False',
+                'test_xfail_case.__scenario__ = SimpleNamespace(feature=FEATURE, name="Expected failure", line_number=10)',
+                '',
+                '@pytest.mark.xfail(strict=True, reason="Must fail strictly")',
+                'def test_strict_xpass():',
+                '    assert True',
+                'test_strict_xpass.__scenario__ = SimpleNamespace(feature=FEATURE, name="Strict xpass", line_number=12)',
+                '',
+                '@pytest.mark.xfail(strict=False, reason="May pass")',
+                'def test_nonstrict_xpass():',
+                '    assert True',
+                'test_nonstrict_xpass.__scenario__ = SimpleNamespace(feature=FEATURE, name="Non-strict xpass", line_number=14)',
+                ''
+            ].join('\n')
+        );
+
+        const nodeIds = [
+            'tests/test_inspector.py::test_pass',
+            'tests/test_inspector.py::test_body_fail',
+            'tests/test_inspector.py::test_setup_error',
+            'tests/test_inspector.py::test_teardown_error',
+            'tests/test_inspector.py::test_xfail_case',
+            'tests/test_inspector.py::test_strict_xpass',
+            'tests/test_inspector.py::test_nonstrict_xpass'
+        ];
+
+        const store = new ExecutionResultStore();
+        disposables.push(store);
+        const runId = 'pytest-inspector-real-1';
+        store.applyEvent({
+            type: 'run_started',
+            runId,
+            name: 'pytest-bdd Inspector run',
+            framework: 'pytest-bdd',
+            mode: 'run',
+            workspaceId: rootUri.toString(),
+            workspaceName: 'inspector-root',
+            capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+            totalSelected: nodeIds.length,
+            timestamp: Date.now()
+        });
+
+        const adapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: localProbe.pythonExe,
+            isWorkspaceTrustedOverride: true
+        });
+        const cts = new vscode.CancellationTokenSource();
+        disposables.push(cts);
+
+        const result = await adapter.runTarget({
+            runId,
+            targetUri: vscode.Uri.file(featPath),
+            projectRootUri: rootUri,
+            targetNodeIds: nodeIds,
+            configService: createConfigService(),
+            token: cts.token,
+            resolveScenario: () => undefined,
+            resolveNodeId: nid => ({
+                id: `sc:${nid}`,
+                featureId: featUri,
+                featureName: 'Inspector Parity',
+                featureUri: featUri,
+                scenarioId: `sc:${nid}`,
+                scenarioName: nid.split('::')[1] || nid,
+                isOutlineExample: false
+            }),
+            onEvent: ev => store.applyEvent(ev),
+            onOutput: text => store.applyEvent({ type: 'output_appended', runId, text })
+        });
+        store.applyEvent({ type: 'run_finished', runId, timestamp: Date.now() });
+
+        assert.strictEqual(result.exitCode, 1);
+        store.selectRun(runId);
+
+        const snapshot = buildInspectorSnapshot(store);
+        assert.ok(snapshot.selectedRun);
+        const run = snapshot.selectedRun;
+        assert.strictEqual(run.framework, 'pytest-bdd');
+        assert.strictEqual(run.scenarios.length, 7);
+
+        // Verify normalized statuses, annotations, and failure origins
+        const byName = new Map(run.scenarios.map(s => [s.scenarioName, s]));
+        assert.strictEqual(byName.get('test_pass')?.status, 'passed');
+        assert.strictEqual(byName.get('test_pass')?.timingSource, 'framework');
+
+        const bodyFail = byName.get('test_body_fail')!;
+        assert.strictEqual(bodyFail.status, 'failed');
+        assert.strictEqual(bodyFail.failurePhase, 'call');
+        assert.strictEqual(bodyFail.failureOrigin, 'scenario_body');
+        assert.ok(bodyFail.error && bodyFail.error.stackLinks.length > 0, 'Body failure must resolve clickable pytest source links');
+        assert.ok(bodyFail.error.stackLinks.some(l => l.displayPath === 'test_inspector.py'));
+
+        const setupErr = byName.get('test_setup_error')!;
+        assert.strictEqual(setupErr.status, 'errored');
+        assert.strictEqual(setupErr.failurePhase, 'setup');
+        assert.strictEqual(setupErr.failureOrigin, 'setup');
+        assert.ok(setupErr.error && setupErr.error.stackLinks.some(l => l.displayPath === 'conftest.py'));
+
+        const teardownErr = byName.get('test_teardown_error')!;
+        assert.strictEqual(teardownErr.status, 'errored');
+        assert.strictEqual(teardownErr.failurePhase, 'teardown');
+        assert.strictEqual(teardownErr.failureOrigin, 'teardown');
+        assert.ok(teardownErr.error && teardownErr.error.stackLinks.some(l => l.displayPath === 'conftest.py'));
+
+        const xfailSc = byName.get('test_xfail_case')!;
+        assert.strictEqual(xfailSc.status, 'skipped');
+        assert.strictEqual(xfailSc.outcomeAnnotation, 'xfail');
+
+        const strictXpass = byName.get('test_strict_xpass')!;
+        assert.strictEqual(strictXpass.status, 'failed');
+        assert.strictEqual(strictXpass.outcomeAnnotation, 'strict_xpass');
+
+        const nonStrictXpass = byName.get('test_nonstrict_xpass')!;
+        assert.strictEqual(nonStrictXpass.status, 'passed');
+        assert.strictEqual(nonStrictXpass.outcomeAnnotation, 'xpass');
+
+        // INS-006 counter consistency: passed (pass + non-strict xpass) = 2, failed = 2 (body + strict xpass), errored = 2 (setup + teardown), skipped = 1 (xfail)
+        assert.strictEqual(run.counts.passed, 2);
+        assert.strictEqual(run.counts.failed, 2);
+        assert.strictEqual(run.counts.errored, 2);
+        assert.strictEqual(run.counts.failedTotal, 4);
+        assert.strictEqual(run.counts.skipped, 1);
+        assert.strictEqual(run.counts.total, 7);
+
+        // INS-007 failure grouping: setup, teardown, and scenario_body raising identical RuntimeError stay in DISTINCT clusters
+        const rawRun = store.getRun(runId)!;
+        const clusters = computeFailureClusters(rawRun);
+        const clusterMembers = clusters.reduce((acc, c) => acc + c.count, 0);
+        assert.strictEqual(clusterMembers, computeExecutionCounts(rawRun).failedTotal);
+        const setupCluster = clusters.find(c => c.scenarioIds.includes(setupErr.id));
+        const teardownCluster = clusters.find(c => c.scenarioIds.includes(teardownErr.id));
+        const bodyCluster = clusters.find(c => c.scenarioIds.includes(bodyFail.id));
+        assert.ok(setupCluster && teardownCluster && bodyCluster);
+        assert.notStrictEqual(setupCluster.id, teardownCluster.id, 'Setup and teardown errors must not merge into one cluster');
+        assert.notStrictEqual(setupCluster.id, bodyCluster.id, 'Setup error and scenario_body failure must not merge');
+        assert.ok(
+            !setupCluster.sourceFrame?.includes('_pytest') && !setupCluster.sourceFrame?.includes('vscode_pytest_bdd_reporter'),
+            'Fingerprints must ignore internal pytest/reporter frames'
+        );
+    });
+
+    test('preserves unavailable timing without fake 0ms, skipped steps, step vs teardown distinction, late events, selection preservation, and valid webview script', () => {
+        const root = makeTempDir('gherkin-pytest-inspector-edge-');
+        const featPath = writeFile(root, 'features/edge.feature', 'Feature: Edge\n  Scenario: S\n    Given a\n');
+        const stepFilePath = writeFile(root, 'tests/steps_edge.py', 'def step_a(): pass\n');
+
+        const store = new ExecutionResultStore();
+        disposables.push(store);
+        const runId = 'pytest-edge-1';
+        store.applyEvent({
+            type: 'run_started',
+            runId,
+            name: 'pytest-bdd edge run',
+            framework: 'pytest-bdd',
+            mode: 'run',
+            workspaceId: vscode.Uri.file(root).toString(),
+            capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+            totalSelected: 3,
+            timestamp: 1000
+        });
+
+        const normalizer = new PytestBddEventNormalizer({ runId, expectedCaseCount: 3 });
+        const feedLine = (obj: Record<string, unknown>) => {
+            const events = normalizer.feedChunk(JSON.stringify(obj) + '\n');
+            for (const ev of events) {
+                store.applyEvent(ev);
+            }
+        };
+
+        // 1. Missing duration on both step and phase report + skipped step -> NO fake timing fabricated!
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_scenario_start',
+            ts: 1100,
+            data: { nodeid: 'tests/t.py::test_missing_dur', featurePath: featPath, featureName: 'Edge', scenarioName: 'Missing duration', scenarioLine: 2 }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_step_start',
+            ts: 1110,
+            data: { nodeid: 'tests/t.py::test_missing_dur', stepIndex: 0, keyword: 'Given', stepText: 'step without duration', stepLine: 3 }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_step_end',
+            ts: 1200,
+            data: {
+                nodeid: 'tests/t.py::test_missing_dur',
+                stepIndex: 0,
+                keyword: 'Given',
+                stepText: 'step without duration',
+                stepLine: 3,
+                status: 'passed',
+                implFile: stepFilePath,
+                implLine: 1
+            }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_step_end',
+            ts: 1250,
+            data: {
+                nodeid: 'tests/t.py::test_missing_dur',
+                stepIndex: 1,
+                keyword: 'When',
+                stepText: 'skipped step',
+                stepLine: 4,
+                status: 'skipped'
+            }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1300,
+            data: { nodeid: 'tests/t.py::test_missing_dur', when: 'call', outcome: 'passed', isBdd: true }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1310,
+            data: { nodeid: 'tests/t.py::test_missing_dur', when: 'teardown', outcome: 'passed', isBdd: true }
+        });
+
+        // 2. Step failure -> failureOrigin === 'step' with valid file:// implLocation
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_scenario_start',
+            ts: 1400,
+            data: { nodeid: 'tests/t.py::test_step_fail', featurePath: featPath, featureName: 'Edge', scenarioName: 'Step fail', scenarioLine: 2 }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_step_end',
+            ts: 1450,
+            data: {
+                nodeid: 'tests/t.py::test_step_fail',
+                stepIndex: 0,
+                keyword: 'Given',
+                stepText: 'failing step',
+                stepLine: 3,
+                status: 'failed',
+                durationSec: 0.05,
+                implFile: stepFilePath,
+                implLine: 1,
+                error: { message: 'AssertionError: bad value', exceptionType: 'AssertionError' }
+            }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1460,
+            data: {
+                nodeid: 'tests/t.py::test_step_fail',
+                when: 'call',
+                outcome: 'failed',
+                durationSec: 0.05,
+                isBdd: true,
+                error: { message: 'AssertionError: bad value', exceptionType: 'AssertionError' }
+            }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1470,
+            data: { nodeid: 'tests/t.py::test_step_fail', when: 'teardown', outcome: 'passed', durationSec: 0.01, isBdd: true }
+        });
+
+        // 3. Teardown failure after passing step -> failureOrigin === 'teardown'
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_scenario_start',
+            ts: 1500,
+            data: { nodeid: 'tests/t.py::test_td_after_pass', featurePath: featPath, featureName: 'Edge', scenarioName: 'Teardown after pass', scenarioLine: 2 }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'bdd_step_end',
+            ts: 1520,
+            data: {
+                nodeid: 'tests/t.py::test_td_after_pass',
+                stepIndex: 0,
+                keyword: 'Given',
+                stepText: 'passing step',
+                stepLine: 3,
+                status: 'passed',
+                durationSec: 0.02
+            }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1530,
+            data: { nodeid: 'tests/t.py::test_td_after_pass', when: 'call', outcome: 'passed', durationSec: 0.02, isBdd: true }
+        });
+        feedLine({
+            schemaVersion: 1,
+            event: 'phase_report',
+            ts: 1540,
+            data: {
+                nodeid: 'tests/t.py::test_td_after_pass',
+                when: 'teardown',
+                outcome: 'failed',
+                durationSec: 0.01,
+                isBdd: true,
+                error: { message: 'RuntimeError: cleanup failed', exceptionType: 'RuntimeError' }
+            }
+        });
+
+        store.applyEvent({ type: 'run_finished', runId, timestamp: 1600 });
+
+        // Late post-terminal event MUST NOT override authoritative status and MUST be recorded in lateDiagnostics
+        store.applyEvent({
+            type: 'scenario_finished',
+            runId,
+            scenarioId: 'tests/t.py::test_td_after_pass',
+            status: 'passed',
+            endTime: 1700
+        });
+
+        store.selectRun(runId);
+        store.selectScenario('tests/t.py::test_td_after_pass');
+
+        const snap = buildInspectorSnapshot(store);
+        assert.ok(snap.selectedRun);
+        const missingDurSc = snap.selectedRun.scenarios.find(s => s.id === 'tests/t.py::test_missing_dur')!;
+        assert.strictEqual(missingDurSc.durationMs, undefined, 'Missing framework duration must stay undefined (never fabricated)');
+        assert.strictEqual(missingDurSc.timingSource, 'unavailable');
+        assert.strictEqual(missingDurSc.steps[0].durationMs, undefined, 'Step with missing duration must stay undefined');
+        assert.strictEqual(missingDurSc.steps[0].timingSource, 'unavailable');
+        assert.ok(
+            missingDurSc.steps[0].implementationLocation &&
+                isAllowedOpenFileUri(missingDurSc.steps[0].implementationLocation.uri),
+            'Step implFile must convert to an allowed file:// URI for Inspector navigation'
+        );
+        assert.strictEqual(missingDurSc.steps[1].status, 'skipped', 'Skipped step must preserve skipped status');
+
+        const stepFailSc = snap.selectedRun.scenarios.find(s => s.id === 'tests/t.py::test_step_fail')!;
+        assert.strictEqual(stepFailSc.failureOrigin, 'step');
+
+        const tdSc = snap.selectedRun.scenarios.find(s => s.id === 'tests/t.py::test_td_after_pass')!;
+        assert.strictEqual(tdSc.status, 'errored');
+        assert.strictEqual(tdSc.failureOrigin, 'teardown');
+        assert.strictEqual(tdSc.steps[0].status, 'passed');
+
+        // Late diagnostic captured cleanly without mutating terminal teardown error
+        assert.ok(snap.selectedRun.lateDiagnostics && snap.selectedRun.lateDiagnostics.length >= 1);
+
+        // Selection preservation across snapshot projection
+        const resolvedSel = resolveSelectionForRun(store.getSelection(), store.getRun(runId));
+        assert.strictEqual(resolvedSel.runId, runId);
+        assert.strictEqual(resolvedSel.scenarioId, 'tests/t.py::test_td_after_pass');
+
+        // Generated webview script compiles cleanly and contains the new outcome/phase helpers
+        const script = getExecutionInspectorScript(snap);
+        assert.ok(script.length > 1000, 'Inspector client script must be non-empty');
+        assert.doesNotThrow(() => new Function(script), 'Inspector client script must be syntactically valid JS');
+        assert.ok(script.includes('Setup / Fixture Error'));
+        assert.ok(script.includes('Strict XPASS'));
+        assert.ok(script.includes('Timing unavailable'));
+    });
+});
