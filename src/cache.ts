@@ -8,7 +8,8 @@ import { parsePythonDecorators } from './tokenizer';
 import type { Tag, Scenario } from '@cucumber/messages';
 import { WorkspaceEventBus } from './eventBus';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { createWorkspaceScopePredicate } from './utils/workspaceScope';
+import { createWorkspaceScopePredicate, resolveWorkspaceRootForUri } from './utils/workspaceScope';
+import { mergeUniqueTags } from './scenarioExpansion';
 import { generateStepDefId } from './utils/stepIdentity';
 import {
     compileSafeRegex,
@@ -129,6 +130,7 @@ export class SymbolCache {
     private cache: Map<string, StepDefinition[]> = new Map();
     // Registered custom Behave types (`register_type(...)`) indexed by canonical file URI
     private customTypesByFile: Map<string, CustomTypeDefinition[]> = new Map();
+    private customTypesByScope: Map<string, Map<string, CustomTypeDefinition>> = new Map();
     private customTypes: Map<string, CustomTypeDefinition> = new Map();
     private customTypesSignature = '';
     // Global indexes for O(1)/fast lookups
@@ -144,23 +146,51 @@ export class SymbolCache {
     private clearGeneration = 0;
     private fileGenerations: Map<string, number> = new Map();
 
-    public getCustomTypes(): ReadonlyMap<string, CustomTypeDefinition> {
+    private getCustomTypeScopeKey(uri: vscode.Uri | string): string {
+        if ((vscode.workspace.workspaceFolders?.length ?? 0) <= 1) {
+            return '__default__';
+        }
+        const parsed = typeof uri === 'string' ? vscode.Uri.parse(uri) : uri;
+        const root = resolveWorkspaceRootForUri(parsed);
+        return root ? this.getCanonicalUri(root) : '__standalone__';
+    }
+
+    public getCustomTypes(scopeUri?: vscode.Uri): ReadonlyMap<string, CustomTypeDefinition> {
+        if (scopeUri && (vscode.workspace.workspaceFolders?.length ?? 0) > 1) {
+            const scopeKey = this.getCustomTypeScopeKey(scopeUri);
+            return this.customTypesByScope.get(scopeKey) ?? new Map<string, CustomTypeDefinition>();
+        }
         return this.customTypes;
     }
 
     private rebuildCustomTypes(): boolean {
         const merged = new Map<string, CustomTypeDefinition>();
+        const byScope = new Map<string, Map<string, CustomTypeDefinition>>();
         const sortedUris = Array.from(this.customTypesByFile.keys()).sort();
         for (const uriKey of sortedUris) {
+            const scopeKey = this.getCustomTypeScopeKey(uriKey);
+            let scopeMap = byScope.get(scopeKey);
+            if (!scopeMap) {
+                scopeMap = new Map<string, CustomTypeDefinition>();
+                byScope.set(scopeKey, scopeMap);
+            }
             const entries = this.customTypesByFile.get(uriKey) || [];
             for (const entry of entries) {
+                scopeMap.set(entry.name, entry);
                 merged.set(entry.name, entry);
             }
         }
-        const sig = Array.from(merged.entries())
+        const sig = Array.from(byScope.entries())
             .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+            .map(([scopeKey, scopeMap]) =>
+                `${scopeKey}=` +
+                Array.from(scopeMap.entries())
+                    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                    .map(([name, def]) => `${name}:${def.pattern ?? ''}:${def.unsafe ? '1' : '0'}:${def.opaque ? '1' : '0'}:${def.error ?? ''}`)
+                    .join(',')
+            )
             .join('|');
+        this.customTypesByScope = byScope;
         this.customTypes = merged;
         const changed = sig !== this.customTypesSignature;
         this.customTypesSignature = sig;
@@ -192,7 +222,7 @@ export class SymbolCache {
 
         const effectivePattern = unescapePythonStringLiteral(def.rawPattern, def.isRawString ?? true);
         const compiledDetails = compileBehavePatternDetails(effectivePattern, def.matcherType, {
-            customTypes: this.customTypes,
+            customTypes: this.getCustomTypes(def.uri),
             customMatcherName: def.customMatcherName,
             reFlags: def.reFlags
         });
@@ -343,6 +373,7 @@ export class SymbolCache {
         this.fileGenerations.clear();
         this.cache.clear();
         this.customTypesByFile.clear();
+        this.customTypesByScope.clear();
         this.customTypes.clear();
         this.customTypesSignature = '';
         this.prefixBuckets.clear();
@@ -802,6 +833,29 @@ export class SymbolCache {
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
         await this.ensureInitialized();
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    /**
+     * Synchronous best-effort step lookup used by latency-sensitive Code Actions.
+     * Returns an empty list if the cache has not finished initial indexing yet.
+     */
+    public getStepDefinitionsIfReady(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
+        if (this.state !== 'ready') {
+            return [];
+        }
+        return this.matchStepDefinitionsSync(stepText, semanticType, scopeUri);
+    }
+
+    private matchStepDefinitionsSync(
+        stepText: string,
+        semanticType?: 'given' | 'when' | 'then' | 'step',
+        scopeUri?: vscode.Uri
+    ): StepDefinition[] {
         const matches: StepDefinition[] = [];
 
         let candidates: StepDefinition[] = [];
@@ -1208,16 +1262,16 @@ export class FeatureCache {
                 return tags.map(t => t.name);
             };
 
-            const traverse = (node: Scenario, inheritedTags: string[]) => {
+            const traverse = (node: Scenario, inheritedTags: readonly string[]) => {
                 const currentTags = processTags(node.tags);
-                const allTags = [...new Set([...inheritedTags, ...currentTags])];
+                const allTags = mergeUniqueTags(inheritedTags, currentTags);
 
                 // Check if the scenario has examples (Scenario Outline)
                 if (node.examples && node.examples.length > 0) {
                     // Scenario Outline
                     for (const example of node.examples) {
                         const exampleTags = processTags(example.tags);
-                        const combinedTags = [...new Set([...allTags, ...exampleTags])];
+                        const combinedTags = mergeUniqueTags(allTags, exampleTags);
                         const rowCount = example.tableBody ? example.tableBody.length : 0;
                         if (rowCount > 0) {
                             for (const tag of combinedTags) { addTagCount(tag, rowCount); }
@@ -1238,7 +1292,7 @@ export class FeatureCache {
                     for (const child of docAST.feature.children) {
                         if (child.rule) {
                             const ruleTags = processTags(child.rule.tags);
-                            const combinedRuleTags = [...new Set([...featureTags, ...ruleTags])];
+                            const combinedRuleTags = mergeUniqueTags(featureTags, ruleTags);
                             if (child.rule.children) {
                                 for (const rChild of child.rule.children) {
                                     if (rChild.scenario) traverse(rChild.scenario, combinedRuleTags);

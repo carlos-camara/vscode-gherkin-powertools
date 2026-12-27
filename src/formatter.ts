@@ -147,8 +147,33 @@ export class GherkinFormattingEditProvider
 
         const { lines: formattedLines, map: astMap } = internalResult;
 
-        let startLineOriginal = range.start.line + 1; // 1-indexed
-        let endLineOriginal = range.end.line + 1; // 1-indexed
+        if (document.lineCount === 0) {
+            return [];
+        }
+        const maxLineIdx = document.lineCount - 1;
+        const rawStart = range.start;
+        const rawEnd = range.end;
+        const isReversed =
+            rawStart.line > rawEnd.line ||
+            (rawStart.line === rawEnd.line && rawStart.character > rawEnd.character);
+        const normStart = isReversed ? rawEnd : rawStart;
+        const normEnd = isReversed ? rawStart : rawEnd;
+
+        const clampedStartIdx = Math.max(0, Math.min(normStart.line, maxLineIdx));
+        let clampedEndIdx = Math.max(clampedStartIdx, Math.min(normEnd.line, maxLineIdx));
+        // Standard VS Code selection semantics: a multi-line selection ending at column 0
+        // of the following line excludes that trailing line.
+        if (
+            normEnd.line > normStart.line &&
+            normEnd.line <= maxLineIdx &&
+            normEnd.character === 0 &&
+            clampedEndIdx > clampedStartIdx
+        ) {
+            clampedEndIdx--;
+        }
+
+        let startLineOriginal = clampedStartIdx + 1; // 1-indexed
+        let endLineOriginal = clampedEndIdx + 1; // 1-indexed
 
         // Expand Start if inside a multi-line safe unit (including tables/tags with intervening comments)
         const startNode = astMap.get(startLineOriginal);
@@ -169,6 +194,10 @@ export class GherkinFormattingEditProvider
                 }
             }
         }
+
+        // Ensure expanded bounds stay strictly within document line bounds
+        startLineOriginal = Math.max(1, Math.min(startLineOriginal, document.lineCount));
+        endLineOriginal = Math.max(startLineOriginal, Math.min(endLineOriginal, document.lineCount));
 
         const filteredLines = formattedLines.filter(l => l.originalLine >= startLineOriginal && l.originalLine <= endLineOriginal);
         if (filteredLines.length === 0) {
@@ -477,13 +506,16 @@ export class GherkinFormattingEditProvider
 
                 if (node.type === 'DocString' && node.keyword && node.lines !== undefined) {
                     const mediaType = node.mediaType ? node.mediaType : '';
+                    const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
                     out.push({ text: ' '.repeat(node.indent) + node.keyword + mediaType, originalLine: lineNum });
                     node.lines.forEach((cl, idx) => {
                         const escaped = this.escapeDocStringLine(cl, node.keyword!);
-                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: lineNum + 1 + idx });
+                        // Clamp emitted content lines within [lineNum, actualEndLine] so pretty-printed
+                        // JSON DocStrings that expand beyond originalEndLine are never clipped by range formatting.
+                        const mappedLine = Math.min(lineNum + 1 + idx, actualEndLine);
+                        out.push({ text: escaped === '' ? '' : ' '.repeat(node.indent) + escaped, originalLine: mappedLine });
                     });
 
-                    const actualEndLine = node.originalEndLine !== undefined ? node.originalEndLine : lineNum + node.lines.length + 1;
                     out.push({ text: ' '.repeat(node.indent) + node.keyword, originalLine: actualEndLine });
                     continue;
                 }

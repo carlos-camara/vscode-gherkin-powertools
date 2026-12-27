@@ -1,6 +1,21 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 
+async function waitForCondition(
+    predicate: () => boolean | Promise<boolean>,
+    timeoutMs: number = 6000,
+    intervalMs: number = 150
+): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (await predicate()) {
+            return true;
+        }
+        await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+    return Boolean(await predicate());
+}
+
 suite('E2E UI Test Suite', () => {
     test('Simulate user clicking "Format Document"', async () => {
         // 1. Create a temporary messy Gherkin file
@@ -20,16 +35,21 @@ suite('E2E UI Test Suite', () => {
 
         // Give the extension a moment to activate if it hasn't already
         const ext = vscode.extensions.getExtension('carlos-camara.vscode-gherkin-powertools');
-        if (ext) {
+        if (ext && !ext.isActive) {
             await ext.activate();
         }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await waitForCondition(async () => {
+            const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+                'vscode.executeDocumentSymbolProvider',
+                document.uri
+            );
+            return Array.isArray(symbols) && symbols.length > 0;
+        });
 
         // 2. The E2E Magic: Execute the native VS Code format command
         // (Simulates the user pressing Shift + Alt + F)
         await vscode.commands.executeCommand('editor.action.formatDocument');
-        // Give formatting a moment to apply
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await waitForCondition(() => document.getText() !== 'Feature: Test\nScenario: Foo\ngiven improperly formatted step');
 
         // 3. Verify that OUR extension reacted to the UI and formatted the text
         const newText = document.getText();
@@ -329,16 +349,14 @@ Feature: Tags
 
         await new Promise(resolve => setTimeout(resolve, 500));
 
-        // Since VS Code doesn't expose the applied text decorations via API,
-        // we can only execute the internal highlighter logic and ensure it doesn't throw.
-        // We trigger it manually by "changing" the active text editor again.
+        // Switch away and back so active-editor decoration listeners re-run cleanly on <param>
         await vscode.commands.executeCommand('workbench.action.nextEditor');
         await vscode.commands.executeCommand('workbench.action.previousEditor');
-        
-        await new Promise(resolve => setTimeout(resolve, 200));
-        
-        // If it didn't throw an error when processing <param>, it succeeded.
-        assert.ok(true);
+
+        await waitForCondition(() => vscode.window.activeTextEditor?.document.uri.toString() === document.uri.toString(), 2000, 100);
+        assert.strictEqual(vscode.window.activeTextEditor?.document.uri.toString(), document.uri.toString());
+        assert.strictEqual(document.languageId, 'feature');
+        assert.ok(document.getText().includes('<param>'), 'Document should retain Scenario Outline placeholder text');
     });
 
     test('Simulate Create Step Definition Command', async () => {
@@ -388,8 +406,9 @@ Feature: Tags
             editBuilder.replace(new vscode.Range(0, 0, 0, 13), 'Feature: Stale\n');
         });
 
-        // Wait for debounce and processing (give it 1.5 seconds)
-        await new Promise(resolve => setTimeout(resolve, 1500));
+        // Wait deterministically for debounce to settle and verify no stale diagnostics remain
+        await waitForCondition(() => vscode.languages.getDiagnostics(document.uri).length === 0, 3000, 150);
+        await new Promise(resolve => setTimeout(resolve, 600));
 
         const diagnostics = vscode.languages.getDiagnostics(document.uri);
         
@@ -497,12 +516,19 @@ Feature: Tags
         await vscode.languages.setTextDocumentLanguage(document, 'feature');
 
         // Typing triggers onDidChangeTextDocument, which should call highlighter.highlight if it's the active editor
-        await editor.edit(editBuilder => {
+        const applied = await editor.edit(editBuilder => {
             editBuilder.insert(new vscode.Position(0, 0), 'Feature: Active Highlight\n');
         });
+        assert.strictEqual(applied, true, 'Editor insert should succeed');
 
-        await new Promise(resolve => setTimeout(resolve, 500));
-        assert.ok(true, 'Highlighter should have been triggered without throwing');
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.strictEqual(vscode.window.activeTextEditor?.document.uri.toString(), document.uri.toString());
+        assert.ok(document.getText().includes('Feature: Active Highlight'), 'Active feature document should preserve typed content');
+        const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+            'vscode.executeDocumentSymbolProvider',
+            document.uri
+        );
+        assert.ok(Array.isArray(symbols) && symbols.length === 1, 'Document symbol provider should parse edited feature cleanly');
     });
 
     test('Simulate Ambiguous Step diagnostic (Integration Engine)', async () => {
@@ -533,9 +559,16 @@ Feature: Tags
             editBuilder.insert(new vscode.Position(0, 0), '# language: es\nCaracterística: Prueba\n  Escenario: Prueba uno\n    Dado un paso válido');
         });
 
-        // Wait for linter
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        
+        // Wait for parser/linter to process Spanish dialect
+        await waitForCondition(async () => {
+            const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+                'vscode.executeDocumentSymbolProvider',
+                document.uri
+            );
+            return Array.isArray(symbols) && symbols.length > 0;
+        }, 4000, 150);
+        await new Promise(resolve => setTimeout(resolve, 500));
+
         const diagnostics = vscode.languages.getDiagnostics(document.uri);
         // It shouldn't have syntax errors about "Característica" or "Dado"
         const syntaxErrors = diagnostics.filter(d => d.message.includes('Expected') || d.message.includes('EOF'));
@@ -555,9 +588,6 @@ def step_impl(context):
     pass
 `));
 
-            // Give the extension cache time to findFiles and read it asynchronously
-            await new Promise(resolve => setTimeout(resolve, 2000));
-
             const uri = vscode.Uri.parse('untitled:async_cache.feature');
             const document = await vscode.workspace.openTextDocument(uri);
             const editor = await vscode.window.showTextDocument(document);
@@ -567,13 +597,15 @@ def step_impl(context):
                 editBuilder.insert(new vscode.Position(0, 0), 'Feature: Async\n  Scenario: Test\n    Given I execute an E2E test step');
             });
 
-            await new Promise(resolve => setTimeout(resolve, 1000));
-
-            const definitions = await vscode.commands.executeCommand<vscode.Location[]>(
-                'vscode.executeDefinitionProvider',
-                document.uri,
-                new vscode.Position(2, 20) // hovering over 'I execute an E2E test step'
-            );
+            let definitions: vscode.Location[] | undefined;
+            await waitForCondition(async () => {
+                definitions = await vscode.commands.executeCommand<vscode.Location[]>(
+                    'vscode.executeDefinitionProvider',
+                    document.uri,
+                    new vscode.Position(2, 20) // hovering over 'I execute an E2E test step'
+                );
+                return Array.isArray(definitions) && definitions.length > 0;
+            }, 5000, 200);
 
             assert.ok(definitions !== undefined, 'Definition provider should return a location');
             if (definitions && definitions.length > 0) {
@@ -729,7 +761,7 @@ def step_impl(context):
         if (fixAction.edit) {
             const editApplied = await vscode.workspace.applyEdit(fixAction.edit);
             assert.ok(editApplied, 'Workspace edit could not be applied');
-            await new Promise(resolve => setTimeout(resolve, 2500));
+            await waitForCondition(() => document.getText().trim() === 'Given a misspelled keyword', 3000, 100);
             const newText = document.getText();
             // The diagnostic replacement is "Given" and the range replaces "Gven", 
             // resulting in "Given a misspelled keyword"
@@ -756,9 +788,6 @@ def step_impl(context):
         const oldGlobs = config.get('stepGlobs');
         await config.update('stepGlobs', ['**/*.py'], vscode.ConfigurationTarget.Global);
 
-        // Allow cache to re-initialize
-        await new Promise(resolve => setTimeout(resolve, 2000));
-
         // Create an untitled feature file (this is fine, we just need the python file in cache)
         const featUri = vscode.Uri.parse('untitled:cross.feature');
         const featDoc = await vscode.workspace.openTextDocument(featUri);
@@ -769,14 +798,15 @@ def step_impl(context):
             editBuilder.insert(new vscode.Position(0, 0), 'Given I execute a cross file step');
         });
 
-        await new Promise(resolve => setTimeout(resolve, 1000));
-
-        // Execute Hover provider
-        const hoverResult = await vscode.commands.executeCommand<vscode.Hover[]>(
-            'vscode.executeHoverProvider',
-            featDoc.uri,
-            new vscode.Position(0, 8)
-        );
+        let hoverResult: vscode.Hover[] | undefined;
+        await waitForCondition(async () => {
+            hoverResult = await vscode.commands.executeCommand<vscode.Hover[]>(
+                'vscode.executeHoverProvider',
+                featDoc.uri,
+                new vscode.Position(0, 8)
+            );
+            return Array.isArray(hoverResult) && hoverResult.length > 0;
+        }, 6000, 200);
 
         // Cleanup
         await config.update('stepGlobs', oldGlobs, vscode.ConfigurationTarget.Global);
@@ -827,8 +857,13 @@ def step_impl(context):
         const document = await vscode.workspace.openTextDocument(fixtureUri);
         await vscode.window.showTextDocument(document);
 
-        // Give the extension a moment to activate Test Explorer etc
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        await waitForCondition(async () => {
+            const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+                'vscode.executeDocumentSymbolProvider',
+                fixtureUri
+            );
+            return Array.isArray(symbols) && symbols.length > 0;
+        }, 5000, 150);
 
         let errorThrown = false;
         try {

@@ -135,32 +135,60 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
 }
 
 /**
- * Redacts sensitive tokens, embedded URL credentials, and local user home paths
- * from failure strings used in fingerprints, group labels, and exported summaries
- * without mutating raw in-memory `ExecutionError` records.
+ * Redacts sensitive tokens, private keys, HTTP auth/session headers, embedded
+ * URL credentials, and local user home paths from failure strings used in
+ * fingerprints, group labels, and exported summaries without mutating raw
+ * in-memory `ExecutionError` records.
  */
 export function redactSensitiveFailureText(text: string): string {
     if (!text) {
         return '';
     }
-    return text
+    let result = text;
+    if (result.includes('PRIVATE KEY-----')) {
+        result = result.replace(
+            /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+            '<redacted-private-key>'
+        );
+    }
+    return result
         // Local user home directories (Windows & POSIX)
         .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
         .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
         // Embedded URL credentials (scheme://user:pass@host)
         .replace(
-            /\b(https?|wss?|ftp|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
+            /\b(https?|wss?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
             '$1://<redacted>@'
         )
-        // Bearer / Basic authorization headers
+        // HTTP Authorization / Proxy-Authorization headers (colon or equals, optional JSON quotes)
+        .replace(
+            /(\b(?:Proxy-)?Authorization["']?\s*[:=]\s*['"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'"\s\r\n,;}\]]+)|([^'"\s\r\n,;}\]]+))(['"]?)/gi,
+            (
+                _match,
+                prefix: string,
+                scheme: string | undefined,
+                _schemeVal: string | undefined,
+                _rawVal: string | undefined,
+                suffix: string
+            ) => (scheme ? `${prefix}${scheme} <redacted>${suffix}` : `${prefix}<redacted>${suffix}`)
+        )
+        // HTTP Cookie / Set-Cookie headers (redact full cookie payload across semicolon-separated pairs)
+        .replace(
+            /(\b(?:Set-)?Cookie["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n}\]]+)/gi,
+            '$1<redacted>'
+        )
+        // Standalone Bearer / Basic tokens
         .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, '$1 <redacted>')
         // JWT tokens
         .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<redacted-jwt>')
-        // Common VCS / API secret token prefixes
-        .replace(/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, '<redacted-token>')
-        // Key-value secret assignments
+        // Common VCS / cloud / API secret token prefixes
         .replace(
-            /(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|token)\s*[:=]\s*['"]?)([^'"\s,;}\])]+)(['"]?)/gi,
+            /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
+            '<redacted-token>'
+        )
+        // Key-value secret assignments & API/auth headers (e.g. X-API-Key, X-Auth-Token, password=...)
+        .replace(
+            /(\b(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|token)["']?\s*[:=]\s*['"]?)([^'"\s,;}\])]+)(['"]?)/gi,
             '$1<redacted>$3'
         );
 }

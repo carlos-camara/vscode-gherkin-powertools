@@ -3,6 +3,7 @@ import * as sinon from 'sinon';
 import * as vscode from 'vscode';
 import {
     GherkinCodeActionProvider,
+    computeSafeMissingClosingPipeEdit,
     generateSafeFixAllEdit,
     applySafeFixAll,
     isValidRangeInDocument,
@@ -158,6 +159,82 @@ suite('Quick Fix & Fix All Validation Test Suite', function () {
             '      | a \\| b |   |   | # keep note',
             'Missing pipe count must ignore escaped \\| and keep trailing inline # comment'
         );
+    });
+
+    test('Fix All Safe closes table rows missing only the closing pipe while skipping missing/extra cell rows', async () => {
+        const original = [
+            'Feature: Table Fix All',
+            '  Scenario: Mixed table inconsistencies',
+            '    Given data:',
+            '      | col_a | col_b |',
+            '      | val_1 | val_2',
+            '      | a \\| b | val_3   ',
+            '      | only_one_col |',
+            '      | x | y | extra |',
+            '      | p | q | extra_unclosed'
+        ].join('\n');
+        const doc = createFakeDoc(original, 'file:///quickfix/table-safe-fixall.feature', 1);
+
+        const diags = [
+            new RuleDiagnostic(new vscode.Range(4, 6, 4, 21), "Table row is missing a closing pipe ('|').", vscode.DiagnosticSeverity.Error, 'table-inconsistency', 1),
+            new RuleDiagnostic(new vscode.Range(5, 6, 5, 25), "Table row is missing a closing pipe ('|').", vscode.DiagnosticSeverity.Error, 'table-inconsistency', 1),
+            new RuleDiagnostic(new vscode.Range(6, 6, 6, 22), 'Inconsistent table row', vscode.DiagnosticSeverity.Error, 'table-inconsistency', 1),
+            new RuleDiagnostic(new vscode.Range(7, 6, 7, 23), 'Inconsistent table row', vscode.DiagnosticSeverity.Error, 'table-inconsistency', 1),
+            new RuleDiagnostic(new vscode.Range(8, 6, 8, 30), 'Inconsistent table row', vscode.DiagnosticSeverity.Error, 'table-inconsistency', 1)
+        ];
+
+        let capturedEdits: vscode.TextEdit[] = [];
+        sandbox.stub(vscode.workspace, 'applyEdit').callsFake(async (edit: vscode.WorkspaceEdit) => {
+            capturedEdits = edit.entries()[0]?.[1] ?? [];
+            return true;
+        });
+
+        const result = await applySafeFixAll(doc, diags, { expectedVersion: 1 });
+        assert.strictEqual(result.status, 'applied');
+        assert.strictEqual(result.editCount, 2, 'Only the two closing-pipe-only rows should be fixed in Fix All Safe');
+
+        const updated = applyTextEditsToString(original, capturedEdits);
+        const updatedLines = updated.split('\n');
+        assert.strictEqual(updatedLines[4], '      | val_1 | val_2 |');
+        assert.strictEqual(updatedLines[5], '      | a \\| b | val_3 |');
+        assert.strictEqual(updatedLines[6], '      | only_one_col |', 'Missing-cell row must stay untouched for manual Quick Fix');
+        assert.strictEqual(updatedLines[7], '      | x | y | extra |', 'Extra-cell row must stay untouched for manual Quick Fix');
+        assert.strictEqual(updatedLines[8], '      | p | q | extra_unclosed', 'Extra-cell unclosed row must stay untouched');
+
+        // Individual Quick Fix offers accurate title for closing-pipe-only row vs missing-cell row
+        diagnosticRegistry.set(doc.uri.toString(), diags);
+        const closingActions = provider.provideCodeActions(doc, new vscode.Range(4, 6, 4, 10), { diagnostics: [] } as unknown as vscode.CodeActionContext, {} as vscode.CancellationToken);
+        const insertPipe = closingActions.find(a => a.title === "Insert missing closing '|'");
+        assert.ok(insertPipe && insertPipe.isPreferred, "Expected preferred Insert missing closing '|' Quick Fix");
+
+        const missingCellActions = provider.provideCodeActions(doc, new vscode.Range(6, 6, 6, 10), { diagnostics: [] } as unknown as vscode.CodeActionContext, {} as vscode.CancellationToken);
+        assert.ok(missingCellActions.some(a => a.title === 'Add missing cells'), 'Missing-cell row must retain Add missing cells Quick Fix');
+
+        // Edge cases where computeSafeMissingClosingPipeEdit must return undefined
+        const edgeDoc = createFakeDoc([
+            'Feature: Edge Tables',
+            '  Scenario: Guards',
+            '    Given three cols:',
+            '      | a | b | c |',
+            '      | 1 | 2',
+            '      | 1 | 2 |   ',
+            '      | 1 | 2 | #ff0000',
+            '    And unclosed header:',
+            '      | h1 | h2',
+            '      | v1 | v2',
+            '    And single col:',
+            '      | user |',
+            '      | alice'
+        ].join('\n'), 'file:///quickfix/table-edges.feature', 1);
+
+        assert.strictEqual(computeSafeMissingClosingPipeEdit(edgeDoc, 3), undefined, 'Header row itself must not be auto-closed');
+        assert.strictEqual(computeSafeMissingClosingPipeEdit(edgeDoc, 4), undefined, 'Row missing both a cell and closing pipe must not be auto-fixed');
+        assert.strictEqual(computeSafeMissingClosingPipeEdit(edgeDoc, 5), undefined, 'Row with trailing empty cell after last pipe must not be auto-fixed');
+        assert.strictEqual(computeSafeMissingClosingPipeEdit(edgeDoc, 6), undefined, 'Row whose trailing token starts with # must stay manual');
+        assert.strictEqual(computeSafeMissingClosingPipeEdit(edgeDoc, 9), undefined, 'Row under an unclosed header must not be auto-fixed');
+        const singleColFix = computeSafeMissingClosingPipeEdit(edgeDoc, 12);
+        assert.ok(singleColFix, 'Single-column row missing only closing pipe should be safe to fix');
+        assert.strictEqual(singleColFix!.replacement, ' |');
     });
 
     test('Conflicting fixes, touching ranges, duplicate/no-op edits, and out-of-bounds ranges are validated and deduplicated safely', () => {

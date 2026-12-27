@@ -128,7 +128,7 @@ const V188_SUPPORTED_COMMANDS = [
     'gherkinPowerTools.diagnostics.explainCompletionRanking'
 ] as const;
 
-suite('Installation, Upgrade (v1.8.8 -> v1.8.9) & Reinstall Compatibility Suite', () => {
+suite('Installation, Upgrade (v1.8.9 -> v1.9.0) & Reinstall Compatibility Suite', () => {
     const tempDirs: string[] = [];
     const originalGetConfiguration = vscode.workspace.getConfiguration;
     const originalGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
@@ -178,7 +178,7 @@ suite('Installation, Upgrade (v1.8.8 -> v1.8.9) & Reinstall Compatibility Suite'
         }
     });
 
-    test('Normal success case: preserves all v1.8.8 settings/commands, migrates cleanly, and verifies clean-install state', async () => {
+    test('Normal success case: preserves all prior baseline settings/commands, migrates cleanly, and verifies clean-install state', async () => {
         const pkgPath = path.resolve(__dirname, '../../../package.json');
         const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
@@ -202,7 +202,7 @@ suite('Installation, Upgrade (v1.8.8 -> v1.8.9) & Reinstall Compatibility Suite'
             );
         }
 
-        // Verify all v1.8.8 commands plus new 1.8.9 commands are registered live in the Extension Host
+        // Verify all baseline commands plus v1.8.9/v1.9.0 commands are registered live in the Extension Host
         const registeredCommands = new Set(await vscode.commands.getCommands(true));
         for (const cmdId of V188_SUPPORTED_COMMANDS) {
             assert.ok(

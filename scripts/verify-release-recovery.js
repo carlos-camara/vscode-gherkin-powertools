@@ -241,7 +241,7 @@ function verifyRollbackArtifact(vsixPath, options = {}) {
  * Verifies that an immutable Git tag exists locally as a fallback rebuild source
  * when archived VSIX downloads are unavailable. Read-only.
  */
-function verifyGitTagFallback(repoRoot = REPO_ROOT, tagName = 'v1.8.8') {
+function verifyGitTagFallback(repoRoot = REPO_ROOT, tagName = 'v1.8.9') {
     const violations = [];
     const safeTag = String(tagName || '').trim();
     if (!/^v\d+\.\d+\.\d+$/.test(safeTag)) {
@@ -501,7 +501,7 @@ function parseCliArgs(argv) {
         expectedSha256: null,
         brokenVersion: null,
         proposedVersion: null,
-        tag: 'v1.8.8',
+        tag: 'v1.8.9',
         requireTag: false,
         json: false
     };

@@ -24,8 +24,7 @@ const ALLOWLISTED_LONG_SLEEP_FILES = new Set([
     'src/test/suite/execution.test.ts',
     'src/test/suite/staleLintDiagnostics.test.ts',
     'src/test/suite/indexingFeedbackAudit.test.ts',
-    'src/test/suite/memoryRecovery.test.ts',
-    'src/test/e2e/extension.test.ts'
+    'src/test/suite/memoryRecovery.test.ts'
 ]);
 
 /**
@@ -338,9 +337,9 @@ function auditRepositoryTestQuality(repoRoot) {
         }
     }
 
-    // 2. Scan unit test suite files under src/test/suite
-    const testSuiteDir = path.join(repoRoot, 'src', 'test', 'suite');
-    const testFiles = collectTestFiles(testSuiteDir);
+    // 2. Scan all unit and E2E test suite files under src/test/
+    const testRootDir = path.join(repoRoot, 'src', 'test');
+    const testFiles = collectTestFiles(testRootDir);
     let totalTests = 0;
     let totalAssertions = 0;
     let allowlistedSkips = 0;

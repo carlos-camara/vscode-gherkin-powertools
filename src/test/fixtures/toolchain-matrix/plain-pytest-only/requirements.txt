@@ -1,0 +1,2 @@
+# Negative fixture: plain pytest without pytest-bdd
+pytest==9.2.0

@@ -1,15 +1,13 @@
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as crypto from 'crypto';
-import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { BoundedAsyncProbeCache, probeFileStat } from './utils/asyncFs';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
+import { probeFileStat } from './utils/asyncFs';
 import {
-    getRemoteEnvironmentLabel,
-    isCrossPlatformPathMismatch,
     resolveRelativeExecutionTargetPath,
     validateExecutionWorkspaceHost
 } from './utils/remoteEnvironment';
@@ -17,6 +15,44 @@ import { getUriBaseName } from './utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted, requireWorkspaceTrust } from './utils/workspaceTrust';
 import { stripAnsi } from './executionInspector/core';
 import { logger } from './logger';
+import {
+    ExecutionResolutionSource,
+    InvalidExecutionExecutableError,
+    ManagedTempResource,
+    ProcessFailureDiagnostic,
+    classifySpawnError,
+    clearLocalVenvProbeCache,
+    containsSensitiveExecutionArg,
+    createManagedTempFile,
+    detectLocalWorkspaceVenvPython,
+    formatArgsVectorForPrompt,
+    formatRedactedCommandForLog,
+    getLocalVenvProbeCacheSize,
+    invalidateLocalVenvProbeCache,
+    isPythonExecutableName,
+    resolveSelectedPythonFromExtension,
+    runManagedPythonProcess,
+    terminateOwnedProcessTree,
+    validateExecutionArgv,
+    validateExplicitExecutable
+} from './pythonRuntime';
+
+export {
+    ExecutionResolutionSource,
+    InvalidExecutionExecutableError,
+    ProcessFailureDiagnostic,
+    ProcessFailureKind,
+    TerminateProcessOptions,
+    classifySpawnError,
+    containsSensitiveExecutionArg,
+    formatArgsVectorForPrompt,
+    formatRedactedCommandForLog,
+    redactCommandLogText,
+    redactExecutionArgs,
+    terminateOwnedProcessTree,
+    validateExecutionArgv,
+    validateExplicitExecutable
+} from './pythonRuntime';
 
 export type ExecutionFrameworkId = 'behave' | string;
 
@@ -33,36 +69,18 @@ interface SessionExecutionArgsEntry {
  */
 const sessionAdditionalArgs = new Map<string, SessionExecutionArgsEntry>();
 
-const SENSITIVE_ARG_PATTERN = /(?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*\S+/i;
-const SENSITIVE_KV_REPLACE_PATTERN = /((?:^|[\s:'",])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential|authorization)\s*=\s*)([^\s'"]+|'[^']*'|"[^"]*")/gi;
-const SENSITIVE_BEARER_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const SENSITIVE_URL_CRED_PATTERN = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g;
-const KNOWN_SECRET_TOKEN_PATTERN = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
-const SENSITIVE_FLAG_NAMES = new Set([
-    '--password',
-    '--passwd',
-    '--secret',
-    '--token',
-    '--api-key',
-    '--apikey',
-    '--access-key',
-    '--auth-token',
-    '--bearer',
-    '--credential',
-    '--client-secret',
-    '--private-key'
-]);
-const SENSITIVE_FLAG_TEXT_PATTERN = /(--(?:password|passwd|secret|token|api-key|apikey|access-key|auth-token|bearer|credential|client-secret|private-key)(?:\s+|=))([^\s'"]+|'[^']*'|"[^"]*")/gi;
-
 function normalizeFrameworkKey(framework: ExecutionFrameworkId = 'behave'): string {
     const trimmed = String(framework || 'behave').trim().toLowerCase();
     return trimmed.length > 0 ? trimmed : 'behave';
 }
 
 function getProjectScopeKey(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFolder): string {
-    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
-    if (folder) {
-        return ResourceIdentity.getCanonicalUriString(folder.uri);
+    if (workspaceFolder) {
+        return ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
+    }
+    const resolvedRoot = resolveWorkspaceRootForUri(uri);
+    if (resolvedRoot) {
+        return ResourceIdentity.getCanonicalUriString(resolvedRoot);
     }
     return `no-workspace::${ResourceIdentity.getCanonicalUriString(uri)}`;
 }
@@ -73,93 +91,6 @@ export function getSessionExecutionArgsKey(
     workspaceFolder?: vscode.WorkspaceFolder
 ): string {
     return `${getProjectScopeKey(uri, workspaceFolder)}::${normalizeFrameworkKey(framework)}`;
-}
-
-/**
- * Returns `true` when an argument vector appears to contain secret/credential
- * values (e.g., `-D api_key=...`, `--token ...`, `password=...`) so callers can
- * refuse to persist them to Workspace Settings or logs.
- */
-export function containsSensitiveExecutionArg(args: readonly string[]): boolean {
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
-        if (
-            SENSITIVE_ARG_PATTERN.test(arg) ||
-            SENSITIVE_BEARER_PATTERN.test(arg) ||
-            SENSITIVE_URL_CRED_PATTERN.test(arg) ||
-            KNOWN_SECRET_TOKEN_PATTERN.test(arg)
-        ) {
-            SENSITIVE_BEARER_PATTERN.lastIndex = 0;
-            SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
-            KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
-            return true;
-        }
-        SENSITIVE_BEARER_PATTERN.lastIndex = 0;
-        SENSITIVE_URL_CRED_PATTERN.lastIndex = 0;
-        KNOWN_SECRET_TOKEN_PATTERN.lastIndex = 0;
-        const normalizedFlag = arg.trim().toLowerCase();
-        if (SENSITIVE_FLAG_NAMES.has(normalizedFlag) && i + 1 < args.length && args[i + 1].trim().length > 0) {
-            return true;
-        }
-        const eqIdx = normalizedFlag.indexOf('=');
-        if (eqIdx > 0 && SENSITIVE_FLAG_NAMES.has(normalizedFlag.slice(0, eqIdx)) && normalizedFlag.slice(eqIdx + 1).length > 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/**
- * Redacts potential secrets, tokens, bearer headers, and embedded URL credentials
- * from arbitrary command log lines or spawn diagnostic text.
- */
-export function redactCommandLogText(text: string): string {
-    if (!text) {
-        return text;
-    }
-    return text
-        .replace(SENSITIVE_URL_CRED_PATTERN, '$1<redacted>$3')
-        .replace(SENSITIVE_BEARER_PATTERN, '$1 <redacted>')
-        .replace(SENSITIVE_FLAG_TEXT_PATTERN, '$1<redacted>')
-        .replace(SENSITIVE_KV_REPLACE_PATTERN, '$1<redacted>')
-        .replace(KNOWN_SECRET_TOKEN_PATTERN, '<redacted>');
-}
-
-/**
- * Returns a redacted copy of an argument vector safe for diagnostic output and
- * debug logging without modifying the live argument vector passed to the runner.
- */
-export function redactExecutionArgs(args: readonly string[]): string[] {
-    const redacted: string[] = [];
-    for (let i = 0; i < args.length; i++) {
-        const arg = String(args[i] ?? '');
-        const normalizedFlag = arg.trim().toLowerCase();
-        if (SENSITIVE_FLAG_NAMES.has(normalizedFlag)) {
-            redacted.push(arg);
-            if (i + 1 < args.length) {
-                redacted.push('<redacted>');
-                i++;
-            }
-            continue;
-        }
-        const eqIdx = normalizedFlag.indexOf('=');
-        if (eqIdx > 0 && SENSITIVE_FLAG_NAMES.has(normalizedFlag.slice(0, eqIdx))) {
-            redacted.push(`${arg.slice(0, eqIdx + 1)}<redacted>`);
-            continue;
-        }
-        redacted.push(redactCommandLogText(arg));
-    }
-    return redacted;
-}
-
-/**
- * Formats an executable and argument vector into a redacted, human-readable
- * display string strictly for logging and diagnostics (never for shell execution).
- */
-export function formatRedactedCommandForLog(executable: string, args: readonly string[]): string {
-    const safeExe = redactCommandLogText(executable);
-    const safeArgs = redactExecutionArgs(args);
-    return formatArgsVectorForPrompt([safeExe, ...safeArgs]);
 }
 
 /**
@@ -252,9 +183,13 @@ export function clearMemoryArgs(
 
 /**
  * Synchronously resolves and freezes the effective additional arguments for a
- * launch using strict precedence:
+ * launch using strict precedence and strict framework separation:
  * 1. Scoped in-memory session override for `(project, framework)` (if present)
- * 2. Resource-scoped workspace/project configuration (`configService.getConfiguration(uri)`)
+ * 2. Explicit framework-scoped configured arguments when supplied by caller
+ * 3. Framework-specific resource-scoped configured arguments:
+ *    - `behave` reads ONLY `behave.additionalArguments`
+ *    - `pytest-bdd` reads ONLY `pytest.additionalArguments`
+ *    - Behave arguments are NEVER copied into pytest (and vice versa)
  *
  * Callers capture this snapshot synchronously before any asynchronous setup so
  * mid-run setting or session edits never mutate an in-flight execution.
@@ -263,26 +198,28 @@ export function snapshotExecutionAdditionalArgs(
     uri: vscode.Uri,
     configService: ConfigurationService,
     framework: ExecutionFrameworkId = 'behave',
-    workspaceFolder?: vscode.WorkspaceFolder
+    workspaceFolder?: vscode.WorkspaceFolder,
+    frameworkConfiguredArgs?: readonly string[]
 ): readonly string[] {
-    const sessionArgs = getSessionExecutionArgs(uri, framework, workspaceFolder);
+    const normalizedFw = normalizeFrameworkKey(framework);
+    const sessionArgs = getSessionExecutionArgs(uri, normalizedFw, workspaceFolder);
     if (sessionArgs !== undefined) {
         return Object.freeze(sessionArgs.filter(a => a.trim().length > 0));
     }
-    const config = configService.getConfiguration(uri);
-    const configured = config?.behave?.additionalArguments ?? [];
-    return Object.freeze(configured.filter(a => a.trim().length > 0));
-}
-
-export function formatArgsVectorForPrompt(args: readonly string[]): string {
-    return args.map(arg => {
-        if (arg.length === 0) {
-            return '""';
-        }
-        return /[\s"']/.test(arg)
-            ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-            : arg;
-    }).join(' ');
+    if (frameworkConfiguredArgs !== undefined) {
+        return Object.freeze(frameworkConfiguredArgs.filter(a => a.trim().length > 0));
+    }
+    if (normalizedFw === 'behave') {
+        const config = configService.getConfiguration(uri);
+        const configured = config?.behave?.additionalArguments ?? [];
+        return Object.freeze(configured.filter(a => a.trim().length > 0));
+    }
+    if (normalizedFw === 'pytest-bdd') {
+        const config = configService.getConfiguration(uri);
+        const configured = config?.pytest?.additionalArguments ?? [];
+        return Object.freeze(configured.filter(a => a.trim().length > 0));
+    }
+    return Object.freeze([]);
 }
 
 export type ExecutionModeKind = 'task' | 'debug' | 'testrun';
@@ -327,8 +264,8 @@ function resolveExecutionScope(
     uri: vscode.Uri,
     workspaceFolder?: vscode.WorkspaceFolder
 ): { rootScope: string; targetUri: string } {
-    const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri);
-    const rootScope = folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : 'no-workspace';
+    const rootUri = workspaceFolder?.uri ?? resolveWorkspaceRootForUri(uri);
+    const rootScope = rootUri ? ResourceIdentity.getCanonicalUriString(rootUri) : 'no-workspace';
     const targetUri = ResourceIdentity.getCanonicalUriString(uri);
     return { rootScope, targetUri };
 }
@@ -437,85 +374,6 @@ export function tryReserveExecution(
     };
 }
 
-export interface TerminateProcessOptions {
-    platform?: NodeJS.Platform;
-    spawnFn?: typeof cp.spawn;
-    killPidFn?: (pid: number, signal?: NodeJS.Signals | number) => void;
-}
-
-/**
- * Stops an owned child process and its descendant process tree using a
- * platform-appropriate mechanism (Windows `taskkill /T /F`, POSIX process-group
- * kill `-pid` for detached children, with safe fallback to `child.kill`).
- *
- * Safe to invoke repeatedly and safe no-op if the process has already exited.
- */
-export function terminateOwnedProcessTree(
-    child: Pick<cp.ChildProcess, 'pid' | 'killed' | 'exitCode' | 'signalCode' | 'kill'>,
-    options?: TerminateProcessOptions
-): boolean {
-    if (
-        (child.exitCode !== null && child.exitCode !== undefined) ||
-        (child.signalCode !== null && child.signalCode !== undefined)
-    ) {
-        return false;
-    }
-
-    const platform = options?.platform ?? process.platform;
-    const spawnFn = options?.spawnFn ?? cp.spawn;
-    const killPidFn = options?.killPidFn ?? ((pid: number, sig?: NodeJS.Signals | number) => process.kill(pid, sig));
-    const pid = child.pid;
-
-    if (platform === 'win32') {
-        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
-            try {
-                const killer = spawnFn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-                    shell: false,
-                    windowsHide: true,
-                    stdio: 'ignore'
-                });
-                killer.on?.('error', () => {
-                    // Best-effort fallback handled by child.kill() below
-                });
-            } catch {
-                // Fall back to direct kill below
-            }
-        }
-        try {
-            child.kill();
-        } catch {
-            // Process may already have exited
-        }
-        return true;
-    }
-
-    // POSIX (Linux / macOS): kill the entire process group (-pid) when detached, falling back to child.kill
-    let groupKilled = false;
-    if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
-        try {
-            killPidFn(-pid, 'SIGKILL');
-            groupKilled = true;
-        } catch {
-            groupKilled = false;
-        }
-    }
-    if (!groupKilled) {
-        try {
-            child.kill('SIGKILL');
-        } catch {
-            // Process may already have exited
-        }
-    }
-    return true;
-}
-
-interface LocalVenvProbeOutcome {
-    executable: string | undefined;
-    hadTransientError: boolean;
-}
-
-const localVenvProbeCache = new BoundedAsyncProbeCache<LocalVenvProbeOutcome>(5_000, 32);
-
 export function getExecutionResourceCounts(): Readonly<{
     activeExecutions: number;
     reservationTokens: number;
@@ -528,19 +386,19 @@ export function getExecutionResourceCounts(): Readonly<{
         reservationTokens: reservationTokens.size,
         reservationMeta: reservationMeta.size,
         sessionAdditionalArgs: sessionAdditionalArgs.size,
-        localVenvProbeCacheSize: localVenvProbeCache.getStats().size
+        localVenvProbeCacheSize: getLocalVenvProbeCacheSize()
     });
 }
 
 export function clearExecutionProbeCaches(): void {
-    localVenvProbeCache.clear();
+    clearLocalVenvProbeCache();
 }
 
 export function clearAllExecutionReservations(): void {
     activeExecutions.clear();
     reservationTokens.clear();
     reservationMeta.clear();
-    localVenvProbeCache.clear();
+    clearLocalVenvProbeCache();
 }
 
 function terminateActiveExecutionHandle(handle: ActiveExecutionHandle): void {
@@ -602,7 +460,7 @@ export function disposeAllActiveExecutions(): void {
     reservationTokens.clear();
     reservationMeta.clear();
     sessionAdditionalArgs.clear();
-    localVenvProbeCache.clear();
+    clearLocalVenvProbeCache();
 
     for (const handle of entries) {
         terminateActiveExecutionHandle(handle);
@@ -635,7 +493,7 @@ export function registerExecutionListeners(context?: vscode.ExtensionContext): v
             for (const removed of e.removed) {
                 cancelExecutionsUnderRoot(removed.uri);
                 clearWorkspaceSessionArgs(removed.uri);
-                localVenvProbeCache.invalidate(ResourceIdentity.getCanonicalUriString(removed.uri));
+                invalidateLocalVenvProbeCache(ResourceIdentity.getCanonicalUriString(removed.uri));
             }
         })
     ];
@@ -645,84 +503,10 @@ export function registerExecutionListeners(context?: vscode.ExtensionContext): v
     return disposables;
 }
 
-export type ExecutionResolutionSource =
-    | 'localExecutable'
-    | 'behaveExecution'
-    | 'pythonExtension'
-    | 'localVenv'
-    | 'pathFallback';
-
 export interface ExecutionDetails {
     executable: string;
     args: string[];
     source: ExecutionResolutionSource;
-}
-
-export type ProcessFailureKind =
-    | 'missing_executable'
-    | 'permission_denied'
-    | 'formatter_import_failure'
-    | 'missing_behave'
-    | 'malformed_event'
-    | 'truncated_stream'
-    | 'unexpected_exit'
-    | 'spawn_error'
-    | 'timeout';
-
-export interface ProcessFailureDiagnostic {
-    kind: ProcessFailureKind;
-    code?: string;
-    message: string;
-    rawDetail?: string;
-}
-
-export function classifySpawnError(
-    err: unknown,
-    executable: string,
-    remoteName: string | undefined = vscode.env.remoteName
-): ProcessFailureDiagnostic {
-    const errObj = err as (Error & { code?: string }) | undefined;
-    const rawMsg = redactCommandLogText(errObj instanceof Error ? errObj.message : String(err ?? 'Unknown spawn error'));
-    const safeExe = redactCommandLogText(executable);
-    const code = typeof errObj?.code === 'string' ? errObj.code : undefined;
-    const remoteHint = remoteName && remoteName.trim().length > 0
-        ? ` In remote "${remoteName.trim()}" workspaces, ensure the interpreter is installed on the remote host rather than your local machine.`
-        : '';
-
-    if (code === 'ENOENT' || /\bENOENT\b/i.test(rawMsg)) {
-        return {
-            kind: 'missing_executable',
-            code: 'ENOENT',
-            message: `Executable "${safeExe}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".${remoteHint}`,
-            rawDetail: rawMsg
-        };
-    }
-
-    if (code === 'EACCES' || code === 'EPERM' || /\b(EACCES|EPERM)\b/i.test(rawMsg)) {
-        const permCode = code === 'EPERM' || /\bEPERM\b/i.test(rawMsg) ? 'EPERM' : 'EACCES';
-        return {
-            kind: 'permission_denied',
-            code: permCode,
-            message: `Permission denied when launching "${safeExe}" (${permCode}). Verify execute permissions or OS security policy for this executable.${remoteHint}`,
-            rawDetail: rawMsg
-        };
-    }
-
-    if (code === 'EINVAL' || code === 'ERR_INVALID_ARG_VALUE' || /\bEINVAL\b/i.test(rawMsg)) {
-        return {
-            kind: 'spawn_error',
-            code: code || 'EINVAL',
-            message: `Invalid executable or argument vector when launching "${safeExe}" (${code || 'EINVAL'}). Ensure the executable points directly to a binary (not a shell command string or .bat/.cmd script) and arguments contain no NUL bytes.${remoteHint}`,
-            rawDetail: rawMsg
-        };
-    }
-
-    return {
-        kind: 'spawn_error',
-        code,
-        message: `Failed to start Behave with "${safeExe}": ${rawMsg}${remoteHint}`,
-        rawDetail: rawMsg
-    };
 }
 
 /**
@@ -772,263 +556,6 @@ export function classifyRunnerOutputFailure(
     }
 
     return undefined;
-}
-
-export class InvalidExecutionExecutableError extends Error {
-    constructor(
-        public readonly source: ExecutionResolutionSource,
-        public readonly configuredExecutable: string,
-        message: string
-    ) {
-        super(message);
-        this.name = 'InvalidExecutionExecutableError';
-    }
-}
-
-function isExplicitFilesystemPath(executable: string): boolean {
-    return path.isAbsolute(executable) || /^[A-Za-z]:[\\/]/.test(executable) || executable.includes('/') || executable.includes('\\');
-}
-
-function isPythonExecutableName(executable: string): boolean {
-    const base = executable.split(/[\\/]/).pop() || executable;
-    return /^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|py)(?:\.exe)?$/i.test(base);
-}
-
-function describeResolutionSource(source: ExecutionResolutionSource): string {
-    switch (source) {
-        case 'localExecutable':
-            return 'gherkinPowerTools.behave.localExecutable';
-        case 'behaveExecution':
-            return 'gherkinPowerTools.behave.execution.executable';
-        case 'pythonExtension':
-            return 'Selected Python interpreter (ms-python.python)';
-        case 'localVenv':
-            return 'Local virtual environment';
-        case 'pathFallback':
-            return 'PATH';
-    }
-}
-
-const UNSAFE_EXECUTABLE_METACHAR_RE = /[;&|<>`$]/;
-const UNSAFE_BARE_COMMAND_RE = /[\s"'()]/;
-const WINDOWS_BATCH_SCRIPT_RE = /\.(?:bat|cmd)$/i;
-
-/**
- * Validates that every argument in an execution argv array is a valid string
- * free of embedded NUL bytes (which cause synchronous Node.js spawn throws).
- * Preserves spaces, quotes, shell metacharacters, and Unicode untouched because
- * processes are always launched directly without a shell (`shell: false`).
- */
-export function validateExecutionArgv(
-    args: readonly string[],
-    source: ExecutionResolutionSource = 'behaveExecution'
-): void {
-    for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
-        if (typeof arg !== 'string' || arg.includes('\0')) {
-            throw new InvalidExecutionExecutableError(
-                source,
-                String(arg ?? ''),
-                `Execution argument at index ${i} contains an invalid NUL byte or non-string value.`
-            );
-        }
-    }
-}
-
-export async function validateExplicitExecutable(
-    executable: string,
-    source: ExecutionResolutionSource,
-    uri: vscode.Uri,
-    platform: NodeJS.Platform = process.platform
-): Promise<void> {
-    const label = describeResolutionSource(source);
-    if (!executable || executable.trim().length === 0) {
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} is empty. Configure a valid Behave or Python executable.`
-        );
-    }
-    if (/[\x00-\x1F\x7F]/.test(executable)) {
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} contains invalid control characters.`
-        );
-    }
-
-    if (UNSAFE_EXECUTABLE_METACHAR_RE.test(executable)) {
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} contains disallowed shell metacharacters ("${redactCommandLogText(executable)}"). Configure a single executable binary or path and pass flags in "gherkinPowerTools.behave.execution.arguments".`
-        );
-    }
-
-    const explicitPath = isExplicitFilesystemPath(executable);
-    if (!explicitPath && UNSAFE_BARE_COMMAND_RE.test(executable)) {
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} must be a single executable name or path without spaces or quotes ("${redactCommandLogText(executable)}"). Pass flags and subcommands in "gherkinPowerTools.behave.execution.arguments".`
-        );
-    }
-
-    if (platform === 'win32' && uri.scheme === 'file' && WINDOWS_BATCH_SCRIPT_RE.test(executable)) {
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} points to a Windows batch script ("${redactCommandLogText(executable)}"), which cannot be executed directly without a shell (shell: false). Point directly to python.exe or behave.exe instead.`
-        );
-    }
-
-    if (isCrossPlatformPathMismatch(executable, uri, platform)) {
-        const envLabel = getRemoteEnvironmentLabel(uri);
-        throw new InvalidExecutionExecutableError(
-            source,
-            executable,
-            `${label} uses a Windows drive path ("${executable}") that is unavailable on the remote ${envLabel} host. Configure an interpreter path that exists inside the remote environment.`
-        );
-    }
-
-    // Validate explicit local filesystem paths on file:// URIs instead of silently falling back.
-    // Remote/virtual schemes skip local fs probes cleanly so remote paths are preserved.
-    if (uri.scheme === 'file' && explicitPath) {
-        let resolvedPath = executable;
-        if (!path.isAbsolute(resolvedPath) && !/^[A-Za-z]:[\\/]/.test(resolvedPath)) {
-            const folder = vscode.workspace.getWorkspaceFolder(uri);
-            if (folder && folder.uri.scheme === 'file') {
-                resolvedPath = path.resolve(folder.uri.fsPath, resolvedPath);
-            }
-        }
-        const remoteSuffix = vscode.env.remoteName
-            ? ` in the remote "${vscode.env.remoteName}" environment. Verify that the interpreter is installed on the remote host.`
-            : '.';
-        const probe = await probeFileStat(resolvedPath);
-        if (probe.kind === 'missing') {
-            throw new InvalidExecutionExecutableError(
-                source,
-                executable,
-                `${label} points to a path that does not exist: "${executable}"${remoteSuffix}`
-            );
-        }
-        if (probe.kind === 'directory') {
-            throw new InvalidExecutionExecutableError(
-                source,
-                executable,
-                `${label} points to a directory instead of an executable file: "${executable}".`
-            );
-        }
-        if (probe.kind === 'permission_denied') {
-            throw new InvalidExecutionExecutableError(
-                source,
-                executable,
-                `${label} cannot be accessed due to insufficient permissions (${probe.code}): "${executable}".`
-            );
-        }
-        if (probe.kind === 'error') {
-            throw new InvalidExecutionExecutableError(
-                source,
-                executable,
-                `${label} could not be verified on disk (${probe.code}): "${executable}".`
-            );
-        }
-    }
-}
-
-async function resolveSelectedPythonFromExtension(resource: vscode.Uri): Promise<string[] | undefined> {
-    const pythonExt = vscode.extensions.getExtension('ms-python.python');
-    if (!pythonExt) {
-        return undefined;
-    }
-    if (!pythonExt.isActive) {
-        await pythonExt.activate();
-    }
-    const api = pythonExt.exports;
-    if (!api) {
-        return undefined;
-    }
-
-    // 1. Prefer settings.getExecutionDetails(resource) when available because it preserves
-    //    multi-element command arrays (e.g., `conda run ...`, `poetry run ...`, or paths with spaces).
-    if (api.settings && typeof api.settings.getExecutionDetails === 'function') {
-        try {
-            const details = api.settings.getExecutionDetails(resource);
-            if (details && Array.isArray(details.execCommand) && details.execCommand.length > 0) {
-                const parts = details.execCommand.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0);
-                if (parts.length > 0) {
-                    return parts;
-                }
-            }
-        } catch {
-            // Fall through to modern environments API if legacy settings API throws
-        }
-    }
-
-    // 2. Modern VS Code Python extension Environments API (`environments.getActiveEnvironmentPath`).
-    if (api.environments && typeof api.environments.getActiveEnvironmentPath === 'function') {
-        try {
-            const envRef = api.environments.getActiveEnvironmentPath(resource);
-            if (envRef) {
-                if (typeof api.environments.resolveEnvironment === 'function') {
-                    const resolved = await api.environments.resolveEnvironment(envRef);
-                    const resolvedFsPath = resolved?.executable?.uri?.fsPath || resolved?.path;
-                    if (typeof resolvedFsPath === 'string' && resolvedFsPath.trim().length > 0) {
-                        return [resolvedFsPath];
-                    }
-                }
-                if (typeof envRef.path === 'string' && envRef.path.trim().length > 0) {
-                    return [envRef.path];
-                }
-            }
-        } catch {
-            // Ignore environments API errors and allow fallback to local detection
-        }
-    }
-
-    return undefined;
-}
-
-async function detectLocalWorkspaceVenvPython(workspaceFolder: vscode.WorkspaceFolder): Promise<string | undefined> {
-    // Never probe local filesystem paths for remote/virtual workspace folders
-    if (workspaceFolder.uri.scheme !== 'file') {
-        return undefined;
-    }
-
-    const cacheKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
-    const outcome = await localVenvProbeCache.getOrProbe(
-        cacheKey,
-        async () => {
-            const commonVenvs = ['.venv', 'venv', 'env'];
-            const candidatesPerVenv = process.platform === 'win32'
-                ? [
-                      (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe'),
-                      (root: string, venv: string) => path.join(root, venv, 'bin', 'python')
-                  ]
-                : [
-                      (root: string, venv: string) => path.join(root, venv, 'bin', 'python'),
-                      (root: string, venv: string) => path.join(root, venv, 'Scripts', 'python.exe')
-                  ];
-
-            let hadTransientError = false;
-            for (const venv of commonVenvs) {
-                for (const buildPath of candidatesPerVenv) {
-                    const candidate = buildPath(workspaceFolder.uri.fsPath, venv);
-                    const probe = await probeFileStat(candidate);
-                    if (probe.kind === 'file') {
-                        return { executable: candidate, hadTransientError: false };
-                    }
-                    if (probe.kind === 'error') {
-                        hadTransientError = true;
-                    }
-                }
-            }
-            return { executable: undefined, hadTransientError };
-        },
-        { shouldCache: result => !result.hadTransientError }
-    );
-
-    return outcome.executable;
 }
 
 /**
@@ -1395,10 +922,8 @@ export async function debugBehave(
         vscode.window.showErrorMessage(hostCheck.reason);
         return false;
     }
-    if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
-        vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
-        return false;
-    }
+    // Synchronously reserve the debug target BEFORE any async filesystem check so two
+    // concurrent debug requests for the same target cannot race past the reservation check.
     const reservation = tryReserveExecution(uri, line, 'debug', workspaceFolder);
     if (!reservation) {
         vscode.window.showWarningMessage('This test is already running.');
@@ -1412,6 +937,13 @@ export async function debugBehave(
 
     let delegatedToPromise = false;
     try {
+        if (await isDeletedWorkspaceFeatureFile(uri, workspaceFolder)) {
+            vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(uri)}.`);
+            return false;
+        }
+        if (token?.isCancellationRequested) {
+            return false;
+        }
         const pythonExtension = vscode.extensions.getExtension('ms-python.python');
         const debugpyExtension = vscode.extensions.getExtension('ms-python.debugpy');
 
@@ -1445,7 +977,7 @@ export async function debugBehave(
             PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
             PYTHONUTF8: process.env.PYTHONUTF8 || '1'
         };
-        let eventsFilePath: string | undefined;
+        let eventsTempFile: ManagedTempResource | undefined;
 
         if (onEvent) {
             const bundledFormatter = await resolveBundledBehaveFormatter();
@@ -1453,12 +985,8 @@ export async function debugBehave(
                 logger.warn(bundledFormatter.errorMessage || 'Bundled Behave formatter missing; skipping live debug event stream.');
             } else {
                 const assetsPath = bundledFormatter.assetsDir;
-                eventsFilePath = path.join(
-                    os.tmpdir(),
-                    `gherkin-pt-debug-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.ndjson`
-                );
                 try {
-                    await fs.promises.writeFile(eventsFilePath, '', { mode: 0o600 });
+                    eventsTempFile = await createManagedTempFile('gherkin-pt-debug', '.ndjson', '');
                     if (!debugArgs.includes('-f') && !debugArgs.includes('--format')) {
                         debugArgs.push('-f', 'pretty');
                     }
@@ -1474,9 +1002,9 @@ export async function debugBehave(
                     debugEnv.PYTHONPATH = process.env.PYTHONPATH
                         ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
                         : assetsPath;
-                    debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsFilePath;
+                    debugEnv.VSCODE_BEHAVE_EVENTS_FILE = eventsTempFile.filePath;
                 } catch {
-                    eventsFilePath = undefined;
+                    eventsTempFile = undefined;
                 }
             }
         }
@@ -1486,8 +1014,8 @@ export async function debugBehave(
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             vscode.window.showErrorMessage(msg);
-            if (eventsFilePath) {
-                await fs.promises.rm(eventsFilePath, { force: true }).catch(() => {});
+            if (eventsTempFile) {
+                await eventsTempFile.cleanup();
             }
             return false;
         }
@@ -1549,11 +1077,11 @@ export async function debugBehave(
             let inFlightDrain: Promise<void> | undefined;
 
             const drainEvents = async (): Promise<void> => {
-                if (!eventsFilePath || !onEvent || cleanedUp) { return; }
+                if (!eventsTempFile || !onEvent || cleanedUp) { return; }
                 if (inFlightDrain) {
                     return inFlightDrain;
                 }
-                const targetPath = eventsFilePath;
+                const targetPath = eventsTempFile.filePath;
                 const task = (async () => {
                     try {
                         const stat = await fs.promises.stat(targetPath);
@@ -1608,12 +1136,10 @@ export async function debugBehave(
                         await inFlightDrain.catch(() => {});
                     }
                     cleanedUp = true;
-                    const fileToRemove = eventsFilePath;
-                    eventsFilePath = undefined;
-                    if (fileToRemove) {
-                        await fs.promises.rm(fileToRemove, { force: true }).catch(() => {
-                            // Best-effort temp file cleanup
-                        });
+                    const tempToRemove = eventsTempFile;
+                    eventsTempFile = undefined;
+                    if (tempToRemove) {
+                        await tempToRemove.cleanup();
                     }
                     if (startTimeout) { clearTimeout(startTimeout); startTimeout = undefined; }
                     if (fallbackTimeout) { clearTimeout(fallbackTimeout); fallbackTimeout = undefined; }
@@ -1635,7 +1161,7 @@ export async function debugBehave(
                 });
             };
 
-            if (eventsFilePath && onEvent) {
+            if (eventsTempFile && onEvent) {
                 pollInterval = setInterval(() => { void drainEvents(); }, 100);
             }
 
@@ -1847,203 +1373,67 @@ export async function runBehaveForTestRun(
             details.args.push(pathArg);
         }
 
-        return await new Promise<number | null>((resolve) => {
-            const env: NodeJS.ProcessEnv = {
-                ...process.env,
-                FORCE_COLOR: '1',
-                BEHAVE_COLOR: 'always',
-                PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
-                PYTHONUTF8: process.env.PYTHONUTF8 || '1'
-            };
-            if (env.PYTHONPATH) {
-                env.PYTHONPATH = `${assetsPath}${path.delimiter}${env.PYTHONPATH}`;
-            } else {
-                env.PYTHONPATH = assetsPath;
-            }
+        const env: NodeJS.ProcessEnv = {
+            FORCE_COLOR: '1',
+            BEHAVE_COLOR: 'always',
+            PYTHONPATH: process.env.PYTHONPATH
+                ? `${assetsPath}${path.delimiter}${process.env.PYTHONPATH}`
+                : assetsPath
+        };
 
-            logger.debug(`Spawning Behave test run: ${formatRedactedCommandForLog(details!.executable, details!.args)}`);
-
-            let child: cp.ChildProcess;
-            try {
-                child = cp.spawn(details!.executable, details!.args, {
-                    cwd,
-                    shell: false, // Security constraint: Never use shell execution
-                    detached: process.platform !== 'win32', // Isolate POSIX process group for clean tree termination
-                    env
-                });
-            } catch (spawnErr) {
-                const diag = classifySpawnError(spawnErr, details!.executable);
-                onDiagnostic?.(diag);
-                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${diag.message}\r\n`);
-                resolve(null);
-                return;
-            }
-            reservation.bind(child);
-
-            // Isolate stdout and stderr buffers so stderr output can never interleave mid-line
-            // with chunked `##VSCODE_BEHAVE_EVENT:` JSON events emitted on stdout.
-            let stdoutBuffer = '';
-            let stderrBuffer = '';
-            let settled = false;
-            let exited = false;
-            let terminationRequested = false;
-
-            const processLine = (rawLine: string, parseEvents: boolean, isTrailingAtClose: boolean = false) => {
-                if (settled) {
-                    return;
-                }
-                if (parseEvents && rawLine.startsWith('##VSCODE_BEHAVE_EVENT:')) {
-                    const eventJson = rawLine.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
-                    const snippet = eventJson.length > 160 ? `${eventJson.slice(0, 160)}...` : eventJson;
-                    try {
-                        const event = JSON.parse(eventJson);
-                        if (!event || typeof event !== 'object' || typeof event.event !== 'string' || !event.event.trim()) {
-                            const diag: ProcessFailureDiagnostic = {
-                                kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
-                                message: `Received malformed Behave event payload from runner: ${snippet || '<empty>'}`,
-                                rawDetail: eventJson
-                            };
-                            onDiagnostic?.(diag);
-                            onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
-                            return;
-                        }
-                        if (onEvent) {
-                            onEvent(event);
-                        }
-                    } catch (parseErr) {
-                        const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        const processLine = (rawLine: string, parseEvents: boolean, isTrailingAtClose: boolean = false) => {
+            if (parseEvents && rawLine.startsWith('##VSCODE_BEHAVE_EVENT:')) {
+                const eventJson = rawLine.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
+                const snippet = eventJson.length > 160 ? `${eventJson.slice(0, 160)}...` : eventJson;
+                try {
+                    const event = JSON.parse(eventJson);
+                    if (!event || typeof event !== 'object' || typeof event.event !== 'string' || !event.event.trim()) {
                         const diag: ProcessFailureDiagnostic = {
                             kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
-                            message: isTrailingAtClose
-                                ? `Behave event stream was truncated before completing a JSON event frame (${parseMsg}): ${snippet || '<empty>'}`
-                                : `Received malformed Behave JSON event frame (${parseMsg}): ${snippet || '<empty>'}`,
+                            message: `Received malformed Behave event payload from runner: ${snippet || '<empty>'}`,
                             rawDetail: eventJson
                         };
                         onDiagnostic?.(diag);
                         onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
+                        return;
                     }
-                } else {
-                    // Send to VS Code terminal replacing newlines with \r\n
-                    onOutput(rawLine.replace(/(?<!\r)\n/g, '\r\n'));
-                }
-            };
-
-            const handleStdout = (data: Buffer) => {
-                if (settled) {
-                    return;
-                }
-                stdoutBuffer += data.toString('utf8');
-                let newlineIndex: number;
-                while (!settled && (newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
-                    const outLine = stdoutBuffer.substring(0, newlineIndex + 1);
-                    stdoutBuffer = stdoutBuffer.substring(newlineIndex + 1);
-                    processLine(outLine, true);
-                }
-            };
-
-            const handleStderr = (data: Buffer) => {
-                if (settled) {
-                    return;
-                }
-                stderrBuffer += data.toString('utf8');
-                let newlineIndex: number;
-                while (!settled && (newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
-                    const outLine = stderrBuffer.substring(0, newlineIndex + 1);
-                    stderrBuffer = stderrBuffer.substring(newlineIndex + 1);
-                    processLine(outLine, false);
-                }
-            };
-
-            const terminateOnce = () => {
-                if (exited || terminationRequested) {
-                    return;
-                }
-                terminationRequested = true;
-                terminateOwnedProcessTree(child);
-            };
-
-            const handleClose = (code: number | null, signal?: NodeJS.Signals | null) => {
-                exited = true;
-                if (settled) {
-                    return;
-                }
-                if (!token.isCancellationRequested) {
-                    if (stdoutBuffer.length > 0) {
-                        processLine(stdoutBuffer, true, true);
-                        stdoutBuffer = '';
+                    if (onEvent) {
+                        onEvent(event);
                     }
-                    if (stderrBuffer.length > 0) {
-                        processLine(stderrBuffer, false, true);
-                        stderrBuffer = '';
-                    }
-                    if (code === null) {
-                        const diag: ProcessFailureDiagnostic = {
-                            kind: 'unexpected_exit',
-                            message: signal
-                                ? `Behave process terminated unexpectedly by signal ${signal}.`
-                                : 'Behave process terminated unexpectedly without an exit code.'
-                        };
-                        onDiagnostic?.(diag);
-                    }
-                }
-                settle(token.isCancellationRequested ? null : (code ?? null));
-            };
-
-            const handleError = (err: Error) => {
-                exited = true;
-                if (settled) {
-                    return;
-                }
-                const diag = classifySpawnError(err, details!.executable);
-                onDiagnostic?.(diag);
-                onOutput(`[Gherkin PowerTools] Failed to start Behave: ${diag.message}\r\n`);
-                settle(null);
-            };
-
-            child.stdout?.on('data', handleStdout);
-            child.stderr?.on('data', handleStderr);
-            child.on('close', handleClose);
-            child.on('error', handleError);
-
-            const settle = (code: number | null) => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                clearTimeout(timeout);
-                cancelDisposable.dispose();
-                child.stdout?.removeListener?.('data', handleStdout);
-                child.stderr?.removeListener?.('data', handleStderr);
-                child.removeListener?.('close', handleClose);
-                child.removeListener?.('error', handleError);
-                resolve(code);
-            };
-
-            // Respect cancellation idempotently: terminate owned process tree and detach immediately
-            const cancelDisposable = token.onCancellationRequested(() => {
-                terminateOnce();
-                settle(null);
-            });
-
-            // Safety timeout: 5 minutes
-            const timeout = setTimeout(() => {
-                if (!settled && !exited) {
+                } catch (parseErr) {
+                    const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
                     const diag: ProcessFailureDiagnostic = {
-                        kind: 'timeout',
-                        message: 'Behave execution timed out after 5 minutes and was terminated.'
+                        kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
+                        message: isTrailingAtClose
+                            ? `Behave event stream was truncated before completing a JSON event frame (${parseMsg}): ${snippet || '<empty>'}`
+                            : `Received malformed Behave JSON event frame (${parseMsg}): ${snippet || '<empty>'}`,
+                        rawDetail: eventJson
                     };
                     onDiagnostic?.(diag);
                     onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
                 }
-                terminateOnce();
-                settle(null);
-            }, 5 * 60 * 1000);
-
-            if (token.isCancellationRequested) {
-                terminateOnce();
-                settle(null);
+            } else {
+                // Send to VS Code terminal replacing newlines with \r\n
+                onOutput(rawLine.replace(/(?<!\r)\n/g, '\r\n'));
             }
+        };
+
+        const procResult = await runManagedPythonProcess({
+            executable: details.executable,
+            args: details.args,
+            cwd,
+            env,
+            frameworkLabel: 'Behave',
+            source: details.source,
+            token,
+            reservation,
+            ownsReservation: false,
+            onStdoutLine: (lineText, isTrailing) => processLine(lineText, true, isTrailing),
+            onStderrLine: (lineText, isTrailing) => processLine(lineText, false, isTrailing),
+            onOutput,
+            onDiagnostic
         });
+        return procResult.exitCode;
     } finally {
         if (ownsReservation) {
             reservation.release();

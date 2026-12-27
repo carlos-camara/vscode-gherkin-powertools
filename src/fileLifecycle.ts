@@ -74,6 +74,12 @@ export interface FileLifecycleDependencies {
     readonly executionStore?: {
         removeWorkspaceFolder(folderUri: vscode.Uri): void;
     };
+    readonly pytestBddDiscovery?: {
+        handleFilesRenamed(files: ReadonlyArray<{ readonly oldUri: vscode.Uri; readonly newUri: vscode.Uri }>): Promise<unknown>;
+        handleFilesDeleted(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
+        handleFilesCreated(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
+        removeWorkspaceFolder(folderUri: vscode.Uri): void;
+    };
     readonly eventBus: WorkspaceEventBus;
 }
 
@@ -174,6 +180,9 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
 
             // Phase 5: Update native TestController items atomically
             await this.deps.testController.applyFileRenames(oldRoots, targets.featureUris);
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesRenamed(batch);
+            }
 
             // Phase 6: Notify passive listeners (Linter re-lint, AntiPatterns, ImpactCodeLens)
             if (!this.disposed) {
@@ -214,6 +223,9 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
 
             // Phase 3: Atomically remove subtrees from WorkspaceGraph and re-resolve dependent steps
             await this.deps.workspaceGraph.removeSubtrees(batch, { stepDefinitionsChanged: stepsRemoved });
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesDeleted(batch);
+            }
 
             // Phase 4: Notify passive listeners (Linter re-lint, AntiPatterns, ImpactCodeLens)
             if (!this.disposed) {
@@ -238,6 +250,9 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             }
 
             const targets = await this.collectEligibleTargets(batch);
+            if (this.deps.pytestBddDiscovery && !this.disposed) {
+                await this.deps.pytestBddDiscovery.handleFilesCreated(batch);
+            }
             if (
                 this.disposed ||
                 (targets.featureUris.length === 0 &&
@@ -310,6 +325,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                 this.deps.linter.clearUnderRoot(folderUri);
                 this.deps.antiPatternDiagnostics.clearUnderRoot(folderUri);
                 this.deps.executionStore?.removeWorkspaceFolder(folderUri);
+                this.deps.pytestBddDiscovery?.removeWorkspaceFolder(folderUri);
             }
 
             await this.deps.workspaceGraph.removeSubtrees(batch, { stepDefinitionsChanged: stepsRemoved });
