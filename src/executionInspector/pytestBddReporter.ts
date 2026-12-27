@@ -8,6 +8,7 @@ import {
     NormalizedExecutionEvent,
     SourceLocationRef,
     TimingProvenance,
+    extractPytestNodeIdDisplayMeta,
     sanitizeExecutionError
 } from './core';
 import { redactSensitiveFailureText } from './analytics/grouping';
@@ -84,11 +85,24 @@ export interface PytestBddResolvedScenarioTarget {
     readonly featureId?: string;
     readonly featureName?: string;
     readonly featureUri?: string;
+    readonly ruleName?: string;
+    readonly outlineScenarioId?: string;
     readonly scenarioName?: string;
     readonly line?: number;
     readonly isOutlineExample?: boolean;
+    readonly exampleId?: string;
+    readonly exampleGroup?: string;
+    readonly exampleGroupIndex?: number;
+    readonly exampleGroupLine?: number;
+    readonly exampleRowIndex?: number;
     readonly exampleLabel?: string;
+    readonly exampleRowValues?: string;
+    readonly exampleColumns?: string[];
+    readonly exampleValues?: string[];
     readonly tags?: string[];
+    readonly runtimeNodeId?: string;
+    readonly customParameterId?: string;
+    readonly bindingName?: string;
 }
 
 export interface PytestBddNormalizerOptions {
@@ -842,6 +856,10 @@ export class PytestBddEventNormalizer {
         }
         tracker.started = true;
         tracker.startTs = ts;
+        const nodeMeta = extractPytestNodeIdDisplayMeta(tracker.nodeid);
+        const runtimeNodeId = tracker.resolved?.runtimeNodeId ?? tracker.nodeid;
+        const customParameterId = tracker.resolved?.customParameterId ?? nodeMeta.customParameterId;
+        const bindingName = tracker.resolved?.bindingName ?? nodeMeta.bindingName;
         return [
             {
                 type: 'scenario_started',
@@ -855,6 +873,8 @@ export class PytestBddEventNormalizer {
                 ...(tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath)
                     ? { featureUri: tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath) }
                     : {}),
+                ...(tracker.resolved?.ruleName ? { ruleName: tracker.resolved.ruleName } : {}),
+                ...(tracker.resolved?.outlineScenarioId ? { outlineScenarioId: tracker.resolved.outlineScenarioId } : {}),
                 ...(tracker.resolved?.scenarioName ?? tracker.scenarioName
                     ? { scenarioName: tracker.resolved?.scenarioName ?? tracker.scenarioName }
                     : {}),
@@ -864,10 +884,27 @@ export class PytestBddEventNormalizer {
                 ...(tracker.resolved?.isOutlineExample !== undefined
                     ? { isOutlineExample: tracker.resolved.isOutlineExample }
                     : {}),
+                ...(tracker.resolved?.exampleId ? { exampleId: tracker.resolved.exampleId } : {}),
+                ...(tracker.resolved?.exampleGroup ? { exampleGroup: tracker.resolved.exampleGroup } : {}),
+                ...(tracker.resolved?.exampleGroupIndex !== undefined
+                    ? { exampleGroupIndex: tracker.resolved.exampleGroupIndex }
+                    : {}),
+                ...(tracker.resolved?.exampleGroupLine !== undefined
+                    ? { exampleGroupLine: tracker.resolved.exampleGroupLine }
+                    : {}),
+                ...(tracker.resolved?.exampleRowIndex !== undefined
+                    ? { exampleRowIndex: tracker.resolved.exampleRowIndex }
+                    : {}),
                 ...(tracker.resolved?.exampleLabel ? { exampleLabel: tracker.resolved.exampleLabel } : {}),
+                ...(tracker.resolved?.exampleRowValues ? { exampleRowValues: tracker.resolved.exampleRowValues } : {}),
+                ...(tracker.resolved?.exampleColumns ? { exampleColumns: [...tracker.resolved.exampleColumns] } : {}),
+                ...(tracker.resolved?.exampleValues ? { exampleValues: [...tracker.resolved.exampleValues] } : {}),
                 ...(tracker.resolved?.tags ?? tracker.tags
                     ? { tags: tracker.resolved?.tags ?? tracker.tags }
                     : {}),
+                runtimeNodeId,
+                ...(customParameterId ? { customParameterId } : {}),
+                ...(bindingName ? { bindingName } : {}),
                 timestamp: ts
             }
         ];

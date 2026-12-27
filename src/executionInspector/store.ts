@@ -287,9 +287,16 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return; // Duplicate enqueue ignored
                 }
                 if (event.scenario.testItemId && itemIdMap.has(event.scenario.testItemId)) {
-                    // Alias alternate ID to existing leaf entry so outline rows / scenarios are counted once
-                    scenarioMap.set(event.scenario.id, itemIdMap.get(event.scenario.testItemId)!);
-                    return;
+                    const existingByItem = itemIdMap.get(event.scenario.testItemId)!;
+                    if (
+                        !event.scenario.runtimeNodeId ||
+                        !existingByItem.runtimeNodeId ||
+                        existingByItem.runtimeNodeId === event.scenario.runtimeNodeId
+                    ) {
+                        // Alias alternate ID to existing leaf entry so outline rows / scenarios are counted once
+                        scenarioMap.set(event.scenario.id, existingByItem);
+                        return;
+                    }
                 }
                 const scenario: ScenarioExecution = {
                     id: event.scenario.id,
@@ -315,6 +322,9 @@ export class ExecutionResultStore implements vscode.Disposable {
                     isOutlineExample: event.scenario.isOutlineExample,
                     tags: event.scenario.tags ? Object.freeze([...event.scenario.tags]) as string[] : undefined,
                     line: event.scenario.line,
+                    ...(event.scenario.runtimeNodeId ? { runtimeNodeId: event.scenario.runtimeNodeId } : {}),
+                    ...(event.scenario.customParameterId ? { customParameterId: event.scenario.customParameterId } : {}),
+                    ...(event.scenario.bindingName ? { bindingName: event.scenario.bindingName } : {}),
                     ...(event.scenario.executionIdentity
                         ? { executionIdentity: freezeHistoricalIdentitySnapshot(event.scenario.executionIdentity) }
                         : {}),
@@ -374,8 +384,20 @@ export class ExecutionResultStore implements vscode.Disposable {
                     isOutlineExample: Boolean(event.isOutlineExample),
                     tags: event.tags,
                     line: event.line,
+                    runtimeNodeId: event.runtimeNodeId,
+                    customParameterId: event.customParameterId,
+                    bindingName: event.bindingName,
                     executionIdentity: event.executionIdentity
                 });
+                if (event.runtimeNodeId && !scenario.runtimeNodeId) {
+                    scenario.runtimeNodeId = event.runtimeNodeId;
+                }
+                if (event.customParameterId && !scenario.customParameterId) {
+                    scenario.customParameterId = event.customParameterId;
+                }
+                if (event.bindingName && !scenario.bindingName) {
+                    scenario.bindingName = event.bindingName;
+                }
                 if (event.executionIdentity && !scenario.executionIdentity) {
                     (scenario as { executionIdentity?: HistoricalExecutionIdentitySnapshot }).executionIdentity =
                         freezeHistoricalIdentitySnapshot(event.executionIdentity);
@@ -1619,6 +1641,9 @@ export class ExecutionResultStore implements vscode.Disposable {
             isOutlineExample: boolean;
             tags?: string[];
             line?: number;
+            runtimeNodeId?: string;
+            customParameterId?: string;
+            bindingName?: string;
             executionIdentity?: HistoricalExecutionIdentitySnapshot;
         }
     ): ScenarioExecution {
@@ -1630,7 +1655,10 @@ export class ExecutionResultStore implements vscode.Disposable {
         }
         if (seed.testItemId) {
             const byItemId = itemIdMap.get(seed.testItemId);
-            if (byItemId) {
+            if (
+                byItemId &&
+                (!seed.runtimeNodeId || !byItemId.runtimeNodeId || byItemId.runtimeNodeId === seed.runtimeNodeId)
+            ) {
                 scenarioMap.set(seed.id, byItemId);
                 return byItemId;
             }
@@ -1657,6 +1685,9 @@ export class ExecutionResultStore implements vscode.Disposable {
             exampleColumns: seed.exampleColumns ? Object.freeze([...seed.exampleColumns]) as string[] : undefined,
             exampleValues: seed.exampleValues ? Object.freeze([...seed.exampleValues]) as string[] : undefined,
             isOutlineExample: seed.isOutlineExample,
+            ...(seed.runtimeNodeId ? { runtimeNodeId: seed.runtimeNodeId } : {}),
+            ...(seed.customParameterId ? { customParameterId: seed.customParameterId } : {}),
+            ...(seed.bindingName ? { bindingName: seed.bindingName } : {}),
             tags: seed.tags ? Object.freeze([...seed.tags]) as string[] : undefined,
             line: seed.line,
             ...(seed.executionIdentity

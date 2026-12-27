@@ -26,6 +26,7 @@ import {
     NormalizedExecutionEvent,
     SourceFileSnapshot,
     SourceLocationRef,
+    extractPytestNodeIdDisplayMeta,
     isFailureStatus,
     stripAnsi
 } from './executionInspector/models';
@@ -75,7 +76,7 @@ function isTestItemKind(
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
-    const match = id.match(/#scenario:(\d+)(?:#|$)/);
+    const match = id.match(/#scenario:(\d+)(?:#|::|$)/);
     return match ? parseInt(match[1], 10) : undefined;
 }
 
@@ -2427,6 +2428,54 @@ export class GherkinTestController {
                 const invocationRunId = `run-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
                 const runId = store ? invocationRunId : undefined;
                 const leafItems = store ? this.collectExecutableLeafItems(batchItems) : [];
+                const expectedInvocationsByLeafId = new Map<string, number>();
+                const invocationIdsByLeafId = new Map<string, string[]>();
+                const excludedPytestNodeIdSet = new Set<string>();
+                for (const exTarget of excludedPytestTargets) {
+                    for (const nid of exTarget.collectedNodeIds) {
+                        excludedPytestNodeIdSet.add(nid);
+                    }
+                }
+                const enqueuedDescriptors: ExecutionScenarioDescriptor[] = [];
+                for (const leaf of leafItems) {
+                    const baseDesc = this.describeExecutableItem(leaf);
+                    if (adapter.frameworkKey === 'pytest-bdd') {
+                        const leafMeta = this.getTestItemFrameworkMetadata(leaf);
+                        const leafNodeIds = (leafMeta?.collectedNodeIds ?? []).filter(
+                            nid => !excludedPytestNodeIdSet.has(nid)
+                        );
+                        if (leafNodeIds.length > 1) {
+                            expectedInvocationsByLeafId.set(leaf.id, leafNodeIds.length);
+                            const invIds: string[] = [];
+                            for (const nid of leafNodeIds) {
+                                const invId = `${leaf.id}::node:${nid}`;
+                                invIds.push(invId);
+                                const dispMeta = extractPytestNodeIdDisplayMeta(nid);
+                                enqueuedDescriptors.push({
+                                    ...baseDesc,
+                                    id: invId,
+                                    runtimeNodeId: nid,
+                                    ...dispMeta
+                                });
+                            }
+                            invocationIdsByLeafId.set(leaf.id, invIds);
+                            continue;
+                        }
+                        if (leafNodeIds.length === 1) {
+                            const nid = leafNodeIds[0];
+                            const dispMeta = extractPytestNodeIdDisplayMeta(nid);
+                            enqueuedDescriptors.push({
+                                ...baseDesc,
+                                runtimeNodeId: nid,
+                                ...dispMeta
+                            });
+                            continue;
+                        }
+                    }
+                    enqueuedDescriptors.push(baseDesc);
+                }
+                const completedInvocationsByLeafId = new Map<string, { passed: number; skipped: number; total: number }>();
+                const completedInvocationIds = new Set<string>();
                 let runFinalized = false;
                 const featureProcessErrors: string[] = [];
 
@@ -2529,7 +2578,7 @@ export class GherkinTestController {
                         mode,
                         projectName: folder?.name,
                         selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
-                        selectedCount: leafItems.length,
+                        selectedCount: enqueuedDescriptors.length,
                         additionalArgs: firstItemArgs
                     });
                     const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
@@ -2567,15 +2616,15 @@ export class GherkinTestController {
                         },
                         fingerprint,
                         sourceSnapshots: Object.keys(sourceSnapshots).length > 0 ? sourceSnapshots : undefined,
-                        totalSelected: leafItems.length,
+                        totalSelected: enqueuedDescriptors.length,
                         timestamp: Date.now()
                     });
 
-                    for (const leaf of leafItems) {
+                    for (const desc of enqueuedDescriptors) {
                         store.applyEvent({
                             type: 'scenario_enqueued',
                             runId,
-                            scenario: this.describeExecutableItem(leaf)
+                            scenario: desc
                         });
                     }
 
@@ -2693,16 +2742,24 @@ export class GherkinTestController {
                                 evLine?: number,
                                 evName?: string
                             ): vscode.TestItem | undefined => {
-                                if (currentScenarioItem && (currentScenarioItem.id === scenarioId || (testItemId && currentScenarioItem.id === testItemId))) {
+                                const baseScenarioId = scenarioId.includes('::node:')
+                                    ? scenarioId.slice(0, scenarioId.indexOf('::node:'))
+                                    : scenarioId;
+                                if (
+                                    currentScenarioItem &&
+                                    (currentScenarioItem.id === scenarioId ||
+                                        currentScenarioItem.id === baseScenarioId ||
+                                        (testItemId && currentScenarioItem.id === testItemId))
+                                ) {
                                     return currentScenarioItem;
                                 }
                                 if (testItemId) {
                                     const byTestId = findItemByIdRecursive(item, testItemId);
                                     if (byTestId) return byTestId;
                                 }
-                                const byScenarioId = findItemByIdRecursive(item, scenarioId);
+                                const byScenarioId = findItemByIdRecursive(item, baseScenarioId);
                                 if (byScenarioId) return byScenarioId;
-                                const lineFromId = evLine ?? extractLineFromId(scenarioId);
+                                const lineFromId = evLine ?? extractLineFromId(baseScenarioId);
                                 if (lineFromId !== undefined) {
                                     const byLine = findItemByLine(item, lineFromId);
                                     if (byLine) return byLine;
@@ -2816,6 +2873,8 @@ export class GherkinTestController {
                                         }
                                         return;
                                     }
+                                    completedInvocationIds.add(nEvent.scenarioId);
+                                    const expectedForLeaf = expectedInvocationsByLeafId.get(targetScenarioItem.id) ?? 1;
                                     processedItems.add(targetScenarioItem);
 
                                     const effectiveDurationMs =
@@ -2862,6 +2921,36 @@ export class GherkinTestController {
                                             finalizeNativeItem(targetScenarioItem, 'failed', [], effectiveDurationMs);
                                         } else {
                                             finalizeNativeItem(targetScenarioItem, 'failed', msg, effectiveDurationMs);
+                                        }
+                                    } else if (expectedForLeaf > 1) {
+                                        // Multi-invocation leaf (duplicate bindings or parametrized fixtures):
+                                        // never aggregate partial passing variants as a pass until ALL invocations complete.
+                                        let acc = completedInvocationsByLeafId.get(targetScenarioItem.id);
+                                        if (!acc) {
+                                            acc = { passed: 0, skipped: 0, total: 0 };
+                                            completedInvocationsByLeafId.set(targetScenarioItem.id, acc);
+                                        }
+                                        acc.total++;
+                                        if (nEvent.status === 'passed') {
+                                            acc.passed++;
+                                        } else if (
+                                            nEvent.status === 'skipped' ||
+                                            nEvent.status === 'not_executed' ||
+                                            nEvent.status === 'cancelled'
+                                        ) {
+                                            acc.skipped++;
+                                        }
+                                        if (acc.total >= expectedForLeaf) {
+                                            if (acc.passed > 0 && acc.passed + acc.skipped === acc.total) {
+                                                finalizeNativeItem(targetScenarioItem, 'passed', undefined, effectiveDurationMs);
+                                            } else if (acc.skipped === acc.total) {
+                                                finalizeNativeItem(targetScenarioItem, 'skipped');
+                                            } else {
+                                                const unknownMsg = new vscode.TestMessage(
+                                                    `${adapter.displayName} reported unknown scenario status. Outcome could not be confirmed.`
+                                                );
+                                                finalizeNativeItem(targetScenarioItem, 'errored', unknownMsg);
+                                            }
                                         }
                                     } else if (nEvent.status === 'passed') {
                                         finalizeNativeItem(targetScenarioItem, 'passed', undefined, effectiveDurationMs);
@@ -2911,7 +3000,18 @@ export class GherkinTestController {
                                 runtimeNodeId: string
                             ): ExecutionScenarioDescriptor | undefined => {
                                 const matched = findLeafByCollectedNodeId(item, runtimeNodeId);
-                                return matched ? this.describeExecutableItem(matched) : undefined;
+                                if (!matched) {
+                                    return undefined;
+                                }
+                                const baseDesc = this.describeExecutableItem(matched);
+                                const dispMeta = extractPytestNodeIdDisplayMeta(runtimeNodeId);
+                                const expectedForLeaf = expectedInvocationsByLeafId.get(matched.id) ?? 1;
+                                return {
+                                    ...baseDesc,
+                                    ...(expectedForLeaf > 1 ? { id: `${matched.id}::node:${runtimeNodeId}` } : {}),
+                                    runtimeNodeId,
+                                    ...dispMeta
+                                };
                             };
                             const targetProjectRootUri = itemFwMeta?.projectRootCanonicalUri
                                 ? vscode.Uri.parse(itemFwMeta.projectRootCanonicalUri)
@@ -3105,6 +3205,8 @@ export class GherkinTestController {
                             }
 
                             const targetLeaves = this.collectExecutableLeafItems([item]);
+                            const targetIdsForLeaf = (leafId: string): readonly string[] =>
+                                invocationIdsByLeafId.get(leafId) ?? [leafId];
 
                             // 3. Process failed before executing any scenarios, or exited 0 with zero execution events.
                             if ((exitCode !== 0 || exitCode === null || itemDiagnostics.length > 0) && processedItems.size === 0) {
@@ -3125,17 +3227,19 @@ export class GherkinTestController {
                                 if (store && runId) {
                                     const nowTs = Date.now();
                                     for (const leaf of targetLeaves) {
-                                        store.applyEvent({
-                                            type: 'scenario_finished',
-                                            runId,
-                                            scenarioId: leaf.id,
-                                            status: 'errored',
-                                            endTime: nowTs,
-                                            error: {
-                                                message: errMessage,
-                                                isHookOrProcessError: true
-                                            }
-                                        });
+                                        for (const targetScenarioId of targetIdsForLeaf(leaf.id)) {
+                                            store.applyEvent({
+                                                type: 'scenario_finished',
+                                                runId,
+                                                scenarioId: targetScenarioId,
+                                                status: 'errored',
+                                                endTime: nowTs,
+                                                error: {
+                                                    message: errMessage,
+                                                    isHookOrProcessError: true
+                                                }
+                                            });
+                                        }
                                     }
                                     if (batchItems.length === 1) {
                                         finalizeRun('errored', errMessage);
@@ -3166,13 +3270,15 @@ export class GherkinTestController {
                                 if (store && runId) {
                                     const nowTs = Date.now();
                                     for (const leaf of targetLeaves) {
-                                        store.applyEvent({
-                                            type: 'scenario_finished',
-                                            runId,
-                                            scenarioId: leaf.id,
-                                            status: 'unknown',
-                                            endTime: nowTs
-                                        });
+                                        for (const targetScenarioId of targetIdsForLeaf(leaf.id)) {
+                                            store.applyEvent({
+                                                type: 'scenario_finished',
+                                                runId,
+                                                scenarioId: targetScenarioId,
+                                                status: 'unknown',
+                                                endTime: nowTs
+                                            });
+                                        }
                                     }
                                 }
                                 featureProcessErrors.push(errMessage);
@@ -3186,7 +3292,26 @@ export class GherkinTestController {
                                         }
                                     });
                                     if (realChildren.length === 0) {
-                                        if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
+                                        const leafInvIds = invocationIdsByLeafId.get(node.id);
+                                        if (leafInvIds && leafInvIds.length > 1) {
+                                            const unreachedInvIds = leafInvIds.filter(id => !completedInvocationIds.has(id));
+                                            if (store && runId && unreachedInvIds.length > 0) {
+                                                const nowTs = Date.now();
+                                                for (const invId of unreachedInvIds) {
+                                                    store.applyEvent({
+                                                        type: 'scenario_finished',
+                                                        runId,
+                                                        scenarioId: invId,
+                                                        status: 'not_executed',
+                                                        endTime: nowTs
+                                                    });
+                                                }
+                                            }
+                                            if (!finalizedNativeItems.has(node.id)) {
+                                                const acc = completedInvocationsByLeafId.get(node.id);
+                                                finalizeNativeItem(node, acc && acc.passed > 0 ? 'errored' : 'skipped');
+                                            }
+                                        } else if (!processedItems.has(node) && !finalizedNativeItems.has(node.id)) {
                                             finalizeNativeItem(node, 'skipped');
                                             if (store && runId && node.id.includes('#scenario:')) {
                                                 store.applyEvent({

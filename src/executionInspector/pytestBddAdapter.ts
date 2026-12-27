@@ -347,11 +347,24 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     featureId: exact.featureId,
                     featureName: exact.featureName,
                     featureUri: exact.featureUri,
+                    ruleName: exact.ruleName,
+                    outlineScenarioId: exact.scenarioId,
                     scenarioName: exact.scenarioName,
                     line: exact.line,
                     isOutlineExample: exact.isOutlineExample,
+                    exampleId: exact.exampleId,
+                    exampleGroup: exact.exampleGroup,
+                    exampleGroupIndex: exact.exampleGroupIndex,
+                    exampleGroupLine: exact.exampleGroupLine,
+                    exampleRowIndex: exact.exampleRowIndex,
                     exampleLabel: exact.exampleLabel,
-                    tags: exact.tags
+                    exampleRowValues: exact.exampleRowValues,
+                    exampleColumns: exact.exampleColumns,
+                    exampleValues: exact.exampleValues,
+                    tags: exact.tags,
+                    runtimeNodeId: exact.runtimeNodeId ?? nodeid,
+                    customParameterId: exact.customParameterId,
+                    bindingName: exact.bindingName
                 };
             }
         });
