@@ -69,6 +69,15 @@ import {
     findPytestBddFixtureReferences,
     inspectPositionInPythonModule
 } from './pytestBddFixtures';
+import {
+    PytestBddPlannedTextEdit,
+    PytestBddStepGenerationPlan,
+    PytestBddStepGenerationRequest,
+    planPytestBddStepGeneration,
+    planPytestBddStepRename,
+    preparePytestBddStepRename,
+    resolvePytestBddGenerationDestination
+} from './pytestBddRefactoring';
 
 /**
  * Shared VS Code editor intelligence coordinator for `pytest-bdd` workspaces.
@@ -135,6 +144,8 @@ export interface PytestBddProjectIntelligenceSnapshot {
     readonly fixtureIndex: PytestBddFixtureIntelligenceIndex;
     readonly projectDescriptor: FrameworkProjectDescriptor;
     readonly featureAstByCanonicalUri: ReadonlyMap<string, GherkinDocument>;
+    readonly featureSourcesByCanonicalUri: ReadonlyMap<string, string>;
+    readonly moduleSourcesByCanonicalUri: ReadonlyMap<string, string>;
     readonly featureUriByCanonicalUri: ReadonlyMap<string, vscode.Uri>;
     readonly moduleUriByCanonicalUri: ReadonlyMap<string, vscode.Uri>;
     readonly hasPytestBddEvidence: boolean;
@@ -794,6 +805,8 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     explicitFramework: explicitFramework === 'auto' ? undefined : explicitFramework
                 }),
                 featureAstByCanonicalUri: new Map(),
+                featureSourcesByCanonicalUri: new Map(),
+                moduleSourcesByCanonicalUri: new Map(),
                 featureUriByCanonicalUri: new Map(),
                 moduleUriByCanonicalUri: new Map(),
                 hasPytestBddEvidence: false,
@@ -806,6 +819,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const features: PytestBddFeatureInput[] = [];
         const modules: PytestBddModuleInput[] = [];
         const featureAstByCanonicalUri = new Map<string, GherkinDocument>();
+        const featureSourcesByCanonicalUri = new Map<string, string>();
         const featureUriByCanonicalUri = new Map<string, vscode.Uri>();
         const moduleUriByCanonicalUri = new Map<string, vscode.Uri>();
 
@@ -844,8 +858,11 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 let scenarios: readonly ExtractedFeatureScenarioIdentities[] = [];
                 if (parsed.document) {
                     featureAstByCanonicalUri.set(canonical, parsed.document);
+                    featureAstByCanonicalUri.set(canonicalizeResourceUri(canonical), parsed.document);
                     scenarios = extractFeatureIdentitiesFromGherkinDocument(canonical, parsed.document);
                 }
+                featureSourcesByCanonicalUri.set(canonical, text);
+                featureSourcesByCanonicalUri.set(canonicalizeResourceUri(canonical), text);
                 featureUriByCanonicalUri.set(canonical, fileUri);
                 featureUriByCanonicalUri.set(canonicalizeResourceUri(canonical), fileUri);
                 features.push({
@@ -900,6 +917,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const moduleSourcesByCanonical = new Map<string, string>();
         for (const m of modules) {
             moduleSourcesByCanonical.set(m.uri, m.source);
+            moduleSourcesByCanonical.set(canonicalizeResourceUri(m.uri), m.source);
         }
         const fixtureIndex = buildPytestBddFixtureIntelligenceIndex(
             visibilityIndex,
@@ -938,6 +956,8 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             fixtureIndex,
             projectDescriptor,
             featureAstByCanonicalUri,
+            featureSourcesByCanonicalUri,
+            moduleSourcesByCanonicalUri: moduleSourcesByCanonical,
             featureUriByCanonicalUri,
             moduleUriByCanonicalUri,
             hasPytestBddEvidence,
@@ -2036,7 +2056,8 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             rawSteps: readonly Step[],
             scopes: readonly PytestBddModuleVisibilityScope[],
             bindings: readonly PytestBddResolvedScenarioBinding[],
-            scenarioNode?: any
+            scenarioNode?: any,
+            scenarioMeta?: { readonly name: string; readonly ordinal: number }
         ) => {
             const effSteps = resolveEffectiveGherkinStepKeywords(
                 rawSteps.map(s => ({ keyword: s.keyword, text: s.text, keywordType: s.keywordType }))
@@ -2060,7 +2081,26 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
             }
 
-            const primaryBinding = bindings[0];
+            const destination = resolvePytestBddGenerationDestination(
+                snapshot.bindingGraph,
+                snapshot.visibilityIndex,
+                featureCanonical,
+                scenarioMeta
+                    ? { scenarioName: scenarioMeta.name, scenarioOrdinal: scenarioMeta.ordinal }
+                    : undefined
+            );
+            const targetDestination =
+                destination.status === 'resolved'
+                    ? {
+                          targetModuleUri: destination.target.canonicalUri,
+                          targetModuleRelativePath: destination.target.relativePath
+                      }
+                    : bindings[0]
+                      ? {
+                            targetModuleUri: bindings[0].moduleCanonicalUri,
+                            targetModuleRelativePath: bindings[0].moduleRelativePath
+                        }
+                      : undefined;
 
             for (let idx = 0; idx < rawSteps.length; idx++) {
                 if (isStale?.()) {
@@ -2187,12 +2227,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                             stepText,
                             stepKeyword: keyword,
                             effectiveKeyword: eff.effectiveKeyword,
-                            ...(primaryBinding
-                                ? {
-                                      targetModuleUri: primaryBinding.moduleCanonicalUri,
-                                      targetModuleRelativePath: primaryBinding.moduleRelativePath
-                                  }
-                                : {}),
+                            ...(targetDestination ?? {}),
                             ...(matchingOtherTypes.length > 0 ? { suggestedStepTypes: matchingOtherTypes } : {})
                         }
                     );
@@ -2256,7 +2291,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             }
 
             const scScopes = Array.from(new Set(scBindings.map(b => b.moduleCanonicalUri))).map(getScope);
-            evaluateStepsInScopes(sc.steps ?? [], scScopes, scBindings, sc);
+            evaluateStepsInScopes(sc.steps ?? [], scScopes, scBindings, sc, { name, ordinal: ord });
         };
 
         for (const child of gherkinDocument.feature.children ?? []) {
@@ -2292,8 +2327,11 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     public resolveModuleUriFromCanonical(
         canonicalUri: string
     ): vscode.Uri | undefined {
+        const normalized = canonicalizeResourceUri(canonicalUri);
         for (const snap of this.snapshotsByRoot.values()) {
-            const found = snap.moduleUriByCanonicalUri.get(canonicalUri);
+            const found =
+                snap.moduleUriByCanonicalUri.get(canonicalUri) ??
+                snap.moduleUriByCanonicalUri.get(normalized);
             if (found) {
                 return found;
             }
@@ -2306,7 +2344,245 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     }
 
     /**
+     * Resolves cached/open Python source for `canonicalUri` from active open buffers
+     * first, then cached project snapshots.
+     */
+    public getModuleSourceForCanonical(canonicalUri: string): string | undefined {
+        const targetUri = this.resolveModuleUriFromCanonical(canonicalUri);
+        if (targetUri) {
+            const openDoc = vscode.workspace.textDocuments.find(
+                d => !d.isClosed && d.uri.toString() === targetUri.toString()
+            );
+            if (openDoc) {
+                return openDoc.getText();
+            }
+        }
+        const normalized = canonicalizeResourceUri(canonicalUri);
+        for (const snap of this.snapshotsByRoot.values()) {
+            const found =
+                snap.moduleSourcesByCanonicalUri.get(canonicalUri) ??
+                snap.moduleSourcesByCanonicalUri.get(normalized);
+            if (found !== undefined) {
+                return found;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Resolves a binding-aware destination and plans style-preserving, import-merging
+     * `pytest-bdd` step generation edits as a `vscode.WorkspaceEdit`.
+     */
+    public buildStepGenerationWorkspaceEdit(options: {
+        readonly steps: readonly PytestBddStepGenerationRequest[];
+        readonly targetModuleCanonicalUri: string;
+        readonly targetModuleRelativePath?: string;
+        readonly needsConfirmation?: boolean;
+    }): {
+        readonly edit: vscode.WorkspaceEdit;
+        readonly plan: PytestBddStepGenerationPlan;
+    } | undefined {
+        const targetUri = this.resolveModuleUriFromCanonical(options.targetModuleCanonicalUri);
+        if (!targetUri) {
+            return undefined;
+        }
+
+        let targetSource = this.getModuleSourceForCanonical(options.targetModuleCanonicalUri);
+        if (targetSource === undefined) {
+            try {
+                if (targetUri.scheme === 'file' && fs.existsSync(targetUri.fsPath)) {
+                    targetSource = fs.readFileSync(targetUri.fsPath, 'utf8');
+                }
+            } catch {
+                // Fall back to empty source if unreadable
+            }
+        }
+        targetSource = targetSource ?? '';
+
+        const normalizedTarget = canonicalizeResourceUri(options.targetModuleCanonicalUri);
+        let existingScope: PytestBddModuleVisibilityScope | undefined;
+        for (const snap of this.snapshotsByRoot.values()) {
+            if (
+                snap.visibilityIndex.modulesByUri[options.targetModuleCanonicalUri] ||
+                snap.visibilityIndex.modulesByUri[normalizedTarget]
+            ) {
+                existingScope = resolveModuleVisibilityScope(
+                    snap.visibilityIndex,
+                    options.targetModuleCanonicalUri
+                );
+                break;
+            }
+        }
+
+        const plan = planPytestBddStepGeneration({
+            steps: options.steps,
+            targetModuleCanonicalUri: options.targetModuleCanonicalUri,
+            targetModuleRelativePath: options.targetModuleRelativePath,
+            targetModuleSource: targetSource,
+            existingScope,
+            needsConfirmation: options.needsConfirmation ?? false
+        });
+
+        if (!plan.ok || plan.edits.length === 0) {
+            return undefined;
+        }
+
+        const edit = new vscode.WorkspaceEdit();
+        for (const planned of plan.edits) {
+            const metadata: vscode.WorkspaceEditEntryMetadata = {
+                needsConfirmation: planned.needsConfirmation,
+                label: planned.label
+            };
+            edit.replace(targetUri, spanToVsCodeRange(planned.range), planned.newText, metadata);
+        }
+
+        return { edit, plan };
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Safe Step Rename Routing (both `.feature` and `.py`)
+    // -----------------------------------------------------------------------
+
+    private buildRenameWorkspaceContext(
+        document: vscode.TextDocument,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ) {
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const normCanonical = canonicalizeResourceUri(canonical);
+        const featureSources = new Map(snapshot.featureSourcesByCanonicalUri);
+        const moduleSources = new Map(snapshot.moduleSourcesByCanonicalUri);
+
+        if (typeof document.getText === 'function') {
+            const liveText = document.getText();
+            if (isPythonResourceUri(document.uri) || document.languageId === 'python') {
+                moduleSources.set(canonical, liveText);
+                moduleSources.set(normCanonical, liveText);
+            } else {
+                featureSources.set(canonical, liveText);
+                featureSources.set(normCanonical, liveText);
+            }
+        }
+
+        return {
+            bindingGraph: snapshot.bindingGraph,
+            visibilityIndex: snapshot.visibilityIndex,
+            featureAstByCanonicalUri: snapshot.featureAstByCanonicalUri,
+            featureSourcesByCanonicalUri: featureSources,
+            moduleSourcesByCanonicalUri: moduleSources,
+            isCancelled: () => Boolean(token?.isCancellationRequested)
+        };
+    }
+
+    public async prepareRename(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken
+    ): Promise<{ range: vscode.Range; placeholder: string } | undefined> {
+        if (token?.isCancellationRequested || document.isClosed) {
+            return undefined;
+        }
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const isPython = isPythonResourceUri(document.uri) || document.languageId === 'python';
+        const ctx = this.buildRenameWorkspaceContext(document, snapshot, token);
+        const prepared = preparePytestBddStepRename(
+            ctx,
+            canonical,
+            isPython ? 'python' : 'feature',
+            position.line,
+            position.character
+        );
+        if (!prepared.ok) {
+            if (prepared.code === 'cancelled') {
+                return undefined;
+            }
+            throw new Error(prepared.message);
+        }
+        return {
+            range: spanToVsCodeRange(prepared.range),
+            placeholder: prepared.placeholder
+        };
+    }
+
+    public async provideRenameEdits(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        newName: string,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        token?: vscode.CancellationToken,
+        options?: { readonly requirePreviewConfirmation?: boolean }
+    ): Promise<vscode.WorkspaceEdit | undefined> {
+        if (token?.isCancellationRequested || document.isClosed || !vscode.workspace.isTrusted) {
+            return undefined;
+        }
+        const initialVersion = document.version;
+        const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
+        const isPython = isPythonResourceUri(document.uri) || document.languageId === 'python';
+        const ctx = this.buildRenameWorkspaceContext(document, snapshot, token);
+        const plan = planPytestBddStepRename(
+            ctx,
+            canonical,
+            isPython ? 'python' : 'feature',
+            position.line,
+            position.character,
+            newName,
+            options
+        );
+
+        if (
+            token?.isCancellationRequested ||
+            document.isClosed ||
+            (initialVersion !== undefined && document.version !== initialVersion)
+        ) {
+            return undefined;
+        }
+
+        if (!plan.ok) {
+            if (plan.code !== 'cancelled') {
+                vscode.window.showWarningMessage(plan.message);
+            }
+            return undefined;
+        }
+
+        if (plan.noOp || plan.edits.length === 0) {
+            return undefined;
+        }
+
+        const edit = new vscode.WorkspaceEdit();
+        for (const planned of plan.edits) {
+            const targetUri = this.resolveTargetUriFromSnapshot(planned, snapshot, document.uri);
+            const metadata: vscode.WorkspaceEditEntryMetadata = {
+                needsConfirmation: planned.needsConfirmation,
+                label: planned.label
+            };
+            edit.replace(targetUri, spanToVsCodeRange(planned.range), planned.newText, metadata);
+        }
+
+        return edit;
+    }
+
+    private resolveTargetUriFromSnapshot(
+        planned: PytestBddPlannedTextEdit,
+        snapshot: PytestBddProjectIntelligenceSnapshot,
+        fallbackUri: vscode.Uri
+    ): vscode.Uri {
+        const raw = planned.fileCanonicalUri;
+        const norm = canonicalizeResourceUri(raw);
+        return (
+            snapshot.moduleUriByCanonicalUri.get(raw) ??
+            snapshot.moduleUriByCanonicalUri.get(norm) ??
+            snapshot.featureUriByCanonicalUri.get(raw) ??
+            snapshot.featureUriByCanonicalUri.get(norm) ??
+            (canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(fallbackUri)) === norm
+                ? fallbackUri
+                : vscode.Uri.parse(raw))
+        );
+    }
+
+    /**
      * Helper to verify `matchPytestBddStep` parity directly for diagnostics/tests.
      */
     public static matchCompiledDefinition = matchPytestBddStep;
+    public static resolveGenerationDestination = resolvePytestBddGenerationDestination;
 }

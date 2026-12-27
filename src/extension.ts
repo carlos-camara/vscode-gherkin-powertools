@@ -326,7 +326,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
 
         // 4. Action Services & Command Modules
         const refactoringService = new StepRefactoringService(workspaceGraph, symbolCache);
-        const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph);
+        const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph, pytestBddEditor);
         const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache, pytestBddEditor);
         const impactCodeLensProvider = new ImpactCodeLensProvider(workspaceGraph);
         const formatter = new GherkinFormattingEditProvider(configService);
