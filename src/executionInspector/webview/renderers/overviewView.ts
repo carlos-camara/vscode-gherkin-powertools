@@ -96,6 +96,13 @@ export function getOverviewViewScript(): string {
             if (delta && delta.fixedScenarioIds.length > 0) {
                 pills.push('<span class="meta-pill delta-good" title="Failed in Run #' + delta.previousSequenceNumber + ' and passed here (among ' + delta.passRateDenominator + ' common evaluated)">' + svgIcon('check', 11) + ' ' + delta.fixedScenarioIds.length + ' Fixed</span>');
             }
+            if (delta && delta.xfailScenarioIds && delta.xfailScenarioIds.length > 0) {
+                pills.push('<span class="meta-pill" title="Expected failures (xfail) unchanged from Run #' + delta.previousSequenceNumber + '">' + delta.xfailScenarioIds.length + ' xfail</span>');
+            }
+            if (delta && delta.outcomeTransitions && delta.outcomeTransitions.length > 0) {
+                const label = delta.isCrossFramework ? 'Parity diff' : 'Outcome change';
+                pills.push('<span class="meta-pill delta-warn" title="Explicit outcome or annotation changes vs Run #' + delta.previousSequenceNumber + '">' + delta.outcomeTransitions.length + ' ' + label + (delta.outcomeTransitions.length === 1 ? '' : 's') + '</span>');
+            }
             if (delta && delta.addedScenarioIds && delta.addedScenarioIds.length > 0) {
                 pills.push('<span class="meta-pill" title="Present in this run but not in Run #' + delta.previousSequenceNumber + '">+' + delta.addedScenarioIds.length + ' Added</span>');
             }

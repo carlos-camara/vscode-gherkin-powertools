@@ -9,6 +9,8 @@ import {
     computeRunComparisonDelta,
     createDefaultInspectorUiState,
     formatActionableErrorMessage,
+    formatExecutionReportCsv,
+    formatExecutionReportJson,
     formatExecutionSummaryMarkdown,
     isFailureStatus,
     isTerminalRunStatus,
@@ -335,6 +337,34 @@ export class ExecutionInspectorController implements vscode.Disposable {
         const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
         const delta = computeRunComparisonDelta(run, baseline);
         return formatExecutionSummaryMarkdown(run, delta);
+    }
+
+    /**
+     * Builds the canonical privacy-sanitized JSON report for `runId` using the
+     * active baseline selection (`compareRunId`).
+     */
+    public buildJsonExport(runId: string): string | undefined {
+        const run = this.store.getRun(runId);
+        if (!run) {
+            return undefined;
+        }
+        const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
+        const delta = computeRunComparisonDelta(run, baseline);
+        return formatExecutionReportJson(run, delta);
+    }
+
+    /**
+     * Builds the formula-injection-safe, privacy-sanitized CSV report for `runId`
+     * using the active baseline selection (`compareRunId`).
+     */
+    public buildCsvExport(runId: string): string | undefined {
+        const run = this.store.getRun(runId);
+        if (!run) {
+            return undefined;
+        }
+        const baseline = resolveBaselineRun(this.store.getAllRuns(), run, this.compareRunId);
+        const delta = computeRunComparisonDelta(run, baseline);
+        return formatExecutionReportCsv(run, delta);
     }
 
     private restorePersistedViewState(): void {

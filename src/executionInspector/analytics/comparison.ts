@@ -2,11 +2,13 @@ import {
     AmbiguousComparisonMatch,
     AmbiguousComparisonReason,
     ComparisonIncompatibilityReason,
+    ComparisonOutcomeTransition,
     ExecutionRun,
     ExecutionStatus,
     RunComparability,
     RunComparisonDelta,
     ScenarioExecution,
+    TimingProvenance,
     isFailureStatus,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
@@ -38,14 +40,45 @@ function formatComparisonScenarioLabel(sc: ScenarioExecution): string {
  * - Excludes fragile line numbers so inserting/deleting lines above a scenario preserves cross-run matching.
  * - Uses structured JSON array serialization so delimiter characters like `::` inside names can never collide.
  */
+export interface ScenarioComparisonKeyOptions {
+    /**
+     * When `true` (used strictly for explicit cross-framework parity comparisons),
+     * omits framework tags and framework-specific logical/binding identifiers so
+     * the same Gherkin feature/scenario/row can be matched across frameworks.
+     */
+    readonly ignoreFramework?: boolean;
+}
+
+export interface ComputeRunComparisonOptions {
+    /**
+     * Enables an explicit, meaningful cross-framework parity comparison between
+     * two runs in the SAME canonical workspace (e.g. Behave vs pytest-bdd).
+     * Always remains `comparability: 'non_comparable'` with suppressed pass-rate,
+     * wall-clock, and regression claims—exposing only matched cases and explicit
+     * `outcomeTransitions` so cross-framework differences never produce false regressions.
+     * Defaults to `false`.
+     */
+    readonly allowCrossFramework?: boolean;
+    /**
+     * When `true`, returns a `non_comparable` delta describing `different_workspace`
+     * or `different_framework` instead of `undefined`. Defaults to `false` to preserve
+     * silent suppression on incompatible pairs.
+     */
+    readonly reportIncompatible?: boolean;
+}
+
 export function getScenarioComparisonKey(
     sc: ScenarioExecution,
-    runContext?: { workspaceId?: string; framework?: string }
+    runContext?: { workspaceId?: string; framework?: string },
+    options?: ScenarioComparisonKeyOptions
 ): string {
     const project = normalizeCanonicalComparisonUri(runContext?.workspaceId ?? sc.workspaceId);
-    const framework = (runContext?.framework ?? sc.framework ?? '').trim().toLowerCase();
+    const ignoreFramework = Boolean(options?.ignoreFramework);
+    const framework = ignoreFramework
+        ? ''
+        : (runContext?.framework ?? sc.framework ?? '').trim().toLowerCase();
 
-    if (sc.executionIdentity?.logicalCaseId) {
+    if (!ignoreFramework && sc.executionIdentity?.logicalCaseId) {
         return JSON.stringify(['v2:logical_case', project, framework, sc.executionIdentity.logicalCaseId]);
     }
 
@@ -72,15 +105,79 @@ export function getScenarioComparisonKey(
         )
         : '';
 
-    return JSON.stringify([project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow]);
+    const parts: string[] = [project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow];
+    if (!ignoreFramework && (sc.bindingName || sc.customParameterId)) {
+        parts.push((sc.bindingName ?? '').trim(), (sc.customParameterId ?? '').trim());
+    }
+
+    return JSON.stringify(parts);
 }
 
 function isDefinitiveOutcomeStatus(status: ExecutionStatus): boolean {
     return status === 'passed' || isFailureStatus(status);
 }
 
-function isValidMeasuredDuration(durationMs: number | undefined): durationMs is number {
+function isValidMeasuredDuration(
+    durationMs: number | undefined,
+    timingSource?: TimingProvenance
+): durationMs is number {
+    if (timingSource === 'unavailable') {
+        return false;
+    }
     return typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
+}
+
+function buildIncompatibleComparisonDelta(
+    current: ExecutionRun,
+    previous: ExecutionRun,
+    reason: 'different_workspace' | 'different_framework'
+): RunComparisonDelta {
+    const curLeaves = getExecutableLeafScenarios(current);
+    const prevLeaves = getExecutableLeafScenarios(previous);
+    const wallClockCurrentMs = isValidMeasuredDuration(current.durationMs, current.wallClockTimingSource)
+        ? Math.round(current.durationMs)
+        : undefined;
+    const wallClockPreviousMs = isValidMeasuredDuration(previous.durationMs, previous.wallClockTimingSource)
+        ? Math.round(previous.durationMs)
+        : undefined;
+    return {
+        previousRunId: previous.id,
+        previousSequenceNumber: previous.sequenceNumber,
+        previousRunName: previous.name,
+        comparability: 'non_comparable',
+        comparabilityReasons: [reason],
+        isCrossFramework: reason === 'different_framework',
+        previousFramework: previous.framework,
+        currentFramework: current.framework,
+        passRateDelta: undefined,
+        passRateDenominator: 0,
+        commonCurrentPassed: 0,
+        commonPreviousPassed: 0,
+        durationDeltaMs: undefined,
+        wallClockCurrentMs,
+        wallClockPreviousMs,
+        wallClockDeltaMs: undefined,
+        commonAccumulatedCurrentMs: undefined,
+        commonAccumulatedPreviousMs: undefined,
+        commonAccumulatedDurationDeltaMs: undefined,
+        commonMeasuredDurationCount: 0,
+        commonTimingIncomplete: false,
+        matchedCount: 0,
+        commonScenarioIds: [],
+        regressionScenarioIds: [],
+        fixedScenarioIds: [],
+        stillFailingScenarioIds: [],
+        xfailScenarioIds: [],
+        outcomeTransitions: [],
+        addedScenarioIds: curLeaves.map(s => s.id),
+        removedScenarioIds: [],
+        notSelectedScenarioIds: [],
+        unknownScenarioIds: [],
+        ambiguousScenarioIds: [],
+        ambiguousMatches: [],
+        unmatchedScenarioIds: curLeaves.map(s => s.id),
+        removedPreviousScenarioIds: prevLeaves.map(s => s.id)
+    };
 }
 
 function normalizeEnvironmentId(envId: string | undefined): string {
@@ -206,16 +303,42 @@ export function resolveBaselineRun(
  * - Suppresses misleading pass-rate/regression percentages when baseline is zero, non-comparable,
  *   or environments/modes differ.
  */
-export function computeRunComparisonDelta(current: ExecutionRun, previous: ExecutionRun | undefined): RunComparisonDelta | undefined {
-    if (!current || !previous || !isSameScopeRunPair(current, previous)) {
+export function computeRunComparisonDelta(
+    current: ExecutionRun,
+    previous: ExecutionRun | undefined,
+    options?: ComputeRunComparisonOptions
+): RunComparisonDelta | undefined {
+    if (!current || !previous || !current.id || !previous.id || current.id === previous.id) {
         return undefined;
+    }
+
+    const sameWorkspace =
+        normalizeCanonicalComparisonUri(current.workspaceId) ===
+        normalizeCanonicalComparisonUri(previous.workspaceId);
+    if (!sameWorkspace) {
+        return options?.reportIncompatible
+            ? buildIncompatibleComparisonDelta(current, previous, 'different_workspace')
+            : undefined;
+    }
+
+    const sameFramework =
+        (current.framework ?? '').trim().toLowerCase() ===
+        (previous.framework ?? '').trim().toLowerCase();
+    const isCrossFramework = !sameFramework;
+    if (isCrossFramework && !options?.allowCrossFramework) {
+        return options?.reportIncompatible
+            ? buildIncompatibleComparisonDelta(current, previous, 'different_framework')
+            : undefined;
     }
 
     const prevLeaves = getExecutableLeafScenarios(previous);
     const curLeaves = getExecutableLeafScenarios(current);
+    const keyOpts: ScenarioComparisonKeyOptions | undefined = isCrossFramework
+        ? { ignoreFramework: true }
+        : undefined;
     const prevBuckets = new Map<string, ScenarioExecution[]>();
     for (const sc of prevLeaves) {
-        const key = getScenarioComparisonKey(sc, previous);
+        const key = getScenarioComparisonKey(sc, previous, keyOpts);
         const bucket = prevBuckets.get(key);
         if (bucket) {
             bucket.push(sc);
@@ -226,7 +349,7 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
 
     const curBuckets = new Map<string, ScenarioExecution[]>();
     for (const sc of curLeaves) {
-        const key = getScenarioComparisonKey(sc, current);
+        const key = getScenarioComparisonKey(sc, current, keyOpts);
         const bucket = curBuckets.get(key);
         if (bucket) {
             bucket.push(sc);
@@ -236,6 +359,9 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
     }
 
     const incompatibilityReasons: ComparisonIncompatibilityReason[] = [];
+    if (isCrossFramework) {
+        incompatibilityReasons.push('different_framework');
+    }
     const differentMode = current.mode !== previous.mode;
     if (differentMode) {
         incompatibilityReasons.push('different_mode');
@@ -252,6 +378,8 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
     const regressionScenarioIds: string[] = [];
     const fixedScenarioIds: string[] = [];
     const stillFailingScenarioIds: string[] = [];
+    const xfailScenarioIds: string[] = [];
+    const outcomeTransitions: ComparisonOutcomeTransition[] = [];
     const unknownScenarioIds: string[] = [];
     const ambiguousScenarioIds: string[] = [];
     const ambiguousMatches: AmbiguousComparisonMatch[] = [];
@@ -267,12 +395,17 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
             commonPairs.push({ cur: sc, prev: prevSc });
             commonScenarioIds.push(sc.id);
 
+            const curIsXfail = sc.outcomeAnnotation === 'xfail';
+            const prevIsXfail = prevSc.outcomeAnnotation === 'xfail';
             const curDefinitive = isDefinitiveOutcomeStatus(sc.status);
             const prevDefinitive = isDefinitiveOutcomeStatus(prevSc.status);
-            if (!curDefinitive || !prevDefinitive) {
+
+            if (curIsXfail && prevIsXfail) {
+                xfailScenarioIds.push(sc.id);
+            } else if (!curDefinitive || !prevDefinitive) {
                 if (sc.status === 'not_executed' || sc.status === 'pending') {
                     commonNotExecutedIds.push(sc.id);
-                } else {
+                } else if (!curIsXfail && !prevIsXfail) {
                     unknownScenarioIds.push(sc.id);
                 }
             }
@@ -346,7 +479,8 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         incompatibilityReasons.push('no_common_cases');
     }
 
-    const isNonComparable = differentMode || differentEnvironment || isZeroBaseline || matchedCount === 0;
+    const isNonComparable =
+        isCrossFramework || differentMode || differentEnvironment || isZeroBaseline || matchedCount === 0;
 
     const partialReasons: ComparisonIncompatibilityReason[] = [];
     if (!isNonComparable) {
@@ -375,7 +509,8 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         ? incompatibilityReasons
         : partialReasons;
 
-    // Classify common-case regressions/fixes and common-case pass-rate strictly when comparable
+    // Classify common-case regressions/fixes and common-case pass-rate strictly when comparable;
+    // record explicit outcome transitions (including xfail/xpass/strict_xpass and explicit cross-framework parity diffs).
     let passRateDenominator = 0;
     let commonCurrentPassed = 0;
     let commonPreviousPassed = 0;
@@ -383,8 +518,35 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
     let commonAccCurSum = 0;
     let commonAccPrevSum = 0;
 
-    if (!isNonComparable) {
-        for (const { cur, prev } of commonPairs) {
+    for (const { cur, prev } of commonPairs) {
+        const curAnnotation = cur.outcomeAnnotation;
+        const prevAnnotation = prev.outcomeAnnotation;
+        const curOrigin = cur.failureOrigin ?? cur.error?.failureOrigin;
+        const prevOrigin = prev.failureOrigin ?? prev.error?.failureOrigin;
+
+        const statusOrAnnotationChanged =
+            cur.status !== prev.status ||
+            curAnnotation !== prevAnnotation ||
+            (isFailureStatus(cur.status) && isFailureStatus(prev.status) && curOrigin !== prevOrigin);
+
+        if (
+            statusOrAnnotationChanged &&
+            (isCrossFramework || curAnnotation !== undefined || prevAnnotation !== undefined || curOrigin !== prevOrigin)
+        ) {
+            outcomeTransitions.push({
+                scenarioId: cur.id,
+                previousScenarioId: prev.id,
+                label: formatComparisonScenarioLabel(cur),
+                previousStatus: prev.status,
+                currentStatus: cur.status,
+                ...(prevAnnotation ? { previousAnnotation: prevAnnotation } : {}),
+                ...(curAnnotation ? { currentAnnotation: curAnnotation } : {}),
+                ...(prevOrigin ? { previousFailureOrigin: prevOrigin } : {}),
+                ...(curOrigin ? { currentFailureOrigin: curOrigin } : {})
+            });
+        }
+
+        if (!isNonComparable) {
             const curDefinitive = isDefinitiveOutcomeStatus(cur.status);
             const prevDefinitive = isDefinitiveOutcomeStatus(prev.status);
             if (curDefinitive && prevDefinitive) {
@@ -406,7 +568,10 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
                 }
             }
 
-            if (isValidMeasuredDuration(cur.durationMs) && isValidMeasuredDuration(prev.durationMs)) {
+            if (
+                isValidMeasuredDuration(cur.durationMs, cur.timingSource) &&
+                isValidMeasuredDuration(prev.durationMs, prev.timingSource)
+            ) {
                 commonMeasuredDurationCount++;
                 commonAccCurSum += cur.durationMs;
                 commonAccPrevSum += prev.durationMs;
@@ -423,8 +588,12 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
               ) / 10
             : undefined;
 
-    const wallClockCurrentMs = isValidMeasuredDuration(current.durationMs) ? Math.round(current.durationMs) : undefined;
-    const wallClockPreviousMs = isValidMeasuredDuration(previous.durationMs) ? Math.round(previous.durationMs) : undefined;
+    const wallClockCurrentMs = isValidMeasuredDuration(current.durationMs, current.wallClockTimingSource)
+        ? Math.round(current.durationMs)
+        : undefined;
+    const wallClockPreviousMs = isValidMeasuredDuration(previous.durationMs, previous.wallClockTimingSource)
+        ? Math.round(previous.durationMs)
+        : undefined;
     // Wall-clock duration delta is ONLY reported for full comparable runs so a smaller
     // selection (e.g. smoke vs full suite) never produces a misleading "faster" claim.
     const wallClockDeltaMs =
@@ -448,6 +617,13 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         previousRunName: previous.name,
         comparability,
         comparabilityReasons,
+        ...(isCrossFramework
+            ? {
+                  isCrossFramework: true,
+                  previousFramework: previous.framework,
+                  currentFramework: current.framework
+              }
+            : {}),
         passRateDelta,
         passRateDenominator,
         commonCurrentPassed,
@@ -466,6 +642,8 @@ export function computeRunComparisonDelta(current: ExecutionRun, previous: Execu
         regressionScenarioIds,
         fixedScenarioIds,
         stillFailingScenarioIds,
+        ...(xfailScenarioIds.length > 0 ? { xfailScenarioIds } : {}),
+        ...(outcomeTransitions.length > 0 ? { outcomeTransitions } : {}),
         addedScenarioIds,
         removedScenarioIds,
         notSelectedScenarioIds,
