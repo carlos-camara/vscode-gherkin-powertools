@@ -21,6 +21,7 @@ import {
     getExecutableLeafScenarios,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
+    redactExampleLabel,
     redactExampleRowValues,
     redactSensitiveFailureText,
     stripAnsi
@@ -380,13 +381,11 @@ export function buildInspectorSnapshot(
                     Array.isArray(sc.exampleValues) && sc.exampleValues.length > 0
                         ? redactExampleRowValues(sc.exampleColumns, sc.exampleValues)
                         : sc.exampleValues;
-                const redactedExampleRowValues = formatRedactedExampleRowSummary(
-                    sc.exampleColumns,
-                    sc.exampleValues,
-                    sc.exampleRowValues
-                );
+                const redactedExampleRowValues = sc.exampleRowValues
+                    ? formatRedactedExampleRowSummary(sc.exampleColumns, sc.exampleValues, sc.exampleRowValues, 160)
+                    : undefined;
                 const redactedExampleLabel = sc.exampleLabel
-                    ? formatRedactedExampleRowSummary(sc.exampleColumns, sc.exampleValues, sc.exampleLabel)
+                    ? redactExampleLabel(sc.exampleLabel, sc.exampleColumns, sc.exampleValues)
                     : undefined;
                 return {
                     ...sc,

@@ -151,7 +151,7 @@ export function redactSensitiveFailureText(text: string): string {
             '<redacted-private-key>'
         );
     }
-    return result
+    result = result
         // Local user home directories (Windows & POSIX)
         .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
         .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
@@ -185,13 +185,17 @@ export function redactSensitiveFailureText(text: string): string {
         .replace(
             /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
             '<redacted-token>'
-        )
-        // Key-value secret assignments & API/auth headers (e.g. X-API-Key, db_password='...', password=...)
-        .replace(
-            /(\b[A-Za-z0-9_.-]*(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;}\])]+))/gi,
+        );
+    // Key-value secret assignments & API/auth headers (e.g. X-API-Key, db_password='...', password=...)
+    // Guarded by separator check and bounded prefix length ({0,32}) to prevent quadratic backtracking on long payloads.
+    if (result.includes(':') || result.includes('=')) {
+        result = result.replace(
+            /(\b[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;}\])]+))/gi,
             (_m, prefix: string, quote: string | undefined) =>
                 quote ? `${prefix}${quote}<redacted>${quote}` : `${prefix}<redacted>`
         );
+    }
+    return result;
 }
 
 const SENSITIVE_EXAMPLE_COLUMN_RE =
@@ -245,19 +249,54 @@ export function redactExampleRowValues(
 }
 
 /**
+ * Redacts a compact `exampleLabel` in place using both inline secret patterns
+ * and column-aware sensitive cell replacement, without expanding long cell
+ * payloads into the label.
+ */
+export function redactExampleLabel(
+    label: string | undefined,
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string | undefined {
+    if (!label) {
+        return label;
+    }
+    let result = redactSensitiveFailureText(label);
+    if (Array.isArray(columns) && Array.isArray(values)) {
+        const len = Math.min(columns.length, values.length);
+        for (let i = 0; i < len; i++) {
+            if (!isSensitiveExampleColumn(columns[i])) {
+                continue;
+            }
+            const rawVal = String(values[i] ?? '').trim();
+            if (rawVal && result.includes(rawVal)) {
+                result = result.split(rawVal).join('<redacted>');
+            }
+        }
+    }
+    return result;
+}
+
+/**
  * Formats a redacted `col=val | ...` summary for an `Examples:` row, falling
  * back to pattern-redacted `fallbackText` when structured values are unavailable.
+ * Optional `maxCellChars` keeps summary strings bounded for long cell payloads.
  */
 export function formatRedactedExampleRowSummary(
     columns: readonly string[] | undefined,
     values: readonly string[] | undefined,
-    fallbackText?: string
+    fallbackText?: string,
+    maxCellChars?: number
 ): string | undefined {
     if (Array.isArray(values) && values.length > 0) {
         const redactedVals = redactExampleRowValues(columns, values);
         const parts = redactedVals.map((val, idx) => {
+            const boundedVal =
+                typeof maxCellChars === 'number' && maxCellChars > 0 && val.length > maxCellChars
+                    ? `${val.slice(0, maxCellChars)}…`
+                    : val;
             const col = columns?.[idx]?.trim();
-            return col ? `${col}=${val}` : val;
+            return col ? `${col}=${boundedVal}` : boundedVal;
         });
         const joined = parts.join(' | ').trim();
         if (joined) {
@@ -724,10 +763,9 @@ function buildScenarioOutlineResultsFromRows(
                 durationMs: sanitizeDurationMs(sc.durationMs),
                 columns: [...rawColumns],
                 values: [...rawValues],
-                exampleLabel:
-                    sc.exampleLabel || (hasStructuredVals && hasStructuredCols)
-                        ? formatRedactedExampleRowSummary(rawColumns, sc.exampleValues, sc.exampleLabel)
-                        : undefined,
+                exampleLabel: sc.exampleLabel
+                    ? redactExampleLabel(sc.exampleLabel, rawColumns, sc.exampleValues)
+                    : undefined,
                 tags: sc.tags ? [...sc.tags] : undefined,
                 isSelected: sc.id === selected.id,
                 canNavigate,
