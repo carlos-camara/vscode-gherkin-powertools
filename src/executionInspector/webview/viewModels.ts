@@ -405,7 +405,6 @@ export function buildInspectorSnapshot(
                     sourceFreshness,
                     steps: sc.steps.map(st => ({
                         ...st,
-                        text: redactSensitiveExampleValuesInText(st.text, scSensitiveValues),
                         output: st.output ? stripAnsi(redactCommandLogText(st.output)) : undefined,
                         error: enrichErrorForView(st.error, workspaceRoot)
                     })),

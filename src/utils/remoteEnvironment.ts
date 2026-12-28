@@ -128,12 +128,6 @@ export function resolveRelativeExecutionTargetPath(
 ): string {
     if (workspaceFolder) {
         if (uri.scheme === 'file' && workspaceFolder.uri.scheme === 'file') {
-            if (ResourceIdentity.isUriUnderRoot(uri, workspaceFolder.uri)) {
-                const relFs = path.relative(workspaceFolder.uri.fsPath, uri.fsPath);
-                if (relFs && !path.isAbsolute(relFs) && !relFs.startsWith('..')) {
-                    return `./${relFs.replace(/\\/g, '/')}`;
-                }
-            }
             const rel = vscode.workspace.asRelativePath(uri, false);
             if (
                 rel &&
@@ -142,6 +136,12 @@ export function resolveRelativeExecutionTargetPath(
                 !/^[a-z][a-z0-9+.-]*:\/\//i.test(rel)
             ) {
                 return `./${rel.replace(/\\/g, '/')}`;
+            }
+            if (ResourceIdentity.isUriUnderRoot(uri, workspaceFolder.uri)) {
+                const relFs = path.relative(workspaceFolder.uri.fsPath, uri.fsPath);
+                if (relFs && !path.isAbsolute(relFs) && !relFs.startsWith('..')) {
+                    return `./${relFs.replace(/\\/g, '/')}`;
+                }
             }
             return uri.fsPath;
         }
