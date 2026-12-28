@@ -294,6 +294,7 @@ class _GherkinPowerToolsPytestReporter:
         self._scenario_starts: Dict[str, float] = {}
         self._step_counters: Dict[str, int] = {}
         self._active_step_starts: Dict[str, Tuple[int, float]] = {}
+        self._runtime_unsupported_modes: List[Dict[str, str]] = []
 
     def _open_channel(self) -> None:
         if self._fh is not None:
@@ -367,7 +368,60 @@ class _GherkinPowerToolsPytestReporter:
         except Exception:
             self.pytest_version = _safe_pkg_version("pytest")
         self.pytest_bdd_version = _safe_pkg_version("pytest-bdd")
+        self._runtime_unsupported_modes = self._detect_runtime_unsupported_modes(config)
         self._open_channel()
+
+    def _detect_runtime_unsupported_modes(self, config: Any) -> List[Dict[str, str]]:
+        modes: List[Dict[str, str]] = []
+        seen: set = set()
+
+        def record(plugin: str, option: str, reason: str) -> None:
+            key = (plugin, option)
+            if key not in seen:
+                seen.add(key)
+                modes.append({"plugin": plugin, "option": option, "reason": reason})
+
+        if hasattr(config, "workerinput"):
+            record("pytest-xdist", "workerinput", "Running inside a pytest-xdist worker process.")
+
+        opt = getattr(config, "option", None)
+        if opt is not None:
+            numproc = getattr(opt, "numprocesses", None)
+            if numproc is not None and numproc is not False and str(numproc).strip() not in ("", "0"):
+                record("pytest-xdist", f"--numprocesses={numproc}", "Parallel pytest-xdist workers active at runtime.")
+
+            dist = getattr(opt, "dist", None)
+            if dist is not None and dist is not False and str(dist).strip().lower() not in ("", "no"):
+                record("pytest-xdist", f"--dist={dist}", "Distributed pytest-xdist scheduling active at runtime.")
+
+            if getattr(opt, "forked", False) or getattr(opt, "boxed", False):
+                record("pytest-forked", "--forked", "Subprocess-per-test forking active at runtime.")
+
+            reruns = getattr(opt, "reruns", None)
+            try:
+                if reruns is not None and not isinstance(reruns, bool) and int(reruns) > 0:
+                    record("pytest-rerunfailures", f"--reruns={int(reruns)}", "Automatic test retries active at runtime.")
+            except Exception:
+                pass
+
+            retries = getattr(opt, "retries", None)
+            try:
+                if retries is not None and not isinstance(retries, bool) and int(retries) > 0:
+                    record("pytest-retry", f"--retries={int(retries)}", "Automatic test retries active at runtime.")
+            except Exception:
+                pass
+
+            if getattr(opt, "force_flaky", False):
+                record("flaky", "--force-flaky", "Flaky retry mode active at runtime.")
+
+            repeat_count = getattr(opt, "count", None)
+            try:
+                if repeat_count is not None and not isinstance(repeat_count, bool) and int(repeat_count) > 1:
+                    record("pytest-repeat", f"--count={int(repeat_count)}", "Repeat execution multiplier active at runtime.")
+            except Exception:
+                pass
+
+        return modes
 
     def pytest_sessionstart(self, session: Any) -> None:
         self._emit(
@@ -379,6 +433,13 @@ class _GherkinPowerToolsPytestReporter:
                 "pytestBddVersion": self.pytest_bdd_version,
             },
         )
+        if self._runtime_unsupported_modes:
+            self._emit(
+                "unsupported_mode",
+                {
+                    "modes": list(self._runtime_unsupported_modes),
+                },
+            )
 
     @_trylast_hookimpl
     def pytest_collection_modifyitems(self, session: Any, config: Any, items: List[Any]) -> None:

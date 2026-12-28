@@ -40,6 +40,7 @@ import {
     buildPytestFilterConflictMessage,
     inspectPytestUserFilters
 } from '../frameworks/pytestBddSelection';
+import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGuard';
 
 /**
  * `pytest-bdd` execution adapter implementing `ExecutionAdapter`.
@@ -402,8 +403,31 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
-        // 3. Strictly validate exact collected nodeids and pytest argv (zero broad fallback)
+        // 3. Strictly validate serial execution mode (config addopts, PYTEST_ADDOPTS, CLI args)
+        //    and exact collected nodeids (zero broad fallback, never mutating project config)
         const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
+        const modeEval = evaluatePytestExecutionMode({
+            operation: 'run',
+            cwd,
+            configFile: effectiveConfig?.resolvedConfigFile,
+            additionalArguments: effectiveExtraArgs,
+            env: process.env
+        });
+        if (!modeEval.supported) {
+            const msg = `${modeEval.summaryMessage} ${modeEval.guidance ?? ''}`.trim();
+            context.onDiagnostic?.({
+                kind: 'unsupported_execution_mode',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
         const userFilterInspection = inspectPytestUserFilters(effectiveExtraArgs);
         const argvResult = buildPytestExecutionArgv({
             nodeIds: context.targetNodeIds ?? [],
@@ -622,6 +646,25 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     message: `${finalized.summary.malformedEventCount} malformed/truncated event line(s) encountered on pytest-bdd channel.`,
                     priority: 'stream'
                 });
+            }
+
+            if (finalized.summary.runtimeUnsupportedModes.length > 0) {
+                const modesList = finalized.summary.runtimeUnsupportedModes
+                    .map(m => `${m.plugin} (${m.option})`)
+                    .join('; ');
+                const msg =
+                    `Unsupported runtime pytest execution mode detected during session (${modesList}). ` +
+                    'Serial execution is required for reliable pytest-bdd results; remove parallel/retry plugin activation from conftest.py or project configuration.';
+                context.onDiagnostic?.({
+                    kind: 'unsupported_execution_mode',
+                    message: msg,
+                    priority: 'runner_environment'
+                });
+                return {
+                    exitCode: proc.exitCode,
+                    executionEventsEmitted: emittedMeaningfulEvents,
+                    classifiedFailureMessage: msg
+                };
             }
 
             if (proc.cancelled) {
@@ -850,6 +893,29 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
+        const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
+        const debugModeEval = evaluatePytestExecutionMode({
+            operation: 'debug',
+            cwd,
+            configFile: effectiveConfig?.resolvedConfigFile,
+            additionalArguments: effectiveExtraArgs,
+            env: process.env
+        });
+        if (!debugModeEval.supported) {
+            const msg = `${debugModeEval.summaryMessage} ${debugModeEval.guidance ?? ''}`.trim();
+            context.onDiagnostic?.({
+                kind: 'unsupported_execution_mode',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
         const explicitExe = this.options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
         let interpreter: PythonInterpreterResolution | undefined;
         try {
@@ -906,7 +972,6 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         const tempEvents = await createManagedTempFile('gpt-pytest-debug-events-', '.ndjson');
         const debugSessionId = crypto.randomBytes(6).toString('hex');
-        const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
         const debugConfigRes = buildPytestDebugConfiguration({
             nodeIds: context.targetNodeIds ?? [],
             cwd,
@@ -1072,6 +1137,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     terminateDisposable?.dispose();
                     cancelDisposable?.dispose();
 
+                    let resolvedExitCode: number | null = abortedBeforeStart || wasCancelled ? null : 0;
+                    let resolvedFailureMessage = classifiedFailureMessage;
+
                     if (flushEvents) {
                         await drainEventsChannel();
                         const finalized = normalizer.finalizeSession({
@@ -1079,6 +1147,32 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                             wasCancelled
                         });
                         forwardEvents(finalized.events);
+
+                        if (finalized.summary.runtimeUnsupportedModes.length > 0) {
+                            const modesList = finalized.summary.runtimeUnsupportedModes
+                                .map(m => `${m.plugin} (${m.option})`)
+                                .join('; ');
+                            const msg =
+                                `Unsupported runtime pytest execution mode detected during debug session (${modesList}). ` +
+                                'Serial execution is required for deterministic pytest-bdd debugging.';
+                            context.onDiagnostic?.({
+                                kind: 'unsupported_execution_mode',
+                                message: msg,
+                                priority: 'runner_environment'
+                            });
+                            resolvedFailureMessage = msg;
+                            resolvedExitCode = finalized.summary.sessionExitStatus ?? 2;
+                        } else if (
+                            !abortedBeforeStart &&
+                            !wasCancelled &&
+                            finalized.summary.sessionExitStatus !== undefined &&
+                            finalized.summary.sessionExitStatus !== PYTEST_EXIT_CODE.OK &&
+                            finalized.summary.sessionExitStatus !== PYTEST_EXIT_CODE.TESTS_FAILED
+                        ) {
+                            resolvedExitCode = finalized.summary.sessionExitStatus;
+                            resolvedFailureMessage =
+                                resolvedFailureMessage || finalized.summary.runOutcome.summaryMessage;
+                        }
                     }
 
                     debugReservation.release();
@@ -1087,10 +1181,10 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     if (!settled) {
                         settled = true;
                         resolve({
-                            exitCode: abortedBeforeStart || wasCancelled ? null : 0,
+                            exitCode: resolvedExitCode,
                             executionEventsEmitted: emittedMeaningfulEvents,
                             ...(abortedBeforeStart ? { abortedBeforeStart: true } : {}),
-                            ...(classifiedFailureMessage ? { classifiedFailureMessage } : {})
+                            ...(resolvedFailureMessage ? { classifiedFailureMessage: resolvedFailureMessage } : {})
                         });
                     }
                 })();

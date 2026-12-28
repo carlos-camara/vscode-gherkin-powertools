@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
+import * as path from 'path';
 import { astRepository } from './ast';
 import { dialectService } from './dialect';
 import { featureDiscoveryService } from './featureDiscovery';
@@ -61,6 +62,7 @@ import {
     buildOutlineRowValueKey,
     resolvePytestBddSelectionPlan
 } from './frameworks/pytestBddSelection';
+import { evaluatePytestExecutionMode } from './frameworks/pytestExecutionModeGuard';
 
 function isTestItemKind(
     item: Pick<vscode.TestItem, 'description'> | undefined,
@@ -1883,6 +1885,37 @@ export class GherkinTestController {
         const pytestAdapter = this.adapterRegistry.resolveByFrameworkKey('pytest-bdd');
         if (!pytestAdapter) {
             return `Exact pytest-bdd nodeid mapping is ready (${meta.collectedNodeIds.length} nodeid(s)), but no pytest-bdd execution adapter is registered yet. Refusing to fall back to Behave.`;
+        }
+        if (item.uri) {
+            const itemFolder = vscode.workspace.getWorkspaceFolder(item.uri);
+            const effectiveConfig =
+                typeof this.configService?.getEffectivePytestConfig === 'function'
+                    ? this.configService.getEffectivePytestConfig(item.uri)
+                    : undefined;
+            const projectRootUri = meta.projectRootCanonicalUri
+                ? vscode.Uri.parse(meta.projectRootCanonicalUri)
+                : undefined;
+            const cwd =
+                (projectRootUri?.scheme === 'file' ? projectRootUri.fsPath : undefined) ||
+                effectiveConfig?.resolvedRootDir ||
+                itemFolder?.uri.fsPath ||
+                (item.uri.scheme === 'file' ? path.dirname(item.uri.fsPath) : undefined);
+            const snapshottedArgs = snapshotExecutionAdditionalArgs(
+                item.uri,
+                this.configService,
+                'pytest-bdd',
+                itemFolder
+            );
+            const modeEval = evaluatePytestExecutionMode({
+                operation: mode,
+                cwd,
+                configFile: effectiveConfig?.resolvedConfigFile,
+                additionalArguments: snapshottedArgs,
+                env: process.env
+            });
+            if (!modeEval.supported) {
+                return `${modeEval.summaryMessage} ${modeEval.guidance ?? ''}`.trim();
+            }
         }
         return undefined;
     }

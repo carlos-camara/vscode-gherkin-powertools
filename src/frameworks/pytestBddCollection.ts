@@ -20,6 +20,7 @@ import {
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import { requireWorkspaceTrust } from '../utils/workspaceTrust';
+import { evaluatePytestExecutionMode } from './pytestExecutionModeGuard';
 import {
     CollectedTestCase,
     CollectedTestInventory,
@@ -98,6 +99,7 @@ export type PytestBddCollectionReasonCode =
     | 'permission_denied'
     | 'missing_pytest'
     | 'invalid_arguments'
+    | 'unsupported_execution_mode'
     | 'collection_cancelled'
     | 'collection_timeout'
     | 'pytest_usage_error'
@@ -773,10 +775,31 @@ export async function collectPytestBddScenarios(
     }
     const collectorAssetsDir = path.dirname(collectorPath);
 
-    // 3. Build validated pytest argv (strictly isolated from Behave settings)
+    // 3. Validate collection mode (guard selection-changing flags before spawning)
+    //    and build validated pytest argv (strictly isolated from Behave settings)
+    const effectiveConfigFile = options.configFile ?? effectiveConfig?.resolvedConfigFile;
+    const effectiveAdditionalArgs = options.additionalArguments ?? effectiveConfig?.additionalArguments;
+    const collectModeEval = evaluatePytestExecutionMode({
+        operation: 'collect',
+        cwd,
+        configFile: effectiveConfigFile,
+        additionalArguments: effectiveAdditionalArgs,
+        env: process.env
+    });
+    if (!collectModeEval.supported) {
+        return {
+            framework: 'pytest-bdd',
+            status: 'collection_failed',
+            ok: false,
+            reasonCode: 'unsupported_execution_mode',
+            spawnedProcess: false,
+            message: `${collectModeEval.summaryMessage} ${collectModeEval.guidance ?? ''}`.trim()
+        };
+    }
+
     const argvResult = buildPytestCollectionArgv({
-        configFile: options.configFile ?? effectiveConfig?.resolvedConfigFile,
-        additionalArguments: options.additionalArguments ?? effectiveConfig?.additionalArguments,
+        configFile: effectiveConfigFile,
+        additionalArguments: effectiveAdditionalArgs,
         targetPaths: options.targetPaths
     });
     if (!argvResult.ok) {
@@ -974,6 +997,27 @@ export async function collectPytestBddScenarios(
 
         if (!rawReportText.trim()) {
             if (proc.exitCode === PYTEST_EXIT_CODE.USAGE_ERROR) {
+                const runModeEval = evaluatePytestExecutionMode({
+                    operation: 'run',
+                    cwd,
+                    configFile: effectiveConfigFile,
+                    additionalArguments: effectiveAdditionalArgs,
+                    env: process.env
+                });
+                if (!runModeEval.supported) {
+                    return {
+                        framework: 'pytest-bdd',
+                        status: 'collection_failed',
+                        ok: false,
+                        reasonCode: 'unsupported_execution_mode',
+                        spawnedProcess: true,
+                        interpreterExecutable: interpreter.executable,
+                        interpreterSource: interpreter.source,
+                        exitCode: proc.exitCode,
+                        message: `${runModeEval.summaryMessage} ${runModeEval.guidance ?? ''}`.trim(),
+                        ...(redactedStderr ? { stderr: redactedStderr } : {})
+                    };
+                }
                 return {
                     framework: 'pytest-bdd',
                     status: 'collection_failed',
