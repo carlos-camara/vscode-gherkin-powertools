@@ -840,6 +840,52 @@ function runReleaseCandidateSmokeTests(options = {}) {
                         'Python binary not present in environment; verified formatter file exists in installed package'
                     );
                 }
+
+                // 5b. Verify installed bundled pytest-bdd collector & reporter plugins compile, import, and expose versioned protocol
+                const collectorPath = path.join(installedExtDir, 'assets', 'vscode_pytest_bdd_collector.py');
+                const reporterPath = path.join(installedExtDir, 'assets', 'vscode_pytest_bdd_reporter.py');
+                if (!fs.existsSync(collectorPath) || !fs.existsSync(reporterPath)) {
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        false,
+                        'Installed assets/vscode_pytest_bdd_collector.py or vscode_pytest_bdd_reporter.py missing'
+                    );
+                } else if (pythonBin) {
+                    const pytestPluginsScript = [
+                        'import py_compile',
+                        'import vscode_pytest_bdd_collector as c',
+                        'import vscode_pytest_bdd_reporter as r',
+                        'py_compile.compile(c.__file__, doraise=True)',
+                        'py_compile.compile(r.__file__, doraise=True)',
+                        'ok = (c.SCHEMA_VERSION == 1 and r.SCHEMA_VERSION == 1 and callable(c.pytest_configure) and callable(r.pytest_configure))',
+                        'print(ok)'
+                    ].join('\n');
+                    const pyPluginsRes = cp.spawnSync(pythonBin, ['-c', pytestPluginsScript], {
+                        cwd: tempRoot,
+                        encoding: 'utf8',
+                        shell: false,
+                        env: {
+                            ...process.env,
+                            PYTHONPATH: path.join(installedExtDir, 'assets'),
+                            PYTHONDONTWRITEBYTECODE: '1'
+                        },
+                        timeout: 15000
+                    });
+                    const pluginsOk = pyPluginsRes.status === 0 && pyPluginsRes.stdout.trim() === 'True';
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        pluginsOk,
+                        pluginsOk
+                            ? `Compiled and imported pytest-bdd collector & reporter (SCHEMA_VERSION=1) via ${pythonBin}`
+                            : `pytest-bdd plugin check failed (exit=${pyPluginsRes.status}): ${(pyPluginsRes.stderr || pyPluginsRes.stdout || '').trim()}`
+                    );
+                } else {
+                    recordCheck(
+                        'bundled-python-pytest-bdd-plugins',
+                        true,
+                        'Python binary not present in environment; verified pytest-bdd plugin files exist in installed package'
+                    );
+                }
             } else {
                 recordCheck(
                     'installed-manifest-and-assets',

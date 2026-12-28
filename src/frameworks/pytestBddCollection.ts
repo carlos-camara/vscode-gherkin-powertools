@@ -283,13 +283,18 @@ export interface PytestBddCollectionOptions {
  */
 export function resolveBundledPytestCollectorPath(extensionPath?: string): string | undefined {
     const candidates: string[] = [];
-    if (extensionPath) {
-        candidates.push(path.join(extensionPath, 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
+    if (extensionPath !== undefined) {
+        const trimmed = extensionPath.trim();
+        if (!trimmed) {
+            return undefined;
+        }
+        candidates.push(path.join(trimmed, 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
+    } else {
+        // `out/frameworks/pytestBddCollection.js` -> `../../assets/...`
+        candidates.push(path.resolve(__dirname, '..', '..', 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
+        // `dist/extension.js` -> `../assets/...`
+        candidates.push(path.resolve(__dirname, '..', 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
     }
-    // `out/frameworks/pytestBddCollection.js` -> `../../assets/...`
-    candidates.push(path.resolve(__dirname, '..', '..', 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
-    // `dist/extension.js` -> `../assets/...`
-    candidates.push(path.resolve(__dirname, '..', 'assets', `${PYTEST_COLLECTOR_PLUGIN_MODULE}.py`));
 
     for (const candidate of candidates) {
         try {

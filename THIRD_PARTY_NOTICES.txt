@@ -1,7 +1,15 @@
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 
-This extension bundles or vendors the following third-party open-source software
-components. Each component is distributed under its respective MIT License below.
+This extension (and its companion npm CLI `@carlos-camara/gherkin-pt`) bundles
+or vendors the following third-party open-source software components. Each
+component is distributed under its respective permissive license (MIT or ISC)
+reproduced below.
+
+Bundled Python runtime plugins (`assets/vscode_behave_formatter.py`,
+`assets/vscode_pytest_bdd_collector.py`, and `assets/vscode_pytest_bdd_reporter.py`)
+are first-party MIT-licensed files using only the Python standard library, with
+zero bundled third-party Python dependencies and no global plugin registration
+(`pytest11` entry points or `pip install`).
 
 ================================================================================
 1. @cucumber/gherkin & @cucumber/messages
@@ -30,8 +38,8 @@ SOFTWARE.
 
 ================================================================================
 2. fast-glob (and transitive MIT dependencies: @nodelib/*, micromatch, braces,
-   picomatch, glob-parent, merge2, fastq, reusify, run-parallel, fill-range,
-   to-regex-range, is-glob, is-extglob, is-number, queue-microtask)
+   picomatch, merge2, reusify, run-parallel, fill-range, to-regex-range,
+   is-glob, is-extglob, is-number, queue-microtask)
    Copyright (c) Denis Malinochkin and respective contributors
    License: MIT
 ================================================================================
@@ -55,7 +63,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-3. Chart.js (assets/vendor/chart.umd.min.js)
+3. fastq & glob-parent (transitive runtime dependencies of fast-glob)
+   Copyright (c) Matteo Collina, Elan Shanker, and contributors
+   License: ISC
+================================================================================
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+================================================================================
+4. commander (bundled in standalone CLI `@carlos-camara/gherkin-pt`)
+   Copyright (c) 2011 TJ Holowaychuk and contributors
+   License: MIT
+================================================================================
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+5. Chart.js (assets/vendor/chart.umd.min.js)
    Copyright (c) 2014-2024 Chart.js Contributors
    License: MIT
 ================================================================================

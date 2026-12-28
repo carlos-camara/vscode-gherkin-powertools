@@ -252,6 +252,89 @@ function extractZip(zipPath, targetDir) {
 }
 
 /**
+ * Validates bundled runtime Python plugins inside an extracted VSIX directory
+ * for versioned protocol constants, dedicated channel env vars, and absence of
+ * global plugin registration or package auto-installation.
+ */
+function validateBundledPythonPlugins(extractedDir) {
+    const violations = [];
+    const forbiddenGlobalPatterns = [
+        { name: 'pytest11 entry-point registration', pattern: /\bpytest11\b/i },
+        { name: 'setuptools entry_points registration', pattern: /\bentry_points\s*=/i },
+        { name: 'pip install invocation', pattern: /\bpip\s+install\b/i },
+        { name: 'sitecustomize/usercustomize hook', pattern: /\b(?:site|user)customize\b/i }
+    ];
+
+    const pytestPluginSpecs = [
+        {
+            relPath: 'extension/assets/vscode_pytest_bdd_collector.py',
+            expectedEnvVar: 'GHERKIN_POWERTOOLS_COLLECTION_REPORT',
+            expectedSchemaVersion: 1
+        },
+        {
+            relPath: 'extension/assets/vscode_pytest_bdd_reporter.py',
+            expectedEnvVar: 'GHERKIN_POWERTOOLS_PYTEST_EVENTS',
+            expectedSchemaVersion: 1
+        }
+    ];
+
+    for (const spec of pytestPluginSpecs) {
+        const pluginPath = findExistingCaseInsensitive(extractedDir, spec.relPath);
+        if (!pluginPath) {
+            continue;
+        }
+        const source = fs.readFileSync(pluginPath, 'utf8');
+        const schemaMatch = source.match(/^\s*SCHEMA_VERSION\s*=\s*(\d+)\s*$/m);
+        if (!schemaMatch || Number(schemaMatch[1]) !== spec.expectedSchemaVersion) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: `Bundled plugin must declare SCHEMA_VERSION = ${spec.expectedSchemaVersion}`
+            });
+        }
+        if (!source.includes(spec.expectedEnvVar)) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: `Bundled plugin is missing dedicated channel env var "${spec.expectedEnvVar}"`
+            });
+        }
+        if (!source.includes('GHERKIN_POWERTOOLS_CHANNEL_NONCE')) {
+            violations.push({
+                type: 'Invalid Bundled Python Plugin Protocol',
+                file: spec.relPath,
+                description: 'Bundled plugin is missing per-invocation channel nonce support ("GHERKIN_POWERTOOLS_CHANNEL_NONCE")'
+            });
+        }
+        for (const rule of forbiddenGlobalPatterns) {
+            if (rule.pattern.test(source)) {
+                violations.push({
+                    type: 'Forbidden Global Plugin Registration',
+                    file: spec.relPath,
+                    description: `Bundled plugin must not contain ${rule.name}`
+                });
+            }
+        }
+    }
+
+    const behavePath = findExistingCaseInsensitive(extractedDir, 'extension/assets/vscode_behave_formatter.py');
+    if (behavePath) {
+        const source = fs.readFileSync(behavePath, 'utf8');
+        for (const rule of forbiddenGlobalPatterns) {
+            if (rule.pattern.test(source)) {
+                violations.push({
+                    type: 'Forbidden Global Plugin Registration',
+                    file: 'extension/assets/vscode_behave_formatter.py',
+                    description: `Bundled formatter must not contain ${rule.name}`
+                });
+            }
+        }
+    }
+
+    return violations;
+}
+
+/**
  * Audits an extracted VSIX directory against the strict asset allowlist,
  * hidden-file rules, Python-script and webview-asset rules, secret content
  * scanner, license verification, manifest integrity, and size thresholds.
@@ -410,6 +493,11 @@ function auditExtractedDirectory(extractedDir, options = {}) {
         if (!/Chart\.js v\d+\.\d+\.\d+/i.test(chartHead)) {
             addViolation('Corrupt Webview Asset', 'extension/assets/vendor/chart.umd.min.js', 'Vendored Chart.js bundle is missing a valid Chart.js version header');
         }
+    }
+
+    // Validate bundled Python runtime plugins (versioned protocol + no global registration)
+    for (const pyViolation of validateBundledPythonPlugins(extractedDir)) {
+        addViolation(pyViolation.type, pyViolation.file, pyViolation.description);
     }
 
     // Check primary license file (LICENSE / LICENSE.txt / LICENSE.md) exists and has real license text
@@ -577,6 +665,7 @@ if (require.main === module) {
 module.exports = {
     verifyVsix,
     auditExtractedDirectory,
+    validateBundledPythonPlugins,
     scanContentForSecrets,
     isHiddenArchivePath,
     getManifestWalkthroughFiles,
