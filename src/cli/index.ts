@@ -13,6 +13,7 @@ import { calculateHealthMetrics } from '../statistics';
 import type { ProjectHealthMetrics } from '../healthMetricsTypes';
 import { GherkinFormattingEditProvider } from '../formatter';
 import { ConfigurationService, ConfigurationLoader, ProjectConfiguration } from '../configuration';
+import { createStaticPytestBddRoutingProvider } from '../frameworks/pytestBddWorkspaceAnalytics';
 import { resolveNodeProjectConfig } from '../projectConfigResolution';
 import { SuppressionEngine } from '../suppressions';
 import {
@@ -123,7 +124,19 @@ function sanitizeMetricsForReport(metrics: ProjectHealthMetrics, workspaceRoot: 
                 step: sanitizeStepNodeForReport(a.step, workspaceRoot),
                 matchingDefs: a.matchingDefs.map(def => sanitizeStepDefNodeForReport(def, workspaceRoot))
             }))
-        }
+        },
+        ...(metrics.frameworkSummary
+            ? {
+                  frameworkSummary: {
+                      ...metrics.frameworkSummary,
+                      uncertainties: metrics.frameworkSummary.uncertainties.map(u => ({
+                          ...u,
+                          uri: toSafeReportArtifactPath(u.uri, workspaceRoot),
+                          message: sanitizeCliText(u.message)
+                      }))
+                  }
+              }
+            : {})
     };
 }
 
@@ -143,9 +156,14 @@ async function initializeEngines(silent: boolean = false) {
     const symbolCache = new SymbolCache();
     const tagCache = new FeatureCache();
     const graph = new WorkspaceGraph(symbolCache);
+    // Pure static, zero-execution pytest-bdd ownership/binding/visibility analyzer
+    const pytestBddEditor = createStaticPytestBddRoutingProvider({
+        workspaceRootFsPath: process.cwd(),
+        getConfiguredFramework: fsPath => configService.getEffectivePytestConfig(vscode.Uri.file(fsPath)).configuredFramework
+    });
 
     await graph.initialize();
-    return { graph, symbolCache, tagCache, configService };
+    return { graph, symbolCache, tagCache, configService, pytestBddEditor };
 }
 
 function handleCliError(prefix: string, err: unknown): never {
@@ -174,10 +192,10 @@ program.command('analyze')
 
             const silent = format === 'json' || format === 'sarif' || Boolean(outputPath);
 
-            const { graph, symbolCache, configService } = await initializeEngines(silent);
+            const { graph, symbolCache, configService, pytestBddEditor } = await initializeEngines(silent);
             const config = configService.getConfiguration(vscode.Uri.file(workspaceRoot));
 
-            const metrics = await calculateHealthMetrics(graph, symbolCache);
+            const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const engine = new AntiPatternEngine();
             let antiPatterns = engine.generateAntiPatterns(graph, metrics, { rules: config.rules });
 
@@ -242,14 +260,28 @@ program.command('stats')
                 ? validateOutputFilePath(options.output, workspaceRoot, { force: Boolean(options.force) })
                 : undefined;
 
-            const { graph, symbolCache } = await initializeEngines(Boolean(options.json) || Boolean(outputPath));
-            const rawMetrics = await calculateHealthMetrics(graph, symbolCache);
+            const { graph, symbolCache, pytestBddEditor } = await initializeEngines(Boolean(options.json) || Boolean(outputPath));
+            const rawMetrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const metrics = sanitizeMetricsForReport(rawMetrics, workspaceRoot);
 
             let renderedOutput: string;
             if (options.json) {
                 renderedOutput = JSON.stringify(metrics, null, 2);
             } else {
+                const fwLines: string[] = [];
+                if (metrics.frameworkSummary) {
+                    const fwLabel =
+                        metrics.frameworkSummary.frameworksDetected.length > 0
+                            ? metrics.frameworkSummary.frameworksDetected.join(', ')
+                            : 'none';
+                    fwLines.push(`Frameworks:     ${fwLabel}`);
+                    fwLines.push(
+                        `Completeness:   ${metrics.frameworkSummary.staticCompleteness}` +
+                            (metrics.frameworkSummary.uncertainties.length > 0
+                                ? ` (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s))`
+                                : '')
+                    );
+                }
                 renderedOutput = [
                     '\n--- Gherkin Project Stats ---',
                     `Files:          ${metrics.totalFiles}`,
@@ -258,6 +290,7 @@ program.command('stats')
                     `Steps:          ${metrics.totalSteps}`,
                     `Tags:           ${metrics.totalTags}`,
                     `Avg Scenario:   ${metrics.averageScenarioLength.toFixed(1)} steps`,
+                    ...fwLines,
                     '',
                     '--- Health Scores ---',
                     `Overall Health: ${metrics.scores.health}/100`,

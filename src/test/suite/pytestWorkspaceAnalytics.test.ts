@@ -1,0 +1,389 @@
+import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { AntiPatternEngine } from '../../antiPatternEngine';
+import { SymbolCache } from '../../cache';
+import { validateSarif210Document } from '../../cli/sarif';
+import { WorkspaceGraph } from '../../graph';
+import { ImpactAnalyzer } from '../../impactAnalysis';
+import { calculateHealthMetrics, getDashboardHtml } from '../../statistics';
+import {
+    createStaticPytestBddRoutingProvider
+} from '../../frameworks/pytestBddWorkspaceAnalytics';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../');
+const CLI_ENTRY = path.join(REPO_ROOT, 'dist-cli', 'cli.js');
+const PYTHON_BDD_FIXTURES_ROOT = path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'python-bdd');
+
+function runCli(args: readonly string[], cwd: string): { status: number | null; stdout: string; stderr: string } {
+    const res = cp.spawnSync(process.execPath, [CLI_ENTRY, ...args], {
+        cwd,
+        encoding: 'utf8',
+        shell: false,
+        timeout: 30_000
+    });
+    return {
+        status: res.status,
+        stdout: res.stdout || '',
+        stderr: res.stderr || ''
+    };
+}
+
+suite('pytest-bdd Dashboard, Impact Analysis & CLI Analytics', () => {
+    const tempDirs: string[] = [];
+
+    function makeTempDir(prefix: string): string {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        tempDirs.push(dir);
+        return dir;
+    }
+
+    function writeFile(root: string, rel: string, content: string): string {
+        const full = path.join(root, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, 'utf8');
+        return full;
+    }
+
+    teardown(() => {
+        while (tempDirs.length > 0) {
+            const dir = tempDirs.pop()!;
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            } catch {
+                // Ignore transient Windows cleanup locks
+            }
+        }
+    });
+
+    test('traces scoped conftest fixture chains, autouse subtrees, shadowing, and partial-graph uncertainty in ImpactAnalyzer', async () => {
+        const root = makeTempDir('gherkin-pt-impact-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+
+        const featA = writeFile(
+            root,
+            'features/checkout.feature',
+            [
+                'Feature: Checkout',
+                '  Scenario Outline: Pay order',
+                '    Given db ready',
+                '    When paying <amount>',
+                '    Examples:',
+                '      | amount |',
+                '      | 10     |',
+                '      | 25     |'
+            ].join('\n')
+        );
+        const featB = writeFile(
+            root,
+            'features/isolated.feature',
+            [
+                'Feature: Isolated Sibling',
+                '  Scenario: Shadowed db',
+                '    Given db ready'
+            ].join('\n')
+        );
+
+        const rootConftest = writeFile(
+            root,
+            'tests/conftest.py',
+            [
+                'import pytest',
+                '',
+                '@pytest.fixture',
+                'def db_conn():',
+                '    return "root-conn"',
+                '',
+                '@pytest.fixture',
+                'def user_repo(db_conn):',
+                '    return {"conn": db_conn}',
+                ''
+            ].join('\n')
+        );
+
+        const checkoutTest = writeFile(
+            root,
+            'tests/checkout/test_checkout.py',
+            [
+                'from pytest_bdd import scenarios, given, when, parsers',
+                '',
+                'scenarios("../../features/checkout.feature")',
+                '',
+                '@given("db ready")',
+                'def step_db_ready(user_repo):',
+                '    assert user_repo',
+                '',
+                '@when(parsers.parse("paying {amount:d}"))',
+                'def step_pay(amount):',
+                '    assert amount > 0',
+                ''
+            ].join('\n')
+        );
+
+        // Sibling directory shadows `db_conn` with its OWN conftest.py — editing rootConftest
+        // MUST NOT falsely report `isolated.feature` as affected!
+        const siblingConftest = writeFile(
+            root,
+            'tests/isolated/conftest.py',
+            [
+                'import pytest',
+                '',
+                '@pytest.fixture',
+                'def db_conn():',
+                '    return "sibling-override"',
+                '',
+                '@pytest.fixture(autouse=True)',
+                'def sibling_autouse():',
+                '    return True',
+                ''
+            ].join('\n')
+        );
+        writeFile(
+            root,
+            'tests/isolated/test_isolated.py',
+            [
+                'from pytest_bdd import scenarios, given',
+                '',
+                'scenarios("../../features/isolated.feature")',
+                '',
+                '@given("db ready")',
+                'def step_isolated_db(db_conn):',
+                '    assert db_conn',
+                ''
+            ].join('\n')
+        );
+
+        const routingProvider = createStaticPytestBddRoutingProvider({ workspaceRootFsPath: root });
+        const graph = new WorkspaceGraph(new SymbolCache());
+        const impactAnalyzer = new ImpactAnalyzer(graph);
+
+        // 1. Editing root `tests/conftest.py` (`db_conn` -> `user_repo` -> `step_db_ready`)
+        //    impacts ONLY `checkout.feature` (2 outline rows), NOT `isolated.feature` (shadowed!)
+        const rootFxImpact = await impactAnalyzer.calculateFileImpactWithFrameworks(
+            vscode.Uri.file(rootConftest),
+            routingProvider
+        );
+        assert.strictEqual(rootFxImpact.affectedFeatures, 1);
+        assert.strictEqual(rootFxImpact.affectedScenarios, 1);
+        assert.strictEqual(rootFxImpact.affectedOutlineRows, 2);
+        assert.ok(rootFxImpact.affectedFixtures?.includes('db_conn'));
+        assert.ok(rootFxImpact.affectedFixtures?.includes('user_repo'));
+        assert.ok(rootFxImpact.affectedCases.every(c => c.viaFixture === true));
+        assert.ok(rootFxImpact.affectedCases.every(c => c.uri.toLowerCase().includes('checkout.feature')));
+        assert.strictEqual(rootFxImpact.isIncomplete, false);
+        assert.strictEqual(rootFxImpact.staticCompleteness, 'complete');
+
+        // 2. Editing `tests/isolated/conftest.py` (`autouse=True` + shadowed `db_conn`)
+        //    impacts ONLY `isolated.feature`, NOT `checkout.feature`
+        const siblingImpact = await impactAnalyzer.calculateFileImpactWithFrameworks(
+            vscode.Uri.file(siblingConftest),
+            routingProvider
+        );
+        assert.strictEqual(siblingImpact.affectedFeatures, 1);
+        assert.strictEqual(siblingImpact.affectedScenarios, 1);
+        assert.ok(siblingImpact.affectedCases.every(c => c.uri.toLowerCase().includes('isolated.feature')));
+
+        // 3. Partial graph uncertainty: add dynamic binding + dynamic fixture injection
+        writeFile(
+            root,
+            'tests/checkout/test_dynamic.py',
+            [
+                'import pytest',
+                'from pytest_bdd import scenarios',
+                'TARGET = "../../features/checkout.feature"',
+                'scenarios(TARGET)',
+                '',
+                '@pytest.fixture',
+                'def dyn_fx(request):',
+                '    return request.getfixturevalue("db_conn")',
+                ''
+            ].join('\n')
+        );
+        const partialProvider = createStaticPytestBddRoutingProvider({ workspaceRootFsPath: root });
+        const partialImpact = await impactAnalyzer.calculateFileImpactWithFrameworks(
+            vscode.Uri.file(checkoutTest),
+            partialProvider
+        );
+        assert.strictEqual(partialImpact.isIncomplete, true);
+        assert.strictEqual(partialImpact.staticCompleteness, 'partial');
+        assert.ok(partialImpact.unsupportedDependencies.some(d => d.kind === 'dynamic_binding'));
+        // Sanity check that valid URIs were kept clean
+        assert.ok(featA && featB);
+    });
+
+    test('computes framework-aware Health Dashboard metrics, partial completeness notices, and HTML badges without false undefined steps', async () => {
+        const root = makeTempDir('gherkin-pt-health-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+
+        const boundFeat = writeFile(
+            root,
+            'features/bound.feature',
+            [
+                'Feature: Bound Health',
+                '  Scenario: Mixed steps',
+                '    Given a defined literal step',
+                '    When a genuinely missing step'
+            ].join('\n')
+        );
+        const unboundFeat = writeFile(
+            root,
+            'features/unbound.feature',
+            [
+                'Feature: Unbound Feature',
+                '  Scenario: Orphan scenario',
+                '    Given orphan step not bound yet'
+            ].join('\n')
+        );
+        writeFile(
+            root,
+            'tests/test_bound.py',
+            [
+                'from pytest_bdd import scenarios, given',
+                'scenarios("../features/bound.feature")',
+                '',
+                '@given("a defined literal step")',
+                'def step_defined():',
+                '    pass',
+                ''
+            ].join('\n')
+        );
+
+        const symbolCache = new SymbolCache();
+        const graph = new WorkspaceGraph(symbolCache);
+        await (graph as any).indexFeatureFile(vscode.Uri.file(boundFeat));
+        await (graph as any).indexFeatureFile(vscode.Uri.file(unboundFeat));
+
+        const routingProvider = createStaticPytestBddRoutingProvider({ workspaceRootFsPath: root });
+        const metrics = await calculateHealthMetrics(graph, symbolCache, {
+            pytestBddEditor: routingProvider
+        });
+
+        // ONLY the genuinely missing step in `bound.feature` is reported as undefined;
+        // the defined pytest-bdd step is matched and the unbound feature step is uncertain (NOT false undefined!)
+        assert.strictEqual(metrics.undefinedSteps.length, 1);
+        assert.strictEqual(metrics.undefinedSteps[0].text, 'a genuinely missing step');
+        assert.ok(metrics.frameworkSummary);
+        assert.deepStrictEqual(metrics.frameworkSummary!.frameworksDetected, ['pytest-bdd']);
+        assert.strictEqual(metrics.frameworkSummary!.staticCompleteness, 'partial');
+        assert.strictEqual(metrics.frameworkSummary!.unboundFeatureCount, 1);
+        assert.strictEqual(metrics.frameworkSummary!.uncertainStepCount, 1);
+
+        const engine = new AntiPatternEngine();
+        const antiPatterns = engine.generateAntiPatterns(graph, metrics, {});
+        assert.ok(antiPatterns.some(ap => ap.id === 'undefined-steps' && ap.severity === 'error'));
+        assert.ok(antiPatterns.some(ap => ap.id === 'static-analysis-completeness' && ap.severity === 'info'));
+
+        const html = getDashboardHtml(metrics, antiPatterns, '1.9.0');
+        assert.ok(html.includes('pytest-bdd'));
+        assert.ok(html.includes('Partial Static Analysis'));
+    });
+
+    test('CLI analyze, SARIF 2.1.0, stats, and exit codes handle mixed Behave + pytest-bdd fixtures statically without executing workspace Python', () => {
+        if (!fs.existsSync(CLI_ENTRY)) {
+            assert.fail(`Expected built CLI bundle at ${CLI_ENTRY}`);
+        }
+
+        // 1. Committed mixed workspace (`behave_project` + `pytest_bdd_project`):
+        //    zero false errors, exit code 0, valid SARIF 2.1.0, both frameworks reported
+        const mixedJson = runCli(['analyze', '--format', 'json', '--fail-on', 'error'], PYTHON_BDD_FIXTURES_ROOT);
+        assert.strictEqual(mixedJson.status, 0, `Mixed analyze failed: ${mixedJson.stderr}\n${mixedJson.stdout}`);
+        const mixedFindings = JSON.parse(mixedJson.stdout);
+        assert.strictEqual(
+            mixedFindings.filter((f: { severity: string }) => f.severity === 'error').length,
+            0,
+            `Expected 0 error findings on committed mixed fixture, got ${JSON.stringify(mixedFindings)}`
+        );
+
+        const mixedSarif = runCli(['analyze', '--format', 'sarif', '--fail-on', 'error'], PYTHON_BDD_FIXTURES_ROOT);
+        assert.strictEqual(mixedSarif.status, 0);
+        const sarifDoc = JSON.parse(mixedSarif.stdout);
+        const sarifValidation = validateSarif210Document(sarifDoc);
+        assert.strictEqual(sarifValidation.valid, true, sarifValidation.errors.join('; '));
+
+        const mixedStats = runCli(['stats', '--json'], PYTHON_BDD_FIXTURES_ROOT);
+        assert.strictEqual(mixedStats.status, 0);
+        const parsedStats = JSON.parse(mixedStats.stdout);
+        assert.deepStrictEqual(parsedStats.frameworkSummary.frameworksDetected, ['behave', 'pytest-bdd']);
+        assert.strictEqual(parsedStats.frameworkSummary.staticCompleteness, 'complete');
+        assert.strictEqual(parsedStats.undefinedSteps.length, 0);
+
+        // 2. Pure committed Behave fixture preserves legacy Behave output contract
+        const behaveStats = runCli(['stats', '--json'], path.join(PYTHON_BDD_FIXTURES_ROOT, 'behave_project'));
+        assert.strictEqual(behaveStats.status, 0);
+        const parsedBehave = JSON.parse(behaveStats.stdout);
+        assert.strictEqual(parsedBehave.frameworkSummary, undefined);
+        assert.strictEqual(parsedBehave.undefinedSteps.length, 0);
+
+        // 3. Temp pytest-bdd workspace with Python code-execution trap + undefined step + unbound feature
+        const trapRoot = makeTempDir('gherkin-pt-cli-trap-');
+        const trapSentinel = path.join(trapRoot, 'PYTHON_IMPORTED.flag');
+        writeFile(trapRoot, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        writeFile(
+            trapRoot,
+            'tests/conftest.py',
+            `from pathlib import Path\nPath(r"${trapSentinel}").write_text("EXECUTED", encoding="utf-8")\n`
+        );
+        writeFile(
+            trapRoot,
+            'features/bound.feature',
+            'Feature: CLI Bound\n  Scenario: Missing one step\n    Given defined step\n    Then missing step\n'
+        );
+        writeFile(
+            trapRoot,
+            'features/orphan.feature',
+            'Feature: CLI Orphan\n  Scenario: Unbound\n    Given never bound\n'
+        );
+        writeFile(
+            trapRoot,
+            'tests/test_cli.py',
+            [
+                'from pytest_bdd import scenarios, given',
+                'scenarios("../features/bound.feature")',
+                '@given("defined step")',
+                'def step_ok():',
+                '    pass',
+                ''
+            ].join('\n')
+        );
+
+        const trapSarif = runCli(['analyze', '--format', 'sarif', '--fail-on', 'error'], trapRoot);
+        assert.strictEqual(trapSarif.status, 1, 'Expected exit code 1 when a genuine undefined step exists');
+        assert.strictEqual(fs.existsSync(trapSentinel), false, 'CLI must NEVER execute or import workspace Python');
+        const trapDoc = JSON.parse(trapSarif.stdout);
+        const trapVal = validateSarif210Document(trapDoc);
+        assert.strictEqual(trapVal.valid, true, trapVal.errors.join('; '));
+        const results = trapDoc.runs[0].results as Array<{
+            ruleId: string;
+            level: string;
+            message: { text: string };
+            locations?: Array<{
+                physicalLocation?: {
+                    artifactLocation?: { uri?: string };
+                    region?: { startLine?: number };
+                };
+            }>;
+        }>;
+        const undefResults = results.filter(r => r.ruleId === 'undefined-steps');
+        assert.strictEqual(undefResults.length, 1, 'Only the bound missing step should be an undefined-steps error');
+        assert.strictEqual(undefResults[0].level, 'error');
+        assert.strictEqual(
+            undefResults[0].locations?.[0]?.physicalLocation?.artifactLocation?.uri,
+            'features/bound.feature'
+        );
+        assert.strictEqual(undefResults[0].locations?.[0]?.physicalLocation?.region?.startLine, 4);
+        assert.ok(results.some(r => r.ruleId === 'static-analysis-completeness' && r.level === 'note'));
+
+        // 4. Partial-only workspace (no errors): exits 0 on --fail-on error, exits 1 on --fail-on info
+        const partialRoot = makeTempDir('gherkin-pt-cli-partial-');
+        writeFile(partialRoot, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        writeFile(partialRoot, 'features/only_unbound.feature', 'Feature: Only Unbound\n  Scenario: S\n    Given x\n');
+        assert.strictEqual(runCli(['analyze', '--format', 'json', '--fail-on', 'error'], partialRoot).status, 0);
+        assert.strictEqual(runCli(['analyze', '--format', 'json', '--fail-on', 'info'], partialRoot).status, 1);
+
+        // 5. Invalid CLI format option preserves exit code 2
+        assert.strictEqual(runCli(['analyze', '--format', 'bogus'], partialRoot).status, 2);
+    });
+});

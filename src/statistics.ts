@@ -1,8 +1,16 @@
 import * as fs from 'fs';
 import * as vscode from 'vscode';
 import { logger } from './logger';
-import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, TagNode } from './graph';
+import { WorkspaceGraph, FeatureNode, ScenarioNode, BackgroundNode, StepNode, StepDefNode, TagNode } from './graph';
 import { SymbolCache } from './cache';
+import {
+    PytestBddAnalyzedFeatureInput,
+    PytestBddRoutingProvider,
+    PytestBddStaticSnapshotLike,
+    analyzePytestBddProjectHealth,
+    extractAnalyzedFeatureFromGherkinDocument
+} from './frameworks/pytestBddWorkspaceAnalytics';
+import { ProjectHealthMetrics, WorkspaceFrameworkHealthSummary, WorkspaceFrameworkUncertainty } from './healthMetricsTypes';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
@@ -14,7 +22,6 @@ import { RuleConfigValue, RULES_REGISTRY, validateRuleConfigValue } from './rule
 import { SuppressionEngine } from './suppressions';
 import { MetricsHistory, VersionedSnapshot } from './history';
 import { batchCreateStepDefinitions } from './codeAction';
-import { ProjectHealthMetrics } from './healthMetricsTypes';
 import {
     assertValidWebviewNonce,
     buildWebviewCsp,
@@ -364,7 +371,8 @@ export async function showProjectHealthDashboard(
     context: vscode.ExtensionContext,
     graph: WorkspaceGraph,
     symbolCache: SymbolCache,
-    configService?: ConfigurationService
+    configService?: ConfigurationService,
+    pytestBddEditor?: PytestBddRoutingProvider
 ) {
     const vendorDir = context.extensionUri ? vscode.Uri.joinPath(context.extensionUri, 'assets', 'vendor') : undefined;
     if (currentPanel && !currentPanelDisposed) {
@@ -407,7 +415,7 @@ export async function showProjectHealthDashboard(
             cancellable: false
         }, async () => {
             await graph.initialize();
-            const metrics = await calculateHealthMetrics(graph, symbolCache);
+            const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const workspaceFolders = vscode.workspace.workspaceFolders;
             const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
             const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
@@ -486,7 +494,15 @@ export async function showProjectHealthDashboard(
     }
 }
 
-export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache: SymbolCache): Promise<ProjectHealthMetrics> {
+export interface CalculateHealthMetricsOptions {
+    readonly pytestBddEditor?: PytestBddRoutingProvider;
+}
+
+export async function calculateHealthMetrics(
+    graph: WorkspaceGraph,
+    symbolCache: SymbolCache,
+    options?: CalculateHealthMetricsOptions
+): Promise<ProjectHealthMetrics> {
     const allNodes = graph.currentGeneration.getAllNodes();
     const features = allNodes.filter(n => n.type === 'Feature') as FeatureNode[];
     const scenarios = allNodes.filter(n => n.type === 'Scenario') as ScenarioNode[];
@@ -520,8 +536,58 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
     }));
     const largestFeatures = [...featureSizes].sort((a, b) => b.size - a.size).slice(0, 10);
 
-    const undefinedSteps = steps.filter(
+    // Optional framework-aware routing so pytest-bdd and ambiguous features are evaluated
+    // with their own scoped bindings/visibility/confidence rather than Behave's step index.
+    const pytestFeatureCanonUris = new Set<string>();
+    const ambiguousFeatureCanonUris = new Set<string>();
+    const pytestSnapshotsByRoot = new Map<string, PytestBddStaticSnapshotLike>();
+    const frameworkUncertainties: WorkspaceFrameworkUncertainty[] = [];
+    let behaveFeatureCount = 0;
+    let pytestBddFeatureCount = 0;
+    let ambiguousFeatureCount = 0;
+    let uncertainStepCount = 0;
+    let unboundFeatureCount = 0;
+    let dynamicBindingCount = 0;
+
+    const uniqueFeatureUris = Array.from(new Set(features.map(f => f.uri)));
+    if (options?.pytestBddEditor) {
+        for (const featUriStr of uniqueFeatureUris) {
+            const parsedUri = vscode.Uri.parse(featUriStr);
+            const canonUri = ResourceIdentity.getCanonicalUriString(parsedUri);
+            const routing = await options.pytestBddEditor.resolveRoutingForUri(parsedUri);
+            if (routing.decision === 'pytest-bdd') {
+                pytestBddFeatureCount++;
+                pytestFeatureCanonUris.add(canonUri);
+                pytestSnapshotsByRoot.set(routing.snapshot.projectRootCanonicalUri, routing.snapshot);
+            } else if (routing.decision === 'ambiguous') {
+                ambiguousFeatureCount++;
+                ambiguousFeatureCanonUris.add(canonUri);
+                frameworkUncertainties.push({
+                    kind: 'ambiguous_framework_ownership',
+                    uri: featUriStr,
+                    message:
+                        routing.remediation ||
+                        'Framework ownership is ambiguous between Behave and pytest-bdd.'
+                });
+            } else {
+                behaveFeatureCount++;
+            }
+        }
+    } else {
+        behaveFeatureCount = uniqueFeatureUris.length;
+    }
+
+    const isNonBehaveStepUri = (rawUri: string): boolean => {
+        if (pytestFeatureCanonUris.size === 0 && ambiguousFeatureCanonUris.size === 0) {
+            return false;
+        }
+        const canon = ResourceIdentity.getCanonicalUriString(rawUri);
+        return pytestFeatureCanonUris.has(canon) || ambiguousFeatureCanonUris.has(canon);
+    };
+
+    const undefinedSteps: StepNode[] = steps.filter(
         s =>
+            !isNonBehaveStepUri(s.uri) &&
             !s.definitionId &&
             !(s.ambiguousCandidates && s.ambiguousCandidates.length > 1) &&
             s.resolutionStatus !== 'ambiguous' &&
@@ -553,6 +619,145 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
 
     const analyzer = new StepAnalyzer(graph, symbolCache);
     const stepAnalysis = await analyzer.analyze();
+
+    // Filter out non-Behave features from Behave's ambiguous list before merging pytest-bdd analytics
+    if (pytestFeatureCanonUris.size > 0 || ambiguousFeatureCanonUris.size > 0) {
+        stepAnalysis.ambiguousSteps = stepAnalysis.ambiguousSteps.filter(a => !isNonBehaveStepUri(a.step.uri));
+    }
+
+    let frameworkSummary: WorkspaceFrameworkHealthSummary | undefined;
+    if (options?.pytestBddEditor && (pytestBddFeatureCount > 0 || ambiguousFeatureCount > 0)) {
+        const toSyntheticStepDefNode = (
+            uri: string,
+            line: number,
+            pattern: string,
+            parserKind: string
+        ): StepDefNode => ({
+            id: `pytest-stepdef:${uri}:${line}:${pattern}`,
+            type: 'StepDefinition',
+            uri,
+            line,
+            pattern,
+            pythonFile: uri,
+            usages: [],
+            matcherType: parserKind === 're' ? 're' : parserKind === 'cfparse' ? 'cfparse' : 'parse',
+            evaluable: true
+        });
+
+        for (const snapshot of pytestSnapshotsByRoot.values()) {
+            const analyzedFeatures: PytestBddAnalyzedFeatureInput[] = [];
+            for (const [featCanon, doc] of snapshot.featureAstByCanonicalUri.entries()) {
+                if (!pytestFeatureCanonUris.has(featCanon)) {
+                    continue;
+                }
+                const extracted = extractAnalyzedFeatureFromGherkinDocument(featCanon, doc);
+                if (extracted) {
+                    analyzedFeatures.push(extracted);
+                }
+            }
+            const ptHealth = analyzePytestBddProjectHealth({
+                projectRootCanonicalUri: snapshot.projectRootCanonicalUri,
+                bindingGraph: snapshot.bindingGraph,
+                visibilityIndex: snapshot.visibilityIndex,
+                fixtureIndex: snapshot.fixtureIndex,
+                features: analyzedFeatures
+            });
+
+            stepAnalysis.totalStepDefs += ptHealth.totalStepDefs;
+            uncertainStepCount += ptHealth.uncertainSteps.length;
+            unboundFeatureCount += ptHealth.unboundFeatureUris.length;
+            dynamicBindingCount += ptHealth.dynamicBindingCount;
+
+            for (const u of ptHealth.uncertainties) {
+                frameworkUncertainties.push(u);
+            }
+
+            for (const uStep of ptHealth.undefinedSteps) {
+                undefinedSteps.push({
+                    id: uStep.id,
+                    type: 'Step',
+                    uri: uStep.uri,
+                    line: uStep.line,
+                    keyword: uStep.keyword,
+                    text: uStep.text,
+                    parent: uStep.uri,
+                    resolutionStatus: 'undefined'
+                });
+            }
+
+            for (const amb of ptHealth.ambiguousSteps) {
+                const matchingDefs = amb.matchingDefs.map(d =>
+                    toSyntheticStepDefNode(
+                        d.sourceModuleCanonicalUri,
+                        d.compiled.decorator.decoratorRange.startLine,
+                        d.compiled.decorator.pattern,
+                        d.compiled.decorator.parserKind
+                    )
+                );
+                stepAnalysis.ambiguousSteps.push({
+                    step: {
+                        id: amb.step.id,
+                        type: 'Step',
+                        uri: amb.step.uri,
+                        line: amb.step.line,
+                        keyword: amb.step.keyword,
+                        text: amb.step.text,
+                        parent: amb.step.uri,
+                        resolutionStatus: 'ambiguous'
+                    },
+                    matchingDefs
+                });
+            }
+
+            for (const dup of ptHealth.duplicatedStepDefs) {
+                const firstKind = dup.stepDefs[0]?.compiled.decorator.parserKind ?? 'parse';
+                stepAnalysis.duplicatedSteps.push({
+                    pattern: dup.pattern,
+                    matcherType: firstKind === 're' ? 're' : firstKind === 'cfparse' ? 'cfparse' : 'parse',
+                    stepDefs: dup.stepDefs.map(d =>
+                        toSyntheticStepDefNode(
+                            d.sourceModuleCanonicalUri,
+                            d.compiled.decorator.decoratorRange.startLine,
+                            d.compiled.decorator.pattern,
+                            d.compiled.decorator.parserKind
+                        )
+                    )
+                });
+            }
+
+            for (const unused of ptHealth.unusedStepDefs) {
+                stepAnalysis.unusedSteps.push({
+                    stepDef: toSyntheticStepDefNode(
+                        unused.sourceModuleCanonicalUri,
+                        unused.compiled.decorator.decoratorRange.startLine,
+                        unused.compiled.decorator.pattern,
+                        unused.compiled.decorator.parserKind
+                    )
+                });
+            }
+        }
+
+        const frameworksDetected: ('behave' | 'pytest-bdd')[] = [];
+        if (behaveFeatureCount > 0) {
+            frameworksDetected.push('behave');
+        }
+        if (pytestBddFeatureCount > 0) {
+            frameworksDetected.push('pytest-bdd');
+        }
+        frameworkSummary = Object.freeze({
+            frameworksDetected: Object.freeze(frameworksDetected),
+            featureCountsByFramework: Object.freeze({
+                behave: behaveFeatureCount,
+                pytestBdd: pytestBddFeatureCount,
+                ambiguous: ambiguousFeatureCount
+            }),
+            staticCompleteness: frameworkUncertainties.length > 0 ? 'partial' : 'complete',
+            uncertainStepCount,
+            unboundFeatureCount,
+            dynamicBindingCount,
+            uncertainties: Object.freeze(frameworkUncertainties)
+        });
+    }
 
     // Scoring Algorithms
     // 1. Complexity (0 to 100, where 0 is perfect simple code, 100 is extreme spaghetti)
@@ -590,6 +795,7 @@ export async function calculateHealthMetrics(graph: WorkspaceGraph, symbolCache:
         tagFrequencies,
         stepAnalysis,
         parseErrors,
+        ...(frameworkSummary ? { frameworkSummary } : {}),
         scores: {
             complexity: finalComplexity,
             maintainability: finalMaintainability,
@@ -2140,6 +2346,12 @@ export function getDashboardHtml(
     <header class="header">
         <h1>Gherkin Health</h1>
         <div class="header-controls">
+            ${metrics.frameworkSummary && metrics.frameworkSummary.frameworksDetected.length > 0
+                ? `<span class="badge" title="Detected BDD framework(s) in workspace">${escapeHtml(metrics.frameworkSummary.frameworksDetected.join(' + '))}</span>`
+                : ''}
+            ${metrics.frameworkSummary?.staticCompleteness === 'partial'
+                ? `<span class="badge badge-suppressed" style="cursor: help;" title="${escapeHtmlAttribute(`Static analysis is partial (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s))`)}">Partial Static Analysis (${sanitizeNonNegativeInt(metrics.frameworkSummary.uncertainties.length)})</span>`
+                : ''}
             ${suppressedCount > 0
                 ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
                     ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
