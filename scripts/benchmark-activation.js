@@ -172,6 +172,8 @@ function createVscodeShim(workspaceRoot, fileInventory) {
     }
     CodeActionKind.QuickFix = new CodeActionKind('quickfix');
     CodeActionKind.SourceFixAll = new CodeActionKind('source.fixAll');
+    CodeActionKind.RefactorExtract = new CodeActionKind('refactor.extract');
+    CodeActionKind.RefactorRewrite = new CodeActionKind('refactor.rewrite');
 
     const rootUri = makeBenchUri(workspaceRoot);
     const wsFolder = { uri: rootUri, name: path.basename(workspaceRoot), index: 0 };
@@ -222,6 +224,12 @@ function createVscodeShim(workspaceRoot, fileInventory) {
         CancellationTokenSource,
         Diagnostic,
         DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+        DecorationRangeBehavior: {
+            OpenOpen: 0,
+            ClosedClosed: 1,
+            OpenClosed: 2,
+            ClosedOpen: 3
+        },
         CodeActionKind,
         TestRunProfileKind: { Run: 1, Debug: 2, Coverage: 3 },
         ViewColumn: { One: 1, Beside: -2 },
@@ -392,6 +400,45 @@ function generateFixtureWorkspace(baseDir, featureCount, stepCount) {
     return { features, steps, environments: [] };
 }
 
+function generateMixedFixtureWorkspace(baseDir, behaveFeatureCount, pytestFeatureCount) {
+    fs.mkdirSync(baseDir, { recursive: true });
+    const features = [];
+    const steps = [];
+    // Behave subproject
+    const bFeatDir = path.join(baseDir, 'behave_app', 'features');
+    const bStepDir = path.join(bFeatDir, 'steps');
+    fs.mkdirSync(bStepDir, { recursive: true });
+    fs.writeFileSync(path.join(baseDir, 'behave_app', 'behave.ini'), '[behave]\npaths = features\n', 'utf8');
+    for (let i = 0; i < behaveFeatureCount; i++) {
+        const p = path.join(bFeatDir, `behave_${i}.feature`);
+        fs.writeFileSync(p, `Feature: Behave ${i}\n  Scenario: Scenario ${i}\n    Given behave step ${i % 10}\n`, 'utf8');
+        features.push(makeBenchUri(p));
+    }
+    for (let i = 0; i < 10; i++) {
+        const p = path.join(bStepDir, `steps_${i}.py`);
+        fs.writeFileSync(p, `from behave import given\n@given("behave step ${i}")\ndef step_${i}(context): pass\n`, 'utf8');
+        steps.push(makeBenchUri(p));
+    }
+    // pytest-bdd subproject with nested conftest.py
+    const pRoot = path.join(baseDir, 'pytest_app');
+    const pFeatDir = path.join(pRoot, 'features');
+    const pTestsDir = path.join(pRoot, 'tests', 'nested');
+    fs.mkdirSync(pFeatDir, { recursive: true });
+    fs.mkdirSync(pTestsDir, { recursive: true });
+    fs.writeFileSync(path.join(pRoot, 'pyproject.toml'), '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n', 'utf8');
+    fs.writeFileSync(path.join(pRoot, 'conftest.py'), 'import pytest\nfrom pytest_bdd import given\n@given("root fixture step")\ndef root_step(): pass\n', 'utf8');
+    fs.writeFileSync(path.join(pTestsDir, 'conftest.py'), 'import pytest\n@pytest.fixture\ndef nested_fix(): return 1\n', 'utf8');
+    for (let i = 0; i < pytestFeatureCount; i++) {
+        const p = path.join(pFeatDir, `pytest_${i}.feature`);
+        fs.writeFileSync(p, `Feature: Pytest ${i}\n  Scenario: Scenario ${i}\n    Given root fixture step\n`, 'utf8');
+        features.push(makeBenchUri(p));
+    }
+    const testMod = path.join(pTestsDir, 'test_all.py');
+    fs.writeFileSync(testMod, 'from pytest_bdd import scenarios\nscenarios("../../features")\n', 'utf8');
+    steps.push(makeBenchUri(testMod));
+    return { features, steps, environments: [] };
+}
+
 function createExtensionContext() {
     const state = new Map();
     return {
@@ -440,9 +487,11 @@ async function runSingleProcessMeasurements(bundlePath) {
         const wsEmptyDir = path.join(tmpBase, 'ws-empty');
         const wsNormalDir = path.join(tmpBase, 'ws-normal');
         const wsLargeDir = path.join(tmpBase, 'ws-large');
+        const wsMixedDir = path.join(tmpBase, 'ws-mixed');
         const invEmpty = generateFixtureWorkspace(wsEmptyDir, 0, 0);
         const invNormal = generateFixtureWorkspace(wsNormalDir, 25, 10);
         const invLarge = generateFixtureWorkspace(wsLargeDir, 200, 50);
+        const invMixed = generateMixedFixtureWorkspace(wsMixedDir, 100, 100);
 
         const initialEnv = createVscodeShim(wsEmptyDir, invEmpty);
         activeShim = initialEnv.shim;
@@ -508,6 +557,7 @@ async function runSingleProcessMeasurements(bundlePath) {
         const warmEmpty = await runScenario('Warm activation (No-Gherkin workspace)', wsEmptyDir, invEmpty, true);
         const normalWs = await runScenario('Activation + Bootstrap (Normal 25F / 10S)', wsNormalDir, invNormal, true);
         const largeWs = await runScenario('Activation + Bootstrap (Large 200F / 50S)', wsLargeDir, invLarge, true);
+        const mixedWs = await runScenario('Activation + Bootstrap (Mixed 100B + 100P)', wsMixedDir, invMixed, true);
 
         return {
             recordedAt: new Date().toISOString(),
@@ -517,7 +567,7 @@ async function runSingleProcessMeasurements(bundlePath) {
             nodeVersion: process.version,
             platform: `${process.platform} ${process.arch}`,
             cpu: os.cpus()[0]?.model || 'unknown',
-            scenarios: [coldEmpty, warmEmpty, normalWs, largeWs]
+            scenarios: [coldEmpty, warmEmpty, normalWs, largeWs, mixedWs]
         };
     } finally {
         Module._load = origLoad;

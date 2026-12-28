@@ -137,6 +137,7 @@ export class SymbolCache {
     private prefixBuckets: Map<string, StepDefinition[]> = new Map();
     private semanticBuckets: Record<'given'|'when'|'then'|'step', StepDefinition[]> = { given: [], when: [], then: [], step: [] };
     private wildcardBucket: StepDefinition[] = [];
+    private unsupportedDefinitions: StepDefinition[] = [];
     public state: CacheState = 'uninitialized';
     private initPromise: Promise<void> | null = null;
     private eventBus?: WorkspaceEventBus;
@@ -379,6 +380,7 @@ export class SymbolCache {
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
+        this.unsupportedDefinitions = [];
         this.state = 'uninitialized';
         this.initPromise = null;
     }
@@ -804,9 +806,13 @@ export class SymbolCache {
         this.prefixBuckets.clear();
         this.semanticBuckets = { given: [], when: [], then: [], step: [] };
         this.wildcardBucket = [];
+        this.unsupportedDefinitions = [];
 
         for (const [_, definitions] of this.cache) {
             for (const def of definitions) {
+                if (!def.evaluable) {
+                    this.unsupportedDefinitions.push(def);
+                }
                 // Add to semantic buckets
                 if (def.type === 'given' || def.type === 'when' || def.type === 'then' || def.type === 'step') {
                     this.semanticBuckets[def.type].push(def);
@@ -870,6 +876,9 @@ export class SymbolCache {
             }
         }
         candidates = candidates.concat(this.wildcardBucket);
+        if (candidates.length === 0) {
+            return matches;
+        }
 
         const isAllowed = createWorkspaceScopePredicate(scopeUri);
         for (const def of candidates) {
@@ -894,6 +903,9 @@ export class SymbolCache {
                         message: 'Pattern matching exceeded the safe runtime budget and was disabled to keep the Extension Host responsive.'
                     };
                     def.compilationError = `Unsafe regular expression rejected (runtime_timeout): ${def.regexSafetyIssue.message}`;
+                    if (!this.unsupportedDefinitions.includes(def)) {
+                        this.unsupportedDefinitions.push(def);
+                    }
                     logger.warn(`Disabled slow regex step definition in ${def.uri.fsPath}:${def.decoratorRange.start.line + 1} after runtime timeout: ${def.rawPattern}`);
                     continue;
                 }
@@ -1015,8 +1027,25 @@ export class SymbolCache {
         semanticType?: 'given' | 'when' | 'then' | 'step',
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
-        const all = await this.getAllStepDefinitions(semanticType, scopeUri);
-        return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
+        await this.ensureInitialized();
+        if (this.unsupportedDefinitions.length === 0) {
+            return [];
+        }
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        const matches: StepDefinition[] = [];
+        for (const def of this.unsupportedDefinitions) {
+            if (def.evaluable) {
+                continue;
+            }
+            if (isAllowed && !isAllowed(def.uri)) {
+                continue;
+            }
+            if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
+                continue;
+            }
+            matches.push(def);
+        }
+        return matches.sort(compareStepDefinitions);
     }
 }
 
