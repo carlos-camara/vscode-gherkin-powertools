@@ -48,6 +48,7 @@ export const MAX_PYTEST_EVENT_LINE_BYTES = 65_536;
 
 export type PytestBddReporterEventType =
     | 'session_start'
+    | 'unsupported_mode'
     | 'collection_error'
     | 'deselected'
     | 'bdd_scenario_start'
@@ -57,6 +58,12 @@ export type PytestBddReporterEventType =
     | 'bdd_scenario_end'
     | 'phase_report'
     | 'session_finish';
+
+export interface PytestRuntimeUnsupportedMode {
+    readonly plugin: string;
+    readonly option: string;
+    readonly reason: string;
+}
 
 export interface PytestBddRawEventEnvelope {
     readonly schemaVersion: number;
@@ -134,12 +141,14 @@ export interface PytestBddNormalizedSessionSummary {
     readonly deselectedBddCount: number;
     readonly deselectedOrdinaryCount: number;
     readonly collectionErrors: readonly PytestCollectionReport[];
+    readonly runtimeUnsupportedModes: readonly PytestRuntimeUnsupportedMode[];
     readonly caseOutcomesByNodeId: Readonly<Record<string, NormalizedPytestCaseOutcome>>;
     readonly runOutcome: NormalizedPytestRunOutcome;
 }
 
 const KNOWN_EVENT_TYPES = new Set<string>([
     'session_start',
+    'unsupported_mode',
     'collection_error',
     'deselected',
     'bdd_scenario_start',
@@ -431,6 +440,7 @@ export class PytestBddEventNormalizer {
     private readonly trackers = new Map<string, NodeCaseTracker>();
     private readonly finalizedOutcomes = new Map<string, NormalizedPytestCaseOutcome>();
     private readonly collectionErrors: PytestCollectionReport[] = [];
+    private readonly runtimeUnsupportedModes: PytestRuntimeUnsupportedMode[] = [];
     private readonly ordinaryNodeIds = new Set<string>();
     private readonly deselectedBddNodeIds = new Set<string>();
 
@@ -488,6 +498,36 @@ export class PytestBddEventNormalizer {
                     runId: this.runId,
                     frameworkVersion: verSummary
                 });
+            }
+            return out;
+        }
+
+        if (event === 'unsupported_mode') {
+            if (Array.isArray(data.modes)) {
+                for (const entry of data.modes) {
+                    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                        continue;
+                    }
+                    const rec = entry as Record<string, unknown>;
+                    const plugin = typeof rec.plugin === 'string' ? rec.plugin.trim() : '';
+                    const option = typeof rec.option === 'string' ? rec.option.trim() : '';
+                    const reason = typeof rec.reason === 'string' ? rec.reason.trim() : '';
+                    if (!plugin && !option) {
+                        continue;
+                    }
+                    const dup = this.runtimeUnsupportedModes.some(
+                        m => m.plugin === plugin && m.option === option
+                    );
+                    if (!dup) {
+                        this.runtimeUnsupportedModes.push(
+                            Object.freeze({
+                                plugin: plugin || 'pytest-plugin',
+                                option: option || 'runtime',
+                                reason: reason || `Unsupported runtime mode active (${plugin || option}).`
+                            })
+                        );
+                    }
+                }
             }
             return out;
         }
@@ -821,6 +861,7 @@ export class PytestBddEventNormalizer {
             deselectedBddCount: this.deselectedBddNodeIds.size,
             deselectedOrdinaryCount: this.deselectedOrdinaryCount,
             collectionErrors: Object.freeze([...this.collectionErrors]),
+            runtimeUnsupportedModes: Object.freeze([...this.runtimeUnsupportedModes]),
             caseOutcomesByNodeId: Object.freeze(outcomesRecord),
             runOutcome
         });

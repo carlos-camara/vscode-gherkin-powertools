@@ -21,6 +21,7 @@ import {
     evaluatePytestBddToolchain
 } from '../utils/toolchainMatrix';
 import { requireWorkspaceTrust } from '../utils/workspaceTrust';
+import { ADVISORY_EXECUTION_MODE_PLUGINS } from './pytestExecutionModeGuard';
 
 /**
  * Trusted, explicit runtime readiness validator for `pytest-bdd` projects.
@@ -133,6 +134,8 @@ export interface PytestBddReadinessProbeOptions {
  * are never imported or executed.
  */
 export function buildPytestBddReadinessProbeScript(): string {
+    const probedPluginNames = ['pytest-gherkin', 'pytest-bdd-ng', ...ADVISORY_EXECUTION_MODE_PLUGINS];
+    const pluginTupleLiteral = probedPluginNames.map(n => JSON.stringify(n)).join(', ');
     return [
         'import json, os, sys',
         'from importlib import metadata',
@@ -144,7 +147,7 @@ export function buildPytestBddReadinessProbeScript(): string {
         '    except metadata.PackageNotFoundError:',
         '        return None',
         'plugins = []',
-        'for name in ("pytest-gherkin", "pytest-bdd-ng"):',
+        `for name in (${pluginTupleLiteral}):`,
         '    ver = pkg_ver(name)',
         '    if ver is not None:',
         '        plugins.append({"name": name, "version": ver})',
@@ -329,6 +332,10 @@ export function formatPytestBddReadinessSummary(report: PytestBddReadinessReport
         versions.push(`pytest-bdd ${report.detectedVersions.pytestBdd}`);
     }
 
+    const advisorySet = new Set(ADVISORY_EXECUTION_MODE_PLUGINS);
+    const advisoryInstalled = report.installedPlugins.filter(p =>
+        advisorySet.has(p.name.trim().toLowerCase().replace(/_/g, '-'))
+    );
     const lines: string[] = [
         `Status      : ${report.ready ? 'Ready' : report.status} (${report.reasonCode})`,
         ...(report.interpreterExecutable
@@ -337,6 +344,13 @@ export function formatPytestBddReadinessSummary(report: PytestBddReadinessReport
         ...(versions.length > 0 ? [`Detected    : ${versions.join(', ')}`] : []),
         ...(report.missingTools.length > 0 ? [`Missing     : ${report.missingTools.join(', ')}`] : []),
         ...(report.matchedPairId ? [`Matrix Pair : ${report.matchedPairId} (${report.tier ?? 'unknown'})`] : []),
+        ...(advisoryInstalled.length > 0
+            ? [
+                  `Mode Plugins: ${advisoryInstalled
+                      .map(p => (p.version ? `${p.name} ${p.version}` : p.name))
+                      .join(', ')} (serial mode is enforced; parallel/retry flags are rejected)`
+              ]
+            : []),
         `Message     : ${report.message}`,
         `Guidance    : ${report.guidance}`
     ];
