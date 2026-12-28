@@ -37,8 +37,8 @@ import {
  *
  * Security & correctness invariants:
  * - NEVER executes user Python code and NEVER captures or exposes fixture return
- *   values, `yield` expressions, `params=[...]` values, or parameter default values
- *   (`SEC-006`). Only structural metadata (names, scopes, spans, boolean flags, and
+ *   values, `yield` expressions, `params=[...]` values, or parameter default values.
+ *   Only structural metadata (names, scopes, spans, boolean flags, and
  *   dependency names) is recorded.
  * - Strictly separates parser arguments (`parsers.parse`, `parsers.cfparse`,
  *   `parsers.re` named groups), Gherkin special fixtures (`datatable`, `docstring`),
@@ -298,7 +298,7 @@ function readLogicalLineEnd(content: string, startOffset: number): number {
 
 /**
  * Extracts exact parameter identifier `TextSpan`s from a function header starting at
- * `funcStartOffset` without capturing any default value expressions (`SEC-006`).
+ * `funcStartOffset` without capturing any default value expressions.
  */
 function extractFunctionParameterSpans(
     content: string,
@@ -524,7 +524,7 @@ interface PendingMetaDecorators {
 
 /**
  * Extracts rich structural fixture metadata and function parameter spans from a Python
- * module without executing code or capturing any fixture return/param values (`SEC-006`).
+ * module without executing code or capturing any fixture return/param values.
  */
 export function extractPytestBddModuleFixtureMetadata(
     content: string,
@@ -716,7 +716,7 @@ export function extractPytestBddModuleFixtureMetadata(
                         } else if (arg.keyword === 'autouse') {
                             autouse = arg.rawValue.trim() === 'True';
                         } else if (arg.keyword === 'params') {
-                            // Record ONLY boolean presence — never capture parameter values (`SEC-006`)
+                            // Record ONLY boolean presence — never capture parameter values
                             isParametrized = true;
                         }
                     }

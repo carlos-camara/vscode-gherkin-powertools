@@ -542,7 +542,7 @@ suite('pytest-bdd Step Generation & Safe Refactoring', () => {
         assertValidPython3Syntax(pyExe, updatedParsePy, 'renamed parsers.parse decorator');
     });
 
-    test('preserves multilingual Gherkin keywords (EDT-007), multiline/raw Python delimiters (EDT-008), and isolates shadowed sibling scopes', async () => {
+    test('preserves multilingual Gherkin keywords, multiline/raw Python delimiters, and isolates shadowed sibling scopes', async () => {
         const root = makeTempProject('gherkin-pytest-rename-scope-');
         writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n');
 

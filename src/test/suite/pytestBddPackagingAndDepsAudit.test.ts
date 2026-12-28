@@ -123,7 +123,7 @@ suite('pytest-bdd Dependencies, License Policy, VSIX Allowlist & Installed Bridg
         }
     });
 
-    test('SEC-007: runtime dependency licenses pass allowlist, disallow copyleft/unknown, and notices match lockfile', () => {
+    test('Runtime dependency licenses pass allowlist, disallow copyleft/unknown, and notices match lockfile', () => {
         const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
         const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'));
         const policy = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'security', 'dependency-audit-policy.json'), 'utf8'));
@@ -174,7 +174,7 @@ suite('pytest-bdd Dependencies, License Policy, VSIX Allowlist & Installed Bridg
         assert.ok(badEval.runtimeLicenseIssues.some((i: any) => i.package === 'unknown-pkg' && i.license === 'UNKNOWN'));
     });
 
-    test('SEC-008: VSIX audit validates pytest-bdd plugin protocol, rejects missing plugins, incompatible schema, and global registration', () => {
+    test('VSIX audit validates pytest-bdd plugin protocol, rejects missing plugins, incompatible schema, and global registration', () => {
         const makeTree = () => {
             const root = makeTempDir('gpt-vsix-proto-');
             const write = (rel: string, content: string) => {
@@ -259,7 +259,7 @@ suite('pytest-bdd Dependencies, License Policy, VSIX Allowlist & Installed Bridg
         assert.ok(globalViolations.length >= 2, `Expected pytest11/entry_points/pip violations, got: ${JSON.stringify(globalViolations)}`);
     });
 
-    test('DEV-003: missing bundled resources and incompatible protocol versions fail safely without spawning or false passes', async () => {
+    test('Missing bundled resources and incompatible protocol versions fail safely without spawning or false passes', async () => {
         const emptyExtDir = makeTempDir('gpt-missing-plugins-');
 
         // 1. Explicit extensionPath with missing plugins must return undefined (never fall back to dev repo)

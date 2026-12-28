@@ -30,8 +30,7 @@ import {
 import { formatBoundedDisplayLabel } from '../vocabulary';
 
 /**
- * Pure, zero-`vscode` execution report sanitizers and CSV / JSON exporters
- * (`INS-008`, `INS-010`, `SEC-006`).
+ * Pure, zero-`vscode` execution report sanitizers and CSV / JSON exporters.
  *
  * Security & correctness invariants:
  * - Zero `vscode` imports (pure, deterministic, directly unit-testable).

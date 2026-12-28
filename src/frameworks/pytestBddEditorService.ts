@@ -169,6 +169,47 @@ const BEHAVE_CONFIG_FILENAMES = new Set([
 const MAX_SCAN_DEPTH = 16;
 const MAX_SCAN_FILES = 1500;
 const MAX_OUTLINE_ROWS_PER_STEP = 100;
+const MAX_FEATURE_AST_CACHE_ENTRIES = 2000;
+
+export interface PytestBddEditorPerformanceMetrics {
+    readonly fullBuildCount: number;
+    readonly incrementalFeatureEdits: number;
+    readonly astCacheHits: number;
+    readonly astCacheMisses: number;
+    readonly scopeCacheHits: number;
+    readonly invalidationCount: number;
+}
+
+interface CachedFeatureAstEntry {
+    readonly text: string;
+    readonly document?: GherkinDocument;
+    readonly scenarios: readonly ExtractedFeatureScenarioIdentities[];
+}
+
+/**
+ * Extracts a compact structural signature of Gherkin block headers (`Feature:`,
+ * `Rule:`, `Scenario:`, `Scenario Outline:`, `Examples:`) so typing inside
+ * step lines can skip full project invalidation while any header edit still
+ * triggers binding graph refresh.
+ */
+function extractFeatureStructuralSignature(text: string): string {
+    const headers: string[] = [];
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed || trimmed.startsWith('#')) {
+            continue;
+        }
+        if (
+            trimmed.startsWith('@') ||
+            /^(?:Feature|Rule|Background|Scenario|Scenario Outline|Scenario Template|Example|Examples|Scenarios)\s*:/i.test(trimmed) ||
+            /^(?:Característica|Regla|Antecedentes|Escenario|Esquema del escenario|Ejemplos|Fonctionnalité|Règle|Contexte|Scénario|Plan du scénario|Exemples|Funktionalität|Grundlage|Szenario|Szenariogrundriss|Beispiele)\s*:/i.test(trimmed)
+        ) {
+            headers.push(`${i}:${trimmed}`);
+        }
+    }
+    return headers.join('\n');
+}
 
 export interface PytestBddProjectIntelligenceSnapshot {
     readonly projectRootUri: vscode.Uri;
@@ -549,6 +590,14 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     private readonly snapshotsByRoot = new Map<string, PytestBddProjectIntelligenceSnapshot>();
     private readonly inFlightByRoot = new Map<string, Promise<PytestBddProjectIntelligenceSnapshot | undefined>>();
     private readonly generationByRoot = new Map<string, number>();
+    private readonly featureAstCache = new Map<string, CachedFeatureAstEntry>();
+    private readonly scopeCacheByIndex = new WeakMap<PytestBddVisibilityIndex, Map<string, PytestBddModuleVisibilityScope>>();
+    private fullBuildCount = 0;
+    private incrementalFeatureEdits = 0;
+    private astCacheHits = 0;
+    private astCacheMisses = 0;
+    private scopeCacheHits = 0;
+    private invalidationCount = 0;
     private eventBusDisposable?: vscode.Disposable;
     private disposed = false;
 
@@ -562,6 +611,57 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
     }
 
+    public getPerformanceMetrics(): PytestBddEditorPerformanceMetrics {
+        return Object.freeze({
+            fullBuildCount: this.fullBuildCount,
+            incrementalFeatureEdits: this.incrementalFeatureEdits,
+            astCacheHits: this.astCacheHits,
+            astCacheMisses: this.astCacheMisses,
+            scopeCacheHits: this.scopeCacheHits,
+            invalidationCount: this.invalidationCount
+        });
+    }
+
+    private invalidateRootsMatchingUri(uri: vscode.Uri): void {
+        const targetFs = path.resolve(uri.fsPath).toLowerCase();
+        let invalidatedAny = false;
+        for (const [rootCanonical, snap] of Array.from(this.snapshotsByRoot.entries())) {
+            const snapRootFs = path.resolve(snap.projectRootUri.fsPath).toLowerCase();
+            if (targetFs === snapRootFs || targetFs.startsWith(snapRootFs + path.sep)) {
+                this.invalidateProject(rootCanonical);
+                invalidatedAny = true;
+            }
+        }
+        if (!invalidatedAny) {
+            const root = this.resolveProjectRootUri(uri);
+            if (root) {
+                const rootCanonical = ResourceIdentity.getCanonicalUriString(root);
+                if (this.snapshotsByRoot.has(rootCanonical) || this.inFlightByRoot.has(rootCanonical)) {
+                    this.invalidateProject(rootCanonical);
+                }
+            }
+        }
+    }
+
+    private getCachedModuleScope(
+        visibilityIndex: PytestBddVisibilityIndex,
+        moduleCanonicalUri: string
+    ): PytestBddModuleVisibilityScope {
+        let map = this.scopeCacheByIndex.get(visibilityIndex);
+        if (!map) {
+            map = new Map<string, PytestBddModuleVisibilityScope>();
+            this.scopeCacheByIndex.set(visibilityIndex, map);
+        }
+        const cached = map.get(moduleCanonicalUri);
+        if (cached) {
+            this.scopeCacheHits++;
+            return cached;
+        }
+        const computed = resolveModuleVisibilityScope(visibilityIndex, moduleCanonicalUri);
+        map.set(moduleCanonicalUri, computed);
+        return computed;
+    }
+
     public setEventBus(eventBus: WorkspaceEventBus): void {
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = eventBus.onEvent(e => {
@@ -570,44 +670,82 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             }
             if (e.type === 'pytestBddScopeInvalidated') {
                 this.invalidateProject(e.projectRootCanonicalUri);
-            } else if (
-                e.type === 'diagnosticsConfigChanged' ||
-                e.type === 'filesCreated' ||
-                e.type === 'filesDeleted' ||
-                e.type === 'filesRenamed' ||
-                e.type === 'stepDefinitionsUpdated' ||
-                e.type === 'stepFileDeleted'
-            ) {
+            } else if (e.type === 'diagnosticsConfigChanged') {
                 this.invalidateAll();
+            } else if (e.type === 'filesCreated') {
+                for (const fileUri of e.files) {
+                    this.invalidateRootsMatchingUri(fileUri);
+                }
+            } else if (e.type === 'filesDeleted') {
+                for (const fileUri of e.files) {
+                    const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
+                    this.featureAstCache.delete(canonical);
+                    this.invalidateRootsMatchingUri(fileUri);
+                }
+            } else if (e.type === 'filesRenamed') {
+                for (const pair of e.files) {
+                    this.featureAstCache.delete(ResourceIdentity.getCanonicalUriString(pair.oldUri));
+                    this.invalidateRootsMatchingUri(pair.oldUri);
+                    this.invalidateRootsMatchingUri(pair.newUri);
+                }
+            } else if (e.type === 'stepDefinitionsUpdated' || e.type === 'stepFileDeleted') {
+                this.invalidateRootsMatchingUri(e.uri);
             } else if (e.type === 'textDocumentChanged') {
-                const uri = e.event.document.uri;
-                if (isPythonResourceUri(uri) || uri.fsPath.toLowerCase().endsWith('.feature')) {
-                    const targetFs = path.resolve(uri.fsPath).toLowerCase();
-                    let invalidatedAny = false;
+                const doc = e.event.document;
+                const uri = doc.uri;
+                const isFeature = uri.fsPath.toLowerCase().endsWith('.feature');
+                const isPy = isPythonResourceUri(uri);
+                if (!isPy && !isFeature) {
+                    return;
+                }
+                const targetFs = path.resolve(uri.fsPath).toLowerCase();
+                if (isFeature) {
+                    const canonical = ResourceIdentity.getCanonicalUriString(uri);
+                    const newText = doc.getText();
+                    const newSig = extractFeatureStructuralSignature(newText);
+                    let handledIncrementally = false;
+                    let matchedAnySnapshot = false;
+
                     for (const [rootCanonical, snap] of Array.from(this.snapshotsByRoot.entries())) {
                         const snapRootFs = path.resolve(snap.projectRootUri.fsPath).toLowerCase();
-                        if (
-                            targetFs === snapRootFs ||
-                            targetFs.startsWith(snapRootFs + path.sep)
-                        ) {
-                            this.invalidateProject(rootCanonical);
-                            invalidatedAny = true;
+                        if (targetFs !== snapRootFs && !targetFs.startsWith(snapRootFs + path.sep)) {
+                            continue;
                         }
+                        matchedAnySnapshot = true;
+                        // Pure Behave snapshot in auto mode: editing a .feature cannot add pytest-bdd evidence
+                        if (!snap.hasPytestBddEvidence && snap.explicitFramework === 'auto') {
+                            this.incrementalFeatureEdits++;
+                            handledIncrementally = true;
+                            continue;
+                        }
+                        const prevText = snap.featureSourcesByCanonicalUri.get(canonical);
+                        if (prevText !== undefined && extractFeatureStructuralSignature(prevText) === newSig) {
+                            // Step-only edit: preserve cached bindingGraph, visibilityIndex, and fixtureIndex!
+                            this.incrementalFeatureEdits++;
+                            handledIncrementally = true;
+                            continue;
+                        }
+                        this.invalidateProject(rootCanonical);
                     }
-                    if (!invalidatedAny) {
+                    if (!matchedAnySnapshot && !handledIncrementally) {
                         const root = this.resolveProjectRootUri(uri);
                         if (root) {
-                            this.invalidateProject(ResourceIdentity.getCanonicalUriString(root));
-                        } else {
-                            this.invalidateAll();
+                            const rootCanonical = ResourceIdentity.getCanonicalUriString(root);
+                            if (this.inFlightByRoot.has(rootCanonical)) {
+                                this.invalidateProject(rootCanonical);
+                            }
                         }
                     }
+                    return;
                 }
+                // Python file edit: invalidate only enclosing project snapshot(s)
+                this.invalidateRootsMatchingUri(uri);
             }
         });
     }
 
     public invalidateProject(rootCanonicalUri: string): void {
+        this.invalidationCount++;
         const nextGen = (this.generationByRoot.get(rootCanonicalUri) ?? 0) + 1;
         this.generationByRoot.set(rootCanonicalUri, nextGen);
         this.snapshotsByRoot.delete(rootCanonicalUri);
@@ -615,6 +753,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     }
 
     public invalidateAll(): void {
+        this.invalidationCount++;
         for (const root of Array.from(this.snapshotsByRoot.keys())) {
             this.generationByRoot.set(root, (this.generationByRoot.get(root) ?? 0) + 1);
         }
@@ -628,6 +767,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         this.eventBusDisposable = undefined;
         this.snapshotsByRoot.clear();
         this.inFlightByRoot.clear();
+        this.featureAstCache.clear();
     }
 
     private resolveProjectRootUri(uri: vscode.Uri, overrideRootUri?: vscode.Uri): vscode.Uri | undefined {
@@ -811,6 +951,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         generation: number,
         token?: vscode.CancellationToken
     ): Promise<PytestBddProjectIntelligenceSnapshot | undefined> {
+        this.fullBuildCount++;
         const rootFsPath = rootUri.fsPath;
         const openDocs = buildOpenDocumentLookup();
 
@@ -838,15 +979,23 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return undefined;
         }
 
+        // Memoize file reads within a single snapshot build so detection + indexing never double-read disk
+        const readMemo = new Map<string, string | undefined>();
         const readRelText = async (rel: string): Promise<string | undefined> => {
+            if (readMemo.has(rel)) {
+                return readMemo.get(rel);
+            }
             const fullPath = path.join(rootFsPath, rel);
             const canonical = ResourceIdentity.getCanonicalUriString(vscode.Uri.file(fullPath));
             const openBuf = openDocs.get(canonical);
             if (openBuf !== undefined) {
+                readMemo.set(rel, openBuf);
                 return openBuf;
             }
             const res = await readTextFileAsync(fullPath);
-            return res.ok ? res.value : undefined;
+            const value = res.ok ? res.value : undefined;
+            readMemo.set(rel, value);
+            return value;
         };
 
         // 1. Static pytest-bdd detection (zero execution)
@@ -950,12 +1099,31 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
                 const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
                 const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
-                const parsed = await parseGherkin(text);
+                const cachedAst = this.featureAstCache.get(canonical);
+                let parsedDoc: GherkinDocument | undefined;
                 let scenarios: readonly ExtractedFeatureScenarioIdentities[] = [];
-                if (parsed.document) {
-                    featureAstByCanonicalUri.set(canonical, parsed.document);
-                    featureAstByCanonicalUri.set(canonicalizeResourceUri(canonical), parsed.document);
-                    scenarios = extractFeatureIdentitiesFromGherkinDocument(canonical, parsed.document);
+                if (cachedAst && cachedAst.text === text) {
+                    this.astCacheHits++;
+                    parsedDoc = cachedAst.document;
+                    scenarios = cachedAst.scenarios;
+                } else {
+                    this.astCacheMisses++;
+                    const parsed = await parseGherkin(text);
+                    parsedDoc = parsed.document ?? undefined;
+                    if (parsedDoc) {
+                        scenarios = extractFeatureIdentitiesFromGherkinDocument(canonical, parsedDoc);
+                    }
+                    if (this.featureAstCache.size >= MAX_FEATURE_AST_CACHE_ENTRIES) {
+                        const oldestKey = this.featureAstCache.keys().next().value;
+                        if (oldestKey !== undefined) {
+                            this.featureAstCache.delete(oldestKey);
+                        }
+                    }
+                    this.featureAstCache.set(canonical, { text, document: parsedDoc, scenarios });
+                }
+                if (parsedDoc) {
+                    featureAstByCanonicalUri.set(canonical, parsedDoc);
+                    featureAstByCanonicalUri.set(canonicalizeResourceUri(canonical), parsedDoc);
                 }
                 featureSourcesByCanonicalUri.set(canonical, text);
                 featureSourcesByCanonicalUri.set(canonicalizeResourceUri(canonical), text);
@@ -1077,7 +1245,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             normalizePosixRel(snapshot.projectRootUri.fsPath, document.uri.fsPath) ??
             path.basename(document.uri.fsPath);
 
-        let docAst = snapshot.featureAstByCanonicalUri.get(canonical);
+        const cachedSource = snapshot.featureSourcesByCanonicalUri.get(canonical);
+        const liveText = document.getText();
+        let docAst =
+            cachedSource === liveText
+                ? snapshot.featureAstByCanonicalUri.get(canonical)
+                : undefined;
         if (!docAst) {
             try {
                 const parsed = await astRepository.getAST(document);
@@ -1086,6 +1259,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
             } catch {
                 // Ignore parse failures while typing
+            }
+            if (!docAst) {
+                docAst = snapshot.featureAstByCanonicalUri.get(canonical);
             }
         }
 
@@ -1180,7 +1356,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
         const uniqueModuleUris = Array.from(new Set(bindings.map(b => b.moduleCanonicalUri)));
         const scopes = uniqueModuleUris.map(modUri =>
-            resolveModuleVisibilityScope(snapshot.visibilityIndex, modUri)
+            this.getCachedModuleScope(snapshot.visibilityIndex, modUri)
         );
 
         let bindingState: 'bound' | 'unbound' | 'dynamic_possible' = 'unbound';
@@ -1236,7 +1412,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         } else {
             // Unbound feature authoring fallback: offer steps across project modules, clearly labeled
             for (const mod of Object.values(snapshot.visibilityIndex.modulesByUri)) {
-                const modScope = resolveModuleVisibilityScope(snapshot.visibilityIndex, mod.canonicalUri);
+                const modScope = this.getCachedModuleScope(snapshot.visibilityIndex, mod.canonicalUri);
                 candidateSteps.push(...modScope.visibleSteps);
             }
         }

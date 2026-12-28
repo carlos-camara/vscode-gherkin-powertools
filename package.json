@@ -1134,6 +1134,7 @@
     "test:analytics": "npm run compile && mocha --ui tdd out/test/suite/executionAnalyticsPure.test.js",
     "bench:execution": "npm run compile && node scripts/benchmark-execution-datasets.js",
     "bench:workspace": "npm run compile && node scripts/benchmark-workspace-indexing.js",
+    "bench:mixed": "npm run compile && node scripts/benchmark-mixed-workspace.js",
     "bench:activation": "npm run esbuild -- --production && node scripts/benchmark-activation.js",
     "bench:memory": "npm run compile && node --expose-gc scripts/benchmark-memory-recovery.js",
     "test:stress": "npm run compile && node --expose-gc scripts/stress-large-workspace-execution.js",

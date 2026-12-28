@@ -53,12 +53,12 @@ import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGu
  * - Strictly executes ONLY explicit, validated, previously collected BDD pytest
  *   `nodeid`s passed via `context.targetNodeIds` after `--`; NEVER falls back to
  *   a broad `pytest` run or executes ordinary non-BDD pytest tests.
- * - Enforces Workspace Trust (`SEC-001`) and local/remote filesystem host checks
+ * - Enforces Workspace Trust and local/remote filesystem host checks
  *   with zero process spawns when blocked.
  * - Reuses `src/pythonRuntime.ts` (`resolvePythonInterpreter`, `buildPythonModuleInvocation`,
  *   `createManagedTempFile`, `runManagedPythonProcess`) with `shell: false`,
  *   cooperative cancellation, process-tree termination, mode-`0o600` temp NDJSON
- *   channel, and guaranteed cleanup on every path (`REL-001`, `REL-004`, `REL-008`, `SEC-005`).
+ *   channel, and guaranteed cleanup on every path.
  * - Never mutates user `pyproject.toml`, `pytest.ini`, `setup.cfg`, or workspace settings.
  * - Streams structured NDJSON events incrementally from the dedicated channel
  *   through `PytestBddEventNormalizer` and reconciles final exit status with
@@ -526,7 +526,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
-        // 4. Resolve Python interpreter (`REL-003` — never auto-installs)
+        // 4. Resolve Python interpreter (never auto-installs)
         const explicitExe = this.options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
         let interpreter: PythonInterpreterResolution | undefined;
         try {

@@ -8,7 +8,7 @@ import * as path from 'path';
  * explicit `-c`/`--config-file`), `-o`/`--override-ini` overrides, and
  * `PYTEST_ADDOPTS`.
  *
- * Design & security invariants (`REL-008`, `INS-011`, `SEC-005`):
+ * Design & security invariants:
  * - Zero `vscode` imports (pure, linear-time, deterministic, directly unit-testable).
  * - Mandatory serial mode for `pytest-bdd`: rejects active parallel/xdist,
  *   forked, retry/rerun/repeat, and stateful selection-changing flags rather

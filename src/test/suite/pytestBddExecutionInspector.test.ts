@@ -270,7 +270,7 @@ suite('pytest-bdd Execution Inspector Integration', () => {
         assert.strictEqual(nonStrictXpass.status, 'passed');
         assert.strictEqual(nonStrictXpass.outcomeAnnotation, 'xpass');
 
-        // INS-006 counter consistency: passed (pass + non-strict xpass) = 2, failed = 2 (body + strict xpass), errored = 2 (setup + teardown), skipped = 1 (xfail)
+        // Counter consistency: passed (pass + non-strict xpass) = 2, failed = 2 (body + strict xpass), errored = 2 (setup + teardown), skipped = 1 (xfail)
         assert.strictEqual(run.counts.passed, 2);
         assert.strictEqual(run.counts.failed, 2);
         assert.strictEqual(run.counts.errored, 2);
@@ -278,7 +278,7 @@ suite('pytest-bdd Execution Inspector Integration', () => {
         assert.strictEqual(run.counts.skipped, 1);
         assert.strictEqual(run.counts.total, 7);
 
-        // INS-007 failure grouping: setup, teardown, and scenario_body raising identical RuntimeError stay in DISTINCT clusters
+        // Failure grouping: setup, teardown, and scenario_body raising identical RuntimeError stay in DISTINCT clusters
         const rawRun = store.getRun(runId)!;
         const clusters = computeFailureClusters(rawRun);
         const clusterMembers = clusters.reduce((acc, c) => acc + c.count, 0);

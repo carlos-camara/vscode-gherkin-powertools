@@ -172,19 +172,29 @@ function matchesSimpleGlob(relPosix, pattern) {
     return false;
 }
 
+class BenchDiagnostic {
+    constructor(range, message, severity = 0) {
+        this.range = range;
+        this.message = message;
+        this.severity = severity;
+    }
+}
+
 const vscodeShim = {
     EventEmitter: BenchEventEmitter,
     Position: BenchPosition,
     Range: BenchRange,
+    Diagnostic: BenchDiagnostic,
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
     Uri: BenchUri,
     RelativePattern: BenchRelativePattern,
     window: {
         createOutputChannel: () => ({
-            appendLine: () => {},
-            append: () => {},
-            clear: () => {},
-            show: () => {},
-            dispose: () => {}
+            appendLine: () => { },
+            append: () => { },
+            clear: () => { },
+            show: () => { },
+            dispose: () => { }
         })
     },
     workspace: {

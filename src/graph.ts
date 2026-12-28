@@ -663,9 +663,17 @@ export class WorkspaceGraph {
             }
 
             // Resolve any steps from execute_steps() blocks (and re-link pre-existing steps when
-            // lazy initialize() ran after incremental file indexing)
-            if (tx.unresolvedSteps.size > 0 || (hasPreExistingNodes && defsByUri.size > 0)) {
-                await this.resolveImpactedStepsTx(tx, hasPreExistingNodes && defsByUri.size > 0);
+            // lazy initialize() ran after incremental file indexing). Feature steps just indexed above
+            // were already resolved against the current definitions in applyFeatureFileToTx.
+            if (hasPreExistingNodes && defsByUri.size > 0) {
+                await this.resolveImpactedStepsTx(tx, true);
+            } else if (tx.unresolvedSteps.size > 0) {
+                for (const id of Array.from(tx.unresolvedSteps)) {
+                    const step = tx.nodes.get(id) as StepNode | undefined;
+                    if (step && step.type === 'Step' && step.uri.toLowerCase().endsWith('.py')) {
+                        await this.resolveStepDefinitionTx(tx, step);
+                    }
+                }
             }
 
             if (this.disposed || token?.isCancellationRequested || this.rebuildSeq !== mySeq) {

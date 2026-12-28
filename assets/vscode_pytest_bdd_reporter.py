@@ -14,12 +14,12 @@ Design & security invariants:
   (`pytest_bdd_before_scenario`, `pytest_bdd_after_scenario`,
   `pytest_bdd_before_step`, `pytest_bdd_after_step`, `pytest_bdd_step_error`,
   `pytest_bdd_step_func_lookup_error`) via `@pytest.hookimpl(optionalhook=True)`.
-- Strictly protects sensitive execution data (`SEC-006`): NEVER serializes
+- Strictly protects sensitive execution data: NEVER serializes
   `step_func_args` values, fixture return values, `os.environ`, or raw local
   variables; redacts tokens, auth headers, private keys, and credentials before
   writing; enforces hard size bounds per event.
 - Uses `time.perf_counter()` for step/scenario durations and emits `None` when
-  timing is unavailable rather than fabricating zero durations (`INS-005`).
+  timing is unavailable rather than fabricating zero durations.
 """
 
 from __future__ import annotations
@@ -576,7 +576,7 @@ class _GherkinPowerToolsPytestReporter:
         step_func: Any,
         step_func_args: Any,
     ) -> None:
-        # Security invariant (`SEC-006`): intentionally ignore `step_func_args` values
+        # Security invariant: intentionally ignore `step_func_args` values
         _ = step_func_args
         nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
         active = self._active_step_starts.pop(nodeid, None)
@@ -617,7 +617,7 @@ class _GherkinPowerToolsPytestReporter:
         step_func_args: Any,
         exception: Any,
     ) -> None:
-        # Security invariant (`SEC-006`): intentionally ignore `step_func_args` values
+        # Security invariant: intentionally ignore `step_func_args` values
         _ = step_func_args
         nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
         active = self._active_step_starts.pop(nodeid, None)

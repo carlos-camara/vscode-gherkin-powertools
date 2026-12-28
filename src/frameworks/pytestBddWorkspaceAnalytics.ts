@@ -53,7 +53,7 @@ import {
  * - Scoped Impact Analysis (`ImpactAnalyzer` in `src/impactAnalysis.ts`)
  * - Static CLI & SARIF analysis (`src/cli/index.ts`, `src/cli/sarif.ts`)
  *
- * Design invariants (`COR-008`, `TST-012`, `TST-013`):
+ * Design invariants:
  * - Zero `vscode` imports and zero workspace Python execution/imports.
  * - Uses the exact same static binding graph (`PytestBddBindingGraph`),
  *   visibility/shadowing index (`PytestBddVisibilityIndex`), and fixture

@@ -54,13 +54,12 @@ import {
  * Security & correctness invariants:
  * - Explicit trusted invocation ONLY: `pytest --collect-only` imports workspace
  *   Python modules and `conftest.py` files, so Restricted Mode / untrusted
- *   workspaces and virtual hosts are strictly refused with zero process spawns
- *   (`SEC-001`).
+ *   workspaces and virtual hosts are strictly refused with zero process spawns.
  * - Always invokes the selected Python interpreter via argv arrays (`shell: false`),
  *   loads the bundled `assets/vscode_pytest_bdd_collector.py` reporting plugin via
  *   `PYTHONPATH` + `-p vscode_pytest_bdd_collector`, writes structured JSON to a
  *   mode-`0o600` temp file (cleaned up on every exit/cancel/timeout path), and
- *   never leaks Behave arguments into pytest (`SEC-005`, `REL-003`).
+ *   never leaks Behave arguments into pytest.
  * - Separates ordinary `pytest` tests from `pytest-bdd` scenarios so plain unit
  *   tests are counted as `ordinaryPytestItemCount` and never listed as BDD cases.
  * - Preserves exact pytest `nodeid`s, custom parameter IDs (`callspecId`),
@@ -754,7 +753,7 @@ export function normalizePytestBddCollectionPayload(
 export async function collectPytestBddScenarios(
     options: PytestBddCollectionOptions
 ): Promise<PytestBddCollectionResult> {
-    // 1. Strict Workspace Trust gate (`SEC-001`) — zero process spawn if untrusted
+    // 1. Strict Workspace Trust gate — zero process spawn if untrusted
     const workspaceTrusted =
         options.isWorkspaceTrustedOverride !== undefined
             ? options.isWorkspaceTrustedOverride
@@ -918,7 +917,7 @@ export async function collectPytestBddScenarios(
         };
     }
 
-    // 4. Resolve Python interpreter (`REL-003` — never auto-installs)
+    // 4. Resolve Python interpreter (never auto-installs)
     const explicitInterpreter =
         options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
     const resolveTargetUri = effectiveUri ?? vscode.Uri.file(path.resolve(cwd));
