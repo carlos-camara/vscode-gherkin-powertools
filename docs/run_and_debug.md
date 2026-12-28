@@ -1,6 +1,8 @@
 # Run and Debug (Test Explorer)
 
-Gherkin PowerTools integrates directly with the native VS Code **Testing** sidebar to let you run and debug your Behave scenarios without ever touching the terminal.
+Gherkin PowerTools integrates directly with the native VS Code **Testing** sidebar to let you run and debug both **Python Behave** and **`pytest-bdd`** scenarios without leaving the editor.
+
+> For `pytest-bdd` installation, `@scenario`/`scenarios()` bindings, fixture scope, and serial-execution requirements, see the dedicated [Python `pytest-bdd` Guide](pytest_bdd.md).
 
 ---
 
@@ -196,6 +198,17 @@ stack-trace links, and Test Explorer navigation.
 - **Virtual workspaces (`vscode-vfs://`) & VS Code for the Web (`vscode.dev` / `github.dev`):**
   Behave execution and debugging require a local or remote OS Extension Host and are blocked cleanly with
   an explanatory message on virtual workspaces. See [Compatibility](compatibility.md) for the full matrix.
+
+---
+
+### `pytest-bdd` Collection, Exact Execution & Serial Mode
+
+For workspace folders owned by `pytest-bdd`:
+- **Trusted Collection (`Refresh`):** Click **Refresh** in the Testing sidebar to run `python -m pytest --collect-only` via the bundled `assets/vscode_pytest_bdd_collector.py` plugin. Tree nodes surface explicit `collected`, `static_uncollected`, `unbound`, `collection_error`, and `ambiguous` states. Ordinary non-BDD pytest unit tests are excluded from the Gherkin tree and never executed.
+- **Exact `nodeid` Selection & Recollection:** Running or debugging a feature, scenario, or individual `Examples:` row passes only verified BDD `nodeid`s after `--` to `python -m pytest` (`shell: false`, zero config file mutation). Stale edits trigger scoped recollection automatically before Run or Rerun; unresolved or unbound targets are refused rather than broadened.
+- **Serial Execution Only:** Active `pytest-xdist` (`-n`, `--dist`, `--tx`, `--forked`) and retry/repeat flags (`--reruns`, `--count`, `--force-flaky`) in `addopts`, `PYTEST_ADDOPTS`, or `gherkinPowerTools.pytest.additionalArguments` are explicitly rejected with actionable guidance.
+- **Debugging (`debugpy`):** Launches `module: "pytest"` with exact collected `nodeid`s and the selected Python interpreter via `ms-python.debugpy` (or `ms-python.python`) in a distinct debug lifecycle (`mode: "debug"`), preserving prior Run history.
+- **Structured Outcomes & Reports:** The bundled `assets/vscode_pytest_bdd_reporter.py` plugin streams bounded NDJSON events to the Execution Inspector, distinguishing `setup`/`teardown`/`collection`/`scenario_body` failures from `step` failures, preserving `xfail`/`xpass` and timing provenance, redacting sensitive `Examples:` columns and output secrets, and supporting sanitized Markdown, JSON, and CSV exports.
 
 ---
 
