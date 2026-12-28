@@ -45,6 +45,33 @@ jobs:
       - name: ⚙️ Setup and Build
         uses: ./.github/actions/setup-build
 
+      - name: 🐍 Setup Python 3.13 (Current BDD Matrix)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: 🧪 Provision Isolated Behave & pytest-bdd Virtual Environments (Current)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEHAVE_VENV="${RUNNER_TEMP}/venv-behave-current"
+          PYTEST_VENV="${RUNNER_TEMP}/venv-pytest-bdd-current"
+          python -m venv "${BEHAVE_VENV}"
+          python -m venv "${PYTEST_VENV}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BEHAVE_PY="${BEHAVE_VENV}/Scripts/python.exe"
+            PYTEST_PY="${PYTEST_VENV}/Scripts/python.exe"
+          else
+            BEHAVE_PY="${BEHAVE_VENV}/bin/python"
+            PYTEST_PY="${PYTEST_VENV}/bin/python"
+          fi
+          "${BEHAVE_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt
+          "${PYTEST_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
+          python -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
+          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_MATRIX_TIER=current" >> "${GITHUB_ENV}"
+
       - name: 🧪 Run Tests & Generate Coverage (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run coverage
@@ -132,6 +159,25 @@ jobs:
       - name: ⚙️ Setup and Build
         uses: ./.github/actions/setup-build
 
+      - name: 🐍 Setup Python 3.13 (Current BDD Matrix)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: 🧪 Provision Isolated Behave & pytest-bdd Virtual Environments (Stable VS Code)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEHAVE_VENV="${RUNNER_TEMP}/venv-behave-stable"
+          PYTEST_VENV="${RUNNER_TEMP}/venv-pytest-bdd-stable"
+          python -m venv "${BEHAVE_VENV}"
+          python -m venv "${PYTEST_VENV}"
+          "${BEHAVE_VENV}/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt
+          "${PYTEST_VENV}/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
+          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_VENV}/bin/python" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_VENV}/bin/python" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_MATRIX_TIER=current" >> "${GITHUB_ENV}"
+
       - name: 🧪 Run Critical Compatibility Suite on Current Stable VS Code
         run: xvfb-run -a npm run test:stable
 
@@ -146,5 +192,89 @@ jobs:
         with:
           files: "test-results/stable-compat-test-results.xml"
           check_name: "Current Stable VS Code Compat (ubuntu-latest)"
+          comment_mode: off
+          check_run: true
+
+  python-bdd-minimum-matrix:
+    name: Python BDD Minimum Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: 🔍 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Setup and Build
+        uses: ./.github/actions/setup-build
+
+      - name: 🐍 Setup Python 3.10 (Minimum BDD Matrix)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10'
+
+      - name: 🧪 Provision Isolated Behave & pytest-bdd Virtual Environments (Minimum)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEHAVE_VENV="${RUNNER_TEMP}/venv-behave-minimum"
+          PYTEST_VENV="${RUNNER_TEMP}/venv-pytest-bdd-minimum"
+          python -m venv "${BEHAVE_VENV}"
+          python -m venv "${PYTEST_VENV}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BEHAVE_PY="${BEHAVE_VENV}/Scripts/python.exe"
+            PYTEST_PY="${PYTEST_VENV}/Scripts/python.exe"
+          else
+            BEHAVE_PY="${BEHAVE_VENV}/bin/python"
+            PYTEST_PY="${PYTEST_VENV}/bin/python"
+          fi
+          "${BEHAVE_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-minimum/requirements.txt
+          "${PYTEST_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-minimum/requirements.txt
+          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}" >> "${GITHUB_ENV}"
+          echo "GHERKIN_PT_MATRIX_TIER=minimum" >> "${GITHUB_ENV}"
+
+      - name: 🧪 Run Python BDD Matrix Suite (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:python-matrix
+
+      - name: 🧪 Run Python BDD Matrix Suite (Windows)
+        if: runner.os == 'Windows'
+        run: npm run test:python-matrix
+
+      - name: 📝 Publish Python BDD Minimum Matrix Results (Linux)
+        if: >
+          !cancelled() &&
+          (success() || failure()) &&
+          runner.os == 'Linux' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        # v2
+        uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f
+        with:
+          files: "test-results/python-bdd-matrix-test-results.xml"
+          check_name: "Python BDD Minimum Matrix (${{ matrix.os }})"
+          comment_mode: off
+          check_run: true
+
+      - name: 📝 Publish Python BDD Minimum Matrix Results (Windows)
+        if: >
+          !cancelled() &&
+          (success() || failure()) &&
+          runner.os == 'Windows' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        # v2
+        uses: EnricoMi/publish-unit-test-result-action/windows@da5b7be67623cd59bbbd1a0ce4f022050a55605f
+        with:
+          files: 'test-results/python-bdd-matrix-test-results.xml'
+          check_name: "Python BDD Minimum Matrix (${{ matrix.os }})"
           comment_mode: off
           check_run: true

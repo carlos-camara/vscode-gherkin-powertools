@@ -14,12 +14,12 @@ The core editing features (Formatting, Semantic Folding, Native Editing Ergonomi
 - Playwright BDD
 - Any framework that adheres to the standard Gherkin syntax.
 
-### Python Behave (Supported & Tested)
-The advanced integrations (Go to Definition, Hover, Autocomplete, Step Generation, Test Explorer Execution, Debugging) are **exclusively designed for Python Behave**.
-- The extension parses `@given`, `@when`, `@then`, and `@step` Python decorators.
-- The extension runs tests by spawning the `behave` process.
+### Python Behave & `pytest-bdd` (Supported & Tested)
+The advanced Python BDD integrations (Go to Definition, Hover, Autocomplete, Step Generation & Refactoring, Fixture Intelligence, Native Test Explorer Execution, Debugging, Execution Inspector, Project Health Dashboard, Impact Analysis, and CLI/SARIF) support both **Python Behave** and **`pytest-bdd`** with strict per-project framework ownership (`auto`, `behave`, or `pytest-bdd` via `gherkinPowerTools.framework`):
+- **Python Behave:** Parses `@given`, `@when`, `@then`, and `@step` decorators (`parse`, `cfparse`, `re`), executes via `python -m behave` with the bundled `VSCodeFormatter`, and preserves all legacy Behave settings and workflows.
+- **Python `pytest-bdd`:** Statically resolves `@scenario` / `scenarios()` bindings, `conftest.py` fixture hierarchies, and `literal` / `parse` / `cfparse` / `re` step matchers without executing workspace code, and runs trusted `python -m pytest` collection, execution, and debugging strictly against collected BDD `nodeid`s via the bundled `vscode_pytest_bdd_collector` and `vscode_pytest_bdd_reporter` plugins.
 
-*Note: The extension does not provide step definitions or execution integration for Cucumber.js, SpecFlow, or other frameworks. You can use Gherkin PowerTools alongside the official Cucumber extension for those frameworks.*
+*Note: The extension does not provide step definitions or execution integration for Cucumber.js, SpecFlow, or other non-Python frameworks. You can use Gherkin PowerTools alongside the official Cucumber extension for those frameworks.*
 
 ---
 
@@ -33,14 +33,14 @@ remote host context while preserving `vscode-remote://` authorities and spaces a
 
 | Environment | Support Level | Verification & Host Notes |
 |---|---|---|
-| **VS Code Desktop (Windows/macOS/Linux)** | Supported & CI Verified | Requires VS Code 1.93.0+. Validated on every PR across Windows, macOS, and Ubuntu unit & E2E suites. |
-| **WSL (Windows Subsystem for Linux)** | Supported (`workspace` host) | Runs inside the WSL Extension Host with native Linux filesystem/process context. Automated tests verify remote authority, spaces, and interpreter validation; live WSL daemon checks require a host with WSL enabled. |
-| **Remote-SSH Workspaces** | Supported (`workspace` host) | Runs inside the remote SSH Extension Host. Preserves `vscode-remote://ssh-remote+<host>` authorities and rejects mismatched local Windows drive paths (`C:\...`) with actionable guidance. |
-| **Dev Containers** | Supported (`workspace` host) | Runs inside the container Extension Host with isolated container Python/Behave runtimes. Live container execution requires a host with Docker/Dev Containers available. |
-| **GitHub Codespaces** | Supported (`workspace` host) | Runs inside the cloud container Extension Host (`codespaces`). Uses remote `vscode.workspace.fs` and remote Python paths. |
-| **Virtual Workspaces (`vscode-vfs://`, GitHub Repositories on Desktop)** | Limited Support | Editing, formatting, linting, configuration, and static navigation work via `vscode.workspace.fs`. Behave execution and debugging are blocked cleanly because no OS process host exists. |
-| **VS Code for the Web (`vscode.dev`, `github.dev` browser host)** | Unsupported | No browser-only (`browser` entry point) bundle is shipped because Behave execution and debugging require a Node.js Extension Host with OS process spawning. |
-| **Untrusted Workspaces (Restricted Mode)** | Limited Support | Editing, formatting, linting, and static navigation remain active; Behave execution, debugging, and workspace file writes require Workspace Trust. |
+| **VS Code Desktop (Windows/macOS/Linux)** | Supported & CI Verified | Requires VS Code 1.93.0+. Validated on every PR across Windows, macOS, and Ubuntu unit & E2E suites (VS Code `1.93.0` + `stable`, isolated Python `3.10` minimum and `3.13` current Behave / `pytest-bdd` pairs). |
+| **WSL (Windows Subsystem for Linux)** | Supported (`workspace` host) | Runs inside the WSL Extension Host with native Linux filesystem/process context. Automated tests verify remote authority, spaces, and Behave/`pytest-bdd` interpreter validation; live WSL daemon execution is not simulated on non-WSL CI runners and requires a host with WSL enabled. |
+| **Remote-SSH Workspaces** | Supported (`workspace` host) | Runs inside the remote SSH Extension Host. Preserves `vscode-remote://ssh-remote+<host>` authorities and rejects mismatched local Windows drive paths (`C:\...`) with actionable guidance; live SSH execution requires an active remote SSH host. |
+| **Dev Containers** | Supported (`workspace` host) | Runs inside the container Extension Host with isolated container Python/Behave/`pytest-bdd` runtimes. Live container execution requires a host with Docker/Dev Containers available. |
+| **GitHub Codespaces** | Supported (`workspace` host) | Runs inside the cloud container Extension Host (`codespaces`). Uses remote `vscode.workspace.fs` and remote Python paths; live cloud container runs require a Codespaces environment. |
+| **Virtual Workspaces (`vscode-vfs://`, GitHub Repositories on Desktop)** | Limited Support | Editing, formatting, linting, configuration, and static navigation work via `vscode.workspace.fs`. Behave and `pytest-bdd` collection, readiness probing, execution, and debugging are blocked cleanly because no OS process host exists. |
+| **VS Code for the Web (`vscode.dev`, `github.dev` browser host)** | Unsupported | No browser-only (`browser` entry point) bundle is shipped because Behave and `pytest-bdd` execution and debugging require a Node.js Extension Host with OS process spawning. |
+| **Untrusted Workspaces (Restricted Mode)** | Limited Support | Editing, formatting, linting, and static navigation remain active; Behave and `pytest-bdd` collection, readiness probing, execution, debugging, and workspace file writes require Workspace Trust. |
 
 ### Workspace Trust & Restricted Mode Policy
 
@@ -78,14 +78,14 @@ Detecting a framework or dependency file in a repository does **not** imply blan
 
 | Ecosystem | Implementation Stage | Tier | Python | Runner / Plugin Pair | Notes |
 |---|---|---|---|---|---|
-| **Behave** | Active & Supported | Minimum | `3.10.0` (legacy `3.8`–`3.9` EOL) | `behave==1.2.6` | Legacy Behave baseline on actively maintained Python 3.10+. |
-| **Behave** | Active & Supported | Current | `3.13.17` | `behave==1.3.3` | Verified live runtime with Cucumber Expressions & Tag Expressions v2. |
-| **pytest-bdd** | Pinned Target Contract | Minimum | `3.10.0` | `pytest==8.3.5` + `pytest-bdd==8.1.0` | Pinned `pytest 8.x` pair (`gherkin-official==29.0.0`); Python 3.9 is upstream EOL. |
-| **pytest-bdd** | Pinned Target Contract | Current | `3.13.17` | `pytest==9.2.0` + `pytest-bdd==9.0.1` | Pinned `pytest 9.x` pair (`gherkin-official>=29.0.0`). Upstream `9.0.1` docs are a reference, not a universal compatibility guarantee for unpinned combinations. |
+| **Behave** | Active & Supported | Minimum | `3.10.0` (legacy `3.8`–`3.9` EOL) | `behave==1.2.6` | Legacy Behave baseline on actively maintained Python 3.10+ (CI verified in `python-bdd-minimum-matrix`). |
+| **Behave** | Active & Supported | Current | `3.13.17` | `behave==1.3.3` | Verified live runtime with Cucumber Expressions & Tag Expressions v2 (CI verified across Ubuntu, macOS, and Windows). |
+| **pytest-bdd** | Active & Supported | Minimum | `3.10.0` | `pytest==8.3.5` + `pytest-bdd==8.1.0` | Pinned `pytest 8.x` pair (`gherkin-official==29.0.0`); CI verified in `python-bdd-minimum-matrix`; Python 3.9 is upstream EOL. |
+| **pytest-bdd** | Active & Supported | Current | `3.13.17` | `pytest==9.2.0` + `pytest-bdd==9.0.1` | Pinned `pytest 9.x` pair (`gherkin-official>=29.0.0`); CI verified across Ubuntu, macOS, Windows, and Current Stable VS Code. |
 
 - **Detection vs. Support:**
-  - **Behave** is actively supported end-to-end (step navigation, linting, Test Explorer execution, debugging, Execution Inspector, and CLI).
-  - **pytest-bdd** currently has a pinned version contract and offline matrix fixtures (`src/test/fixtures/toolchain-matrix/`); runtime collection, editor intelligence, and execution adapter milestones build on this pinned matrix rather than claiming blanket support.
+  - **Behave** and **`pytest-bdd`** are both actively supported end-to-end across static editing, Test Explorer, execution, debugging, Execution Inspector, Health Dashboard, Impact Analysis, and CLI, strictly scoped per project root.
+  - CI provisions separate isolated virtualenvs (`GHERKIN_PT_BEHAVE_PYTHON` and `GHERKIN_PT_PYTEST_BDD_PYTHON`) from `src/test/fixtures/toolchain-matrix/` so mixed Behave + `pytest-bdd` workspaces are validated against real pinned pairs rather than unpinned packages or fabricated results.
   - Plain `pytest` installations without `pytest-bdd` are explicitly distinguished (`missing_pytest_bdd`) and are not treated as supported BDD projects.
   - Mismatched major pairs (for example `pytest 9.x` paired with `pytest-bdd 8.1.0`) and conflicting BDD plugins (`pytest-gherkin`, `pytest-bdd-ng`) are classified as `incompatible_pair` rather than falling back silently.
 - **Additional Requirements:**
