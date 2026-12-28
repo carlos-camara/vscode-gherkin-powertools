@@ -49,7 +49,7 @@ suite('Normalized Pytest Outcomes & Capabilities Test Suite', () => {
         assert.strictEqual(PYTEST_BDD_EXECUTION_CAPABILITIES.scenarioStatus, true);
         assert.strictEqual(PYTEST_BDD_EXECUTION_CAPABILITIES.hookDurations, true);
         assert.strictEqual(PYTEST_BDD_EXECUTION_CAPABILITIES.outlineExampleGranularity, true);
-        assert.strictEqual(PYTEST_BDD_EXECUTION_CAPABILITIES.debugging, false);
+        assert.strictEqual(PYTEST_BDD_EXECUTION_CAPABILITIES.debugging, true);
         assert.strictEqual(PYTEST_BDD_FRAMEWORK_CAPABILITIES.trustedCollection, true);
         assert.deepStrictEqual(PYTEST_BDD_FRAMEWORK_CAPABILITIES.execution, PYTEST_BDD_EXECUTION_CAPABILITIES);
     });

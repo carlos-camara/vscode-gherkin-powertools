@@ -1,6 +1,9 @@
 import * as cp from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as vscode from 'vscode';
+import { tryReserveExecution } from '../execution';
 import {
     InvalidExecutionExecutableError,
     ProcessFailureDiagnostic,
@@ -12,6 +15,7 @@ import {
     runManagedPythonProcess,
     validateExecutionArgv
 } from '../pythonRuntime';
+import { ResourceIdentity } from '../utils/resourceIdentity';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import { isWorkspaceTrusted } from '../utils/workspaceTrust';
 import {
@@ -57,7 +61,30 @@ import {
  */
 
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
 const EVENT_CHANNEL_POLL_MS = 100;
+
+export interface PytestDebugPrerequisitesResult {
+    readonly available: boolean;
+    readonly debuggerType?: 'debugpy' | 'python';
+    readonly reason?: string;
+}
+
+/**
+ * Injectable debug harness allowing deterministic unit/integration tests of
+ * `PytestBddExecutionAdapter.debugTarget` without requiring `ms-python.debugpy`
+ * to be installed inside the headless Extension Host.
+ */
+export interface PytestDebugSessionHarness {
+    readonly debuggerType?: 'debugpy' | 'python';
+    startDebugging(
+        folder: vscode.WorkspaceFolder | undefined,
+        configuration: vscode.DebugConfiguration
+    ): Thenable<boolean>;
+    stopDebugging(session?: vscode.DebugSession): Thenable<void>;
+    onDidStartDebugSession(listener: (session: vscode.DebugSession) => void): vscode.Disposable;
+    onDidTerminateDebugSession(listener: (session: vscode.DebugSession) => void): vscode.Disposable;
+}
 
 export interface PytestBddExecutionAdapterOptions {
     readonly extensionPath?: string;
@@ -65,9 +92,114 @@ export interface PytestBddExecutionAdapterOptions {
     readonly explicitPrefixArgs?: readonly string[];
     readonly allowPathFallback?: boolean;
     readonly timeoutMs?: number;
+    readonly debugFallbackTimeoutMs?: number;
     readonly isWorkspaceTrustedOverride?: boolean;
+    readonly isPythonDebuggerAvailableOverride?: boolean;
+    readonly debugHarness?: PytestDebugSessionHarness;
     readonly spawnFn?: typeof cp.spawn;
     readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Checks whether a supported Python debugger extension (`ms-python.debugpy` or
+ * legacy `ms-python.python`) is available in the active VS Code host.
+ */
+export function checkPythonDebugPrerequisites(
+    options?: Pick<PytestBddExecutionAdapterOptions, 'isPythonDebuggerAvailableOverride' | 'debugHarness'>
+): PytestDebugPrerequisitesResult {
+    if (options?.debugHarness) {
+        return {
+            available: true,
+            debuggerType: options.debugHarness.debuggerType ?? 'debugpy'
+        };
+    }
+    if (options?.isPythonDebuggerAvailableOverride !== undefined) {
+        return options.isPythonDebuggerAvailableOverride
+            ? { available: true, debuggerType: 'debugpy' }
+            : {
+                  available: false,
+                  reason:
+                      'Debugging pytest-bdd requires the Python Debugger extension (ms-python.debugpy) or Python extension (ms-python.python).'
+              };
+    }
+    const debugpyExt = vscode.extensions?.getExtension?.('ms-python.debugpy');
+    if (debugpyExt) {
+        return { available: true, debuggerType: 'debugpy' };
+    }
+    const pythonExt = vscode.extensions?.getExtension?.('ms-python.python');
+    if (pythonExt) {
+        return { available: true, debuggerType: 'python' };
+    }
+    return {
+        available: false,
+        reason:
+            'Debugging pytest-bdd requires the Python Debugger extension (ms-python.debugpy) or Python extension (ms-python.python). Install it to debug scenarios and breakpoints.'
+    };
+}
+
+/**
+ * Builds a validated VS Code Python debug configuration launching
+ * `python -m pytest` strictly against exact collected BDD `nodeid`s with the
+ * selected interpreter, project working directory, and mode-`0o600` structured
+ * event channel. Never broadens scope or mutates user config files.
+ */
+export function buildPytestDebugConfiguration(options: {
+    readonly nodeIds: readonly string[];
+    readonly cwd: string;
+    readonly pythonExecutable: string;
+    readonly reporterAssetsDir: string;
+    readonly eventsFilePath: string;
+    readonly debugSessionId: string;
+    readonly configFile?: string;
+    readonly additionalArguments?: readonly string[];
+    readonly debuggerType?: 'debugpy' | 'python';
+    readonly targetLabel?: string;
+}): { readonly ok: true; readonly config: vscode.DebugConfiguration } | { readonly ok: false; readonly error: string } {
+    if (!options.cwd || !options.cwd.trim()) {
+        return { ok: false, error: 'Unable to determine project working directory for pytest-bdd debugging.' };
+    }
+    if (!options.pythonExecutable || !options.pythonExecutable.trim()) {
+        return { ok: false, error: 'No Python interpreter resolved for pytest-bdd debugging.' };
+    }
+
+    const argvResult = buildPytestExecutionArgv({
+        nodeIds: options.nodeIds,
+        configFile: options.configFile,
+        additionalArguments: options.additionalArguments
+    });
+    if (!argvResult.ok) {
+        return argvResult;
+    }
+
+    const existingPyPath = process.env.PYTHONPATH || '';
+    const pythonPath = existingPyPath
+        ? `${options.reporterAssetsDir}${path.delimiter}${existingPyPath}`
+        : options.reporterAssetsDir;
+
+    const config: vscode.DebugConfiguration = {
+        name: options.targetLabel
+            ? `Debug pytest-bdd: ${options.targetLabel}`
+            : 'Debug pytest-bdd (PowerTools)',
+        type: options.debuggerType ?? 'debugpy',
+        request: 'launch',
+        module: 'pytest',
+        args: [...argvResult.args],
+        cwd: options.cwd,
+        python: options.pythonExecutable,
+        console: 'internalConsole',
+        justMyCode: true,
+        env: {
+            PYTHONDONTWRITEBYTECODE: '1',
+            PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+            PYTHONUTF8: process.env.PYTHONUTF8 || '1',
+            PYTHONPATH: pythonPath,
+            [PYTEST_EVENTS_CHANNEL_ENV]: options.eventsFilePath,
+            GHERKIN_PT_DEBUG_SESSION_ID: options.debugSessionId
+        },
+        __gherkinPowerToolsSessionId: options.debugSessionId
+    };
+
+    return { ok: true, config };
 }
 
 /**
@@ -177,10 +309,25 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
     public readonly id = PYTEST_BDD_FRAMEWORK_ID;
     public readonly frameworkKey = PYTEST_BDD_FRAMEWORK_ID;
     public readonly displayName = PYTEST_BDD_DISPLAY_NAME;
-    public readonly capabilities: ExecutionCapabilities = PYTEST_BDD_EXECUTION_CAPABILITIES;
     public readonly errorCodeFenceLanguage = 'python';
 
     constructor(private readonly options: PytestBddExecutionAdapterOptions = {}) {}
+
+    public get capabilities(): ExecutionCapabilities {
+        const prereq = checkPythonDebugPrerequisites(this.options);
+        if (prereq.available) {
+            return PYTEST_BDD_EXECUTION_CAPABILITIES;
+        }
+        return Object.freeze({
+            ...PYTEST_BDD_EXECUTION_CAPABILITIES,
+            debugging: false
+        });
+    }
+
+    public getDebugUnavailableReason(): string | undefined {
+        const prereq = checkPythonDebugPrerequisites(this.options);
+        return prereq.available ? undefined : prereq.reason;
+    }
 
     public async runTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
         const trusted =
@@ -607,6 +754,411 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 // Best-effort cleanup of temp events channel
             });
         }
+    }
+
+    /**
+     * Launches a VS Code Python debug session (`debugpy` / `python`) running
+     * `python -m pytest` strictly against exact collected BDD `nodeid`s.
+     *
+     * Keeps the debug lifecycle strictly distinct from `runTarget` (uses a
+     * `'debug'` reservation slot, VS Code debug session lifecycle events, and
+     * `stopDebugging` on cancellation) while preserving historical runs cleanly
+     * whenever prerequisites or target mappings are unavailable.
+     */
+    public async debugTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
+        const trusted =
+            this.options.isWorkspaceTrustedOverride !== undefined
+                ? this.options.isWorkspaceTrustedOverride
+                : isWorkspaceTrusted();
+        if (!trusted) {
+            const msg = 'pytest-bdd debugging is disabled in untrusted workspaces.';
+            context.onDiagnostic?.({ kind: 'untrusted', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        if (context.token.isCancellationRequested) {
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true
+            };
+        }
+
+        const effectiveRootUri = context.projectRootUri ?? context.workspaceFolder?.uri ?? context.targetUri;
+        if (isVirtualWorkspaceUri(effectiveRootUri)) {
+            const msg = 'pytest-bdd debugging requires a local or remote filesystem workspace.';
+            context.onDiagnostic?.({ kind: 'virtual_workspace', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        const debugPrereq = checkPythonDebugPrerequisites(this.options);
+        if (!debugPrereq.available) {
+            const msg =
+                debugPrereq.reason ||
+                'Debugging pytest-bdd requires the Python Debugger extension (ms-python.debugpy or ms-python.python).';
+            context.onDiagnostic?.({ kind: 'missing_debugger', message: msg, priority: 'runner_environment' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        const reporterPath = resolveBundledPytestReporterPath(this.options.extensionPath);
+        if (!reporterPath) {
+            const msg = `Bundled pytest-bdd reporting plugin '${PYTEST_REPORTER_PLUGIN_MODULE}.py' could not be found.`;
+            context.onDiagnostic?.({ kind: 'missing_plugin', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+        const reporterAssetsDir = path.dirname(reporterPath);
+
+        const effectiveConfig =
+            typeof context.configService?.getEffectivePytestConfig === 'function'
+                ? context.configService.getEffectivePytestConfig(context.targetUri)
+                : undefined;
+
+        const cwd =
+            (context.projectRootUri?.scheme === 'file' ? context.projectRootUri.fsPath : undefined) ||
+            effectiveConfig?.resolvedRootDir ||
+            context.workspaceFolder?.uri.fsPath ||
+            (context.targetUri.scheme === 'file' ? path.dirname(context.targetUri.fsPath) : undefined);
+
+        if (!cwd) {
+            const msg = 'Unable to determine a project working directory for pytest-bdd debugging.';
+            context.onDiagnostic?.({ kind: 'invalid_cwd', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        const explicitExe = this.options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
+        let interpreter: PythonInterpreterResolution | undefined;
+        try {
+            interpreter = await resolvePythonInterpreter(context.targetUri, {
+                workspaceFolder: context.workspaceFolder,
+                explicitExecutable: explicitExe,
+                explicitPrefixArgs: this.options.explicitPrefixArgs,
+                allowPathFallback: this.options.allowPathFallback ?? true,
+                platform: this.options.platform
+            });
+        } catch (err) {
+            const msg = redactCommandLogText(err instanceof Error ? err.message : String(err));
+            context.onDiagnostic?.({
+                kind: err instanceof InvalidExecutionExecutableError ? 'invalid_interpreter' : 'interpreter_not_found',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        if (!interpreter) {
+            const msg = 'No Python interpreter could be resolved for pytest-bdd debugging.';
+            context.onDiagnostic?.({ kind: 'interpreter_not_found', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        // Synchronously reserve a distinct 'debug' execution slot before creating temp resources
+        const debugReservation = tryReserveExecution(
+            context.targetUri,
+            context.targetLine,
+            'debug',
+            context.workspaceFolder
+        );
+        if (!debugReservation) {
+            const msg = 'This test is already running or being debugged.';
+            context.onDiagnostic?.({ kind: 'already_running', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        const tempEvents = await createManagedTempFile('gpt-pytest-debug-events-', '.ndjson');
+        const debugSessionId = crypto.randomBytes(6).toString('hex');
+        const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
+        const debugConfigRes = buildPytestDebugConfiguration({
+            nodeIds: context.targetNodeIds ?? [],
+            cwd,
+            pythonExecutable: interpreter.executable,
+            reporterAssetsDir,
+            eventsFilePath: tempEvents.filePath,
+            debugSessionId,
+            configFile: effectiveConfig?.resolvedConfigFile,
+            additionalArguments: effectiveExtraArgs,
+            debuggerType: debugPrereq.debuggerType
+        });
+
+        if (!debugConfigRes.ok) {
+            debugReservation.release();
+            await tempEvents.cleanup().catch(() => {});
+            context.onDiagnostic?.({
+                kind: 'invalid_arguments',
+                message: debugConfigRes.error,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: debugConfigRes.error
+            };
+        }
+
+        const debugConfig = debugConfigRes.config;
+        const expectedScope = context.workspaceFolder?.uri
+            ? ResourceIdentity.getCanonicalUriString(context.workspaceFolder.uri)
+            : undefined;
+        const matchesSession = (session: vscode.DebugSession): boolean => {
+            const sessionToken =
+                session.configuration?.__gherkinPowerToolsSessionId ??
+                session.configuration?.env?.GHERKIN_PT_DEBUG_SESSION_ID;
+            if (typeof sessionToken === 'string' && sessionToken.length > 0) {
+                return sessionToken === debugSessionId;
+            }
+            if (expectedScope && session.workspaceFolder?.uri) {
+                if (ResourceIdentity.getCanonicalUriString(session.workspaceFolder.uri) !== expectedScope) {
+                    return false;
+                }
+            }
+            return (
+                session.name === debugConfig.name &&
+                session.configuration?.module === 'pytest'
+            );
+        };
+
+        const normalizer = new PytestBddEventNormalizer({
+            runId: context.runId,
+            expectedCaseCount: context.targetNodeIds?.length ?? 0,
+            resolveNodeId: nodeid => {
+                const exact = context.resolveNodeId?.(nodeid);
+                if (!exact) {
+                    return undefined;
+                }
+                return {
+                    scenarioId: exact.id,
+                    testItemId: exact.testItemId,
+                    featureId: exact.featureId,
+                    featureName: exact.featureName,
+                    featureUri: exact.featureUri,
+                    ruleName: exact.ruleName,
+                    outlineScenarioId: exact.scenarioId,
+                    scenarioName: exact.scenarioName,
+                    line: exact.line,
+                    isOutlineExample: exact.isOutlineExample,
+                    exampleId: exact.exampleId,
+                    exampleGroup: exact.exampleGroup,
+                    exampleGroupIndex: exact.exampleGroupIndex,
+                    exampleGroupLine: exact.exampleGroupLine,
+                    exampleRowIndex: exact.exampleRowIndex,
+                    exampleLabel: exact.exampleLabel,
+                    exampleRowValues: exact.exampleRowValues,
+                    exampleColumns: exact.exampleColumns,
+                    exampleValues: exact.exampleValues,
+                    tags: exact.tags,
+                    runtimeNodeId: exact.runtimeNodeId ?? nodeid,
+                    customParameterId: exact.customParameterId,
+                    bindingName: exact.bindingName
+                };
+            }
+        });
+
+        let emittedMeaningfulEvents = 0;
+        const forwardEvents = (events: readonly NormalizedExecutionEvent[]) => {
+            for (const ev of events) {
+                if (ev.type !== 'run_metadata_updated' && ev.type !== 'output_appended') {
+                    emittedMeaningfulEvents++;
+                }
+                context.onEvent(ev);
+            }
+        };
+
+        let readOffset = 0;
+        let drainQueue: Promise<void> = Promise.resolve();
+        const drainEventsChannel = (): Promise<void> => {
+            drainQueue = drainQueue.then(async () => {
+                try {
+                    const stat = await fs.promises.stat(tempEvents.filePath).catch(() => undefined);
+                    if (!stat || stat.size <= readOffset) {
+                        return;
+                    }
+                    const bytesToRead = stat.size - readOffset;
+                    const fh = await fs.promises.open(tempEvents.filePath, 'r');
+                    try {
+                        const buf = Buffer.alloc(bytesToRead);
+                        const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
+                        if (bytesRead > 0) {
+                            readOffset += bytesRead;
+                            const chunk = buf.subarray(0, bytesRead).toString('utf8');
+                            forwardEvents(normalizer.feedChunk(chunk));
+                        }
+                    } finally {
+                        await fh.close();
+                    }
+                } catch {
+                    // Ignore transient read errors while debugpy starts pytest
+                }
+            }, () => undefined);
+            return drainQueue;
+        };
+
+        const harness: PytestDebugSessionHarness = this.options.debugHarness ?? {
+            startDebugging: (folder, cfg) => vscode.debug.startDebugging(folder, cfg),
+            stopDebugging: session => vscode.debug.stopDebugging(session),
+            onDidStartDebugSession: listener => vscode.debug.onDidStartDebugSession(listener),
+            onDidTerminateDebugSession: listener => vscode.debug.onDidTerminateDebugSession(listener)
+        };
+
+        return await new Promise<ExecutionTargetResult>(async resolve => {
+            let activeSession: vscode.DebugSession | undefined;
+            let didStart = false;
+            let wasCancelled = false;
+            let settled = false;
+            let cleanupPromise: Promise<void> | undefined;
+            let pollTimer: ReturnType<typeof setInterval> | undefined;
+            let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+            let startDisposable: vscode.Disposable | undefined;
+            let terminateDisposable: vscode.Disposable | undefined;
+            let cancelDisposable: vscode.Disposable | undefined;
+
+            const finalizeAndResolve = (
+                flushEvents: boolean,
+                abortedBeforeStart: boolean,
+                classifiedFailureMessage?: string
+            ) => {
+                if (cleanupPromise) {
+                    return;
+                }
+                cleanupPromise = (async () => {
+                    if (pollTimer) {
+                        clearInterval(pollTimer);
+                        pollTimer = undefined;
+                    }
+                    if (fallbackTimer) {
+                        clearTimeout(fallbackTimer);
+                        fallbackTimer = undefined;
+                    }
+                    startDisposable?.dispose();
+                    terminateDisposable?.dispose();
+                    cancelDisposable?.dispose();
+
+                    if (flushEvents) {
+                        await drainEventsChannel();
+                        const finalized = normalizer.finalizeSession({
+                            exitCode: null,
+                            wasCancelled
+                        });
+                        forwardEvents(finalized.events);
+                    }
+
+                    debugReservation.release();
+                    await tempEvents.cleanup().catch(() => {});
+
+                    if (!settled) {
+                        settled = true;
+                        resolve({
+                            exitCode: abortedBeforeStart || wasCancelled ? null : 0,
+                            executionEventsEmitted: emittedMeaningfulEvents,
+                            ...(abortedBeforeStart ? { abortedBeforeStart: true } : {}),
+                            ...(classifiedFailureMessage ? { classifiedFailureMessage } : {})
+                        });
+                    }
+                })();
+            };
+
+            pollTimer = setInterval(() => {
+                void drainEventsChannel();
+            }, EVENT_CHANNEL_POLL_MS);
+
+            startDisposable = harness.onDidStartDebugSession(session => {
+                if (!matchesSession(session)) {
+                    return;
+                }
+                activeSession = session;
+                debugReservation.bind(session);
+                if (context.token.isCancellationRequested) {
+                    wasCancelled = true;
+                    void harness.stopDebugging(session);
+                    finalizeAndResolve(false, false);
+                }
+            });
+
+            terminateDisposable = harness.onDidTerminateDebugSession(session => {
+                if (activeSession ? session === activeSession : matchesSession(session)) {
+                    finalizeAndResolve(!wasCancelled, false);
+                }
+            });
+
+            cancelDisposable = context.token.onCancellationRequested(() => {
+                wasCancelled = true;
+                if (activeSession) {
+                    void harness.stopDebugging(activeSession);
+                }
+                finalizeAndResolve(false, !didStart);
+            });
+
+            if (context.token.isCancellationRequested) {
+                wasCancelled = true;
+                finalizeAndResolve(false, true);
+                return;
+            }
+
+            try {
+                const started = await harness.startDebugging(context.workspaceFolder, debugConfig);
+                didStart = Boolean(started);
+                if (!started) {
+                    finalizeAndResolve(false, true, 'Python debug session could not be started for pytest-bdd.');
+                    return;
+                }
+                if (context.token.isCancellationRequested) {
+                    wasCancelled = true;
+                    if (activeSession) {
+                        void harness.stopDebugging(activeSession);
+                    }
+                    finalizeAndResolve(false, false);
+                    return;
+                }
+            } catch (err) {
+                const msg = redactCommandLogText(err instanceof Error ? err.message : String(err));
+                context.onDiagnostic?.({ kind: 'debug_launch_error', message: msg, priority: 'startup' });
+                finalizeAndResolve(false, true, `Failed to start pytest-bdd debug session: ${msg}`);
+                return;
+            }
+
+            fallbackTimer = setTimeout(() => {
+                finalizeAndResolve(true, false);
+            }, this.options.debugFallbackTimeoutMs ?? DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS);
+        });
     }
 }
 

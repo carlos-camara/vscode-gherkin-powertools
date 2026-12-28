@@ -83,11 +83,20 @@ suite('pytest-bdd Execution Adapter & Lifecycle Isolation', () => {
     });
 
     test('registers in default ExecutionAdapterRegistry without replacing Behave fallback and validates argv strictly', () => {
-        const registry = createDefaultExecutionAdapterRegistry({ extensionPath: REPO_ROOT });
+        const registry = createDefaultExecutionAdapterRegistry({
+            extensionPath: REPO_ROOT,
+            isPythonDebuggerAvailableOverride: false
+        });
         const pytestAdapter = registry.resolveByFrameworkKey('pytest-bdd');
         assert.ok(pytestAdapter instanceof PytestBddExecutionAdapter);
         assert.strictEqual(pytestAdapter.frameworkKey, 'pytest-bdd');
         assert.strictEqual(pytestAdapter.capabilities.debugging, false);
+
+        const debugEnabledAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            isPythonDebuggerAvailableOverride: true
+        });
+        assert.strictEqual(debugEnabledAdapter.capabilities.debugging, true);
 
         // Default Behave fallback remains untouched for generic/Behave URIs
         const fallback = registry.resolve(vscode.Uri.file(path.join(REPO_ROOT, 'features', 'sample.feature')));
