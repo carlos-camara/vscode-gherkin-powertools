@@ -355,7 +355,8 @@ suite('Multi-Framework VS Code UX, Split Layout & Accessibility Suite', () => {
         }
         assert.strictEqual(ext.isActive, true);
 
-        // Live split-editor layout: open real Behave and pytest-bdd feature files side-by-side
+        // Live split-editor layout: reset any prior workbench editors and open real Behave and pytest-bdd feature files side-by-side
+        await vscode.commands.executeCommand('workbench.action.closeAllEditors');
         const behaveDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(BEHAVE_FEATURE_PATH));
         const pytestDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(PYTEST_FEATURE_PATH));
         const editorLeft = await vscode.window.showTextDocument(behaveDoc, {
@@ -369,7 +370,30 @@ suite('Multi-Framework VS Code UX, Split Layout & Accessibility Suite', () => {
 
         assert.strictEqual(editorLeft.viewColumn, vscode.ViewColumn.One, 'Behave fixture should open in ViewColumn.One');
         assert.strictEqual(editorRight.viewColumn, vscode.ViewColumn.Two, 'pytest-bdd fixture should open side-by-side in ViewColumn.Two');
-        assert.ok(vscode.window.visibleTextEditors.length >= 2, 'Both split editors should be visible simultaneously');
+
+        const tabGroups = vscode.window.tabGroups.all;
+        assert.ok(tabGroups.length >= 2, `Expected at least 2 split editor groups, got ${tabGroups.length}`);
+        const groupOne = tabGroups.find(g => g.viewColumn === vscode.ViewColumn.One);
+        const groupTwo = tabGroups.find(g => g.viewColumn === vscode.ViewColumn.Two);
+        assert.ok(groupOne, 'Split editor ViewColumn.One group must exist');
+        assert.ok(groupTwo, 'Split editor ViewColumn.Two group must exist');
+        const hasUriInGroup = (group: vscode.TabGroup, expectedUri: vscode.Uri) =>
+            group.tabs.some(tab => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === expectedUri.toString());
+        assert.ok(hasUriInGroup(groupOne, behaveDoc.uri), 'Behave fixture tab must be open in split group 1');
+        assert.ok(hasUriInGroup(groupTwo, pytestDoc.uri), 'pytest-bdd fixture tab must be open in split group 2');
+
+        // Focus-switching back to ViewColumn.One preserves both split groups
+        await vscode.window.showTextDocument(behaveDoc, {
+            viewColumn: vscode.ViewColumn.One,
+            preview: false,
+            preserveFocus: false
+        });
+        assert.strictEqual(
+            vscode.window.activeTextEditor?.document.uri.toString(),
+            behaveDoc.uri.toString(),
+            'Focusing split group 1 should activate the Behave feature editor'
+        );
+        assert.ok(vscode.window.tabGroups.all.length >= 2, 'Switching focus between split editors must preserve both groups');
 
         // Test Explorer multi-framework state labels convey text status without relying on color alone
         const pytestProjectRoot = path.dirname(path.dirname(PYTEST_FEATURE_PATH));
