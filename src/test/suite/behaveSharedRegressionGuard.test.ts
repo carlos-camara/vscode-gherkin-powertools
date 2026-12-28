@@ -571,7 +571,22 @@ suite('Behave & Shared Feature Regression Guard Suite', () => {
         const graph = new WorkspaceGraph(symbolCache);
 
         try {
-            await graph.initialize();
+            const coreStepsUri = vscode.Uri.file(path.join(BEHAVE_FIXTURE_DIR, 'features', 'steps', 'core_steps.py'));
+            const outlineStepsUri = vscode.Uri.file(path.join(BEHAVE_FIXTURE_DIR, 'features', 'steps', 'outline_steps.py'));
+            const coreFeatUri = vscode.Uri.file(path.join(BEHAVE_FIXTURE_DIR, 'features', 'core_parity.feature'));
+            const outlinesFeatUri = vscode.Uri.file(path.join(BEHAVE_FIXTURE_DIR, 'features', 'outlines_and_duplicates.feature'));
+
+            await symbolCache.updateFile(coreStepsUri);
+            await symbolCache.updateFile(outlineStepsUri);
+            const graphPriv = graph as unknown as {
+                indexPythonFile: (uri: vscode.Uri) => Promise<void>;
+                indexFeatureFile: (uri: vscode.Uri) => Promise<void>;
+            };
+            await graphPriv.indexPythonFile(coreStepsUri);
+            await graphPriv.indexPythonFile(outlineStepsUri);
+            await graphPriv.indexFeatureFile(coreFeatUri);
+            await graphPriv.indexFeatureFile(outlinesFeatUri);
+
             const routingProvider = createStaticPytestBddRoutingProvider({
                 workspaceRootFsPath: BEHAVE_FIXTURE_DIR
             });
