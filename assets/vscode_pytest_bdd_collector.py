@@ -35,8 +35,14 @@ REPORT_ENV_VAR = "GHERKIN_POWERTOOLS_COLLECTION_REPORT"
 CHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"
 SCHEMA_VERSION = 1
 MAX_DESELECTED_RECORDED = 5000
+MAX_COLLECTION_ERRORS_RECORDED = 200
 MAX_ERROR_LONGREPR_CHARS = 8000
 MAX_SHORT_TEXT_CHARS = 2000
+MAX_NODEID_CHARS = 1024
+MAX_EXAMPLE_COLUMNS = 50
+MAX_EXAMPLE_CELL_CHARS = 500
+MAX_TAGS_OR_MARKERS = 100
+MAX_TAG_CHARS = 200
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _PEM_BLOCK_RE = re.compile(
@@ -57,7 +63,7 @@ _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
 )
 _KV_SECRET_RE = re.compile(
-    r"((?:^|[\s:'\",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
+    r"((?:^|[\s:'\",])[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
     re.IGNORECASE,
 )
 
@@ -166,7 +172,16 @@ def _extract_bdd_metadata(item: Any, registry: Any) -> Tuple[bool, Any, Optional
         has_example_marker = True
         raw_example = params.get("_pytest_bdd_example")
         if isinstance(raw_example, dict):
-            example_params = {str(k): str(v) for k, v in raw_example.items()}
+            bounded_example: Dict[str, str] = {}
+            for k, v in raw_example.items():
+                if len(bounded_example) >= MAX_EXAMPLE_COLUMNS:
+                    break
+                key_str = str(k)[:MAX_TAG_CHARS]
+                val_str = str(v)
+                if len(val_str) > MAX_EXAMPLE_CELL_CHARS:
+                    val_str = val_str[:MAX_EXAMPLE_CELL_CHARS] + "... [truncated]"
+                bounded_example[key_str] = val_str
+            example_params = bounded_example
 
     is_bdd = (scenario is not None) or has_example_marker
     return is_bdd, scenario, example_params
@@ -198,8 +213,8 @@ def _extract_marker_info(item: Any) -> Tuple[List[str], Optional[str], Optional[
     if callable(iter_markers):
         try:
             for mark in iter_markers():
-                name = str(getattr(mark, "name", "") or "")
-                if name and name not in seen:
+                name = str(getattr(mark, "name", "") or "")[:MAX_TAG_CHARS]
+                if name and name not in seen and len(marker_names) < MAX_TAGS_OR_MARKERS:
                     seen.add(name)
                     marker_names.append(name)
                 kwargs = getattr(mark, "kwargs", {}) or {}
@@ -279,7 +294,9 @@ class _GherkinPowerToolsCollectionPlugin:
     def pytest_collectreport(self, report: Any) -> None:
         if not getattr(report, "failed", False):
             return
-        nodeid = str(getattr(report, "nodeid", "") or "")
+        if len(self.collection_errors) >= MAX_COLLECTION_ERRORS_RECORDED:
+            return
+        nodeid = str(getattr(report, "nodeid", "") or "")[:MAX_NODEID_CHARS]
         location_raw = getattr(report, "location", None)
         location: Optional[Dict[str, Any]] = None
         if isinstance(location_raw, (tuple, list)) and len(location_raw) >= 2:
@@ -350,7 +367,9 @@ class _GherkinPowerToolsCollectionPlugin:
             ):
                 if tag_source:
                     for tag in tag_source:
-                        t_str = str(tag).strip()
+                        if len(tags_set) >= MAX_TAGS_OR_MARKERS:
+                            break
+                        t_str = _redact_text(str(tag).strip(), MAX_TAG_CHARS)
                         if t_str:
                             tags_set.add(t_str)
 

@@ -883,7 +883,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         };
     }
 
+    let outlineParamBucketValues = [];
+
     function renderOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter) {
+        outlineParamBucketValues = [];
         const insights = computeClientOutlineParameterInsights(view, filteredEntries, entriesWithoutParamFilter);
         if (insights.unfilteredTotalRows === 0) { return ''; }
 
@@ -931,7 +934,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
         const chipsHtml = visibleBuckets.length > 0
             ? '<div class="outline-param-grid" role="group" aria-label="' + escAttr('Observed counts by ' + insights.selectedParameter) + '">' +
-                visibleBuckets.map(b => {
+                visibleBuckets.map((b, bIdx) => {
+                    outlineParamBucketValues.push(b.value);
                     const bNorm = b.value.trim().toLowerCase();
                     const isActive = Boolean(
                         (ui.outlineParamFilter &&
@@ -966,8 +970,11 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         (b.cancelled > 0 ? ', ' + b.cancelled + ' cancelled' : '') +
                         rateStr + (b.isSmallSample ? '; small sample' : '') + ')'
                     );
+                    const paramValueAttr = b.value.length <= 200
+                        ? ('data-param-value="' + escAttr(b.value) + '"')
+                        : ('data-param-idx="' + bIdx + '"');
                     return '<button type="button" class="outline-param-chip' + (b.failedTotal > 0 ? ' has-failures' : '') + (isActive ? ' active' : '') + '" ' +
-                        'data-action="outline-param-filter-value" data-param-name="' + escAttr(insights.selectedParameter) + '" data-param-value="' + escAttr(b.value) + '" ' +
+                        'data-action="outline-param-filter-value" data-param-name="' + escAttr(insights.selectedParameter) + '" ' + paramValueAttr + ' ' +
                         'aria-pressed="' + (isActive ? 'true' : 'false') + '" title="' + escAttr(chipTitle) + '">' +
                         '<div class="outline-param-card-top">' +
                             '<span class="outline-param-val">' + esc(formatBoundedCellText(b.value, 36)) + '</span>' +

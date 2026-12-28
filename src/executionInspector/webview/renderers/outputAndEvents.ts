@@ -939,7 +939,11 @@ export function getOutputAndEventsScript(): string {
             }
             case 'outline-param-filter-value': {
                 const paramName = target.getAttribute('data-param-name') || '';
-                const rawVal = target.getAttribute('data-param-value') || '';
+                const idxAttr = target.getAttribute('data-param-idx');
+                const bucketIdx = idxAttr !== null && idxAttr !== '' ? Number(idxAttr) : -1;
+                const rawVal = (Number.isInteger(bucketIdx) && bucketIdx >= 0 && bucketIdx < outlineParamBucketValues.length)
+                    ? outlineParamBucketValues[bucketIdx]
+                    : (target.getAttribute('data-param-value') || '');
                 const nextNorm = rawVal.trim().toLowerCase();
                 if (paramName) {
                     ui.outlineInsightParam = paramName;

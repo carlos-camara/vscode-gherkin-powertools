@@ -151,7 +151,7 @@ export function redactSensitiveFailureText(text: string): string {
             '<redacted-private-key>'
         );
     }
-    return result
+    result = result
         // Local user home directories (Windows & POSIX)
         .replace(/\b[A-Za-z]:[\\/]Users[\\/][^\\/\s"':;]+/gi, '<home>')
         .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
@@ -185,12 +185,128 @@ export function redactSensitiveFailureText(text: string): string {
         .replace(
             /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
             '<redacted-token>'
-        )
-        // Key-value secret assignments & API/auth headers (e.g. X-API-Key, X-Auth-Token, password=...)
-        .replace(
-            /(\b(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|token)["']?\s*[:=]\s*['"]?)([^'"\s,;}\])]+)(['"]?)/gi,
-            '$1<redacted>$3'
         );
+    // Key-value secret assignments & API/auth headers (e.g. X-API-Key, db_password='...', password=...)
+    // Guarded by separator check and bounded prefix length ({0,32}) to prevent quadratic backtracking on long payloads.
+    if (result.includes(':') || result.includes('=')) {
+        result = result.replace(
+            /(\b[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;}\])]+))/gi,
+            (_m, prefix: string, quote: string | undefined) =>
+                quote ? `${prefix}${quote}<redacted>${quote}` : `${prefix}<redacted>`
+        );
+    }
+    return result;
+}
+
+const SENSITIVE_EXAMPLE_COLUMN_RE =
+    /(?:password|passwd|passphrase|secret|api[\s_-]?key|access[\s_-]?key|auth[\s_-]?key|private[\s_-]?key|credential|authorization|cookie|bearer|jwt|vsce[\s_-]?pat|ovsx[\s_-]?pat|(?:^|[\s_.-])(?:pwd|pat)(?:$|[\s_.-])|(?:^|[\s_.-]|auth|access|refresh|session|csrf|xsrf|bearer|oauth|api|client|user|service|secret)[\s_-]?token(?:$|[\s_.-]))/i;
+const NON_SENSITIVE_TOKEN_METRIC_COLUMN_RE =
+    /(?:^(?:max|min|num|total|input|output|prompt|completion)[\s_-]?tokens?$|token[\s_-]?(?:count|limit|len|length|size|budget)$)/i;
+
+/**
+ * Returns `true` when a Gherkin `Examples:` header column name indicates a
+ * credential, password, secret, or auth token so cell values can be redacted
+ * even when the raw value itself has no recognizable token prefix.
+ */
+export function isSensitiveExampleColumn(columnName: string | undefined): boolean {
+    if (!columnName) {
+        return false;
+    }
+    const normalized = columnName.trim();
+    if (!normalized || NON_SENSITIVE_TOKEN_METRIC_COLUMN_RE.test(normalized)) {
+        return false;
+    }
+    return SENSITIVE_EXAMPLE_COLUMN_RE.test(normalized);
+}
+
+/**
+ * Redacts an individual `Examples:` cell value based on both its column header
+ * semantics and inline secret patterns while preserving empty cells.
+ */
+export function redactExampleCellValue(columnName: string | undefined, value: string): string {
+    const raw = String(value ?? '');
+    if (!raw.trim()) {
+        return raw;
+    }
+    if (isSensitiveExampleColumn(columnName)) {
+        return '<redacted>';
+    }
+    return redactSensitiveFailureText(raw);
+}
+
+/**
+ * Redacts all cell values in an `Examples:` row using column-aware and
+ * pattern-aware redaction without mutating the source arrays.
+ */
+export function redactExampleRowValues(
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string[] {
+    if (!Array.isArray(values) || values.length === 0) {
+        return [];
+    }
+    return values.map((val, idx) => redactExampleCellValue(columns?.[idx], String(val ?? '')));
+}
+
+/**
+ * Redacts a compact `exampleLabel` in place using both inline secret patterns
+ * and column-aware sensitive cell replacement, without expanding long cell
+ * payloads into the label.
+ */
+export function redactExampleLabel(
+    label: string | undefined,
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string | undefined {
+    if (!label) {
+        return label;
+    }
+    let result = redactSensitiveFailureText(label);
+    if (Array.isArray(columns) && Array.isArray(values)) {
+        const len = Math.min(columns.length, values.length);
+        for (let i = 0; i < len; i++) {
+            if (!isSensitiveExampleColumn(columns[i])) {
+                continue;
+            }
+            const rawVal = String(values[i] ?? '').trim();
+            if (rawVal && result.includes(rawVal)) {
+                result = result.split(rawVal).join('<redacted>');
+            }
+        }
+    }
+    return result;
+}
+
+/**
+ * Formats a redacted `col=val | ...` summary for an `Examples:` row, falling
+ * back to pattern-redacted `fallbackText` when structured values are unavailable.
+ * Optional `maxCellChars` keeps summary strings bounded for long cell payloads.
+ */
+export function formatRedactedExampleRowSummary(
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined,
+    fallbackText?: string,
+    maxCellChars?: number
+): string | undefined {
+    if (Array.isArray(values) && values.length > 0) {
+        const redactedVals = redactExampleRowValues(columns, values);
+        const parts = redactedVals.map((val, idx) => {
+            const boundedVal =
+                typeof maxCellChars === 'number' && maxCellChars > 0 && val.length > maxCellChars
+                    ? `${val.slice(0, maxCellChars)}…`
+                    : val;
+            const col = columns?.[idx]?.trim();
+            return col ? `${col}=${boundedVal}` : boundedVal;
+        });
+        const joined = parts.join(' | ').trim();
+        if (joined) {
+            return joined;
+        }
+    }
+    if (fallbackText && fallbackText.trim()) {
+        return redactSensitiveFailureText(fallbackText.trim());
+    }
+    return undefined;
 }
 
 /**
@@ -573,7 +689,7 @@ function buildScenarioOutlineResultsFromRows(
                 ? sc.exampleValues!.map((_, idx) => `Column ${idx + 1}`)
                 : ['Example']);
         const rawValues = hasStructuredVals
-            ? sc.exampleValues!.map(v => redactSensitiveFailureText(String(v ?? '')))
+            ? redactExampleRowValues(rawColumns, sc.exampleValues)
             : [fallbackText ? redactSensitiveFailureText(fallbackText) : 'Unknown'];
 
         let block = blocksByKey.get(groupKey);
@@ -647,7 +763,9 @@ function buildScenarioOutlineResultsFromRows(
                 durationMs: sanitizeDurationMs(sc.durationMs),
                 columns: [...rawColumns],
                 values: [...rawValues],
-                exampleLabel: sc.exampleLabel ? redactSensitiveFailureText(sc.exampleLabel) : undefined,
+                exampleLabel: sc.exampleLabel
+                    ? redactExampleLabel(sc.exampleLabel, rawColumns, sc.exampleValues)
+                    : undefined,
                 tags: sc.tags ? [...sc.tags] : undefined,
                 isSelected: sc.id === selected.id,
                 canNavigate,
@@ -657,8 +775,8 @@ function buildScenarioOutlineResultsFromRows(
                 isStaleNavigation,
                 hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex),
                 ...(sc.runtimeNodeId ? { runtimeNodeId: sc.runtimeNodeId } : {}),
-                ...(sc.customParameterId ? { customParameterId: sc.customParameterId } : {}),
-                ...(sc.bindingName ? { bindingName: sc.bindingName } : {}),
+                ...(sc.customParameterId ? { customParameterId: redactSensitiveFailureText(sc.customParameterId) } : {}),
+                ...(sc.bindingName ? { bindingName: redactSensitiveFailureText(sc.bindingName) } : {}),
                 ...(sc.outcomeAnnotation ? { outcomeAnnotation: sc.outcomeAnnotation } : {}),
                 ...(sc.failureOrigin ? { failureOrigin: sc.failureOrigin } : {})
             }
