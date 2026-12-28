@@ -36,7 +36,8 @@ export const PYTEST_BDD_DISPLAY_NAME = 'pytest-bdd';
 
 /**
  * Declared runtime execution capabilities for the pytest-bdd adapter.
- * Debugging stays explicitly `false` until dedicated pytest debug launch support lands.
+ * Runtime debugging is enabled when a supported Python debugger extension
+ * (`ms-python.debugpy` or `ms-python.python`) is available in VS Code.
  */
 export const PYTEST_BDD_EXECUTION_CAPABILITIES: ExecutionCapabilities = Object.freeze(
     createDefaultCapabilities({
@@ -49,7 +50,7 @@ export const PYTEST_BDD_EXECUTION_CAPABILITIES: ExecutionCapabilities = Object.f
         executionLogs: true,
         stepOutput: false,
         sourceNavigation: true,
-        debugging: false,
+        debugging: true,
         outlineExampleGranularity: true
     })
 );

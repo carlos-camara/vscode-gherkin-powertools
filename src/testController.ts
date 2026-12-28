@@ -61,7 +61,6 @@ import {
     buildOutlineRowValueKey,
     resolvePytestBddSelectionPlan
 } from './frameworks/pytestBddSelection';
-import { PYTEST_BDD_EXECUTION_CAPABILITIES } from './executionInspector/pytestOutcomes';
 
 function isTestItemKind(
     item: Pick<vscode.TestItem, 'description'> | undefined,
@@ -1863,10 +1862,16 @@ export class GherkinTestController {
         }
         if (mode === 'debug') {
             const pytestAdapter = this.adapterRegistry.resolveByFrameworkKey('pytest-bdd');
-            const supportsDebug =
-                pytestAdapter?.capabilities.debugging ?? PYTEST_BDD_EXECUTION_CAPABILITIES.debugging;
-            if (!supportsDebug || typeof pytestAdapter?.debugTarget !== 'function') {
-                return 'Debugging is not supported for pytest-bdd yet. Run pytest-bdd scenarios or switch to a supported debugging adapter.';
+            const supportsDebug = Boolean(
+                pytestAdapter &&
+                    pytestAdapter.capabilities.debugging &&
+                    typeof pytestAdapter.debugTarget === 'function'
+            );
+            if (!supportsDebug) {
+                return (
+                    pytestAdapter?.getDebugUnavailableReason?.() ||
+                    'Debugging is not supported for pytest-bdd yet. Install the Python Debugger extension (ms-python.debugpy or ms-python.python) or switch to a supported debugging adapter.'
+                );
             }
         }
         if (!meta.runnable || meta.collectedNodeIds.length === 0) {
@@ -2082,7 +2087,7 @@ export class GherkinTestController {
         }
 
         let resolvedExecutionItems: vscode.TestItem[] = executionItems;
-        if (mode === 'run') {
+        if (mode === 'run' || mode === 'debug') {
             const recollected = await this.recollectStalePytestBddItems(executionItems, token);
             if (!recollected.ok) {
                 vscode.window.showWarningMessage(recollected.reason);
@@ -2251,10 +2256,29 @@ export class GherkinTestController {
                 return false;
             }
             const debugFolder = debugTarget.uri ? vscode.workspace.getWorkspaceFolder(debugTarget.uri) : undefined;
-            const debugAdapter = this.adapterRegistry.resolve(debugTarget.uri, debugFolder);
+            const debugMeta = this.getTestItemFrameworkMetadata(debugTarget);
+            if (debugMeta?.frameworkId === 'pytest-bdd') {
+                const targetInput = this.toPytestBddSelectionTargetInput(debugTarget);
+                const plan = resolvePytestBddSelectionPlan({
+                    includedTargets: targetInput ? [targetInput] : [],
+                    excludedTargets: excludedPytestTargets,
+                    staleRootCanonicalUris: this.stalePytestBddRoots
+                });
+                if (!plan.ok) {
+                    vscode.window.showWarningMessage(plan.reason);
+                    return false;
+                }
+                exactPytestNodeIdsByItem.set(debugTarget, plan.nodeIds);
+            }
+            const debugAdapter =
+                debugMeta?.frameworkId === 'pytest-bdd'
+                    ? this.adapterRegistry.resolveByFrameworkKey('pytest-bdd') ??
+                      this.adapterRegistry.resolve(debugTarget.uri, debugFolder)
+                    : this.adapterRegistry.resolve(debugTarget.uri, debugFolder);
             if (!debugAdapter.capabilities.debugging || typeof debugAdapter.debugTarget !== 'function') {
                 vscode.window.showWarningMessage(
-                    `Debugging is not supported by the "${debugAdapter.displayName}" execution adapter.`
+                    debugAdapter.getDebugUnavailableReason?.() ||
+                        `Debugging is not supported by the "${debugAdapter.displayName}" execution adapter.`
                 );
                 return false;
             }
@@ -2674,16 +2698,66 @@ export class GherkinTestController {
 
                         if (mode === 'debug') {
                             const debugUri = item.uri;
+                            const debugItemMeta = this.getTestItemFrameworkMetadata(item);
+                            const debugNodeIds =
+                                exactPytestNodeIdsByItem.get(item) ??
+                                (debugItemMeta?.frameworkId === 'pytest-bdd'
+                                    ? debugItemMeta.collectedNodeIds
+                                    : undefined);
+                            const debugProjectRootUri = debugItemMeta?.projectRootCanonicalUri
+                                ? vscode.Uri.parse(debugItemMeta.projectRootCanonicalUri)
+                                : undefined;
+                            const findDebugLeafByNodeId = (
+                                rootNode: vscode.TestItem,
+                                runtimeNodeId: string
+                            ): vscode.TestItem | undefined => {
+                                const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
+                                if (
+                                    isExecutableLeafTestItem(rootNode) &&
+                                    nodeMeta?.collectedNodeIds.includes(runtimeNodeId)
+                                ) {
+                                    return rootNode;
+                                }
+                                for (const [, child] of rootNode.children) {
+                                    const found = findDebugLeafByNodeId(child, runtimeNodeId);
+                                    if (found) {
+                                        return found;
+                                    }
+                                }
+                                return undefined;
+                            };
+                            const resolveDebugDescriptorForNodeId = (
+                                runtimeNodeId: string
+                            ): ExecutionScenarioDescriptor | undefined => {
+                                const matched = findDebugLeafByNodeId(item, runtimeNodeId);
+                                if (!matched) {
+                                    return undefined;
+                                }
+                                const baseDesc = this.describeExecutableItem(matched);
+                                const dispMeta = extractPytestNodeIdDisplayMeta(runtimeNodeId);
+                                const expectedForLeaf = expectedInvocationsByLeafId.get(matched.id) ?? 1;
+                                return {
+                                    ...baseDesc,
+                                    ...(expectedForLeaf > 1 ? { id: `${matched.id}::node:${runtimeNodeId}` } : {}),
+                                    runtimeNodeId,
+                                    ...dispMeta
+                                };
+                            };
                             try {
                                 const debugResult = await adapter.debugTarget!({
                                     runId: invocationRunId,
                                     targetUri: debugUri,
                                     targetLine: line,
+                                    ...(debugNodeIds && debugNodeIds.length > 0
+                                        ? { targetNodeIds: debugNodeIds }
+                                        : {}),
+                                    ...(debugProjectRootUri ? { projectRootUri: debugProjectRootUri } : {}),
                                     workspaceFolder: folder,
                                     configService: this.configService,
                                     additionalArgs: launchAdditionalArgsByItem.get(item),
                                     token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
+                                    resolveNodeId: resolveDebugDescriptorForNodeId,
                                     onOutput: (text) => {
                                         if (store && runId) {
                                             store.applyEvent({ type: 'output_appended', runId, text });

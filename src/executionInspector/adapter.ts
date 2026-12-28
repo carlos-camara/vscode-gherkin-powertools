@@ -128,6 +128,12 @@ export interface ExecutionAdapter {
     readonly errorCodeFenceLanguage?: string;
 
     /**
+     * Optional dynamic explanation when `capabilities.debugging` is currently `false`
+     * because host debug prerequisites (e.g., `ms-python.debugpy`) are unavailable.
+     */
+    getDebugUnavailableReason?(): string | undefined;
+
+    /**
      * Optional predicate used by `ExecutionAdapterRegistry` to match a target URI or
      * workspace root in mixed multi-root workspaces.
      */
