@@ -32,6 +32,11 @@ You can also configure it manually in your `.vscode/settings.json` or centrally 
 
 Gherkin PowerTools automatically reads `behave.ini`, `.behaverc`, `setup.cfg` (`[behave]`), and `pyproject.toml` (`[tool.behave]`) in your workspace root and enriches step discovery with any configured feature `paths` (`<path>/steps/**/*.py`).
 
+**`pytest-bdd` static discovery (zero execution):**
+
+For `pytest-bdd` projects, Gherkin PowerTools statically discovers `@scenario(...)` / `scenarios(...)` bindings, `bdd_features_base_dir` from `pyproject.toml` / `pytest.ini` / `setup.cfg` / `tox.ini`, `conftest.py` fixture hierarchies, and `literal` / `parse` / `cfparse` / `re` step matchers without importing or executing workspace Python code.
+In mixed Behave + `pytest-bdd` workspaces, set `"gherkinPowerTools.framework"` per folder (`"auto"`, `"behave"`, or `"pytest-bdd"`).
+
 **Exclusions:**
 
 Exclude noise (e.g. virtual environments) to keep the cache fast:

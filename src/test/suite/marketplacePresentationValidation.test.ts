@@ -54,6 +54,9 @@ suite('Marketplace Presentation Validation Suite', () => {
         assert.strictEqual(result.summary.displayName, pkg.displayName);
         assert.strictEqual(result.summary.version, pkg.version);
         assert.strictEqual(result.summary.enginesVscode, pkg.engines.vscode);
+        assert.ok(pkg.displayName.includes('Behave') && pkg.displayName.includes('pytest-bdd'), 'Marketplace displayName should cover both Behave and pytest-bdd');
+        assert.ok(pkg.description.includes('Behave') && pkg.description.includes('pytest-bdd'), 'Marketplace description should cover both Behave and pytest-bdd');
+        assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes('behave') && pkg.keywords.includes('pytest-bdd'), 'Marketplace keywords should include behave and pytest-bdd');
         assert.ok(result.summary.referencedAssets.length >= 6, 'Expected at least 6 verified visual assets in README.md');
 
         // Confirm hero visual uses refreshed v1.8.9 run-demo.gif rather than legacy debug-demo.gif

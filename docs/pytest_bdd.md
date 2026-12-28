@@ -170,6 +170,13 @@ flowchart LR
   Sensitive `Examples:` columns and output secrets are redacted, and reports export cleanly to sanitized Markdown, JSON, and RFC-4180 CSV (with spreadsheet formula neutralization).
 - **Integrated Debugging:** Debugging uses the installed `ms-python.debugpy` (with fallback to `ms-python.python`) via `module: "pytest"` and exact collected `nodeid`s. Debug sessions run in a dedicated lifecycle (`mode: "debug"`) without overwriting prior Run results, and disable cleanly with an actionable reason when the debugger, Workspace Trust, or an exact mapping is unavailable.
 
+### Execution Inspector (`pytest-bdd` Light & Dark Themes)
+
+| Theme | Candidate Preview |
+| --- | --- |
+| **Light Theme** | ![Execution Inspector pytest-bdd Overview in VS Code Light theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-light.png) |
+| **Dark Theme** | ![Execution Inspector pytest-bdd Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-dark.png) |
+
 ---
 
 ## Serial Execution Limitations & Plugin Guards

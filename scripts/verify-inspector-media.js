@@ -83,6 +83,26 @@ const EXPECTED_INSPECTOR_MEDIA = [
         maxBytes: 1200 * 1024
     },
     {
+        relativePath: 'assets/execution-inspector-pytest-bdd-light.png',
+        kind: 'png',
+        role: 'pytest-bdd-light',
+        minWidth: 960,
+        maxWidth: 1600,
+        minHeight: 500,
+        maxHeight: 1200,
+        maxBytes: 512 * 1024
+    },
+    {
+        relativePath: 'assets/execution-inspector-pytest-bdd-dark.png',
+        kind: 'png',
+        role: 'pytest-bdd-dark',
+        minWidth: 960,
+        maxWidth: 1600,
+        minHeight: 500,
+        maxHeight: 1200,
+        maxBytes: 512 * 1024
+    },
+    {
         relativePath: 'assets/dashboard.gif',
         kind: 'gif',
         role: 'dashboard-gif',
@@ -443,19 +463,24 @@ function validateInspectorMediaAssets(options = {}) {
         }
     }
 
-    // Cross-asset theme luminance verification (dark vs light)
-    if (assets['overview-dark'] && assets['overview-light']) {
-        const darkLum = assets['overview-dark'].meanLuminance;
-        const lightLum = assets['overview-light'].meanLuminance;
-        if (typeof darkLum === 'number' && typeof lightLum === 'number') {
-            if (darkLum >= 80) {
-                errors.push(`Dark theme screenshot luminance too bright (${darkLum}, expected < 80)`);
-            }
-            if (lightLum <= 180) {
-                errors.push(`Light theme screenshot luminance too dark (${lightLum}, expected > 180)`);
-            }
-            if (lightLum - darkLum < 120) {
-                errors.push(`Insufficient light/dark theme separation (dark=${darkLum}, light=${lightLum})`);
+    // Cross-asset theme luminance verification (dark vs light) for Behave and pytest-bdd captures
+    for (const [darkRole, lightRole] of [
+        ['overview-dark', 'overview-light'],
+        ['pytest-bdd-dark', 'pytest-bdd-light']
+    ]) {
+        if (assets[darkRole] && assets[lightRole]) {
+            const darkLum = assets[darkRole].meanLuminance;
+            const lightLum = assets[lightRole].meanLuminance;
+            if (typeof darkLum === 'number' && typeof lightLum === 'number') {
+                if (darkLum >= 80) {
+                    errors.push(`Dark theme screenshot '${darkRole}' luminance too bright (${darkLum}, expected < 80)`);
+                }
+                if (lightLum <= 180) {
+                    errors.push(`Light theme screenshot '${lightRole}' luminance too dark (${lightLum}, expected > 180)`);
+                }
+                if (lightLum - darkLum < 120) {
+                    errors.push(`Insufficient light/dark theme separation for ${darkRole}/${lightRole} (dark=${darkLum}, light=${lightLum})`);
+                }
             }
         }
     }
