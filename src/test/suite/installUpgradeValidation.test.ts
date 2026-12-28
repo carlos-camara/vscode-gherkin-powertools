@@ -202,6 +202,12 @@ suite('Installation, Upgrade (v1.8.9 -> v1.9.0) & Reinstall Compatibility Suite'
             );
         }
 
+        // Ensure the extension is activated even when this suite runs in isolation via --grep
+        const ext = vscode.extensions.getExtension(`${pkg.publisher}.${pkg.name}`);
+        if (ext && !ext.isActive) {
+            await ext.activate();
+        }
+
         // Verify all baseline commands plus v1.8.9/v1.9.0 commands are registered live in the Extension Host
         const registeredCommands = new Set(await vscode.commands.getCommands(true));
         for (const cmdId of V188_SUPPORTED_COMMANDS) {
