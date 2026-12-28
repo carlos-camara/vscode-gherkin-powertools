@@ -68,8 +68,10 @@ import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGu
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
 const EVENT_CHANNEL_POLL_MS = 100;
-const MAX_CHANNEL_READ_CHUNK_BYTES = 1024 * 1024;
+const MAX_POLL_BYTES_PER_TICK = 256 * 1024;
+const MAX_CHANNEL_READ_CHUNK_BYTES = 256 * 1024;
 const MAX_TOTAL_CHANNEL_BYTES = 16 * 1024 * 1024;
+const MAX_OUTPUT_BATCH_CHARS = 16 * 1024;
 const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 
 function hasNodeIdPathTraversal(nodeid: string): boolean {
@@ -625,13 +627,48 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         });
 
         let emittedMeaningfulEvents = 0;
+        let pendingOutputBatch = '';
+        const reportActiveOverhead = () => {
+            context.onActiveOverheadBytes?.(
+                normalizer.getRetentionMetrics().estimatedActiveBytes + pendingOutputBatch.length * 2
+            );
+        };
+        const flushOutputBatch = () => {
+            if (!pendingOutputBatch) {
+                return;
+            }
+            const chunk = pendingOutputBatch;
+            pendingOutputBatch = '';
+            context.onOutput(chunk);
+            reportActiveOverhead();
+        };
+        const enqueueOutputLine = (rawLine: string) => {
+            const safeLine = redactCommandLogText(rawLine).replace(/(?<!\r)\n/g, '\r\n');
+            if (!safeLine) {
+                return;
+            }
+            pendingOutputBatch += safeLine;
+            if (pendingOutputBatch.length >= MAX_OUTPUT_BATCH_CHARS) {
+                flushOutputBatch();
+            }
+        };
         const forwardEvents = (events: readonly NormalizedExecutionEvent[]) => {
+            if (events.length === 0) {
+                return;
+            }
             for (const ev of events) {
                 if (ev.type !== 'run_metadata_updated' && ev.type !== 'output_appended') {
                     emittedMeaningfulEvents++;
                 }
-                context.onEvent(ev);
             }
+            if (context.onEventBatch) {
+                context.onEventBatch(events);
+            } else {
+                for (const ev of events) {
+                    context.onEvent(ev);
+                }
+            }
+            reportActiveOverhead();
         };
 
         // Incremental serialized, bounded reader for dedicated NDJSON channel so final drain
@@ -639,7 +676,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         let readOffset = 0;
         let channelOverflowed = false;
         let drainQueue: Promise<void> = Promise.resolve();
-        const drainEventsChannel = (): Promise<void> => {
+        const drainEventsChannel = (isFinalDrain: boolean = false): Promise<void> => {
             drainQueue = drainQueue.then(async () => {
                 if (channelOverflowed) {
                     return;
@@ -651,6 +688,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     }
                     const fh = await fs.promises.open(tempEvents.filePath, 'r');
                     try {
+                        let bytesReadThisCall = 0;
                         while (readOffset < stat.size) {
                             const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
                             if (remainingBudget <= 0) {
@@ -662,17 +700,27 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                                 });
                                 break;
                             }
+                            if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
+                                break;
+                            }
+                            const tickCap = isFinalDrain
+                                ? MAX_CHANNEL_READ_CHUNK_BYTES
+                                : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
                             const bytesToRead = Math.min(
                                 stat.size - readOffset,
-                                MAX_CHANNEL_READ_CHUNK_BYTES,
+                                tickCap,
                                 remainingBudget
                             );
+                            if (bytesToRead <= 0) {
+                                break;
+                            }
                             const buf = Buffer.alloc(bytesToRead);
                             const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
                             if (bytesRead <= 0) {
                                 break;
                             }
                             readOffset += bytesRead;
+                            bytesReadThisCall += bytesRead;
                             const chunk = buf.subarray(0, bytesRead).toString('utf8');
                             forwardEvents(normalizer.feedChunk(chunk));
                         }
@@ -687,7 +735,8 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         };
 
         const pollTimer = setInterval(() => {
-            void drainEventsChannel();
+            flushOutputBatch();
+            void drainEventsChannel(false);
         }, EVENT_CHANNEL_POLL_MS);
 
         let stderrBuf = '';
@@ -712,13 +761,13 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 ownsReservation: false,
                 timeoutMs: this.options.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
                 onStdoutLine: line => {
-                    context.onOutput(redactCommandLogText(line).replace(/(?<!\r)\n/g, '\r\n'));
+                    enqueueOutputLine(line);
                 },
                 onStderrLine: line => {
                     if (stderrBuf.length < 8000) {
                         stderrBuf += line;
                     }
-                    context.onOutput(redactCommandLogText(line).replace(/(?<!\r)\n/g, '\r\n'));
+                    enqueueOutputLine(line);
                 },
                 onDiagnostic: diag => {
                     lastProcessDiagnostic = diag;
@@ -734,8 +783,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             });
 
             clearInterval(pollTimer);
+            flushOutputBatch();
             // Final full drain of dedicated NDJSON channel before cleanup
-            await drainEventsChannel();
+            await drainEventsChannel(true);
 
             const finalized = normalizer.finalizeSession({
                 exitCode: proc.exitCode,
@@ -919,6 +969,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         } finally {
             clearInterval(pollTimer);
+            flushOutputBatch();
+            normalizer.dispose();
+            context.onActiveOverheadBytes?.(0);
             await tempEvents.cleanup().catch(() => {
                 // Best-effort cleanup of temp events channel
             });
@@ -1238,18 +1291,28 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         let emittedMeaningfulEvents = 0;
         const forwardEvents = (events: readonly NormalizedExecutionEvent[]) => {
+            if (events.length === 0) {
+                return;
+            }
             for (const ev of events) {
                 if (ev.type !== 'run_metadata_updated' && ev.type !== 'output_appended') {
                     emittedMeaningfulEvents++;
                 }
-                context.onEvent(ev);
             }
+            if (context.onEventBatch) {
+                context.onEventBatch(events);
+            } else {
+                for (const ev of events) {
+                    context.onEvent(ev);
+                }
+            }
+            context.onActiveOverheadBytes?.(normalizer.getRetentionMetrics().estimatedActiveBytes);
         };
 
         let readOffset = 0;
         let debugChannelOverflowed = false;
         let drainQueue: Promise<void> = Promise.resolve();
-        const drainEventsChannel = (): Promise<void> => {
+        const drainEventsChannel = (isFinalDrain: boolean = false): Promise<void> => {
             drainQueue = drainQueue.then(async () => {
                 if (debugChannelOverflowed) {
                     return;
@@ -1261,6 +1324,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     }
                     const fh = await fs.promises.open(tempEvents.filePath, 'r');
                     try {
+                        let bytesReadThisCall = 0;
                         while (readOffset < stat.size) {
                             const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
                             if (remainingBudget <= 0) {
@@ -1272,17 +1336,27 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                                 });
                                 break;
                             }
+                            if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
+                                break;
+                            }
+                            const tickCap = isFinalDrain
+                                ? MAX_CHANNEL_READ_CHUNK_BYTES
+                                : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
                             const bytesToRead = Math.min(
                                 stat.size - readOffset,
-                                MAX_CHANNEL_READ_CHUNK_BYTES,
+                                tickCap,
                                 remainingBudget
                             );
+                            if (bytesToRead <= 0) {
+                                break;
+                            }
                             const buf = Buffer.alloc(bytesToRead);
                             const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
                             if (bytesRead <= 0) {
                                 break;
                             }
                             readOffset += bytesRead;
+                            bytesReadThisCall += bytesRead;
                             const chunk = buf.subarray(0, bytesRead).toString('utf8');
                             forwardEvents(normalizer.feedChunk(chunk));
                         }
@@ -1340,7 +1414,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     let resolvedFailureMessage = classifiedFailureMessage;
 
                     if (flushEvents) {
-                        await drainEventsChannel();
+                        await drainEventsChannel(true);
                         const finalized = normalizer.finalizeSession({
                             exitCode: null,
                             wasCancelled
@@ -1390,6 +1464,8 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                         }
                     }
 
+                    normalizer.dispose();
+                    context.onActiveOverheadBytes?.(0);
                     debugReservation.release();
                     await tempEvents.cleanup().catch(() => {});
 
@@ -1406,7 +1482,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
 
             pollTimer = setInterval(() => {
-                void drainEventsChannel();
+                void drainEventsChannel(false);
             }, EVENT_CHANNEL_POLL_MS);
 
             startDisposable = harness.onDidStartDebugSession(session => {

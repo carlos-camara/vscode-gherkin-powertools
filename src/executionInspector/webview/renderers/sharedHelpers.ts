@@ -1111,7 +1111,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
         const actionsColWidth = outlineFailedCount > 0 ? 142 : 112;
 
-        const statusScopeEntries = getFilteredOutlineEntries(view, outlineKey, { skipStatusFilter: true });
+        const statusScopeEntries = (ui.outlineStatusFilter && ui.outlineStatusFilter !== 'all')
+            ? getFilteredOutlineEntries(view, outlineKey, { skipStatusFilter: true })
+            : filteredEntries;
         const outlineStatusCounts = {
             all: 0,
             passed: 0,

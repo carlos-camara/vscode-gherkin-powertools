@@ -274,6 +274,12 @@ export interface ExecutionMemoryBudgetSnapshot {
     readonly evictedCompletedRuns: number;
     readonly truncatedBuffers: number;
     readonly memoryPressureActive: boolean;
+    /** Approximate bytes retained by per-run lookup indexes (`scenarioIndexByRun`, `scenarioByTestItemId`, selection maps). */
+    readonly retainedIndexBytes?: number;
+    /** Approximate bytes retained by immutable `sourceSnapshots` metadata across retained runs. */
+    readonly retainedSnapshotBytes?: number;
+    /** Approximate bytes currently buffered by active execution adapters / live event queues. */
+    readonly retainedActiveEventBytes?: number;
 }
 
 export type ExecutionStatusCategory =
