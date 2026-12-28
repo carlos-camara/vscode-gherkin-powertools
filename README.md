@@ -4,11 +4,11 @@
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/logo-transparent.png" alt="Gherkin PowerTools logo" width="120" />
 </div>
 
-<h1 align="center">Gherkin PowerTools: BDD &amp; Python Behave Toolkit for VS Code</h1>
+<h1 align="center">Gherkin PowerTools: BDD, Python Behave &amp; pytest-bdd Toolkit for VS Code</h1>
 
 <p align="center">
-  <strong>AST-powered Gherkin editing, native Python Behave Test Explorer, Execution Inspector, and offline Project Health analytics.</strong><br>
-  <em>Works out of the box for <code>.feature</code> formatting and linting across 70+ dialects, with optional Python Behave execution, debugging, and impact analysis.</em>
+  <strong>AST-powered Gherkin editing, native Python Behave &amp; <code>pytest-bdd</code> Test Explorer, Execution Inspector, and offline Project Health analytics.</strong><br>
+  <em>Works out of the box for <code>.feature</code> formatting and linting across 70+ dialects, with optional Python Behave and <code>pytest-bdd</code> execution, debugging, and impact analysis.</em>
 </p>
 
 <div align="center">
@@ -43,16 +43,16 @@
 
 1. **Install** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools) or [Open VSX Registry](https://open-vsx.org/extension/carloscamara/vscode-gherkin-powertools) (for Cursor, Windsurf, VSCodium, and Antigravity).
 2. **Open** any `.feature` file to activate AST formatting, live table alignment, syntax highlighting, and linting immediately (no Python required).
-3. *(Optional, Python Behave)* Open the **Testing** sidebar to run scenarios, or follow the built-in **Getting Started** and **Gherkin PowerTools: Execution Inspector** walkthroughs.
+3. *(Optional, Python Behave or `pytest-bdd`)* Open the **Testing** sidebar to run scenarios (for `pytest-bdd`, click **Refresh** to run trusted collection first), or follow the [Getting Started](https://carlos-camara.github.io/vscode-gherkin-powertools/getting_started.html) and [Python `pytest-bdd`](https://carlos-camara.github.io/vscode-gherkin-powertools/pytest_bdd.html) guides.
 
 ---
 
 ## Why Gherkin PowerTools?
 
-Connect plain-text `.feature` specifications directly to your Python Behave step definitions without leaving VS Code:
+Connect plain-text `.feature` specifications directly to your Python Behave or `pytest-bdd` step definitions without leaving VS Code:
 
-- **Native Test Explorer & Execution Inspector:** Run and trace Python Behave features, scenarios, and individual `Scenario Outline` rows from the VS Code sidebar, then inspect timelines, parameter breakdowns, and clustered failures.
-- **Workspace Intelligence:** Context-aware IntelliSense, inline Python parameter inlay hints, and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation backed by bounded in-memory indexing.
+- **Native Test Explorer & Execution Inspector:** Run and trace Python Behave and `pytest-bdd` features, scenarios, and individual `Scenario Outline` rows from the VS Code sidebar (with strict isolation from ordinary pytest unit tests), then inspect timelines, parameter breakdowns, and clustered failures.
+- **Workspace Intelligence:** Context-aware IntelliSense, inline Python parameter inlay hints, scoped `conftest.py` fixture navigation, and <kbd>Ctrl+Click</kbd> (<kbd>Cmd+Click</kbd> on macOS) navigation backed by bounded in-memory indexing.
 - **Impact-Aware Safe Refactoring:** Rename steps across `.feature` and Python files (<kbd>F2</kbd>) with VS Code's Refactor Preview and Blast Radius CodeLens before applying changes.
 - **Early Structural Validation:** Dialect-aware AST linting catches missing colons, malformed outlines, and mismatched `Examples:` columns as you edit.
 
@@ -62,10 +62,10 @@ Connect plain-text `.feature` specifications directly to your Python Behave step
 | --- | --- | --- |
 | **Syntax & Folding** | Basic regex highlighting; often requires a separate extension | Built-in TextMate grammar (70+ dialects, JSON/XML DocStrings) & AST semantic folding |
 | **Table Formatting** | Manual format command or broken table indentation | AST formatter + live on-type table alignment as you type `\|` or `Enter` |
-| **Behave IntelliSense & Inlay Hints** | Regex-only matching or no Python Behave support | `parse`/`cfparse`/`re` matching, inline Python parameter inlay hints, `environment.py` hooks & `@fixture.*` autocomplete, <kbd>F2</kbd> safe rename |
-| **Test Explorer & Live Debug** | External terminal commands only | Native Test Explorer with live step tracking in Run & `debugpy` Debug modes, inline duration badges, smart `Examples:` grouping & **Gherkin Execution Inspector** |
-| **Project Health Dashboard** | Not available | Offline-first interactive Dashboard (vendored Chart.js, strict nonce CSP) with Anti-Pattern Engine & branch-isolated history |
-| **CI & Code Scanning CLI** | IDE-only | Standalone `@carlos-camara/gherkin-pt` CLI with `.gherkin-powertoolsrc.json` parity, `--fail-on` gates, Markdown summaries & SARIF 2.1.0 |
+| **Behave & `pytest-bdd` IntelliSense** | Regex-only matching or no Python BDD support | `literal`/`parse`/`cfparse`/`re` matching, inline Python parameter inlay hints, `environment.py` hooks & `@fixture.*` autocomplete, scoped `conftest.py` fixture navigation, <kbd>F2</kbd> safe rename |
+| **Test Explorer & Live Debug** | External terminal commands only | Native Test Explorer with Run & `debugpy` Debug modes for Behave and `pytest-bdd`, exact `nodeid` selection, smart `Examples:` grouping & **Gherkin Execution Inspector** |
+| **Project Health Dashboard** | Not available | Offline-first interactive Dashboard (vendored Chart.js, strict nonce CSP) with Anti-Pattern Engine, multi-framework ownership & branch-isolated history |
+| **CI & Code Scanning CLI** | IDE-only | Standalone `@carlos-camara/gherkin-pt` CLI with `.gherkin-powertoolsrc.json` parity, static Behave & `pytest-bdd` analysis, `--fail-on` gates, Markdown summaries & SARIF 2.1.0 |
 
 ---
 
@@ -118,13 +118,14 @@ A Blast Radius CodeLens appears above every Python step definition so you can ch
 
 ## 🛠 Supported Frameworks & Capabilities
 
-Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Python Behave execution and navigation** so you always know what works out of the box without Python:
+Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Python Behave and `pytest-bdd` execution and navigation** so you always know what works out of the box without Python:
 
 | Framework / Environment | Formatting, Grammar, Linting, Folding & Dashboard | Step Navigation, IntelliSense, Refactoring & Test Execution |
 | --- | --- | --- |
-| **Python Behave** (`behave`) | ✅ Full support | ✅ Full support (Test Explorer Run, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`; optional `ms-python.python` or `ms-python.debugpy` required for breakpoint debugging) |
+| **Python Behave** (`behave` `1.2.6` / `1.3.3`) | ✅ Full support | ✅ Full support (Test Explorer Run, Execution Inspector, `environment.py`, `behave.ini`/`pyproject.toml`; optional `ms-python.python` or `ms-python.debugpy` required for breakpoint debugging) |
+| **Python `pytest-bdd`** (`pytest` `8.3.5`/`9.2.0` + `pytest-bdd` `8.1.0`/`9.0.1`) | ✅ Full support (static binding, fixture & CLI/SARIF) | ✅ Full support (static bindings, `conftest.py` navigation, trusted `pytest --collect-only`, exact BDD `nodeid` serial Run & `debugpy` Debug, Inspector outcomes) |
 | **Other Gherkin Frameworks** (Cucumber, SpecFlow, Reqnroll, Playwright-BDD, etc.) | ✅ Full editor, AST formatting, linting, folding, Health Dashboard & standalone CLI | ❌ Not executed by built-in runner (editor & static analysis only; execution model is adapter-ready for future runners) |
-| **No Python / Restricted Mode / Virtual Workspaces** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, debugging & code-mutating refactors safely disabled with clear guidance |
+| **No Python / Restricted Mode / Virtual Workspaces** | ✅ Full safe static editing, formatting, linting, folding & Outline | ❌ Execution, collection, debugging & code-mutating refactors safely disabled with clear guidance |
 
 ### Universal Gherkin Features (Works Without Python)
 - **AST-Powered & On-Type Table Formatting:** Rapidly align tables, tags, and indentation (`Shift+Alt+F` or Editor Context Menu), auto-align Data Tables and `Examples:` live as you type `|` or `Enter` (enabled by default for `.feature` files), and automatically format embedded JSON DocStrings.
@@ -147,6 +148,14 @@ Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Pytho
   [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html).
   *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
 
+### Python `pytest-bdd` Support (Per-Project & Mixed Workspaces)
+- **Zero-Execution Static Intelligence:** Discovers `@scenario`/`scenarios()` bindings, `bdd_features_base_dir`, `literal`/`parsers.parse`/`parsers.cfparse`/`parsers.re` step matchers, and `conftest.py` fixture visibility/shadowing without importing workspace Python code.
+- **Scoped Step Generation & Refactoring:** Generates clean Python 3 step definitions without Behave `context` parameters and performs scoped <kbd>F2</kbd> renames across bound `.feature` and Python files.
+- **Trusted Collection & Ordinary `pytest` Isolation:** Runs `python -m pytest --collect-only` only under Workspace Trust and executes strictly collected BDD `nodeid`s (never running ordinary non-BDD pytest tests and never mutating `pyproject.toml`/`pytest.ini`).
+- **Execution Inspector, Outlines & Reports:** Tracks `setup`/`teardown`/`scenario_body` vs `step` failures, `xfail`/`xpass`, multi-block `Scenario Outline` rows with duplicate values and custom parameter IDs, and exports redacted Markdown, JSON, and CSV reports.
+- **Multi-Root & Mixed Workspaces:** Behave and `pytest-bdd` projects run side-by-side in the same workspace with independent `gherkinPowerTools.framework`, interpreter, and argument isolation.
+  See the [Python `pytest-bdd` Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/pytest_bdd.html) and [Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html).
+
 ---
 
 ## ⚙️ Essential Configuration
@@ -156,10 +165,14 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 | Setting | Default | Description |
 | --- | --- | --- |
 | `gherkinPowerTools.profile` | `"custom"` | Formatting baseline: `strict`, `team`, `minimal`, `legacy`, or `custom`. |
+| `gherkinPowerTools.framework` | `"auto"` | Per-folder framework routing: `"auto"`, `"behave"`, or `"pytest-bdd"`. |
+| `gherkinPowerTools.featureRoots` | `[]` | Optional workspace-relative `.feature` directories (empty preserves default `**/*.feature` discovery). |
 | `gherkinPowerTools.rules` | `{...}` | Diagnostic rule severity overrides (e.g., `"error"`, `"warning"`, `"info"`, `"hint"`, or `"off"`). |
-| `gherkinPowerTools.behave.stepGlobs` | `["**/steps/**/*.py", ...]` | Paths to Python step definitions. |
+| `gherkinPowerTools.behave.stepGlobs` | `["**/steps/**/*.py", ...]` | Paths to Python Behave step definitions. |
 | `gherkinPowerTools.behave.execution` | `{"executable": "behave", "arguments": []}` | Secure Test Explorer execution command (e.g., `{"executable": "poetry", "arguments": ["run", "behave"]}`). |
 | `gherkinPowerTools.behave.localExecutable` | *None* | Machine-specific override for the Behave executable absolute path. |
+| `gherkinPowerTools.pytest.pythonInterpreter` | *None* | Optional Python interpreter override for `pytest-bdd` collection, execution, and debugging (restricted in Restricted Mode). |
+| `gherkinPowerTools.pytest.additionalArguments` | `[]` | Optional extra `pytest` flags (such as `-k` or `-m`) for `pytest-bdd` projects (restricted in Restricted Mode). |
 | `gherkinPowerTools.execution.showStepDurations` | `true` | Show inline execution duration badges (`✓ 14ms`, `✓ 1.85s 🐢`) at the end of executed steps. |
 | `gherkinPowerTools.execution.slowStepThresholdMs` | `1000` | Duration threshold in milliseconds before a step badge is marked slow (`🐢`). |
 | `gherkinPowerTools.execution.autoOpenInspector` | `false` | Automatically open the Gherkin Execution Inspector tab when a test run starts. |
@@ -173,14 +186,17 @@ Share team formatting and diagnostic rules by committing a `.gherkin-powertoolsr
 ## ⚠️ Known Limitations & Troubleshooting
 
 - **VS Code & Host Requirements:** Requires VS Code `1.93.0+` (validated against both `1.93.0` and current stable).
-  Virtual workspaces (such as `github.dev`) support editing, formatting, linting, and static navigation, while Behave test execution and debugging require Desktop, WSL, SSH, Dev Containers, or Codespaces ([Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html)).
-- **Execution History & Behave Formatter Scope:** Execution Inspector retains active runs plus the latest 5 completed runs in memory for the current session (bounded logs are never written to disk). Default Behave execution does not emit lifecycle hook durations (`before_scenario`, `after_step`) or step-scoped stdout capture; unavailable metrics are explicitly omitted rather than fabricated.
+  Virtual workspaces (such as `github.dev`) support editing, formatting, linting, and static navigation, while Behave and `pytest-bdd` collection, execution, and debugging require Desktop, WSL, SSH, Dev Containers, or Codespaces ([Compatibility Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/compatibility.html)).
+- **Verified Python BDD Versions & Serial `pytest-bdd` Mode:** Validated against pinned Python `3.10` (`behave==1.2.6`, `pytest==8.3.5` + `pytest-bdd==8.1.0`) and Python `3.13` (`behave==1.3.3`, `pytest==9.2.0` + `pytest-bdd==9.0.1`) pairs; Gherkin PowerTools never auto-installs packages.
+  `pytest-bdd` runs require serial mode — active `pytest-xdist` (`-n`, `--dist`, `--forked`) or retry/repeat flags (`--reruns`, `--count`) in `addopts` or settings are explicitly rejected with actionable guidance rather than silently altering project config.
+- **Execution History & Formatter/Reporter Scope:** Execution Inspector retains active runs plus the latest 5 completed runs in memory for the current session (bounded logs are never written to disk).
+  Default Behave execution does not emit lifecycle hook durations (`before_scenario`, `after_step`) or step-scoped stdout capture; unavailable metrics are explicitly omitted rather than fabricated, and `pytest-bdd` never captures fixture `repr` or environment dumps.
 - **Debugging Requires Optional Python Extension:** Interactive breakpoint debugging requires the official Microsoft Python extension (`ms-python.python`) or Python Debugger (`ms-python.debugpy`) in a trusted Desktop or Remote workspace folder; when absent, editing, linting, and Test Explorer **Run** continue working normally.
 - **Quick Troubleshooting:**
-  - **Missing Python or `behave`:** Static editing, formatting, linting, and the Health Dashboard still work without Python. To run tests, install `behave` in your project environment or set `gherkinPowerTools.behave.execution` / `gherkinPowerTools.behave.localExecutable`, then run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`).
+  - **Missing Python, `behave`, or `pytest-bdd`:** Static editing, formatting, linting, and the Health Dashboard still work without Python. To run tests, install `behave` or a pinned `pytest` + `pytest-bdd` pair in your project environment and run **Gherkin PowerTools: Diagnose Workspace** (`Alt+Shift+D`).
   - **Indexing or Degraded Startup:** Run **Gherkin PowerTools: Show Indexing Status** to inspect background service readiness and retry failed services cleanly.
   - **Partial Scenario Outline Runs:** Running a single `Examples:` row or a tag-filtered subset preserves executed rows with measured durations and marks unreached rows as **Not Executed** (`◦`) distinct from **Skipped** (`–`).
-  - See the full **[Troubleshooting Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting.html)** and **[Run & Debug Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html)**.
+  - See the full **[Troubleshooting Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/troubleshooting.html)**, **[Python `pytest-bdd` Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/pytest_bdd.html)**, and **[Run & Debug Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/run_and_debug.html)**.
 
 ---
 ## Support & Contributions

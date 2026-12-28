@@ -70,6 +70,7 @@ nav:
   - Gherkin Editing: gherkin_editing.md
   - Diagnostics & Quick Fixes: diagnostics_and_fixes.md
   - Python Behave: python_behave.md
+  - Python pytest-bdd: pytest_bdd.md
   - Run and Debug: run_and_debug.md
   - Gherkin Health & Analytics: gherkin_health.md
   - Configuration: configuration.md

@@ -13,19 +13,19 @@ This matrix details exactly which capabilities are shared, which are exclusive t
 | **Parsing** | 🟢 Shared Engine | Both interfaces use the exact same AST parser (`src/parser.ts`) to build the document tree. |
 | **Formatting** | 🟢 Shared Engine | Both interfaces use the exact same formatting rules and logic (`src/formatter.ts`). |
 | **Configuration** | 🟢 Shared Engine | Both interfaces read `.gherkin-powertoolsrc.json` and profiles through the same core configuration service (VS Code additionally layers Workspace/User settings on top of profiles). |
-| **Native Behave Config** | 🟢 Shared Engine | Both interfaces discover `behave.ini`, `.behaverc`, `setup.cfg`, and `pyproject.toml` (`[tool.behave]`) paths. |
+| **Native Framework Config** | 🟢 Shared Engine | Both interfaces discover Behave (`behave.ini`, `.behaverc`, `setup.cfg`, `pyproject.toml`) and `pytest-bdd` (`pyproject.toml`, `pytest.ini`, `setup.cfg`, `tox.ini`, `bdd_features_base_dir`) statically without executing workspace Python. |
 | **Suppression Ledger** | 🟢 Shared Engine | Both interfaces respect `.gherkin-pt-suppressions.json` (CLI can override via `--no-suppressions`). |
-| **Globs** | 🟢 Shared Engine | Both interfaces evaluate the same `behave.stepGlobs` patterns (the VS Code extension resolves via `vscode.workspace.findFiles`; the standalone CLI resolves via `fast-glob`). |
+| **Globs & Scoped Discovery** | 🟢 Shared Engine | Both interfaces evaluate `behave.stepGlobs`, `featureRoots`, and scoped `pytest-bdd` `@scenario`/`scenarios()` bindings and `conftest.py` fixture graphs (VS Code resolves via `vscode.workspace.findFiles`; standalone CLI resolves via `fast-glob`). |
 | **Dialects** | 🟢 Shared Engine | Both interfaces support 70+ localized Gherkin dialects exactly the same way. |
-| **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine`. |
+| **Anti-Pattern Analysis** | 🟢 Shared Engine | `analyze` CLI command and Gherkin Health Dashboard use the same `AntiPatternEngine` and framework ownership routing (surfacing explicit `static-analysis-completeness` notices for dynamic `pytest-bdd` constructs). |
 | **Project Statistics** | 🟢 Shared Engine | `stats` CLI command and Gherkin Health Dashboard calculate identical metrics. |
 | **Syntax Linting** | 🟡 VS Code UX | Real-time `missing-colon`, syntax squiggles, `Scenario Outline` `Examples:` column validation (`missing-example-column` / `unused-example-column`), and cross-keyword undefined step Quick Fixes (`Change keyword to '...'`) as you type. |
 | **Native Editor, Grammar & Folding** | 🟡 VS Code UX | Built-in TextMate grammar (with embedded JSON/XML DocStrings), on-type table auto-alignment (`\|` / `Enter`), `#` line comments (`Ctrl+/`), auto-closing/surrounding pairs, smart auto-indentation, and AST semantic folding across 70+ dialects. |
 | **IntelliSense & Inlay Hints** | 🟡 VS Code UX | Context-aware step completion, `@tag` / `@fixture.*` autocompletion (`@`), `<placeholder>` completion, and inline Python parameter name inlay hints. |
-| **Navigation (Hover / Def)** | 🟡 VS Code UX | Step tooltips, Scenario Outline row previews, and `F12` Go to Definition for Python steps and `environment.py` hooks/fixtures. |
-| **Refactoring** | 🟡 VS Code UX | Rename Step (`F2`) and Extract Step Code Actions. |
-| **Impact Analysis** | 🟡 VS Code UX | Blast Radius CodeLenses on Python functions. |
-| **Test Explorer** | 🟡 VS Code UX | Visual test execution, debugging, smart `Examples:` grouping, inherited `TestTag` filtering, live step tracking in Run & Debug modes, and inline step duration badges. |
+| **Navigation (Hover / Def)** | 🟡 VS Code UX | Step tooltips, Scenario Outline row previews, and `F12` Go to Definition for Behave steps/`environment.py` hooks and `pytest-bdd` bindings/`conftest.py` fixtures. |
+| **Refactoring** | 🟡 VS Code UX | Rename Step (`F2`) and Extract Step Code Actions (scoped per framework ownership). |
+| **Impact Analysis** | 🟡 VS Code UX | Blast Radius CodeLenses on Python step definitions and `pytest-bdd` fixture dependency graphs. |
+| **Test Explorer** | 🟡 VS Code UX | Visual test execution and debugging for Behave and `pytest-bdd` (trusted collection, exact BDD `nodeid` selection, ordinary pytest isolation), smart `Examples:` grouping, inherited `TestTag` filtering, live step tracking, and inline step duration badges. |
 | **Historical Trends** | 🟡 VS Code UX | Persisted historical metrics in `workspaceState` (charts). |
 | **Diagnostics Report** | 🟡 Equivalent Outcome | VS Code presents issues in the "Problems View". The CLI outputs to `stdout`/`stderr`. |
 | **Severity Gates & Exit Codes** | 🔵 CLI Only | Configurable `--fail-on error\|warning\|info\|hint\|none` exit codes for CI pipelines. |

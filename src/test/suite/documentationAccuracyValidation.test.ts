@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -9,6 +10,15 @@ import { buildAllScenarioOutlineResults, computeOutlineParameterInsights } from 
 import { buildInspectorSnapshot } from '../../executionInspector/webview/viewModels';
 import { classifyOverviewState } from '../../executionInspector/webview/emptyErrorStates';
 import { buildIndexingFeedbackViewModel } from '../../indexingFeedback';
+import { detectPytestBddStatically } from '../../frameworks/pytestBddDetection';
+import { buildPytestBddBindingGraph, getFeatureBindingState } from '../../frameworks/pytestBddBindings';
+import { extractFeatureIdentitiesFromGherkinDocument } from '../../frameworks/identities';
+import { analyzePytestBddProjectHealth, extractAnalyzedFeatureFromGherkinDocument } from '../../frameworks/pytestBddWorkspaceAnalytics';
+import { buildPytestBddVisibilityIndex } from '../../frameworks/pytestBddVisibility';
+import { buildPytestBddFixtureIntelligenceIndex } from '../../frameworks/pytestBddFixtures';
+import { parseGherkin } from '../../parser';
+import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
+import { evaluatePytestBddToolchain } from '../../utils/toolchainMatrix';
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
@@ -310,5 +320,182 @@ suite('README & Feature Documentation Accuracy Validation Suite', () => {
         assert.strictEqual(broken.length, 1);
         assert.ok(broken[0].includes('does_not_exist.md#section'));
         assert.strictEqual(fs.readFileSync(brokenDocPath, 'utf8'), raw, 'Link validator must never mutate docs');
+    });
+
+    test('pytest-bdd documentation alignment, fresh project onboarding, and missing-dependency diagnostics', async () => {
+        const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+        const pytestGuide = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'pytest_bdd.md'), 'utf8');
+        const gettingStarted = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'getting_started.md'), 'utf8');
+        const troubleshooting = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'troubleshooting.md'), 'utf8');
+        const runDebug = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'run_and_debug.md'), 'utf8');
+        const mkdocsYml = fs.readFileSync(path.join(REPO_ROOT, 'mkdocs.yml'), 'utf8');
+
+        // 1. Verify documented versions, settings, serial limits, ordinary pytest isolation, and navigation
+        assert.ok(mkdocsYml.includes('pytest_bdd.md'), 'mkdocs.yml must include docs/pytest_bdd.md');
+        for (const token of ['8.3.5', '9.2.0', '8.1.0', '9.0.1', 'pytest-xdist', 'bdd_features_base_dir', 'conftest.py', 'gherkinPowerTools.framework', 'ordinary']) {
+            assert.ok(
+                pytestGuide.toLowerCase().includes(token.toLowerCase()),
+                `docs/pytest_bdd.md must document '${token}'`
+            );
+        }
+        assert.ok(readme.includes('pytest-bdd') && readme.includes('9.0.1'), 'README must document verified pytest-bdd support');
+        assert.ok(readme.includes('pytest-xdist'), 'README must disclose serial execution limitation for pytest-bdd');
+        assert.ok(gettingStarted.includes('pytest_bdd.md'), 'Getting Started must link to pytest_bdd.md');
+        assert.ok(runDebug.includes('pytest_bdd.md'), 'Run & Debug must link to pytest_bdd.md');
+        assert.ok(troubleshooting.includes('missing_pytest_bdd'), 'Troubleshooting must document missing_pytest_bdd');
+
+        // 2. Reproduce the exact documented fresh pytest-bdd quickstart fixture statically (zero execution)
+        const freshDir = makeTempDir('gpt-doc-fresh-pytest-bdd-');
+        fs.mkdirSync(path.join(freshDir, 'features'), { recursive: true });
+        fs.mkdirSync(path.join(freshDir, 'tests'), { recursive: true });
+
+        const pyprojectContent = [
+            '[tool.pytest.ini_options]',
+            'bdd_features_base_dir = "features"',
+            'testpaths = ["tests"]',
+            ''
+        ].join('\n');
+        const featureContent = [
+            'Feature: Checkout',
+            '',
+            '  Scenario Outline: Apply promotional discount',
+            '    Given a cart total of <total>',
+            '    When I apply discount code "SAVE10"',
+            '    Then the payable total is <expected>',
+            '',
+            '    Examples:',
+            '      | total | expected |',
+            '      | 100   | 90       |',
+            '      | 50    | 45       |',
+            ''
+        ].join('\n');
+        const conftestContent = [
+            'import pytest',
+            '',
+            '@pytest.fixture',
+            'def cart() -> dict[str, int]:',
+            '    return {"total": 0}',
+            ''
+        ].join('\n');
+        const testModuleContent = [
+            'from pytest_bdd import given, parsers, scenarios, then, when',
+            '',
+            'scenarios("checkout.feature")',
+            '',
+            '@given(parsers.parse("a cart total of {total:d}"))',
+            'def set_cart_total(cart: dict[str, int], total: int) -> None:',
+            '    cart["total"] = total',
+            '',
+            '@when(\'I apply discount code "SAVE10"\')',
+            'def apply_discount(cart: dict[str, int]) -> None:',
+            '    cart["total"] = int(cart["total"] * 0.9)',
+            '',
+            '@then(parsers.parse("the payable total is {expected:d}"))',
+            'def verify_total(cart: dict[str, int], expected: int) -> None:',
+            '    assert cart["total"] == expected',
+            ''
+        ].join('\n');
+
+        fs.writeFileSync(path.join(freshDir, 'pyproject.toml'), pyprojectContent, 'utf8');
+        fs.writeFileSync(path.join(freshDir, 'features', 'checkout.feature'), featureContent, 'utf8');
+        fs.writeFileSync(path.join(freshDir, 'tests', 'conftest.py'), conftestContent, 'utf8');
+        fs.writeFileSync(path.join(freshDir, 'tests', 'test_checkout.py'), testModuleContent, 'utf8');
+
+        const rootUri = canonicalizeResourceUri(`file:///${freshDir.replace(/\\/g, '/')}`);
+        const featureUri = canonicalizeResourceUri(`file:///${path.join(freshDir, 'features', 'checkout.feature').replace(/\\/g, '/')}`);
+        const conftestUri = canonicalizeResourceUri(`file:///${path.join(freshDir, 'tests', 'conftest.py').replace(/\\/g, '/')}`);
+        const testUri = canonicalizeResourceUri(`file:///${path.join(freshDir, 'tests', 'test_checkout.py').replace(/\\/g, '/')}`);
+
+        const detection = await detectPytestBddStatically({
+            workspaceRootCanonicalUri: rootUri,
+            workspaceRootPath: freshDir,
+            fileScheme: 'file',
+            candidateRelativePaths: ['pyproject.toml', 'features/checkout.feature', 'tests/conftest.py', 'tests/test_checkout.py']
+        });
+        assert.ok(detection, 'Fresh quickstart project must produce static detection report');
+        assert.strictEqual(detection!.detected, true, 'Fresh quickstart project must detect pytest-bdd statically');
+        assert.strictEqual(detection!.isPlainPytestOnly, false);
+
+        const parsedFeat = await parseGherkin(featureContent);
+        assert.ok(parsedFeat.document);
+        const scenarios = extractFeatureIdentitiesFromGherkinDocument(featureUri, parsedFeat.document!);
+        const modules = [
+            { uri: conftestUri, relativePath: 'tests/conftest.py', source: conftestContent },
+            { uri: testUri, relativePath: 'tests/test_checkout.py', source: testModuleContent }
+        ];
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootUri,
+            configFiles: [{ fileName: 'pyproject.toml', content: pyprojectContent }],
+            features: [{ uri: featureUri, relativePath: 'features/checkout.feature', scenarios }],
+            modules
+        });
+        assert.strictEqual(getFeatureBindingState(bindingGraph, featureUri)?.status, 'bound', 'Quickstart feature must resolve as bound');
+
+        const visibilityIndex = buildPytestBddVisibilityIndex({ projectRootUri: rootUri, modules });
+        const fixtureIndex = buildPytestBddFixtureIntelligenceIndex(
+            visibilityIndex,
+            new Map([
+                [conftestUri, conftestContent],
+                [testUri, testModuleContent]
+            ])
+        );
+        const analyzedFeature = extractAnalyzedFeatureFromGherkinDocument(featureUri, parsedFeat.document!);
+        assert.ok(analyzedFeature, 'Quickstart feature must extract cleanly for static analytics');
+        const health = analyzePytestBddProjectHealth({
+            projectRootCanonicalUri: rootUri,
+            bindingGraph,
+            visibilityIndex,
+            fixtureIndex,
+            features: [analyzedFeature!]
+        });
+        assert.strictEqual(health.undefinedSteps.length, 0, `Fresh quickstart must have 0 undefined steps, got: ${JSON.stringify(health.undefinedSteps)}`);
+        assert.strictEqual(health.staticCompleteness, 'complete');
+
+        // When a provisioned pytest-bdd interpreter is present (e.g. CI matrix), run the exact quickstart live
+        const pytestBddPy = process.env.GHERKIN_PT_PYTEST_BDD_PYTHON;
+        if (pytestBddPy && fs.existsSync(pytestBddPy)) {
+            const liveCollect = cp.spawnSync(pytestBddPy, ['-m', 'pytest', '--collect-only', '-q'], {
+                cwd: freshDir,
+                encoding: 'utf8',
+                shell: false,
+                timeout: 15000
+            });
+            assert.strictEqual(liveCollect.status, 0, `Documented quickstart --collect-only failed: ${liveCollect.stderr || liveCollect.stdout}`);
+            const liveRun = cp.spawnSync(pytestBddPy, ['-m', 'pytest', '-q'], {
+                cwd: freshDir,
+                encoding: 'utf8',
+                shell: false,
+                timeout: 15000
+            });
+            assert.strictEqual(liveRun.status, 0, `Documented quickstart pytest run failed: ${liveRun.stderr || liveRun.stdout}`);
+            assert.match(liveRun.stdout, /2 passed/, `Expected 2 passing quickstart outline rows, got: ${liveRun.stdout}`);
+        }
+
+        // 3. Negative: missing pytest, missing pytest-bdd (plain pytest), and incompatible pair match documented behavior
+        const missingPytest = evaluatePytestBddToolchain({ pythonVersion: '3.13.17', offline: true });
+        assert.strictEqual(missingPytest.supported, false);
+        assert.strictEqual(missingPytest.reasonCode, 'missing_pytest');
+        assert.match(missingPytest.guidance, /--no-index/i, 'Offline missing-tool guidance must mention offline wheelhouse install');
+
+        const plainPytestOnly = evaluatePytestBddToolchain({ pythonVersion: '3.13.17', pytestVersion: '9.2.0' });
+        assert.strictEqual(plainPytestOnly.supported, false);
+        assert.strictEqual(plainPytestOnly.reasonCode, 'missing_pytest_bdd');
+
+        const mismatchedPair = evaluatePytestBddToolchain({
+            pythonVersion: '3.13.17',
+            pytestVersion: '9.2.0',
+            pytestBddVersion: '8.1.0'
+        });
+        assert.strictEqual(mismatchedPair.supported, false);
+        assert.strictEqual(mismatchedPair.status, 'incompatible_pair');
+        assert.strictEqual(mismatchedPair.reasonCode, 'incompatible_pytest_pair');
+
+        const validCurrent = evaluatePytestBddToolchain({
+            pythonVersion: '3.13.17',
+            pytestVersion: '9.2.0',
+            pytestBddVersion: '9.0.1'
+        });
+        assert.strictEqual(validCurrent.supported, true);
+        assert.strictEqual(validCurrent.tier, 'current');
     });
 });
