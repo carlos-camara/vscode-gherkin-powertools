@@ -56,7 +56,8 @@ module.exports = defineConfig([
       'out/test/suite/mixedWorkspacePlatformMatrix.test.js',
       'out/test/suite/behaveSharedRegressionGuard.test.js',
       'out/test/suite/multiFrameworkUxAccessibility.test.js',
-      'out/test/suite/finalCandidateRevalidation.test.js'
+      'out/test/suite/finalCandidateRevalidation.test.js',
+      'out/test/suite/releaseCandidateValidationAndRollback.test.js'
     ],
     version: 'stable',
     workspaceFolder: './',

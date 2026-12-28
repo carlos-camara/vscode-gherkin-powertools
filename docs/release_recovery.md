@@ -68,7 +68,7 @@ gh run cancel <run-id>
 
 ```bash
 gh release view v1.9.0 || echo "v1.9.0 not published yet"
-node scripts/release-quality-gate.js --mode gate --workflow .github/workflows/release.yml --artifact-dir <artifact-dir> --expected-commit <sha> --require-smoke-report --job build-and-validate=failure
+node scripts/release-quality-gate.js --mode gate --workflow .github/workflows/release.yml --artifact-dir <artifact-dir> --expected-commit <sha> --require-smoke-report --require-matrix-reports --matrix-report-dir <matrix-dir> --job build-and-validate=failure --job python-bdd-matrix=skipped
 ```
 
 4. **Halt manual distribution channels:** Do not upload the `.vsix` to the VS Code Marketplace Publisher Portal, do not run `vsce publish`, and do not run `npm publish` from `dist-cli/`.
@@ -78,10 +78,10 @@ node scripts/release-quality-gate.js --mode gate --workflow .github/workflows/re
 
 When a regression is reported after `v1.9.0` is published:
 
-1. **Collect sanitized diagnostics:** Ask affected users to run `Gherkin PowerTools: Diagnose Workspace` (paths and secrets are automatically redacted) and attach VS Code version, OS, host type (Desktop, WSL, Remote-SSH, Dev Container, Restricted Mode), and Behave/Python versions.
+1. **Collect sanitized diagnostics:** Ask affected users to run `Gherkin PowerTools: Diagnose Workspace` (paths and secrets are automatically redacted) and attach VS Code version, OS, host type (Desktop, WSL, Remote-SSH, Dev Container, Restricted Mode), and Behave / `pytest` / `pytest-bdd` / Python versions.
 2. **Classify severity within 24 hours (immediate for blockers):**
-   - **Blocker (Immediate Rollback + Hotfix):** Extension fails to activate, data corruption in `.feature` or Python files, security boundary bypass (Workspace Trust, CSP, shell execution), or broken core formatting/Test Explorer execution for standard projects.
-   - **High (Targeted Mitigation + Patch):** Regression limited to a specific capability (for example Execution Inspector rendering, Scenario Outline row execution, Health Dashboard, or standalone CLI SARIF output) with a documented workaround.
+   - **Blocker (Immediate Rollback + Hotfix):** Extension fails to activate, data corruption in `.feature` or Python files, security boundary bypass (Workspace Trust, CSP, shell execution), or broken core formatting/Test Explorer execution for standard Behave or `pytest-bdd` projects.
+   - **High (Targeted Mitigation + Patch):** Regression limited to a specific capability (for example Execution Inspector rendering, Scenario Outline row execution, `pytest-bdd` collection/debugging, Health Dashboard, or standalone CLI SARIF output) with a documented workaround.
    - **Normal (Next Patch):** Cosmetic or edge-case issue with no workflow loss.
 3. **Publish an advisory notice on the affected GitHub Release (without deleting the tag):**
 
@@ -97,7 +97,7 @@ npm deprecate @carlos-camara/gherkin-pt@1.9.0 "Regression detected; install 1.8.
 
 ## 3. Previous-Version Rollback and Installation (`v1.8.9`)
 
-Because VS Code Marketplace does not push automatic downgrades, guide affected users through verified installation of `v1.8.9`. All supported `v1.8.9` settings and commands remain backward compatible, so rolling back does not delete user settings.
+Because VS Code Marketplace does not push automatic downgrades, guide affected users through verified installation of `v1.8.9`. All supported `v1.8.9` settings and commands remain backward compatible (and `1.9.0`-specific `pytest.*` settings are safely ignored by `v1.8.9` without breaking Behave), so rolling back does not delete user settings.
 
 ### Option A: VS Code UI (Marketplace)
 
@@ -205,6 +205,7 @@ npm run check:release-notes
 npm run check:release-gate
 npm run check:recovery
 npm run test
+npm run test:python-matrix
 ```
 
 6. **Merge via PR into `main`, then execute `.github/workflows/release.yml` with `dry_run: true` first.**
