@@ -590,6 +590,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         const normalizer = new PytestBddEventNormalizer({
             runId: context.runId,
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
+            ...(this.options.spawnFn ? {} : { expectedChannelNonce: channelNonce }),
             resolveNodeId: nodeid => {
                 const exact = context.resolveNodeId?.(nodeid);
                 if (!exact) {
@@ -745,6 +746,14 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     : {})
             });
             forwardEvents(finalized.events);
+
+            if (!finalized.summary.channelNonceValid) {
+                context.onDiagnostic?.({
+                    kind: 'malformed_event',
+                    message: 'pytest-bdd event channel nonce verification failed; untrusted session metadata may have been tampered with.',
+                    priority: 'stream'
+                });
+            }
 
             if (finalized.summary.malformedEventCount > 0) {
                 context.onDiagnostic?.({
@@ -1182,6 +1191,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         const normalizer = new PytestBddEventNormalizer({
             runId: context.runId,
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
+            ...(this.options.debugHarness ? {} : { expectedChannelNonce: debugChannelNonce }),
             resolveNodeId: nodeid => {
                 const exact = context.resolveNodeId?.(nodeid);
                 if (!exact) {
@@ -1325,6 +1335,22 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                             wasCancelled
                         });
                         forwardEvents(finalized.events);
+
+                        if (!finalized.summary.channelNonceValid) {
+                            context.onDiagnostic?.({
+                                kind: 'malformed_event',
+                                message: 'pytest-bdd debug event channel nonce verification failed.',
+                                priority: 'stream'
+                            });
+                        }
+
+                        if (finalized.summary.malformedEventCount > 0) {
+                            context.onDiagnostic?.({
+                                kind: 'malformed_event',
+                                message: `${finalized.summary.malformedEventCount} malformed/truncated event line(s) encountered on pytest-bdd debug channel.`,
+                                priority: 'stream'
+                            });
+                        }
 
                         if (finalized.summary.runtimeUnsupportedModes.length > 0) {
                             const modesList = finalized.summary.runtimeUnsupportedModes

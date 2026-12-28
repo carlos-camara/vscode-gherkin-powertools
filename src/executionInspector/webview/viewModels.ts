@@ -17,13 +17,17 @@ import {
     computeRunDurationMs,
     extractExceptionType,
     extractStackTraceLocations,
+    formatRedactedExampleRowSummary,
     getExecutableLeafScenarios,
     isTerminalRunStatus,
     normalizeCanonicalComparisonUri,
+    redactExampleRowValues,
+    redactSensitiveFailureText,
     stripAnsi
 } from '../models';
 import { ExecutionResultStore } from '../store';
 import { isAllowedOpenFileUri } from '../../webview/security';
+import { redactCommandLogText } from '../../pythonRuntime';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
 import { resolvePathUnderWorkspaceUri } from '../../utils/remoteEnvironment';
 import {
@@ -92,8 +96,8 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: str
     const inferredExceptionType = err.exceptionType || extractExceptionType(cleanMsg) || (cleanStack ? extractExceptionType(cleanStack) : undefined);
     return {
         ...err,
-        message: cleanErrorMessageForDisplay(cleanMsg),
-        stackTrace: cleanStack,
+        message: cleanErrorMessageForDisplay(redactCommandLogText(cleanMsg)),
+        stackTrace: cleanStack ? redactCommandLogText(cleanStack) : undefined,
         exceptionType: inferredExceptionType,
         location: inferredLocation,
         stackLinks
@@ -372,19 +376,38 @@ export function buildInspectorSnapshot(
                 const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
                     ? sourceFreshnessByUri[canonicalKey]
                     : { state: 'unknown' as const, reason: 'Source file identity was not recorded for this execution.' };
+                const redactedExampleValues =
+                    Array.isArray(sc.exampleValues) && sc.exampleValues.length > 0
+                        ? redactExampleRowValues(sc.exampleColumns, sc.exampleValues)
+                        : sc.exampleValues;
+                const redactedExampleRowValues = formatRedactedExampleRowSummary(
+                    sc.exampleColumns,
+                    sc.exampleValues,
+                    sc.exampleRowValues
+                );
+                const redactedExampleLabel = sc.exampleLabel
+                    ? formatRedactedExampleRowSummary(sc.exampleColumns, sc.exampleValues, sc.exampleLabel)
+                    : undefined;
                 return {
                     ...sc,
+                    exampleValues: redactedExampleValues,
+                    exampleRowValues: redactedExampleRowValues,
+                    exampleLabel: redactedExampleLabel,
+                    customParameterId: sc.customParameterId
+                        ? redactSensitiveFailureText(sc.customParameterId)
+                        : sc.customParameterId,
+                    skipReason: sc.skipReason ? redactCommandLogText(sc.skipReason) : sc.skipReason,
                     sourceFreshness,
                     steps: sc.steps.map(st => ({
                         ...st,
-                        output: st.output ? stripAnsi(st.output) : undefined,
+                        output: st.output ? stripAnsi(redactCommandLogText(st.output)) : undefined,
                         error: enrichErrorForView(st.error, workspaceRoot)
                     })),
                     error: enrichErrorForView(sc.error, workspaceRoot),
-                    output: stripAnsi(sc.output)
+                    output: stripAnsi(redactCommandLogText(sc.output))
                 };
             }),
-            output: stripAnsi(selectedRun.output),
+            output: stripAnsi(redactCommandLogText(selectedRun.output)),
             outputTruncated: selectedRun.outputTruncated,
             outputOmittedChars: selectedRun.outputOmittedChars,
             memoryTrimmed: selectedRun.memoryTrimmed,

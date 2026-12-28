@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { redactCommandLogText } from '../pythonRuntime';
 import {
     HistoricalExecutionIdentitySnapshot,
     freezeHistoricalIdentitySnapshot
@@ -884,12 +885,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                 if (!run || !event.text) {
                     return;
                 }
+                const safeText = redactCommandLogText(event.text);
                 const wasRunTruncated = Boolean(run.outputTruncated);
                 const wasRunTrimmed = Boolean(run.memoryTrimmed);
                 const prevRunOutLen = run.output.length;
                 const runNext = this.appendBounded(
                     run.output,
-                    event.text,
+                    safeText,
                     this.maxRunOutputChars,
                     run.outputOmittedChars ?? 0,
                     Boolean(run.outputTruncated)
@@ -913,7 +915,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                         const prevScOutLen = scenario.output.length;
                         const scNext = this.appendBounded(
                             scenario.output,
-                            event.text,
+                            safeText,
                             this.maxScenarioOutputChars,
                             scenario.outputOmittedChars ?? 0,
                             Boolean(scenario.outputTruncated)
@@ -943,7 +945,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                     runId: run.id,
                     reason: 'output_appended',
                     scenarioId: scenarioMatched ? event.scenarioId : undefined,
-                    outputDelta: incrementalSafe ? event.text : undefined,
+                    outputDelta: incrementalSafe ? safeText : undefined,
                     outputIncrementalSafe: incrementalSafe
                 });
                 return;

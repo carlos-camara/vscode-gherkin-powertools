@@ -9,7 +9,8 @@ import {
     SourceLocationRef,
     TimingProvenance,
     extractPytestNodeIdDisplayMeta,
-    sanitizeExecutionError
+    sanitizeExecutionError,
+    stripAnsi
 } from './core';
 import { redactSensitiveFailureText } from './analytics/grouping';
 import {
@@ -45,6 +46,19 @@ export const PYTEST_EVENTS_CHANNEL_ENV = 'GHERKIN_POWERTOOLS_PYTEST_EVENTS';
 export const PYTEST_REPORTER_PLUGIN_MODULE = 'vscode_pytest_bdd_reporter';
 export const PYTEST_REPORTER_SCHEMA_VERSION = 1;
 export const MAX_PYTEST_EVENT_LINE_BYTES = 65_536;
+export const MAX_PYTEST_STREAM_DIAGNOSTICS = 100;
+const MAX_NODEID_CHARS = 1024;
+const MAX_STEP_TEXT_CHARS = 2000;
+const MAX_LABEL_CHARS = 500;
+const MAX_TAGS_PER_SCENARIO = 100;
+const MAX_COLLECTION_ERRORS = 200;
+const MAX_DESELECTED_TRACKED = 5000;
+const MAX_SOURCE_URI_CHARS = 2048;
+const ALLOWED_SOURCE_URI_SCHEMES = new Set(['file:', 'untitled:', 'vscode-remote:', 'vscode-vfs:']);
+const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1F\x7F]/g;
+const PATH_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+const ENCODED_TRAVERSAL_RE = /(?:^|[\\/]|%2f|%5c)(?:\.%2e|%2e\.|%2e%2e)(?:[\\/]|%2f|%5c|$)/i;
 
 export type PytestBddReporterEventType =
     | 'session_start'
@@ -78,7 +92,9 @@ export type PytestBddStreamDiagnosticCode =
     | 'unsupported_schema'
     | 'invalid_envelope'
     | 'oversized_event'
-    | 'truncated_trailing_line';
+    | 'truncated_trailing_line'
+    | 'channel_nonce_mismatch'
+    | 'invalid_nodeid';
 
 export interface PytestBddStreamDiagnostic {
     readonly code: PytestBddStreamDiagnosticCode;
@@ -126,6 +142,8 @@ export interface PytestBddNormalizerOptions {
      */
     readonly includeOrdinaryPytestItems?: boolean;
     readonly expectedCaseCount?: number;
+    /** Optional per-invocation nonce; when supplied, `session_start.data.channelNonce` must match. */
+    readonly expectedChannelNonce?: string;
 }
 
 export interface PytestBddNormalizedSessionSummary {
@@ -133,6 +151,7 @@ export interface PytestBddNormalizedSessionSummary {
     readonly pytestBddVersion?: string;
     readonly sessionExitStatus?: number;
     readonly sessionFinishedSeen: boolean;
+    readonly channelNonceValid: boolean;
     readonly totalRawEvents: number;
     readonly malformedEventCount: number;
     readonly streamDiagnostics: readonly PytestBddStreamDiagnostic[];
@@ -192,6 +211,7 @@ export function resolveBundledPytestReporterPath(extensionPath?: string): string
 export class PytestBddEventStreamParser {
     private buffer = '';
     private lineCounter = 0;
+    private diagnosticCount = 0;
     private readonly diagnostics: PytestBddStreamDiagnostic[] = [];
     private readonly maxLineBytes: number;
 
@@ -201,6 +221,17 @@ export class PytestBddEventStreamParser {
 
     public getDiagnostics(): readonly PytestBddStreamDiagnostic[] {
         return Object.freeze([...this.diagnostics]);
+    }
+
+    public getDiagnosticCount(): number {
+        return this.diagnosticCount;
+    }
+
+    private pushDiagnostic(diag: PytestBddStreamDiagnostic): void {
+        this.diagnosticCount++;
+        if (this.diagnostics.length < MAX_PYTEST_STREAM_DIAGNOSTICS) {
+            this.diagnostics.push(Object.freeze(diag));
+        }
     }
 
     public feedChunk(chunk: string): PytestBddRawEventEnvelope[] {
@@ -221,13 +252,11 @@ export class PytestBddEventStreamParser {
         // Guard against unbounded memory growth if a malformed line has no newline
         if (Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes * 2) {
             this.lineCounter++;
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'oversized_event',
-                    lineNumber: this.lineCounter,
-                    message: `Dropped unterminated event stream buffer exceeding ${this.maxLineBytes * 2} bytes.`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'oversized_event',
+                lineNumber: this.lineCounter,
+                message: `Dropped unterminated event stream buffer exceeding ${this.maxLineBytes * 2} bytes.`
+            });
             this.buffer = '';
         }
         return events;
@@ -264,13 +293,11 @@ export class PytestBddEventStreamParser {
 
         const byteLen = Buffer.byteLength(trimmed, 'utf8');
         if (byteLen > this.maxLineBytes) {
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'oversized_event',
-                    lineNumber: this.lineCounter,
-                    message: `Event line ${this.lineCounter} exceeded ${this.maxLineBytes} bytes (${byteLen} bytes) and was dropped.`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'oversized_event',
+                lineNumber: this.lineCounter,
+                message: `Event line ${this.lineCounter} exceeded ${this.maxLineBytes} bytes (${byteLen} bytes) and was dropped.`
+            });
             return undefined;
         }
 
@@ -278,36 +305,30 @@ export class PytestBddEventStreamParser {
         try {
             parsed = JSON.parse(trimmed);
         } catch (err) {
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'malformed_json',
-                    lineNumber: this.lineCounter,
-                    message: `Malformed JSON on event line ${this.lineCounter}: ${err instanceof Error ? err.message : String(err)}`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'malformed_json',
+                lineNumber: this.lineCounter,
+                message: `Malformed JSON on event line ${this.lineCounter}: ${err instanceof Error ? err.message : String(err)}`
+            });
             return undefined;
         }
 
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'invalid_envelope',
-                    lineNumber: this.lineCounter,
-                    message: `Event line ${this.lineCounter} is not a JSON object.`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'invalid_envelope',
+                lineNumber: this.lineCounter,
+                message: `Event line ${this.lineCounter} is not a JSON object.`
+            });
             return undefined;
         }
 
         const obj = parsed as Record<string, unknown>;
         if (obj.schemaVersion !== PYTEST_REPORTER_SCHEMA_VERSION) {
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'unsupported_schema',
-                    lineNumber: this.lineCounter,
-                    message: `Unsupported schemaVersion '${String(obj.schemaVersion)}' on event line ${this.lineCounter}.`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'unsupported_schema',
+                lineNumber: this.lineCounter,
+                message: `Unsupported schemaVersion '${String(obj.schemaVersion)}' on event line ${this.lineCounter}.`
+            });
             return undefined;
         }
 
@@ -318,13 +339,11 @@ export class PytestBddEventStreamParser {
             typeof obj.data !== 'object' ||
             Array.isArray(obj.data)
         ) {
-            this.diagnostics.push(
-                Object.freeze({
-                    code: 'invalid_envelope',
-                    lineNumber: this.lineCounter,
-                    message: `Invalid event envelope or unknown event type '${String(obj.event)}' on line ${this.lineCounter}.`
-                })
-            );
+            this.pushDiagnostic({
+                code: 'invalid_envelope',
+                lineNumber: this.lineCounter,
+                message: `Invalid event envelope or unknown event type '${String(obj.event)}' on line ${this.lineCounter}.`
+            });
             return undefined;
         }
 
@@ -387,25 +406,67 @@ function sanitizeDurationSec(raw: unknown): number | undefined {
     return raw;
 }
 
+function sanitizeUntrustedTextField(raw: unknown, maxChars: number): string {
+    if (typeof raw !== 'string') {
+        return '';
+    }
+    const clean = redactSensitiveFailureText(stripAnsi(raw)).replace(CONTROL_CHAR_GLOBAL_RE, ' ').trim();
+    return clean.length > maxChars ? clean.slice(0, maxChars) : clean;
+}
+
+function validateSafeEventNodeId(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') {
+        return undefined;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_NODEID_CHARS || CONTROL_CHAR_RE.test(trimmed)) {
+        return undefined;
+    }
+    const filePart = trimmed.split('::', 1)[0];
+    if (filePart && PATH_TRAVERSAL_RE.test(filePart)) {
+        return undefined;
+    }
+    return trimmed;
+}
+
 function toSafeSourceUri(rawPathOrUri: string | undefined): string | undefined {
-    if (!rawPathOrUri) {
+    if (!rawPathOrUri || typeof rawPathOrUri !== 'string') {
         return undefined;
     }
     const trimmed = rawPathOrUri.trim();
-    if (!trimmed) {
+    if (
+        !trimmed ||
+        trimmed.length > MAX_SOURCE_URI_CHARS ||
+        CONTROL_CHAR_RE.test(trimmed) ||
+        PATH_TRAVERSAL_RE.test(trimmed) ||
+        ENCODED_TRAVERSAL_RE.test(trimmed)
+    ) {
         return undefined;
     }
-    if (/^(?:file|untitled|vscode-remote|vscode-vfs):/i.test(trimmed)) {
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*:)/.exec(trimmed);
+    if (schemeMatch) {
+        const lowerScheme = schemeMatch[1].toLowerCase();
+        // Windows drive path (e.g. C:\foo\bar.py)
+        if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+            try {
+                return pathToFileURL(trimmed).toString();
+            } catch {
+                return undefined;
+            }
+        }
+        if (!ALLOWED_SOURCE_URI_SCHEMES.has(lowerScheme)) {
+            return undefined;
+        }
         return trimmed;
     }
-    if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('/')) {
+    if (trimmed.startsWith('/')) {
         try {
             return pathToFileURL(trimmed).toString();
         } catch {
-            return trimmed;
+            return undefined;
         }
     }
-    return trimmed;
+    return undefined;
 }
 
 interface NodeCaseTracker {
@@ -435,8 +496,10 @@ export class PytestBddEventNormalizer {
     private readonly resolveNodeId?: (nodeid: string) => PytestBddResolvedScenarioTarget | undefined;
     private readonly includeOrdinaryPytestItems: boolean;
     private readonly expectedCaseCount: number;
+    private readonly expectedChannelNonce?: string;
 
     private readonly parser = new PytestBddEventStreamParser();
+    private readonly normalizerDiagnostics: PytestBddStreamDiagnostic[] = [];
     private readonly trackers = new Map<string, NodeCaseTracker>();
     private readonly finalizedOutcomes = new Map<string, NormalizedPytestCaseOutcome>();
     private readonly collectionErrors: PytestCollectionReport[] = [];
@@ -448,6 +511,8 @@ export class PytestBddEventNormalizer {
     private pytestBddVersion?: string;
     private sessionExitStatus?: number;
     private sessionFinishedSeen = false;
+    private sessionStartSeen = false;
+    private channelNonceValid = true;
     private totalRawEvents = 0;
     private deselectedOrdinaryCount = 0;
 
@@ -456,6 +521,13 @@ export class PytestBddEventNormalizer {
         this.resolveNodeId = options.resolveNodeId;
         this.includeOrdinaryPytestItems = Boolean(options.includeOrdinaryPytestItems);
         this.expectedCaseCount = options.expectedCaseCount ?? 0;
+        this.expectedChannelNonce = options.expectedChannelNonce;
+    }
+
+    private recordNormalizerDiagnostic(code: PytestBddStreamDiagnosticCode, seq: number, message: string): void {
+        if (this.normalizerDiagnostics.length < MAX_PYTEST_STREAM_DIAGNOSTICS) {
+            this.normalizerDiagnostics.push(Object.freeze({ code, lineNumber: seq, message }));
+        }
     }
 
     /**
@@ -481,11 +553,23 @@ export class PytestBddEventNormalizer {
         const out: NormalizedExecutionEvent[] = [];
 
         if (event === 'session_start') {
+            this.sessionStartSeen = true;
+            if (this.expectedChannelNonce !== undefined) {
+                const receivedNonce = typeof data.channelNonce === 'string' ? data.channelNonce.trim() : '';
+                if (receivedNonce !== this.expectedChannelNonce) {
+                    this.channelNonceValid = false;
+                    this.recordNormalizerDiagnostic(
+                        'channel_nonce_mismatch',
+                        envelope.seq,
+                        'pytest-bdd event channel failed per-invocation nonce verification.'
+                    );
+                }
+            }
             if (typeof data.pytestVersion === 'string') {
-                this.pytestVersion = data.pytestVersion;
+                this.pytestVersion = sanitizeUntrustedTextField(data.pytestVersion, 64) || undefined;
             }
             if (typeof data.pytestBddVersion === 'string') {
-                this.pytestBddVersion = data.pytestBddVersion;
+                this.pytestBddVersion = sanitizeUntrustedTextField(data.pytestBddVersion, 64) || undefined;
             }
             const verSummary = this.pytestBddVersion
                 ? `pytest-bdd ${this.pytestBddVersion}${this.pytestVersion ? ` / pytest ${this.pytestVersion}` : ''}`
@@ -533,27 +617,33 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'collection_error') {
-            const nodeid = typeof data.nodeid === 'string' ? data.nodeid : '';
+            const nodeid = sanitizeUntrustedTextField(data.nodeid, MAX_NODEID_CHARS);
             const err = sanitizeIncomingError(data.error) ?? {
                 message: `Collection failed for ${nodeid || '<unknown>'}`,
                 isHookOrProcessError: true
             };
-            this.collectionErrors.push(
-                Object.freeze({
-                    nodeid,
-                    outcome: 'failed',
-                    durationSec: sanitizeDurationSec(data.durationSec) ?? null,
-                    error: { ...err, isHookOrProcessError: true }
-                })
-            );
+            if (this.collectionErrors.length < MAX_COLLECTION_ERRORS) {
+                this.collectionErrors.push(
+                    Object.freeze({
+                        nodeid,
+                        outcome: 'failed',
+                        durationSec: sanitizeDurationSec(data.durationSec) ?? null,
+                        error: { ...err, isHookOrProcessError: true }
+                    })
+                );
+            }
             return out;
         }
 
         if (event === 'deselected') {
             if (Array.isArray(data.bddNodeIds)) {
                 for (const id of data.bddNodeIds) {
-                    if (typeof id === 'string' && id.trim()) {
-                        this.deselectedBddNodeIds.add(id.trim());
+                    if (this.deselectedBddNodeIds.size >= MAX_DESELECTED_TRACKED) {
+                        break;
+                    }
+                    const safeId = validateSafeEventNodeId(id);
+                    if (safeId) {
+                        this.deselectedBddNodeIds.add(safeId);
                     }
                 }
             }
@@ -564,8 +654,11 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'bdd_scenario_start') {
-            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            const nodeid = validateSafeEventNodeId(data.nodeid);
             if (!nodeid) {
+                if (typeof data.nodeid === 'string' && data.nodeid.trim()) {
+                    this.recordNormalizerDiagnostic('invalid_nodeid', envelope.seq, 'Dropped bdd_scenario_start with invalid nodeid.');
+                }
                 return out;
             }
             const tracker = this.getOrCreateTracker(nodeid);
@@ -574,33 +667,36 @@ export class PytestBddEventNormalizer {
                 tracker.featurePath = data.featurePath;
             }
             if (typeof data.featureName === 'string') {
-                tracker.featureName = data.featureName;
+                tracker.featureName = sanitizeUntrustedTextField(data.featureName, MAX_LABEL_CHARS);
             }
             if (typeof data.scenarioName === 'string') {
-                tracker.scenarioName = data.scenarioName;
+                tracker.scenarioName = sanitizeUntrustedTextField(data.scenarioName, MAX_LABEL_CHARS);
             }
             if (typeof data.scenarioLine === 'number' && data.scenarioLine > 0) {
                 tracker.scenarioLine = data.scenarioLine;
             }
             if (Array.isArray(data.tags)) {
-                tracker.tags = data.tags.map(t => String(t));
+                tracker.tags = data.tags
+                    .slice(0, MAX_TAGS_PER_SCENARIO)
+                    .map(t => sanitizeUntrustedTextField(t, 120))
+                    .filter(Boolean);
             }
             out.push(...this.ensureScenarioStarted(tracker, ts));
             return out;
         }
 
         if (event === 'bdd_step_start') {
-            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            const nodeid = validateSafeEventNodeId(data.nodeid);
             if (!nodeid) {
                 return out;
             }
             const tracker = this.getOrCreateTracker(nodeid);
             tracker.hasBddHookActivity = true;
             out.push(...this.ensureScenarioStarted(tracker, ts));
-            const stepIndex = typeof data.stepIndex === 'number' ? data.stepIndex : 0;
-            const stepText = typeof data.stepText === 'string' ? data.stepText : '';
-            const keyword = typeof data.keyword === 'string' ? data.keyword : undefined;
-            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? data.stepLine : undefined;
+            const stepIndex = typeof data.stepIndex === 'number' && Number.isFinite(data.stepIndex) && data.stepIndex >= 0 ? Math.floor(data.stepIndex) : 0;
+            const stepText = sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS);
+            const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
+            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? Math.floor(data.stepLine) : undefined;
             const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
@@ -622,17 +718,17 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'bdd_step_end' || event === 'bdd_step_missing') {
-            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            const nodeid = validateSafeEventNodeId(data.nodeid);
             if (!nodeid) {
                 return out;
             }
             const tracker = this.getOrCreateTracker(nodeid);
             tracker.hasBddHookActivity = true;
             out.push(...this.ensureScenarioStarted(tracker, ts));
-            const stepIndex = typeof data.stepIndex === 'number' ? data.stepIndex : 0;
-            const stepText = typeof data.stepText === 'string' ? data.stepText : '';
-            const keyword = typeof data.keyword === 'string' ? data.keyword : undefined;
-            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? data.stepLine : undefined;
+            const stepIndex = typeof data.stepIndex === 'number' && Number.isFinite(data.stepIndex) && data.stepIndex >= 0 ? Math.floor(data.stepIndex) : 0;
+            const stepText = sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS);
+            const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
+            const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? Math.floor(data.stepLine) : undefined;
             const durationSec = sanitizeDurationSec(data.durationSec);
             const durationMs = durationSec !== undefined ? Math.round(durationSec * 1000) : undefined;
             const timingSource: TimingProvenance =
@@ -640,13 +736,14 @@ export class PytestBddEventNormalizer {
 
             const implUri = typeof data.implFile === 'string' ? toSafeSourceUri(data.implFile) : undefined;
             const implLocation: SourceLocationRef | undefined =
-                implUri && typeof data.implLine === 'number'
+                implUri && typeof data.implLine === 'number' && Number.isFinite(data.implLine) && data.implLine > 0
                     ? {
                           uri: implUri,
-                          line: data.implLine,
+                          line: Math.floor(data.implLine),
                           displayPath: path.basename(data.implFile as string)
                       }
                     : undefined;
+            const safeImplName = typeof data.implName === 'string' ? sanitizeUntrustedTextField(data.implName, 200) || undefined : undefined;
             const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
@@ -688,7 +785,7 @@ export class PytestBddEventNormalizer {
                 endTime: ts,
                 ...(location ? { location } : {}),
                 ...(implLocation ? { implementationLocation: implLocation } : {}),
-                ...(typeof data.implName === 'string' ? { implementationName: data.implName } : {}),
+                ...(safeImplName ? { implementationName: safeImplName } : {}),
                 ...(err ? { error: err } : {})
             });
             return out;
@@ -701,7 +798,7 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'phase_report') {
-            const nodeid = typeof data.nodeid === 'string' ? data.nodeid.trim() : '';
+            const nodeid = validateSafeEventNodeId(data.nodeid);
             const when = data.when as PytestExecutionPhase;
             const outcome = data.outcome as PytestRawOutcome;
             if (!nodeid || (when !== 'setup' && when !== 'call' && when !== 'teardown')) {
@@ -842,7 +939,16 @@ export class PytestBddEventNormalizer {
             processError: options.processError
         });
 
-        const diagnostics = this.parser.getDiagnostics();
+        const parserDiagnostics = this.parser.getDiagnostics();
+        const combinedDiagnostics = Object.freeze([
+            ...this.normalizerDiagnostics,
+            ...parserDiagnostics
+        ].slice(0, MAX_PYTEST_STREAM_DIAGNOSTICS));
+        const totalMalformed = this.parser.getDiagnosticCount() + this.normalizerDiagnostics.length;
+        const effectiveNonceValid =
+            this.expectedChannelNonce === undefined
+                ? true
+                : (this.sessionStartSeen ? this.channelNonceValid : this.totalRawEvents === 0);
         const outcomesRecord: Record<string, NormalizedPytestCaseOutcome> = {};
         for (const [k, v] of this.finalizedOutcomes.entries()) {
             outcomesRecord[k] = v;
@@ -853,9 +959,10 @@ export class PytestBddEventNormalizer {
             ...(this.pytestBddVersion ? { pytestBddVersion: this.pytestBddVersion } : {}),
             ...(this.sessionExitStatus !== undefined ? { sessionExitStatus: this.sessionExitStatus } : {}),
             sessionFinishedSeen: this.sessionFinishedSeen,
+            channelNonceValid: effectiveNonceValid,
             totalRawEvents: this.totalRawEvents,
-            malformedEventCount: diagnostics.length,
-            streamDiagnostics: diagnostics,
+            malformedEventCount: totalMalformed,
+            streamDiagnostics: combinedDiagnostics,
             bddCaseCount: this.finalizedOutcomes.size,
             ordinaryItemCount: this.ordinaryNodeIds.size,
             deselectedBddCount: this.deselectedBddNodeIds.size,

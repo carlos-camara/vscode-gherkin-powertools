@@ -24,6 +24,7 @@ import {
 } from './statistics';
 import {
     computeFailureClusters,
+    formatRedactedExampleRowSummary,
     redactSensitiveFailureText
 } from './grouping';
 import { formatBoundedDisplayLabel } from '../vocabulary';
@@ -303,6 +304,11 @@ export function buildSanitizedExecutionReport(
         const origin = sc.failureOrigin ?? sc.error?.failureOrigin;
         const failureMsg = sc.error?.message ? sanitizeExportText(sc.error.message, 300) : undefined;
         const bucket = classifyScenarioComparisonBucket(sc.id, delta);
+        const redactedExampleSummary = formatRedactedExampleRowSummary(
+            sc.exampleColumns,
+            sc.exampleValues,
+            sc.exampleRowValues
+        );
         return {
             id: sanitizeExportText(sc.id, 180),
             featureName: sanitizeExportText(sc.featureName, 140),
@@ -311,7 +317,7 @@ export function buildSanitizedExecutionReport(
             ...(sc.outcomeAnnotation ? { outcomeAnnotation: sc.outcomeAnnotation } : {}),
             ...(origin ? { failureOrigin: origin } : {}),
             ...(sc.exampleGroup ? { exampleGroup: sanitizeExportText(sc.exampleGroup, 100) } : {}),
-            ...(sc.exampleRowValues ? { exampleRowValues: sanitizeExportText(sc.exampleRowValues, 200) } : {}),
+            ...(redactedExampleSummary ? { exampleRowValues: sanitizeExportText(redactedExampleSummary, 200) } : {}),
             ...(sc.bindingName ? { bindingName: sanitizeExportText(sc.bindingName, 120) } : {}),
             ...(sc.customParameterId ? { customParameterId: sanitizeExportText(sc.customParameterId, 120) } : {}),
             ...(measuredDur !== undefined ? { durationMs: Math.round(measuredDur) } : {}),

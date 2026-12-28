@@ -44,6 +44,9 @@ MAX_TRACEBACK_CHARS = 8000
 MAX_STACK_FRAMES = 40
 MAX_EVENT_BYTES = 32768
 MAX_DESELECTED_NODEIDS = 2000
+MAX_STEP_TEXT_CHARS = 2000
+MAX_LABEL_CHARS = 500
+MAX_TAGS_COUNT = 100
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _PEM_BLOCK_RE = re.compile(
@@ -64,7 +67,7 @@ _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
 )
 _KV_SECRET_RE = re.compile(
-    r"((?:^|[\s:'\",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
+    r"((?:^|[\s:'\",])[A-Za-z0-9_.-]*(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
     re.IGNORECASE,
 )
 
@@ -515,18 +518,22 @@ class _GherkinPowerToolsPytestReporter:
             self._scenario_starts[nodeid] = time.perf_counter()
             self._step_counters[nodeid] = 0
         feature_path = _resolve_abs_path(getattr(feature, "filename", None), self.root_path)
+        raw_feature_name = getattr(feature, "name", None)
+        raw_scenario_name = getattr(scenario, "name", None)
+        feature_name = _redact_text(raw_feature_name, MAX_LABEL_CHARS)[0] if raw_feature_name is not None else None
+        scenario_name = _redact_text(raw_scenario_name, MAX_LABEL_CHARS)[0] if raw_scenario_name is not None else None
         tags = sorted(
-            str(t).strip()
+            _redact_text(str(t).strip(), 120)[0]
             for t in (getattr(scenario, "tags", None) or [])
             if str(t).strip()
-        )
+        )[:MAX_TAGS_COUNT]
         self._emit(
             "bdd_scenario_start",
             {
                 "nodeid": nodeid,
                 "featurePath": feature_path,
-                "featureName": getattr(feature, "name", None),
-                "scenarioName": getattr(scenario, "name", None),
+                "featureName": feature_name,
+                "scenarioName": scenario_name,
                 "scenarioLine": getattr(scenario, "line_number", None),
                 "tags": tags,
             },
@@ -543,13 +550,14 @@ class _GherkinPowerToolsPytestReporter:
 
         impl_file, impl_line, impl_name = _extract_impl_location(step_func)
         step_line = getattr(step, "line_number", None)
+        step_text, _ = _redact_text(getattr(step, "name", "") or "", MAX_STEP_TEXT_CHARS)
         self._emit(
             "bdd_step_start",
             {
                 "nodeid": nodeid,
                 "stepIndex": idx,
-                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
-                "stepText": str(getattr(step, "name", "") or ""),
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
+                "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
                 "isBackground": bool(getattr(step, "background", False)),
                 "implFile": impl_file,
@@ -580,13 +588,14 @@ class _GherkinPowerToolsPytestReporter:
         )
         impl_file, impl_line, impl_name = _extract_impl_location(step_func)
         step_line = getattr(step, "line_number", None)
+        step_text, _ = _redact_text(getattr(step, "name", "") or "", MAX_STEP_TEXT_CHARS)
         self._emit(
             "bdd_step_end",
             {
                 "nodeid": nodeid,
                 "stepIndex": step_idx,
-                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
-                "stepText": str(getattr(step, "name", "") or ""),
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
+                "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
                 "status": "passed",
                 "durationSec": duration_sec,
@@ -620,13 +629,14 @@ class _GherkinPowerToolsPytestReporter:
         )
         impl_file, impl_line, impl_name = _extract_impl_location(step_func)
         step_line = getattr(step, "line_number", None)
+        step_text, _ = _redact_text(getattr(step, "name", "") or "", MAX_STEP_TEXT_CHARS)
         self._emit(
             "bdd_step_end",
             {
                 "nodeid": nodeid,
                 "stepIndex": step_idx,
-                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
-                "stepText": str(getattr(step, "name", "") or ""),
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
+                "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
                 "status": "failed",
                 "durationSec": duration_sec,
@@ -646,13 +656,14 @@ class _GherkinPowerToolsPytestReporter:
         idx = self._step_counters.get(nodeid, 0)
         self._step_counters[nodeid] = idx + 1
         step_line = getattr(step, "line_number", None)
+        step_text, _ = _redact_text(getattr(step, "name", "") or "", MAX_STEP_TEXT_CHARS)
         self._emit(
             "bdd_step_missing",
             {
                 "nodeid": nodeid,
                 "stepIndex": idx,
-                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip(),
-                "stepText": str(getattr(step, "name", "") or ""),
+                "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
+                "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
                 "durationSec": None,
                 "timingSource": "unavailable",
@@ -669,11 +680,13 @@ class _GherkinPowerToolsPytestReporter:
             if start is not None
             else None
         )
+        raw_sc_name = getattr(scenario, "name", None)
+        sc_name = _redact_text(raw_sc_name, MAX_LABEL_CHARS)[0] if raw_sc_name is not None else None
         self._emit(
             "bdd_scenario_end",
             {
                 "nodeid": nodeid,
-                "scenarioName": getattr(scenario, "name", None),
+                "scenarioName": sc_name,
                 "durationSec": duration_sec,
                 "timingSource": "framework" if duration_sec is not None else "unavailable",
             },
