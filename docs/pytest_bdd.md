@@ -161,10 +161,13 @@ flowchart LR
 
 ## Exact Selection, Ordinary `pytest` Isolation & Debugging
 
-- **Strict BDD `nodeid` Isolation:** Trusted collection (`assets/vscode_pytest_bdd_collector.py`) separates BDD scenarios from ordinary pytest unit tests. Execution (`assets/vscode_pytest_bdd_reporter.py`) passes only verified collected BDD `nodeid`s after `--` to `python -m pytest` (`shell: false`, zero user config mutation). Ordinary non-BDD pytest tests never appear in the Gherkin Test Explorer and never execute.
-- **Single Row, Duplicate Rows & Custom Parameter IDs:** Individual `Examples:` rows, multi-block tables, duplicate row values, custom `callspec.id` parameter IDs, and parametrized fixture multiplications map to exact `nodeid`s. If edits make a cached collection stale, Gherkin PowerTools recollects automatically before running or rerunning and refuses unresolved selections rather than broadening scope.
+- **Strict BDD `nodeid` Isolation:** Trusted collection (`assets/vscode_pytest_bdd_collector.py`) separates BDD scenarios from ordinary pytest unit tests.
+  Execution (`assets/vscode_pytest_bdd_reporter.py`) passes only verified collected BDD `nodeid`s after `--` to `python -m pytest` (`shell: false`, zero user config mutation). Ordinary non-BDD pytest tests never appear in the Gherkin Test Explorer and never execute.
+- **Single Row, Duplicate Rows & Custom Parameter IDs:** Individual `Examples:` rows, multi-block tables, duplicate row values, custom `callspec.id` parameter IDs, and parametrized fixture multiplications map to exact `nodeid`s.
+  If edits make a cached collection stale, Gherkin PowerTools recollects automatically before running or rerunning and refuses unresolved selections rather than broadening scope.
 - **User `-k` / `-m` Filters:** Existing `-k` and `-m` filters in `gherkinPowerTools.pytest.additionalArguments` are preserved; stray positional paths are rejected, and filter conflicts that deselect targeted rows surface explicit diagnostics.
-- **Structured Outcomes in Execution Inspector:** Normalized `pytest-bdd` runs distinguish `setup`, `teardown`, `collection`, and `scenario_body` failures from `step` failures, preserve `xfail`, non-strict `xpass`, and strict `xpass` outcomes, never fabricate `0ms` durations when timings are unavailable, redact sensitive `Examples:` columns and output secrets, and support sanitized Markdown, JSON, and RFC-4180 CSV exports (with spreadsheet formula neutralization).
+- **Structured Outcomes in Execution Inspector:** Normalized `pytest-bdd` runs distinguish `setup`, `teardown`, `collection`, and `scenario_body` failures from `step` failures, preserve `xfail`, non-strict `xpass`, and strict `xpass` outcomes, and never fabricate `0ms` durations when timings are unavailable.
+  Sensitive `Examples:` columns and output secrets are redacted, and reports export cleanly to sanitized Markdown, JSON, and RFC-4180 CSV (with spreadsheet formula neutralization).
 - **Integrated Debugging:** Debugging uses the installed `ms-python.debugpy` (with fallback to `ms-python.python`) via `module: "pytest"` and exact collected `nodeid`s. Debug sessions run in a dedicated lifecycle (`mode: "debug"`) without overwriting prior Run results, and disable cleanly with an actionable reason when the debugger, Workspace Trust, or an exact mapping is unavailable.
 
 ---
@@ -197,7 +200,8 @@ Both frameworks coexist cleanly in multi-root workspaces and monorepos because o
 ```
 
 - **Resource-Scoped Isolation:** Set `"gherkinPowerTools.framework": "behave"` in a Behave root and `"pytest-bdd"` in a `pytest-bdd` root (or leave `"auto"` when each root has unambiguous static signals). Behave arguments (`behave.additionalArguments`) never leak into pytest invocations and vice versa.
-- **Migrating from Behave or Comparing Runs:** You can migrate projects incrementally root by root without changing legacy Behave configurations. In Execution Inspector, run comparisons enforce same-project, same-framework cohorts by default (with explicit opt-in parity comparison when reviewing Behave vs. `pytest-bdd` runs in the same workspace) and Health Dashboard / `gherkin-pt` CLI analyze mixed roots statically without importing Python code.
+- **Migrating from Behave or Comparing Runs:** You can migrate projects incrementally root by root without changing legacy Behave configurations.
+  In Execution Inspector, run comparisons enforce same-project, same-framework cohorts by default (with explicit opt-in parity comparison when reviewing Behave vs. `pytest-bdd` runs in the same workspace), and Health Dashboard / `gherkin-pt` CLI analyze mixed roots statically without importing Python code.
 
 ---
 

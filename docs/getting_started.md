@@ -79,7 +79,9 @@ Place your cursor anywhere on the line with the underlined text and press <kbd>C
 When you open a workspace with Behave or `pytest-bdd` definitions, Gherkin PowerTools detects project ownership statically without executing workspace code:
 
 - **Python Behave:** Press <kbd>F12</kbd> from a step or `@tag`/`@fixture.*` in your `.feature` file to jump to Python step definitions or `environment.py` hooks/fixtures; hover for signatures and row previews; type `Given`/`When`/`Then` or `@` for step and tag autocompletion.
-- **Python `pytest-bdd`:** Static discovery resolves `@scenario`/`scenarios()` bindings, `bdd_features_base_dir`, `conftest.py` fixture visibility, and `literal`/`parse`/`cfparse`/`re` step matchers automatically. To run or debug `pytest-bdd` scenarios in a trusted workspace, install a verified `pytest` + `pytest-bdd` pair (for example `pytest==9.2.0` + `pytest-bdd==9.0.1` on Python `3.10+`), select that interpreter, and click **Refresh** in the **Testing** sidebar to run trusted `pytest --collect-only` collection. See the [Python `pytest-bdd` Guide](pytest_bdd.md) for a clean project quickstart, mixed-workspace config, and serial-execution limits.
+- **Python `pytest-bdd`:** Static discovery resolves `@scenario`/`scenarios()` bindings, `bdd_features_base_dir`, `conftest.py` fixture visibility, and `literal`/`parse`/`cfparse`/`re` step matchers automatically.
+  To run or debug `pytest-bdd` scenarios in a trusted workspace, install a verified `pytest` + `pytest-bdd` pair (for example `pytest==9.2.0` + `pytest-bdd==9.0.1` on Python `3.10+`), select that interpreter, and click **Refresh** in the **Testing** sidebar to run trusted `pytest --collect-only` collection.
+  See the [Python `pytest-bdd` Guide](pytest_bdd.md) for a clean project quickstart, mixed-workspace config, and serial-execution limits.
 
 ---
 
