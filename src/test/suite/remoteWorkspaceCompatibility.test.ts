@@ -373,4 +373,30 @@ suite('Remote Workspace Compatibility Test Suite', () => {
         const markdown = engine.generateReportMarkdown(report);
         assert.match(markdown, /Remote Context\s*:\s*virtual \(vscode-vfs\) \[vscode-vfs\]/);
     });
+
+    test('resolveRelativeExecutionTargetPath computes relative POSIX path for unregistered local file folders without prepending ./ to absolute paths', () => {
+        const tempRoot = path.join(path.resolve('/'), 'tmp-unregistered-ws', 'behave_project');
+        const tempFeature = path.join(tempRoot, 'features', 'core_parity.feature');
+        const folder: vscode.WorkspaceFolder = {
+            uri: vscode.Uri.file(tempRoot),
+            name: 'behave_project',
+            index: 0
+        };
+        const featureUri = vscode.Uri.file(tempFeature);
+
+        // Even if vscode.workspace.asRelativePath returns an absolute path for an unregistered folder,
+        // resolveRelativeExecutionTargetPath must compute the exact relative path under workspaceFolder.
+        sandbox.stub(vscode.workspace, 'asRelativePath').returns(featureUri.fsPath);
+        assert.strictEqual(
+            resolveRelativeExecutionTargetPath(featureUri, folder),
+            './features/core_parity.feature'
+        );
+
+        // For a file outside workspaceFolder, never prepend './' to an absolute path
+        const outsideUri = vscode.Uri.file(path.join(path.resolve('/'), 'other-place', 'other.feature'));
+        assert.strictEqual(
+            resolveRelativeExecutionTargetPath(outsideUri, folder),
+            outsideUri.fsPath
+        );
+    });
 });

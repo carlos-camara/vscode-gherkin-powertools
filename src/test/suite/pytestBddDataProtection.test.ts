@@ -535,6 +535,112 @@ suite('pytest-bdd Data Protection, Event Bounds, Fixture Privacy & Export Securi
             assert.strictEqual(neutralizeSpreadsheetFormula('\t=1+1'), "'\t=1+1", 'Direct formula neutralizer must guard leading tab');
             assert.strictEqual(neutralizeSpreadsheetFormula('\r+2+2'), "'\r+2+2", 'Direct formula neutralizer must guard leading CR');
             assert.ok(!mdText.includes('<script>alert("xss")</script>'), 'Markdown export must escape raw HTML');
+
+            // 8. Regression: sensitive Examples cell values embedded in pytest nodeids or rendered step text must never leak
+            const regNow = Date.now();
+            const nodeIdPassSecret = 'NodeIdEmbeddedPlainPass999111';
+            const nodeIdRunId = 'sec-nodeid-example-run';
+            store.applyEvent({
+                type: 'run_started',
+                runId: nodeIdRunId,
+                name: 'NodeId Secret Redaction Regression',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws',
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: regNow + 100
+            });
+            const nodeIdNormalizer = new PytestBddEventNormalizer({
+                runId: nodeIdRunId,
+                resolveNodeId: nid => ({
+                    scenarioId: `sc::${nid}`,
+                    featureId: 'feat-sec-nodeid',
+                    featureName: 'Secret handling',
+                    featureUri: 'file:///ws/secret.feature',
+                    scenarioName: 'Login fails safely',
+                    line: 10,
+                    isOutlineExample: true,
+                    exampleGroup: 'Examples',
+                    exampleGroupIndex: 0,
+                    exampleGroupLine: 8,
+                    exampleRowIndex: 0,
+                    exampleColumns: ['username', 'password'],
+                    exampleValues: ['alice', nodeIdPassSecret],
+                    exampleRowValues: `username=alice | password=${nodeIdPassSecret}`,
+                    runtimeNodeId: nid
+                })
+            });
+            const syntheticNodeId = `test_secret.py::test_login_fails_safely[alice-${nodeIdPassSecret}]`;
+            const syntheticStream = [
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 1,
+                    ts: regNow + 101,
+                    event: 'bdd_step_start',
+                    data: {
+                        nodeid: syntheticNodeId,
+                        stepIndex: 0,
+                        keyword: 'When',
+                        stepText: `user "alice" authenticates with "${nodeIdPassSecret}"`,
+                        stepLine: 5
+                    }
+                }),
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 2,
+                    ts: regNow + 102,
+                    event: 'bdd_step_end',
+                    data: {
+                        nodeid: syntheticNodeId,
+                        stepIndex: 0,
+                        keyword: 'When',
+                        stepText: `user "alice" authenticates with "${nodeIdPassSecret}"`,
+                        stepLine: 5,
+                        status: 'passed',
+                        durationSec: 0.015
+                    }
+                }),
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 3,
+                    ts: regNow + 103,
+                    event: 'phase_report',
+                    data: { nodeid: syntheticNodeId, when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true }
+                }),
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 4,
+                    ts: regNow + 104,
+                    event: 'phase_report',
+                    data: { nodeid: syntheticNodeId, when: 'call', outcome: 'passed', durationSec: 0.015, isBdd: true }
+                }),
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 5,
+                    ts: regNow + 105,
+                    event: 'phase_report',
+                    data: { nodeid: syntheticNodeId, when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true }
+                })
+            ].join('\n') + '\n';
+            for (const ev of nodeIdNormalizer.feedChunk(syntheticStream)) {
+                store.applyEvent(ev);
+            }
+            for (const ev of nodeIdNormalizer.finalizeSession({ exitCode: 0 }).events) {
+                store.applyEvent(ev);
+            }
+            const nodeIdRun = store.getRun(nodeIdRunId)!;
+            const nodeIdJson = formatExecutionReportJson(nodeIdRun);
+            const nodeIdCsv = formatExecutionReportCsv(nodeIdRun);
+            const nodeIdMd = formatExecutionSummaryMarkdown(nodeIdRun);
+            const nodeIdSnap = buildInspectorSnapshot(store, nodeIdRunId, true);
+            assert.ok(!nodeIdJson.includes(nodeIdPassSecret), 'JSON export must redact sensitive example value embedded in pytest nodeid');
+            assert.ok(!nodeIdCsv.includes(nodeIdPassSecret), 'CSV export must redact sensitive example value embedded in pytest nodeid');
+            assert.ok(!nodeIdMd.includes(nodeIdPassSecret), 'Markdown export must redact sensitive example value embedded in step text');
+            assert.ok(
+                !nodeIdSnap.selectedRun!.scenarios[0].steps[0].text.includes(nodeIdPassSecret),
+                'Inspector snapshot step text must redact sensitive example value'
+            );
         } finally {
             sub.dispose();
             store.dispose();

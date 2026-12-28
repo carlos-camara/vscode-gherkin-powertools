@@ -31,14 +31,22 @@ def broken_teardown():
 def pytest_bdd_apply_tag(tag, function):
     if tag == "skip_case":
         pytest.mark.skip(reason="Marked with @skip_case in parity fixture")(function)
+        getattr(pytest.mark, tag)(function)
         return True
     if tag == "xfail_expected":
         pytest.mark.xfail(reason="Deterministic expected failure")(function)
+        getattr(pytest.mark, tag)(function)
         return True
     if tag == "xpass_nonstrict":
         pytest.mark.xfail(reason="Deterministic non-strict xpass", strict=False)(function)
+        getattr(pytest.mark, tag)(function)
         return True
     if tag == "xpass_strict":
         pytest.mark.xfail(reason="Deterministic strict xpass", strict=True)(function)
+        getattr(pytest.mark, tag)(function)
+        return True
+    if tag == "parametrized_fixture":
+        pytest.mark.usefixtures("execution_mode")(function)
+        getattr(pytest.mark, tag)(function)
         return True
     return None

@@ -18,16 +18,45 @@ const BEHAVE_PROJECT_DIR = path.join(FIXTURES_BASE, 'behave_project');
 const PYTEST_BDD_PROJECT_DIR = path.join(FIXTURES_BASE, 'pytest_bdd_project');
 
 interface PythonRuntimeProbe {
+    readonly behavePython: string;
+    readonly pytestPython: string;
     readonly hasPython: boolean;
+    readonly behavePythonVersion?: string;
+    readonly pytestPythonVersion?: string;
     readonly pythonVersion?: string;
     readonly behaveVersion?: string;
     readonly pytestVersion?: string;
     readonly pytestBddVersion?: string;
 }
 
-function probePythonBddRuntime(): PythonRuntimeProbe {
+function resolveCandidatePython(envVarName: string): string {
+    const fromEnv = process.env[envVarName]?.trim();
+    if (fromEnv && fs.existsSync(fromEnv)) {
+        return fromEnv;
+    }
+    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+        const probe = cp.spawnSync(candidate, ['--version'], {
+            encoding: 'utf8',
+            shell: false,
+            windowsHide: true,
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+        });
+        if (probe.status === 0) {
+            return candidate;
+        }
+    }
+    return 'python';
+}
+
+function inspectInterpreterPackages(pythonExe: string): {
+    readonly ok: boolean;
+    readonly pythonVersion?: string;
+    readonly behaveVersion?: string;
+    readonly pytestVersion?: string;
+    readonly pytestBddVersion?: string;
+} {
     const pyCheck = cp.spawnSync(
-        'python',
+        pythonExe,
         [
             '-c',
             [
@@ -41,12 +70,13 @@ function probePythonBddRuntime(): PythonRuntimeProbe {
         {
             encoding: 'utf8',
             shell: false,
+            windowsHide: true,
             env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
         }
     );
 
     if (pyCheck.status !== 0) {
-        return { hasPython: false };
+        return { ok: false };
     }
 
     try {
@@ -57,15 +87,35 @@ function probePythonBddRuntime(): PythonRuntimeProbe {
             pytest_bdd?: string | null;
         };
         return {
-            hasPython: true,
+            ok: true,
             pythonVersion: parsed.python || undefined,
             behaveVersion: parsed.behave || undefined,
             pytestVersion: parsed.pytest || undefined,
             pytestBddVersion: parsed.pytest_bdd || undefined
         };
     } catch {
-        return { hasPython: false };
+        return { ok: false };
     }
+}
+
+function probePythonBddRuntime(): PythonRuntimeProbe {
+    const behavePython = resolveCandidatePython('GHERKIN_PT_BEHAVE_PYTHON');
+    const pytestPython = resolveCandidatePython('GHERKIN_PT_PYTEST_BDD_PYTHON');
+    const behaveInfo = inspectInterpreterPackages(behavePython);
+    const pytestInfo =
+        pytestPython === behavePython ? behaveInfo : inspectInterpreterPackages(pytestPython);
+
+    return {
+        behavePython,
+        pytestPython,
+        hasPython: behaveInfo.ok || pytestInfo.ok,
+        behavePythonVersion: behaveInfo.pythonVersion,
+        pytestPythonVersion: pytestInfo.pythonVersion,
+        pythonVersion: pytestInfo.pythonVersion ?? behaveInfo.pythonVersion,
+        behaveVersion: behaveInfo.behaveVersion,
+        pytestVersion: pytestInfo.pytestVersion,
+        pytestBddVersion: pytestInfo.pytestBddVersion
+    };
 }
 
 interface BehaveFormatterEvent {
@@ -73,7 +123,7 @@ interface BehaveFormatterEvent {
     readonly data: Record<string, unknown>;
 }
 
-function runBehaveWithFormatter(args: readonly string[]): {
+function runBehaveWithFormatter(args: readonly string[], pythonExe: string = resolveCandidatePython('GHERKIN_PT_BEHAVE_PYTHON')): {
     readonly status: number | null;
     readonly stdout: string;
     readonly stderr: string;
@@ -85,12 +135,13 @@ function runBehaveWithFormatter(args: readonly string[]): {
         PYTHONPATH: REPO_ROOT + (process.env.PYTHONPATH ? `${path.delimiter}${process.env.PYTHONPATH}` : '')
     };
     const res = cp.spawnSync(
-        'python',
+        pythonExe,
         ['-m', 'behave', '--format', 'assets.vscode_behave_formatter:VSCodeFormatter', ...args],
         {
             cwd: BEHAVE_PROJECT_DIR,
             encoding: 'utf8',
             shell: false,
+            windowsHide: true,
             env
         }
     );
@@ -401,7 +452,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
 
         // 1. Verify the ordinary non-BDD pytest sentinel genuinely executes when targeted directly
         const sentinelRun = cp.spawnSync(
-            'python',
+            runtime.pytestPython,
             ['-m', 'pytest', '-p', 'no:cacheprovider', 'tests/test_ordinary_sentinel.py', '-q'],
             {
                 cwd: PYTEST_BDD_PROJECT_DIR,
@@ -432,7 +483,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
             assert.strictEqual(readiness.supported, false);
 
             const collectWithoutBdd = cp.spawnSync(
-                'python',
+                runtime.pytestPython,
                 ['-m', 'pytest', '-p', 'no:cacheprovider', '--collect-only', 'tests/test_core_parity.py'],
                 {
                     cwd: PYTEST_BDD_PROJECT_DIR,
@@ -452,7 +503,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
 
         // 3. When pytest-bdd IS installed: run real collection, parsers, nested conftest, parametrization, xfail/xpass, setup/teardown, and outlines
         const bddPassRun = cp.spawnSync(
-            'python',
+            runtime.pytestPython,
             ['-m', 'pytest', '-p', 'no:cacheprovider', 'tests/test_core_parity.py', 'tests/nested/test_nested_scope.py', '-m', 'passing', '-q'],
             {
                 cwd: PYTEST_BDD_PROJECT_DIR,
@@ -469,7 +520,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
         assert.strictEqual(fs.existsSync(sentinelFile), false, 'Ordinary pytest sentinel must NEVER execute during targeted BDD runs');
 
         const bddFailRun = cp.spawnSync(
-            'python',
+            runtime.pytestPython,
             ['-m', 'pytest', '-p', 'no:cacheprovider', 'tests/test_core_parity.py', '-m', 'failing or setup_fail or teardown_fail or xpass_strict', '-q'],
             {
                 cwd: PYTEST_BDD_PROJECT_DIR,
@@ -481,7 +532,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
         assert.strictEqual(bddFailRun.status, 1, 'Expected failing/setup_fail/teardown_fail/xpass_strict pytest-bdd run to exit 1');
 
         const bddXfailRun = cp.spawnSync(
-            'python',
+            runtime.pytestPython,
             ['-m', 'pytest', '-p', 'no:cacheprovider', 'tests/test_core_parity.py', '-m', 'xfail_expected or xpass_nonstrict or skip_case', '-q'],
             {
                 cwd: PYTEST_BDD_PROJECT_DIR,
@@ -493,7 +544,7 @@ suite('Real Python BDD Fixture & Contract Parity Suite', () => {
         assert.strictEqual(bddXfailRun.status, 0, `Expected xfail/nonstrict-xpass/skip run to exit 0:\n${bddXfailRun.stdout}`);
 
         const bddOutlineRun = cp.spawnSync(
-            'python',
+            runtime.pytestPython,
             ['-m', 'pytest', '-p', 'no:cacheprovider', 'tests/test_core_parity.py', '-m', 'outline', '-q'],
             {
                 cwd: PYTEST_BDD_PROJECT_DIR,

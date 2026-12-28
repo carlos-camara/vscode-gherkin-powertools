@@ -33,6 +33,8 @@ import {
 import {
     buildDeduplicatedScenarioOutlineResults,
     computeFailureClusters,
+    extractSensitiveExampleValues,
+    redactSensitiveExampleValuesInText,
     redactSensitiveFailureText
 } from './grouping';
 import {
@@ -458,12 +460,25 @@ export function formatExecutionSummaryMarkdown(
         }
     }
 
+    const leaves = getExecutableLeafScenarios(run);
+    const runSensitiveSet = new Set<string>();
+    for (const sc of leaves) {
+        for (const val of extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues)) {
+            if (val.length >= 3) {
+                runSensitiveSet.add(val);
+            }
+        }
+    }
+    const runSensitiveValues = [...runSensitiveSet].sort((a, b) => b.length - a.length);
+    const redactMdSensitive = (raw: string | undefined): string =>
+        raw ? redactSensitiveExampleValuesInText(raw, runSensitiveValues) : '';
+
     if (clusters.length > 0) {
         lines.push('', `### Failures (${counts.failedTotal} across ${clusters.length} similar failure group${clusters.length === 1 ? '' : 's'})`);
         for (const c of clusters.slice(0, 10)) {
-            const safeSignature = formatMarkdownInlineCode(c.signature, 240, 'Failure');
+            const safeSignature = formatMarkdownInlineCode(redactMdSensitive(c.signature), 240, 'Failure');
             const safeFingerprint = escapeMarkdownInlineText(c.fingerprint);
-            const safeSourceFrame = c.sourceFrame ? formatMarkdownProseLabel(c.sourceFrame, 120, '') : '';
+            const safeSourceFrame = c.sourceFrame ? formatMarkdownProseLabel(redactMdSensitive(c.sourceFrame), 120, '') : '';
             const sourceSuffix = safeSourceFrame ? ` · ${safeSourceFrame}` : '';
             lines.push(`- **(${c.count}×)** ${safeSignature} *(${safeFingerprint}${sourceSuffix})*`);
         }
@@ -472,8 +487,8 @@ export function formatExecutionSummaryMarkdown(
     if (perf.slowestSteps.length > 0) {
         lines.push('', '### Slowest Steps');
         for (const st of perf.slowestSteps.slice(0, 5)) {
-            const safeStep = formatMarkdownInlineCode(st.stepText, 140, 'Unnamed Step');
-            const safeScenario = formatMarkdownProseLabel(st.scenarioName, 120, 'Unnamed Scenario');
+            const safeStep = formatMarkdownInlineCode(redactMdSensitive(st.stepText), 140, 'Unnamed Step');
+            const safeScenario = formatMarkdownProseLabel(redactMdSensitive(st.scenarioName), 120, 'Unnamed Scenario');
             lines.push(`- **${formatDurationMs(st.durationMs)}** (${safeStep} in *${safeScenario}*)`);
         }
     }
@@ -482,7 +497,7 @@ export function formatExecutionSummaryMarkdown(
     if (measuredImplCosts.length > 0) {
         lines.push('', '### Measured Step Implementation Costs');
         for (const cost of measuredImplCosts.slice(0, 5)) {
-            const safeLabel = formatMarkdownInlineCode(cost.displayLabel, 140, 'Unnamed Implementation');
+            const safeLabel = formatMarkdownInlineCode(redactMdSensitive(cost.displayLabel), 140, 'Unnamed Implementation');
             const measureLabel =
                 cost.missingDurationCount > 0
                     ? `${cost.measuredCount}/${cost.callCount} measured`

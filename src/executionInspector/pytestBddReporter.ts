@@ -12,7 +12,11 @@ import {
     sanitizeExecutionError,
     stripAnsi
 } from './core';
-import { redactSensitiveFailureText } from './analytics/grouping';
+import {
+    extractSensitiveExampleValues,
+    redactSensitiveExampleValuesInText,
+    redactSensitiveFailureText
+} from './analytics/grouping';
 import {
     NormalizedPytestCaseOutcome,
     NormalizedPytestRunOutcome,
@@ -782,7 +786,14 @@ export class PytestBddEventNormalizer {
             }
             tracker.stepEventsEmitted++;
             const stepIndex = typeof data.stepIndex === 'number' && Number.isFinite(data.stepIndex) && data.stepIndex >= 0 ? Math.floor(data.stepIndex) : 0;
-            const stepText = sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS);
+            const scSensitiveValues = extractSensitiveExampleValues(
+                tracker.resolved?.exampleColumns,
+                tracker.resolved?.exampleValues
+            );
+            const stepText = redactSensitiveExampleValuesInText(
+                sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS),
+                scSensitiveValues
+            );
             const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
             const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? Math.floor(data.stepLine) : undefined;
             const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
@@ -814,7 +825,14 @@ export class PytestBddEventNormalizer {
             tracker.hasBddHookActivity = true;
             out.push(...this.ensureScenarioStarted(tracker, ts));
             const stepIndex = typeof data.stepIndex === 'number' && Number.isFinite(data.stepIndex) && data.stepIndex >= 0 ? Math.floor(data.stepIndex) : 0;
-            const stepText = sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS);
+            const scSensitiveValues = extractSensitiveExampleValues(
+                tracker.resolved?.exampleColumns,
+                tracker.resolved?.exampleValues
+            );
+            const stepText = redactSensitiveExampleValuesInText(
+                sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS),
+                scSensitiveValues
+            );
             const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
             const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? Math.floor(data.stepLine) : undefined;
             const durationSec = sanitizeDurationSec(data.durationSec);
