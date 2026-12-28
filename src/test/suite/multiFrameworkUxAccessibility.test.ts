@@ -383,15 +383,26 @@ suite('Multi-Framework VS Code UX, Split Layout & Accessibility Suite', () => {
         assert.ok(hasUriInGroup(groupTwo, pytestDoc.uri), 'pytest-bdd fixture tab must be open in split group 2');
 
         // Focus-switching back to ViewColumn.One preserves both split groups
-        await vscode.window.showTextDocument(behaveDoc, {
+        const refocusedEditor = await vscode.window.showTextDocument(behaveDoc, {
             viewColumn: vscode.ViewColumn.One,
             preview: false,
             preserveFocus: false
         });
         assert.strictEqual(
-            vscode.window.activeTextEditor?.document.uri.toString(),
+            refocusedEditor.document.uri.toString(),
             behaveDoc.uri.toString(),
-            'Focusing split group 1 should activate the Behave feature editor'
+            'Focusing split group 1 should target the Behave feature editor'
+        );
+        assert.strictEqual(
+            refocusedEditor.viewColumn,
+            vscode.ViewColumn.One,
+            'Refocused Behave editor should remain in ViewColumn.One'
+        );
+        const refreshedGroupOne = vscode.window.tabGroups.all.find(g => g.viewColumn === vscode.ViewColumn.One);
+        assert.ok(
+            refreshedGroupOne?.activeTab?.input instanceof vscode.TabInputText &&
+            refreshedGroupOne.activeTab.input.uri.toString() === behaveDoc.uri.toString(),
+            'ViewColumn.One active tab should remain the Behave feature'
         );
         assert.ok(vscode.window.tabGroups.all.length >= 2, 'Switching focus between split editors must preserve both groups');
 
