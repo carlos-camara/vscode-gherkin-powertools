@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { GherkinDocument, Step } from '@cucumber/messages';
 import { parseGherkin } from '../parser';
-import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
+import { canonicalizeResourceUri, isResourceUriCaseSensitive } from '../utils/uriCanonicalizer';
 import {
     FrameworkOperationResult,
     ProjectDetectionEvidence,
@@ -1245,7 +1245,19 @@ export function createStaticPytestBddRoutingProvider(options: {
     readonly getConfiguredFramework?: (fsPath: string) => 'auto' | 'behave' | 'pytest-bdd';
 }): PytestBddRoutingProvider {
     const wsRootResolved = path.resolve(options.workspaceRootFsPath);
-    const wsRootCmp = process.platform === 'win32' ? wsRootResolved.toLowerCase() : wsRootResolved;
+    const caseInsensitiveWs = !isResourceUriCaseSensitive(wsRootResolved);
+    const foldWsPath = (p: string): string => (caseInsensitiveWs ? p.toLowerCase() : p);
+    const wsRootCmp = foldWsPath(wsRootResolved);
+    let wsRootRealCmp: string | undefined;
+    try {
+        const real = fs.realpathSync(wsRootResolved);
+        const cmp = foldWsPath(real);
+        if (cmp !== wsRootCmp) {
+            wsRootRealCmp = cmp;
+        }
+    } catch {
+        // Ignore when realpath is unavailable
+    }
 
     interface BuiltStaticProject {
         readonly snapshot: PytestBddStaticSnapshotLike;
@@ -1258,8 +1270,13 @@ export function createStaticPytestBddRoutingProvider(options: {
     const resolveEnclosingRoot = async (targetFsPath: string): Promise<string> => {
         let current = path.resolve(path.dirname(targetFsPath));
         for (let depth = 0; depth < 16; depth++) {
-            const curCmp = process.platform === 'win32' ? current.toLowerCase() : current;
-            if (curCmp === wsRootCmp || !curCmp.startsWith(wsRootCmp + path.sep)) {
+            const curCmp = foldWsPath(current);
+            const atOrOutsideWs =
+                curCmp === wsRootCmp ||
+                curCmp === wsRootRealCmp ||
+                (!curCmp.startsWith(wsRootCmp + path.sep) &&
+                    (!wsRootRealCmp || !curCmp.startsWith(wsRootRealCmp + path.sep)));
+            if (atOrOutsideWs) {
                 return wsRootResolved;
             }
             if (await hasStaticProjectMarkerAsync(current)) {
@@ -1278,7 +1295,8 @@ export function createStaticPytestBddRoutingProvider(options: {
         rootFsPath: string,
         explicitFramework: 'auto' | 'behave' | 'pytest-bdd'
     ): Promise<BuiltStaticProject> => {
-        const cacheKey = `${rootFsPath}::${explicitFramework}`;
+        const rootKeyPath = foldWsPath(path.resolve(rootFsPath));
+        const cacheKey = `${rootKeyPath}::${explicitFramework}`;
         let pending = cacheByRoot.get(cacheKey);
         if (pending) {
             return pending;
@@ -1289,6 +1307,8 @@ export function createStaticPytestBddRoutingProvider(options: {
 
             const MAX_STATIC_FILE_BYTES = 2 * 1024 * 1024;
             const resolvedRootPath = path.resolve(rootFsPath);
+            const caseInsensitiveRoot = !isResourceUriCaseSensitive(resolvedRootPath);
+            const foldRootPath = (p: string): string => (caseInsensitiveRoot ? p.toLowerCase() : p);
             let realRootPath = resolvedRootPath;
             try {
                 realRootPath = await fs.promises.realpath(resolvedRootPath);
@@ -1299,8 +1319,8 @@ export function createStaticPytestBddRoutingProvider(options: {
             const readFile = async (rel: string) => {
                 try {
                     const candidate = path.resolve(resolvedRootPath, rel);
-                    const normRoot = process.platform === 'win32' ? resolvedRootPath.toLowerCase() : resolvedRootPath;
-                    const normCand = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+                    const normRoot = foldRootPath(resolvedRootPath);
+                    const normCand = foldRootPath(candidate);
                     const relCheck = path.relative(normRoot, normCand);
                     if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
                         return { ok: false as const, kind: 'missing' as const };
@@ -1310,8 +1330,8 @@ export function createStaticPytestBddRoutingProvider(options: {
                         return { ok: false as const, kind: 'missing' as const };
                     }
                     const realCand = await fs.promises.realpath(candidate);
-                    const normRealRoot = process.platform === 'win32' ? realRootPath.toLowerCase() : realRootPath;
-                    const normRealCand = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+                    const normRealRoot = foldRootPath(realRootPath);
+                    const normRealCand = foldRootPath(realCand);
                     const realRel = path.relative(normRealRoot, normRealCand);
                     if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
                         return { ok: false as const, kind: 'missing' as const };

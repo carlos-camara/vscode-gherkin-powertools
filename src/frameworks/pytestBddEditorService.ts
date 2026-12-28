@@ -11,7 +11,7 @@ import { RuleDiagnostic } from '../rules';
 import { TextSpan } from '../tokenizer';
 import { readTextFileAsync } from '../utils/asyncFs';
 import { ResourceIdentity } from '../utils/resourceIdentity';
-import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
+import { canonicalizeResourceUri, isResourceUriCaseSensitive } from '../utils/uriCanonicalizer';
 import { SourceLocationPresenter } from '../utils/sourceLocationPresenter';
 import { isLineInsideDocString, isPythonResourceUri } from '../utils/sourceNavigation';
 import {
@@ -799,11 +799,13 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
 
         const wsRootResolved = path.resolve(wsRoot.fsPath);
-        const wsRootCmp = process.platform === 'win32' ? wsRootResolved.toLowerCase() : wsRootResolved;
+        const caseInsensitiveWs = !isResourceUriCaseSensitive(wsRootResolved);
+        const foldWsPath = (p: string): string => (caseInsensitiveWs ? p.toLowerCase() : p);
+        const wsRootCmp = foldWsPath(wsRootResolved);
         let current = path.resolve(path.dirname(uri.fsPath));
 
         for (let depth = 0; depth < MAX_SCAN_DEPTH; depth++) {
-            const curCmp = process.platform === 'win32' ? current.toLowerCase() : current;
+            const curCmp = foldWsPath(current);
             if (curCmp === wsRootCmp) {
                 return wsRoot;
             }

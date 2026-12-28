@@ -386,4 +386,22 @@ suite('pytest-bdd Dashboard, Impact Analysis & CLI Analytics', () => {
         // 5. Invalid CLI format option preserves exit code 2
         assert.strictEqual(runCli(['analyze', '--format', 'bogus'], partialRoot).status, 2);
     });
+
+    test('static routing resolves nested pytest_bdd_project even when URI casing differs on case-insensitive hosts', async () => {
+        const provider = createStaticPytestBddRoutingProvider({
+            workspaceRootFsPath: PYTHON_BDD_FIXTURES_ROOT
+        });
+        const coreFeatPath = path.join(PYTHON_BDD_FIXTURES_ROOT, 'pytest_bdd_project', 'features', 'core_parity.feature');
+        const routingExact = await provider.resolveRoutingForUri(vscode.Uri.file(coreFeatPath));
+        assert.strictEqual(routingExact.decision, 'pytest-bdd');
+
+        if (process.platform === 'win32' || process.platform === 'darwin') {
+            const routingLower = await provider.resolveRoutingForUri(vscode.Uri.file(coreFeatPath.toLowerCase()));
+            assert.strictEqual(
+                routingLower.decision,
+                'pytest-bdd',
+                'Lowercased canonical URI must still resolve nested pytest_bdd_project on case-insensitive filesystems'
+            );
+        }
+    });
 });
