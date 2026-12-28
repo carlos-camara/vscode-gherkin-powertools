@@ -25,14 +25,72 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 import sys
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPORT_ENV_VAR = "GHERKIN_POWERTOOLS_COLLECTION_REPORT"
+CHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"
 SCHEMA_VERSION = 1
 MAX_DESELECTED_RECORDED = 5000
+MAX_ERROR_LONGREPR_CHARS = 8000
+MAX_SHORT_TEXT_CHARS = 2000
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_URL_CRED_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(\b(?:Proxy-)?Authorization[\"']?\s*[:=]\s*['\"]?)(?:(Bearer|Basic|Digest|Token|ApiKey)\s+([^'\"\s\r\n,;}\]]+)|([^'\"\s\r\n,;}\]]+))(['\"]?)",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(\b(?:Set-)?Cookie[\"']?\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n}\]]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
+)
+_KV_SECRET_RE = re.compile(
+    r"((?:^|[\s:'\",])(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|bearer|private[_-]?key|client[_-]?secret|credential)[\"']?\s*[:=]\s*)([^\s'\"]+|'[^']*'|\"[^\"]*\")",
+    re.IGNORECASE,
+)
+
+
+def _redact_text(text: Any, max_chars: int = MAX_SHORT_TEXT_CHARS) -> str:
+    cleaned = _ANSI_RE.sub("", str(text or ""))
+    if "PRIVATE KEY-----" in cleaned:
+        cleaned = _PEM_BLOCK_RE.sub("<redacted-private-key>", cleaned)
+    cleaned = _URL_CRED_RE.sub(r"\1<redacted>\3", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)} <redacted>{m.group(5)}"
+            if m.group(2)
+            else f"{m.group(1)}<redacted>{m.group(5)}"
+        ),
+        cleaned,
+    )
+    cleaned = _COOKIE_HEADER_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _JWT_RE.sub("<redacted>", cleaned)
+    cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1<redacted>", cleaned)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + "... [truncated]"
+    return cleaned
+
+
+def _open_channel_no_symlink(target_path: str) -> Any:
+    if os.path.islink(target_path):
+        raise OSError(f"Refusing to write collection report through symbolic link: {target_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target_path, flags, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
 
 
 def _safe_pkg_version(name: str) -> Optional[str]:
@@ -148,11 +206,11 @@ def _extract_marker_info(item: Any) -> Tuple[List[str], Optional[str], Optional[
                 if name in ("skip", "skipif") and skip_reason is None:
                     reason = kwargs.get("reason")
                     if reason is not None:
-                        skip_reason = str(reason)
+                        skip_reason = _redact_text(reason, MAX_SHORT_TEXT_CHARS)
                 elif name == "xfail" and xfail_reason is None:
                     reason = kwargs.get("reason")
                     if reason is not None:
-                        xfail_reason = str(reason)
+                        xfail_reason = _redact_text(reason, MAX_SHORT_TEXT_CHARS)
                     strict_val = kwargs.get("strict")
                     if isinstance(strict_val, bool):
                         xfail_strict = strict_val
@@ -187,8 +245,9 @@ except Exception:
 
 
 class _GherkinPowerToolsCollectionPlugin:
-    def __init__(self, report_path: str) -> None:
+    def __init__(self, report_path: str, channel_nonce: Optional[str] = None) -> None:
         self.report_path = report_path
+        self.channel_nonce = channel_nonce
         self.root_path: Optional[str] = None
         self.ini_path: Optional[str] = None
         self.pytest_version: Optional[str] = None
@@ -233,8 +292,8 @@ class _GherkinPowerToolsCollectionPlugin:
             {
                 "nodeid": nodeid,
                 "location": location,
-                "message": _short_error_message(report),
-                "longrepr": longreprtext[:8000],
+                "message": _redact_text(_short_error_message(report), MAX_SHORT_TEXT_CHARS),
+                "longrepr": _redact_text(longreprtext, MAX_ERROR_LONGREPR_CHARS),
             }
         )
 
@@ -360,7 +419,7 @@ class _GherkinPowerToolsCollectionPlugin:
         self.ordinary_pytest_item_count = ordinary_count
 
     def _write_report(self, exit_code: int) -> None:
-        payload = {
+        payload: Dict[str, Any] = {
             "schemaVersion": SCHEMA_VERSION,
             "exitStatus": exit_code,
             "rootPath": self.root_path,
@@ -375,9 +434,11 @@ class _GherkinPowerToolsCollectionPlugin:
             "collectionErrors": self.collection_errors,
             "warnings": self.warnings,
         }
+        if self.channel_nonce:
+            payload["channelNonce"] = self.channel_nonce
 
         try:
-            with open(self.report_path, "w", encoding="utf-8") as fh:
+            with _open_channel_no_symlink(self.report_path) as fh:
                 json.dump(payload, fh, ensure_ascii=False)
                 fh.flush()
             self._report_written = True
@@ -402,6 +463,7 @@ def pytest_configure(config: Any) -> None:
     report_path = os.environ.get(REPORT_ENV_VAR, "").strip()
     if not report_path:
         return
-    plugin = _GherkinPowerToolsCollectionPlugin(report_path)
+    channel_nonce = os.environ.get(CHANNEL_NONCE_ENV_VAR, "").strip() or None
+    plugin = _GherkinPowerToolsCollectionPlugin(report_path, channel_nonce=channel_nonce)
     config.pluginmanager.register(plugin, name="gherkin_powertools_pytest_bdd_collector")
     plugin.pytest_configure(config)

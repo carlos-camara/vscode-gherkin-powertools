@@ -174,6 +174,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
                 'smoke',
                 '-m',
                 'not slow',
+                '--',
                 'tests/test_bdd.py'
             ]);
         }

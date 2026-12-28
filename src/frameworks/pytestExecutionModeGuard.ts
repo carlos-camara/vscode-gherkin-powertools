@@ -651,6 +651,47 @@ export function extractPytestAddoptsFromContent(
  * > `tox.ini` [with `[pytest]`] > `setup.cfg` [with `[tool:pytest]`]) and extracts
  * its `addopts` tokens without mutating any file.
  */
+const MAX_PYTEST_CONFIG_FILE_BYTES = 512 * 1024;
+const PYTEST_CONFIG_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+
+function isPathContainedInCwd(candidate: string, cwd: string): boolean {
+    const resolvedCwd = path.resolve(cwd);
+    const resolvedCand = path.resolve(candidate);
+    const normCwd = process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd;
+    const normCand = process.platform === 'win32' ? resolvedCand.toLowerCase() : resolvedCand;
+    const rel = path.relative(normCwd, normCand);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function readBoundedConfigFileSync(filePath: string, cwdBoundary?: string): { readonly ok: true; readonly content: string } | { readonly ok: false; readonly warning?: string } {
+    try {
+        const lstat = fs.lstatSync(filePath);
+        if (lstat.isDirectory()) {
+            return { ok: false, warning: `Ignored pytest config path pointing to a directory: ${path.basename(filePath)}` };
+        }
+        if (cwdBoundary) {
+            const realRoot = fs.realpathSync(path.resolve(cwdBoundary));
+            const realTarget = fs.realpathSync(filePath);
+            if (!isPathContainedInCwd(realTarget, realRoot)) {
+                return { ok: false, warning: `Refused to read pytest config outside project boundary: ${path.basename(filePath)}` };
+            }
+        }
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) {
+            return { ok: false };
+        }
+        if (stat.size > MAX_PYTEST_CONFIG_FILE_BYTES) {
+            return {
+                ok: false,
+                warning: `Pytest config file ${path.basename(filePath)} exceeded the ${MAX_PYTEST_CONFIG_FILE_BYTES}-byte safety limit and was skipped.`
+            };
+        }
+        return { ok: true, content: fs.readFileSync(filePath, 'utf8') };
+    } catch {
+        return { ok: false };
+    }
+}
+
 export function discoverAndReadPytestConfigAddopts(options: {
     readonly cwd?: string;
     readonly explicitConfigFile?: string;
@@ -666,18 +707,18 @@ export function discoverAndReadPytestConfigAddopts(options: {
                 return false;
             }
         });
-    const readFn =
-        options.readFileSync ??
-        ((p: string) => {
-            try {
-                return fs.readFileSync(p, 'utf8');
-            } catch {
-                return undefined;
-            }
-        });
+    const customRead = options.readFileSync;
 
     if (options.explicitConfigFile && options.explicitConfigFile.trim()) {
         const rawPath = options.explicitConfigFile.trim();
+        if (PYTEST_CONFIG_CONTROL_CHAR_RE.test(rawPath)) {
+            return {
+                foundConfig: false,
+                configFormat: 'explicit',
+                tokens: Object.freeze([]),
+                parseWarning: 'Rejected explicit pytest config path containing control characters.'
+            };
+        }
         const resolved =
             path.isAbsolute(rawPath) || !options.cwd
                 ? rawPath
@@ -690,17 +731,30 @@ export function discoverAndReadPytestConfigAddopts(options: {
                 tokens: Object.freeze([])
             };
         }
-        const content = readFn(resolved);
-        if (content === undefined) {
+        if (customRead) {
+            const content = customRead(resolved);
+            if (content === undefined) {
+                return {
+                    foundConfig: true,
+                    configFile: resolved,
+                    configFormat: 'explicit',
+                    tokens: Object.freeze([]),
+                    parseWarning: `Could not read explicit pytest config file: ${resolved}`
+                };
+            }
+            return extractPytestAddoptsFromContent(resolved, content, true);
+        }
+        const readRes = readBoundedConfigFileSync(resolved, options.cwd);
+        if (!readRes.ok) {
             return {
                 foundConfig: true,
                 configFile: resolved,
                 configFormat: 'explicit',
                 tokens: Object.freeze([]),
-                parseWarning: `Could not read explicit pytest config file: ${resolved}`
+                parseWarning: readRes.warning ?? `Could not read explicit pytest config file: ${path.basename(resolved)}`
             };
         }
-        return extractPytestAddoptsFromContent(resolved, content, true);
+        return extractPytestAddoptsFromContent(resolved, readRes.content, true);
     }
 
     if (!options.cwd || !options.cwd.trim()) {
@@ -720,7 +774,24 @@ export function discoverAndReadPytestConfigAddopts(options: {
         if (!existsFn(full)) {
             continue;
         }
-        const content = readFn(full);
+        let content: string | undefined;
+        if (customRead) {
+            content = customRead(full);
+        } else {
+            const readRes = readBoundedConfigFileSync(full, options.cwd);
+            if (!readRes.ok) {
+                if (readRes.warning) {
+                    return {
+                        foundConfig: true,
+                        configFile: rel,
+                        tokens: Object.freeze([]),
+                        parseWarning: readRes.warning
+                    };
+                }
+                continue;
+            }
+            content = readRes.content;
+        }
         if (content === undefined) {
             continue;
         }

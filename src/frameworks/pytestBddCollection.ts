@@ -8,15 +8,20 @@ import { PYTEST_EXIT_CODE } from '../executionInspector/pytestOutcomes';
 import {
     ExecutionResolutionSource,
     InvalidExecutionExecutableError,
+    PYTEST_CHANNEL_NONCE_ENV,
     ProcessFailureDiagnostic,
     PythonInterpreterResolution,
     buildPythonModuleInvocation,
     createManagedTempFile,
+    detectWorkspacePluginShadowing,
     redactCommandLogText,
     resolvePythonInterpreter,
     runManagedPythonProcess,
-    validateExecutionArgv
+    validateExecutionArgv,
+    validateExecutionDirectory,
+    validateWorkspaceScopedFilePath
 } from '../pythonRuntime';
+import { stripAnsi } from '../executionInspector/core';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import { requireWorkspaceTrust } from '../utils/workspaceTrust';
@@ -69,6 +74,17 @@ export const PYTEST_COLLECTION_SCHEMA_VERSION = 1;
 
 const DEFAULT_COLLECTION_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_SNIPPET_CHARS = 4000;
+const MAX_COLLECTION_REPORT_BYTES = 16 * 1024 * 1024;
+const UNTRUSTED_CONTROL_CHARS_RE = /[\x00-\x1F\x7F]/g;
+
+function sanitizeUntrustedSingleLineText(raw: unknown): string {
+    return redactCommandLogText(stripAnsi(String(raw ?? '')).replace(UNTRUSTED_CONTROL_CHARS_RE, ' ')).trim();
+}
+
+function hasParentTraversalSegment(rawPath: string): boolean {
+    const normalized = rawPath.replace(/\\/g, '/');
+    return normalized.split('/').some(seg => seg === '..');
+}
 
 export type PytestBddCollectionTrigger =
     | 'user_action'
@@ -94,6 +110,8 @@ export type PytestBddCollectionReasonCode =
     | 'workspace_untrusted'
     | 'virtual_workspace'
     | 'collector_plugin_missing'
+    | 'plugin_shadowed'
+    | 'invalid_cwd'
     | 'invalid_interpreter'
     | 'interpreter_not_found'
     | 'permission_denied'
@@ -343,11 +361,34 @@ export function buildPytestCollectionArgv(options: {
     args.push(...filteredExtra);
 
     if (options.targetPaths && options.targetPaths.length > 0) {
+        const validatedTargets: string[] = [];
         for (const target of options.targetPaths) {
-            const trimmed = target.trim();
-            if (trimmed) {
-                args.push(trimmed);
+            const trimmed = String(target ?? '').trim();
+            if (!trimmed) {
+                continue;
             }
+            if (trimmed.startsWith('-')) {
+                return {
+                    ok: false,
+                    error: `Invalid pytest collection target "${redactCommandLogText(trimmed)}": target path cannot start with '-'.`
+                };
+            }
+            if (/[\x00-\x1F\x7F]/.test(trimmed)) {
+                return {
+                    ok: false,
+                    error: 'Invalid pytest collection target containing control characters or NUL bytes.'
+                };
+            }
+            if (hasParentTraversalSegment(trimmed)) {
+                return {
+                    ok: false,
+                    error: `Refusing pytest collection target containing parent traversal ('..'): "${redactCommandLogText(trimmed)}".`
+                };
+            }
+            validatedTargets.push(trimmed);
+        }
+        if (validatedTargets.length > 0) {
+            args.push('--', ...validatedTargets);
         }
     }
 
@@ -410,7 +451,7 @@ export function normalizePytestBddCollectionPayload(
     const collectedCases: CollectedTestCase[] = [];
     const unresolvedFeatureUris = new Set<string>();
     const warnings: string[] = Array.isArray(obj.warnings)
-        ? obj.warnings.map(w => String(w))
+        ? obj.warnings.map(w => sanitizeUntrustedSingleLineText(w)).filter(Boolean)
         : [];
 
     // Disambiguate duplicate scenario names (by distinct sourceLine) and duplicate binding/parameter variants
@@ -439,7 +480,7 @@ export function normalizePytestBddCollectionPayload(
 
     for (const rawItem of rawItems) {
         const nodeid = typeof rawItem?.nodeid === 'string' ? rawItem.nodeid.trim() : '';
-        if (!nodeid) {
+        if (!nodeid || /[\x00-\x1F\x7F]/.test(nodeid)) {
             continue;
         }
 
@@ -598,8 +639,12 @@ export function normalizePytestBddCollectionPayload(
                 isOutline,
                 tags,
                 markers,
-                ...(typeof rawItem.skipReason === 'string' ? { skipReason: rawItem.skipReason } : {}),
-                ...(typeof rawItem.xfailReason === 'string' ? { xfailReason: rawItem.xfailReason } : {}),
+                ...(typeof rawItem.skipReason === 'string'
+                    ? { skipReason: sanitizeUntrustedSingleLineText(rawItem.skipReason) }
+                    : {}),
+                ...(typeof rawItem.xfailReason === 'string'
+                    ? { xfailReason: sanitizeUntrustedSingleLineText(rawItem.xfailReason) }
+                    : {}),
                 ...(typeof rawItem.xfailStrict === 'boolean' ? { xfailStrict: rawItem.xfailStrict } : {}),
                 ...(callspecId !== undefined ? { callspecId } : {}),
                 ...(exampleParams ? { exampleParams } : {}),
@@ -617,12 +662,12 @@ export function normalizePytestBddCollectionPayload(
     const collectionErrors: PytestBddCollectionError[] = Array.isArray(obj.collectionErrors)
         ? (obj.collectionErrors as PytestBddRawCollectionError[]).map(e =>
               Object.freeze({
-                  nodeid: String(e?.nodeid ?? ''),
-                  ...(e?.location?.path ? { locationPath: String(e.location.path) } : {}),
+                  nodeid: sanitizeUntrustedSingleLineText(e?.nodeid ?? ''),
+                  ...(e?.location?.path ? { locationPath: sanitizeUntrustedSingleLineText(e.location.path) } : {}),
                   ...(typeof e?.location?.line === 'number' ? { locationLine: e.location.line } : {}),
-                  message: redactCommandLogText(String(e?.message ?? 'Collection error')),
+                  message: sanitizeUntrustedSingleLineText(e?.message ?? 'Collection error'),
                   ...(typeof e?.longrepr === 'string' && e.longrepr.trim()
-                      ? { longrepr: redactCommandLogText(e.longrepr) }
+                      ? { longrepr: redactCommandLogText(stripAnsi(e.longrepr)) }
                       : {})
               })
           )
@@ -751,17 +796,37 @@ export async function collectPytestBddScenarios(
             framework: 'pytest-bdd',
             status: 'startup_error',
             ok: false,
-            reasonCode: 'invalid_arguments',
+            reasonCode: 'invalid_cwd',
             spawnedProcess: false,
             message: 'Unable to determine a project root directory for pytest-bdd collection.'
         };
     }
 
+    const isLocalHost = !effectiveUri || effectiveUri.scheme === 'file';
+    const boundaryRootPath =
+        options.workspaceFolder?.uri.scheme === 'file'
+            ? options.workspaceFolder.uri.fsPath
+            : undefined;
+    const cwdCheck = validateExecutionDirectory(cwd, {
+        workspaceRootPath: boundaryRootPath,
+        skipFsChecks: !isLocalHost
+    });
+    if (!cwdCheck.ok) {
+        return {
+            framework: 'pytest-bdd',
+            status: 'startup_error',
+            ok: false,
+            reasonCode: 'invalid_cwd',
+            spawnedProcess: false,
+            message: cwdCheck.message
+        };
+    }
+
     const projectRootCanonicalUri = canonicalizeResourceUri(
-        (options.projectRootUri ?? vscode.Uri.file(path.resolve(cwd))).toString()
+        (options.projectRootUri ?? vscode.Uri.file(path.resolve(cwdCheck.resolvedCwd))).toString()
     );
 
-    // 2. Locate bundled Python collector plugin
+    // 2. Locate bundled Python collector plugin & verify project cwd does not shadow it
     const collectorPath = resolveBundledPytestCollectorPath(options.extensionPath);
     if (!collectorPath) {
         return {
@@ -775,13 +840,48 @@ export async function collectPytestBddScenarios(
     }
     const collectorAssetsDir = path.dirname(collectorPath);
 
-    // 3. Validate collection mode (guard selection-changing flags before spawning)
+    if (isLocalHost) {
+        const shadowCheck = detectWorkspacePluginShadowing(
+            cwdCheck.resolvedCwd,
+            PYTEST_COLLECTOR_PLUGIN_MODULE
+        );
+        if (shadowCheck.shadowed) {
+            return {
+                framework: 'pytest-bdd',
+                status: 'startup_error',
+                ok: false,
+                reasonCode: 'plugin_shadowed',
+                spawnedProcess: false,
+                message: shadowCheck.message
+            };
+        }
+    }
+
+    // 3. Validate configFile containment, collection mode (guard selection-changing flags before spawning),
     //    and build validated pytest argv (strictly isolated from Behave settings)
     const effectiveConfigFile = options.configFile ?? effectiveConfig?.resolvedConfigFile;
+    if (effectiveConfigFile && effectiveConfigFile.trim() && isLocalHost) {
+        const cfgBoundary = boundaryRootPath ?? cwdCheck.resolvedCwd;
+        const cfgCheck = validateWorkspaceScopedFilePath(
+            effectiveConfigFile,
+            cfgBoundary,
+            'pytest configuration file'
+        );
+        if (!cfgCheck.ok) {
+            return {
+                framework: 'pytest-bdd',
+                status: 'startup_error',
+                ok: false,
+                reasonCode: 'invalid_arguments',
+                spawnedProcess: false,
+                message: cfgCheck.message
+            };
+        }
+    }
     const effectiveAdditionalArgs = options.additionalArguments ?? effectiveConfig?.additionalArguments;
     const collectModeEval = evaluatePytestExecutionMode({
         operation: 'collect',
-        cwd,
+        cwd: cwdCheck.resolvedCwd,
         configFile: effectiveConfigFile,
         additionalArguments: effectiveAdditionalArgs,
         env: process.env
@@ -868,11 +968,12 @@ export async function collectPytestBddScenarios(
 
     // 5. Create mode-0600 temp report file and invoke pytest via managed runner
     const tempReport = await createManagedTempFile('gpt-pytest-collect-', '.json');
+    const channelNonce = crypto.randomBytes(12).toString('hex');
     const invocation = buildPythonModuleInvocation({
         interpreter,
         framework: 'pytest-bdd',
         moduleName: 'pytest',
-        projectCwd: cwd,
+        projectCwd: cwdCheck.resolvedCwd,
         moduleArgs: argvResult.args
     });
 
@@ -889,12 +990,14 @@ export async function collectPytestBddScenarios(
         const proc = await runManagedPythonProcess({
             executable: invocation.executable,
             args: invocation.args,
-            cwd,
+            cwd: cwdCheck.resolvedCwd,
             env: {
                 PYTHONDONTWRITEBYTECODE: '1',
                 PYTHONPATH: pythonPath,
-                [PYTEST_COLLECTION_REPORT_ENV]: tempReport.filePath
+                [PYTEST_COLLECTION_REPORT_ENV]: tempReport.filePath,
+                [PYTEST_CHANNEL_NONCE_ENV]: channelNonce
             },
+            envPolicy: { disableBreakpoint: true },
             frameworkLabel: 'pytest-bdd collection',
             source: interpreter.source,
             token: activeToken,
@@ -987,9 +1090,38 @@ export async function collectPytestBddScenarios(
             };
         }
 
-        // Read structured report written by our collector plugin (even on exitCode 2 or 5!)
+        // Read structured report written by our collector plugin (bounded size, even on exitCode 2 or 5!)
         let rawReportText = '';
         try {
+            const reportStat = await fs.promises.lstat(tempReport.filePath);
+            if (reportStat.isSymbolicLink() || !reportStat.isFile()) {
+                return {
+                    framework: 'pytest-bdd',
+                    status: 'protocol_error',
+                    ok: false,
+                    reasonCode: 'report_malformed',
+                    spawnedProcess: true,
+                    interpreterExecutable: interpreter.executable,
+                    interpreterSource: interpreter.source,
+                    exitCode: proc.exitCode,
+                    message: 'Refusing to read pytest-bdd collection report from a non-regular or symlinked file.',
+                    ...(redactedStderr ? { stderr: redactedStderr } : {})
+                };
+            }
+            if (reportStat.size > MAX_COLLECTION_REPORT_BYTES) {
+                return {
+                    framework: 'pytest-bdd',
+                    status: 'protocol_error',
+                    ok: false,
+                    reasonCode: 'report_malformed',
+                    spawnedProcess: true,
+                    interpreterExecutable: interpreter.executable,
+                    interpreterSource: interpreter.source,
+                    exitCode: proc.exitCode,
+                    message: `pytest-bdd collection report exceeded the ${MAX_COLLECTION_REPORT_BYTES}-byte safety limit (${reportStat.size} bytes) and was rejected.`,
+                    ...(redactedStderr ? { stderr: redactedStderr } : {})
+                };
+            }
             rawReportText = await fs.promises.readFile(tempReport.filePath, 'utf8');
         } catch {
             rawReportText = '';
@@ -1075,6 +1207,27 @@ export async function collectPytestBddScenarios(
                 message: `Malformed JSON in pytest-bdd collection report: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
                 ...(redactedStderr ? { stderr: redactedStderr } : {})
             };
+        }
+
+        // Verify per-invocation channel nonce when present (and strictly for real spawns)
+        if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+            const returnedNonce = (parsedJson as Record<string, unknown>).channelNonce;
+            const mustVerifyNonce = !options.spawnFn || returnedNonce !== undefined;
+            if (mustVerifyNonce && returnedNonce !== channelNonce) {
+                return {
+                    framework: 'pytest-bdd',
+                    status: 'protocol_error',
+                    ok: false,
+                    reasonCode: 'report_malformed',
+                    spawnedProcess: true,
+                    interpreterExecutable: interpreter.executable,
+                    interpreterSource: interpreter.source,
+                    exitCode: proc.exitCode,
+                    message:
+                        'pytest-bdd collection report failed channel nonce verification; refusing untrusted report payload.',
+                    ...(redactedStderr ? { stderr: redactedStderr } : {})
+                };
+            }
         }
 
         const normalized = normalizePytestBddCollectionPayload(parsedJson, {

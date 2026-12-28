@@ -10,7 +10,8 @@ import {
     PythonInterpreterResolution,
     redactCommandLogText,
     resolvePythonInterpreter,
-    runManagedPythonProcess
+    runManagedPythonProcess,
+    validateExecutionDirectory
 } from '../pythonRuntime';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import {
@@ -41,6 +42,8 @@ export const PYTEST_BDD_READINESS_MARKER = '__GPT_PYTEST_READINESS__:';
 
 const DEFAULT_READINESS_TIMEOUT_MS = 15_000;
 const MAX_STDERR_SNIPPET_CHARS = 300;
+const MAX_PROBE_STDOUT_CHARS = 128 * 1024;
+const MAX_PROBE_MARKER_LINE_CHARS = 64 * 1024;
 
 export type PytestBddReadinessStatus =
     | 'ready'
@@ -375,15 +378,28 @@ function resolveProbeCwd(
     effectiveConfig: EffectivePytestProjectConfig | undefined
 ): { cwd?: string; error?: string } {
     if (effectiveConfig?.resolvedRootDir) {
-        if (targetUri.scheme === 'file' && !fs.existsSync(effectiveConfig.resolvedRootDir)) {
-            return {
-                error: `Configured gherkinPowerTools.pytest.rootDir ("${effectiveConfig.rootDir}") does not exist on disk.`
-            };
+        if (targetUri.scheme === 'file') {
+            const check = validateExecutionDirectory(effectiveConfig.resolvedRootDir, {
+                workspaceRootPath: workspaceFolder?.uri.scheme === 'file' ? workspaceFolder.uri.fsPath : undefined
+            });
+            if (!check.ok) {
+                return {
+                    error:
+                        check.code === 'cwd_not_found'
+                            ? `Configured gherkinPowerTools.pytest.rootDir ("${effectiveConfig.rootDir}") does not exist on disk.`
+                            : check.message
+                };
+            }
+            return { cwd: check.resolvedCwd };
         }
         return { cwd: effectiveConfig.resolvedRootDir };
     }
     if (workspaceFolder?.uri.scheme === 'file') {
-        return { cwd: workspaceFolder.uri.fsPath };
+        const check = validateExecutionDirectory(workspaceFolder.uri.fsPath);
+        if (!check.ok) {
+            return { error: check.message };
+        }
+        return { cwd: check.resolvedCwd };
     }
     if (targetUri.scheme === 'file') {
         const targetPath = targetUri.fsPath;
@@ -556,6 +572,7 @@ export async function probePytestBddRuntimeReadiness(
         }
 
         let stdout = '';
+        let markerLine = '';
         let stderr = '';
         const diagnostics: ProcessFailureDiagnostic[] = [];
 
@@ -566,6 +583,10 @@ export async function probePytestBddRuntimeReadiness(
             env: {
                 PYTHONDONTWRITEBYTECODE: '1'
             },
+            envPolicy: {
+                scrubPythonPath: true,
+                disableBreakpoint: true
+            },
             frameworkLabel: 'pytest-bdd readiness probe',
             source: interpreter.source,
             token,
@@ -573,7 +594,12 @@ export async function probePytestBddRuntimeReadiness(
             spawnFn: options.spawnFn,
             platform: options.platform,
             onStdoutLine: line => {
-                stdout += line;
+                if (line.includes(PYTEST_BDD_READINESS_MARKER) && line.length <= MAX_PROBE_MARKER_LINE_CHARS) {
+                    markerLine = line;
+                }
+                if (stdout.length < MAX_PROBE_STDOUT_CHARS) {
+                    stdout += line.slice(0, MAX_PROBE_STDOUT_CHARS - stdout.length);
+                }
             },
             onStderrLine: line => {
                 if (stderr.length < MAX_STDERR_SNIPPET_CHARS * 2) {
@@ -680,7 +706,7 @@ export async function probePytestBddRuntimeReadiness(
             });
         }
 
-        const payload = parsePytestBddProbeOutput(stdout);
+        const payload = parsePytestBddProbeOutput(markerLine || stdout);
         if (!payload) {
             return Object.freeze({
                 framework: 'pytest-bdd',

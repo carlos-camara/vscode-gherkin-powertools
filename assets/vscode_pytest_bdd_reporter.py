@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 EVENTS_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_EVENTS"
+CHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"
 SCHEMA_VERSION = 1
 
 MAX_MESSAGE_CHARS = 2000
@@ -279,8 +280,9 @@ def _extract_skip_reason(report: Any) -> Optional[str]:
 
 
 class _GherkinPowerToolsPytestReporter:
-    def __init__(self, events_path: str) -> None:
+    def __init__(self, events_path: str, channel_nonce: Optional[str] = None) -> None:
         self.events_path = events_path
+        self.channel_nonce = channel_nonce
         self.root_path: Optional[str] = None
         self.ini_path: Optional[str] = None
         self.pytest_version: Optional[str] = None
@@ -300,7 +302,13 @@ class _GherkinPowerToolsPytestReporter:
         if self._fh is not None:
             return
         try:
-            self._fh = open(self.events_path, "w", encoding="utf-8")
+            if os.path.islink(self.events_path):
+                raise OSError(
+                    f"Refusing to open pytest events channel through symbolic link: {self.events_path}"
+                )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.events_path, flags, 0o600)
+            self._fh = os.fdopen(fd, "w", encoding="utf-8")
         except Exception as exc:
             sys.stderr.write(
                 f"[Gherkin PowerTools] Failed to open pytest events channel: {exc}\n"
@@ -424,15 +432,15 @@ class _GherkinPowerToolsPytestReporter:
         return modes
 
     def pytest_sessionstart(self, session: Any) -> None:
-        self._emit(
-            "session_start",
-            {
-                "rootPath": self.root_path,
-                "iniPath": self.ini_path,
-                "pytestVersion": self.pytest_version,
-                "pytestBddVersion": self.pytest_bdd_version,
-            },
-        )
+        start_payload: Dict[str, Any] = {
+            "rootPath": self.root_path,
+            "iniPath": self.ini_path,
+            "pytestVersion": self.pytest_version,
+            "pytestBddVersion": self.pytest_bdd_version,
+        }
+        if self.channel_nonce:
+            start_payload["channelNonce"] = self.channel_nonce
+        self._emit("session_start", start_payload)
         if self._runtime_unsupported_modes:
             self._emit(
                 "unsupported_mode",
@@ -761,6 +769,7 @@ def pytest_configure(config: Any) -> None:
     events_path = os.environ.get(EVENTS_ENV_VAR, "").strip()
     if not events_path:
         return
-    plugin = _GherkinPowerToolsPytestReporter(events_path)
+    channel_nonce = os.environ.get(CHANNEL_NONCE_ENV_VAR, "").strip() or None
+    plugin = _GherkinPowerToolsPytestReporter(events_path, channel_nonce=channel_nonce)
     config.pluginmanager.register(plugin, name="gherkin_powertools_pytest_bdd_reporter")
     plugin.pytest_configure(config)
