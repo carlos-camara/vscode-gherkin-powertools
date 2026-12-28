@@ -15,7 +15,7 @@ import {
 } from '../../frameworks/pytestBddWorkspaceAnalytics';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-const CLI_ENTRY = path.join(REPO_ROOT, 'dist-cli', 'cli.js');
+const CLI_ENTRY = path.join(REPO_ROOT, 'dist', 'cli.js');
 const PYTHON_BDD_FIXTURES_ROOT = path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'python-bdd');
 
 function runCli(args: readonly string[], cwd: string): { status: number | null; stdout: string; stderr: string } {
