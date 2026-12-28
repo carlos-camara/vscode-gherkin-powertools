@@ -39,6 +39,9 @@ export interface ExecutionScenarioDescriptor {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    runtimeNodeId?: string;
+    customParameterId?: string;
+    bindingName?: string;
     executionIdentity?: HistoricalExecutionIdentitySnapshot;
 }
 

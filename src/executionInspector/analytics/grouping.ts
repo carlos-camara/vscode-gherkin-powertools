@@ -573,8 +573,8 @@ function buildScenarioOutlineResultsFromRows(
                 ? sc.exampleValues!.map((_, idx) => `Column ${idx + 1}`)
                 : ['Example']);
         const rawValues = hasStructuredVals
-            ? [...sc.exampleValues!]
-            : [fallbackText || 'Unknown'];
+            ? sc.exampleValues!.map(v => redactSensitiveFailureText(String(v ?? '')))
+            : [fallbackText ? redactSensitiveFailureText(fallbackText) : 'Unknown'];
 
         let block = blocksByKey.get(groupKey);
         if (!block) {
@@ -647,7 +647,7 @@ function buildScenarioOutlineResultsFromRows(
                 durationMs: sanitizeDurationMs(sc.durationMs),
                 columns: [...rawColumns],
                 values: [...rawValues],
-                exampleLabel: sc.exampleLabel,
+                exampleLabel: sc.exampleLabel ? redactSensitiveFailureText(sc.exampleLabel) : undefined,
                 tags: sc.tags ? [...sc.tags] : undefined,
                 isSelected: sc.id === selected.id,
                 canNavigate,
@@ -655,7 +655,12 @@ function buildScenarioOutlineResultsFromRows(
                 canDebug,
                 sourceFreshness,
                 isStaleNavigation,
-                hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex)
+                hasMissingMetadata: missingRowValues || (!hasGroupName && !hasGroupIndex),
+                ...(sc.runtimeNodeId ? { runtimeNodeId: sc.runtimeNodeId } : {}),
+                ...(sc.customParameterId ? { customParameterId: sc.customParameterId } : {}),
+                ...(sc.bindingName ? { bindingName: sc.bindingName } : {}),
+                ...(sc.outcomeAnnotation ? { outcomeAnnotation: sc.outcomeAnnotation } : {}),
+                ...(sc.failureOrigin ? { failureOrigin: sc.failureOrigin } : {})
             }
         });
     }
@@ -707,12 +712,29 @@ function buildScenarioOutlineResultsFromRows(
             };
         });
 
+    const distinctSourceRows = new Set<string>();
+    const distinctBindings = new Set<string>();
+    for (const blk of sortedBlocks) {
+        for (const r of blk.rows) {
+            distinctSourceRows.add(`${blk.groupKey}::${r.rowIndex}::${r.line ?? 'na'}`);
+            if (r.bindingName) {
+                distinctBindings.add(r.bindingName);
+            }
+        }
+    }
+    const distinctSourceRowCount = distinctSourceRows.size;
+    const hasMultipleInvocationsPerRow = matchingRows.length > distinctSourceRowCount;
+    const hasMultipleBindings = distinctBindings.size > 1;
+
     return {
         outlineScenarioId: selected.scenarioId || selected.id,
         outlineName: selected.scenarioName || 'Unknown Scenario',
         featureName: selected.featureName || 'Unknown Feature',
         featureUri: selected.featureUri,
         totalRows: matchingRows.length,
+        ...(distinctSourceRowCount > 0 ? { distinctSourceRowCount } : {}),
+        ...(hasMultipleInvocationsPerRow ? { hasMultipleInvocationsPerRow: true } : {}),
+        ...(hasMultipleBindings ? { hasMultipleBindings: true } : {}),
         isPartialSelection: run.selection?.kind === 'partial',
         blocks: sortedBlocks
     };

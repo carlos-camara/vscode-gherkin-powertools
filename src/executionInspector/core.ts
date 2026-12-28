@@ -128,6 +128,12 @@ export interface ScenarioExecution {
     isOutlineExample: boolean;
     tags?: string[];
     line?: number;
+    /** Optional runtime runner nodeid (e.g. pytest `tests/t.py::test_fn[custom-id]`). */
+    runtimeNodeId?: string;
+    /** Optional custom parameter ID (e.g. pytest `callspec.id`). */
+    customParameterId?: string;
+    /** Optional binding identifier (e.g. `test_orders.py::test_place_order`) distinguishing multiple bindings per row. */
+    bindingName?: string;
     /** Deeply frozen normalized identity metadata separating scenario, block/row, binding, nodeid, logical case, and attempt. */
     readonly executionIdentity?: HistoricalExecutionIdentitySnapshot;
     status: ExecutionStatus;
@@ -546,6 +552,16 @@ export interface ScenarioOutlineRowResult {
     hasMissingMetadata: boolean;
     /** Optional 0-based column indices in `columns` whose values were missing from row metadata. */
     missingColumnIndices?: number[];
+    /** Optional runtime runner nodeid (e.g. pytest `tests/t.py::test_fn[custom-id]`). */
+    runtimeNodeId?: string;
+    /** Optional custom parameter ID (e.g. pytest `callspec.id`). */
+    customParameterId?: string;
+    /** Optional binding label distinguishing multiple Python bindings for the same Examples row. */
+    bindingName?: string;
+    /** Optional framework-normalized outcome annotation (e.g. `xfail`, `xpass`, `strict_xpass`). */
+    outcomeAnnotation?: ExecutionOutcomeAnnotation;
+    /** Optional failure phase/origin (e.g. `setup`, `teardown`, `scenario_body`, `step`). */
+    failureOrigin?: ExecutionFailureOrigin;
 }
 
 export const OUTLINE_SMALL_SAMPLE_THRESHOLD = 3;
@@ -641,6 +657,12 @@ export interface ScenarioOutlineResultsView {
     featureName: string;
     featureUri?: string;
     totalRows: number;
+    /** Count of distinct Gherkin Examples source rows represented (may be less than `totalRows` when fixtures or multiple bindings multiply invocations). */
+    distinctSourceRowCount?: number;
+    /** True when at least one Examples row produced multiple runtime invocations (e.g. parametrized fixture or duplicate bindings). */
+    hasMultipleInvocationsPerRow?: boolean;
+    /** True when multiple distinct code bindings executed rows of this Scenario Outline. */
+    hasMultipleBindings?: boolean;
     isPartialSelection: boolean;
     blocks: ScenarioOutlineExamplesBlockResult[];
 }
@@ -750,6 +772,9 @@ export type NormalizedExecutionEvent =
               isOutlineExample: boolean;
               tags?: string[];
               line?: number;
+              runtimeNodeId?: string;
+              customParameterId?: string;
+              bindingName?: string;
               executionIdentity?: HistoricalExecutionIdentitySnapshot;
           };
       }
@@ -777,6 +802,9 @@ export type NormalizedExecutionEvent =
           isOutlineExample?: boolean;
           tags?: string[];
           line?: number;
+          runtimeNodeId?: string;
+          customParameterId?: string;
+          bindingName?: string;
           executionIdentity?: HistoricalExecutionIdentitySnapshot;
           timestamp?: number;
       }
@@ -1444,6 +1472,35 @@ export function extractExceptionType(errorText: string): string | undefined {
  * - Gherkin/Behave parser errors (`Failed to parse "<path>"` + `at line N`, or `at <path>.feature:N`)
  * - JS/TS/JVM `at ... (path:line:col)`
  */
+/**
+ * Extracts compact display metadata (`bindingName` and bracketed `customParameterId`)
+ * from a pytest runtime `nodeid` without guessing across display names.
+ */
+export function extractPytestNodeIdDisplayMeta(
+    nodeid: string | undefined
+): { readonly bindingName?: string; readonly customParameterId?: string } {
+    if (!nodeid) {
+        return {};
+    }
+    const trimmed = nodeid.trim();
+    if (!trimmed) {
+        return {};
+    }
+    const bracketStart = trimmed.indexOf('[');
+    const hasBracket = bracketStart > 0 && trimmed.endsWith(']');
+    const basePart = hasBracket ? trimmed.slice(0, bracketStart) : trimmed;
+    const customParameterId = hasBracket ? trimmed.slice(bracketStart + 1, -1).trim() || undefined : undefined;
+    const parts = basePart.split('::').filter(Boolean);
+    const bindingName =
+        parts.length >= 2
+            ? `${parts[0].split(/[\\/]/).pop() || parts[0]}::${parts.slice(1).join('::')}`
+            : parts[0];
+    return {
+        ...(bindingName ? { bindingName } : {}),
+        ...(customParameterId ? { customParameterId } : {})
+    };
+}
+
 export function extractStackTraceLocations(stackTrace: string): Array<{ filePath: string; line: number; rawLine: string }> {
     const locations: Array<{ filePath: string; line: number; rawLine: string }> = [];
     if (!stackTrace) {

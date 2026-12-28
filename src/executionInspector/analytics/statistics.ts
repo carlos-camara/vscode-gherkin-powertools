@@ -99,14 +99,17 @@ export function getExecutableLeafScenarios(run: Pick<ExecutionRun, 'scenarios'> 
         if (sc.id && seenIds.has(sc.id)) {
             continue;
         }
-        if (sc.testItemId && seenTestItemIds.has(sc.testItemId)) {
+        const testItemDedupKey = sc.testItemId
+            ? (sc.runtimeNodeId ? `${sc.testItemId}::node:${sc.runtimeNodeId}` : sc.testItemId)
+            : undefined;
+        if (testItemDedupKey && seenTestItemIds.has(testItemDedupKey)) {
             continue;
         }
         if (sc.id) {
             seenIds.add(sc.id);
         }
-        if (sc.testItemId) {
-            seenTestItemIds.add(sc.testItemId);
+        if (testItemDedupKey) {
+            seenTestItemIds.add(testItemDedupKey);
         }
         leaves.push(sc);
     }

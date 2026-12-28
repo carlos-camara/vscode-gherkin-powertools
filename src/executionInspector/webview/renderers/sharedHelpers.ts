@@ -1247,9 +1247,10 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     }
                     const cellsHtml = block.columns.map((_, colIdx) => {
                         const rawVal = row.values[colIdx] !== undefined ? String(row.values[colIdx]) : '';
-                        const displayVal = formatBoundedCellText(rawVal, maxCellChars);
-                        const titleVal = formatBoundedTooltip(rawVal);
-                        return '<td><span class="outline-cell-val" title="' + escAttr(titleVal) + '">' + esc(displayVal) + '</span></td>';
+                        const isEmptyCell = rawVal === '' && !(row.missingColumnIndices && row.missingColumnIndices.includes(colIdx));
+                        const displayVal = isEmptyCell ? '(empty)' : formatBoundedCellText(rawVal, maxCellChars);
+                        const titleVal = isEmptyCell ? 'Empty cell value' : formatBoundedTooltip(rawVal);
+                        return '<td><span class="outline-cell-val"' + (isEmptyCell ? ' style="color:var(--ei-muted);font-style:italic;"' : '') + ' title="' + escAttr(titleVal) + '">' + esc(displayVal) + '</span></td>';
                     }).join('');
                     const safeRowLine = safeLine(row.line, 1);
                     const rowCanNav = Boolean(row.canNavigate && hasSafeFeatureUri);
@@ -1282,12 +1283,24 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     const durTitleAttr = isSlowRow && outlineMedianDurMs !== null
                         ? (' title="' + escAttr('Slower than outline median (' + fmtMs(outlineMedianDurMs) + ')') + '"')
                         : '';
+                    const rowAnnLabel = outcomeAnnotationLabel(row.outcomeAnnotation);
+                    const rowVariantBadge = row.customParameterId
+                        ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="' + escAttr(row.runtimeNodeId || row.customParameterId) + '">[' + esc(formatBoundedCellText(row.customParameterId, 24)) + ']</span>'
+                        : (row.bindingName && view.hasMultipleBindings
+                            ? '<span class="meta-pill" style="padding:0 5px;font-size:9.5px;margin-left:4px;" title="' + escAttr(row.runtimeNodeId || row.bindingName) + '">' + esc(formatBoundedCellText(row.bindingName, 24)) + '</span>'
+                            : '');
+                    const rowBindingSub = (row.customParameterId && row.bindingName && view.hasMultipleBindings)
+                        ? '<div style="font-size:10px;color:var(--ei-muted);margin-top:2px;">' + esc(formatBoundedCellText(row.bindingName, 32)) + '</div>'
+                        : '';
                     return '<tr class="outline-row' + (isSel ? ' selected' : '') + (rowFailed ? ' is-failed' : '') + '" role="row" tabindex="' + (isTabStop ? '0' : '-1') + '" ' +
                         'data-action="open-timeline-scenario" data-outline-nav-row="1" data-row-key="' + escAttr(entry.rowKey) + '" ' +
                         'data-scenario-id="' + escAttr(row.scenarioId) + '" data-outline-index="' + filteredIndex + '" ' +
                         'aria-rowindex="' + (filteredIndex + 2) + '" aria-selected="' + (isSel ? 'true' : 'false') + '">' +
-                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="Inspect step timeline for row #' + (entry.rowIdx + 1) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button></td>' +
-                        '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span></td>' +
+                        '<td><button type="button" class="outline-row-idx-btn" data-action="open-timeline-scenario" data-scenario-id="' + escAttr(row.scenarioId) + '" title="' + escAttr('Inspect step timeline for row #' + (entry.rowIdx + 1) + (row.runtimeNodeId ? ' (' + row.runtimeNodeId + ')' : '')) + '">#' + (entry.rowIdx + 1) + (typeof row.line === 'number' && Number.isFinite(row.line) && row.line > 0 ? ' · L' + safeRowLine : '') + '</button>' + rowBindingSub + '</td>' +
+                        '<td><span class="meta-pill status-' + safeCssToken(row.status) + '" style="padding:1px 7px;font-size:11px;">' + statusSymbol(row.status) + ' ' + esc(statusLabel(row.status)) + '</span>' +
+                            (rowAnnLabel ? ' <span class="meta-pill" style="padding:0 5px;font-size:9.5px;">' + esc(rowAnnLabel) + '</span>' : '') +
+                            rowVariantBadge +
+                        '</td>' +
                         cellsHtml +
                         '<td class="outline-dur' + (isSlowRow ? ' is-slow' : '') + '"' + durTitleAttr + '>' + esc(fmtPerfMs(row.durationMs)) + '</td>' +
                         '<td class="outline-actions-cell"><div class="outline-row-actions">' +
