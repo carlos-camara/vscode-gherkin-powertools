@@ -113,6 +113,9 @@ export function getOutputAndEventsScript(): string {
         if (sc && step && !step.implementationLocation && step.text && !step.isHook) {
             const key = run.id + '::' + sc.id + '::' + step.id;
             if (requestedStepImpls.has(key)) { return; }
+            if (requestedStepImpls.size >= 1000) {
+                requestedStepImpls.clear();
+            }
             requestedStepImpls.add(key);
             postToHost({
                 type: 'resolveStepImpl',
@@ -1507,6 +1510,8 @@ export function getOutputAndEventsScript(): string {
             snapshot = msg.payload;
             const nextRunId = snapshot && snapshot.selectedRun ? snapshot.selectedRun.id : null;
             if (prevRunId !== nextRunId) {
+                requestedStepImpls.clear();
+                outlineParamBucketValues = [];
                 const syncedUi = snapshot && snapshot.uiState ? snapshot.uiState : null;
                 ui.selectedStepId = (snapshot.selection && snapshot.selection.stepId)
                     || (syncedUi && syncedUi.selectedStepId)

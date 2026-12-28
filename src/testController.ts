@@ -483,6 +483,8 @@ export class GherkinTestController {
         stepDurationsByUri: number;
         activeStepByUri: number;
         exampleMetaById: number;
+        testItemFrameworkMetaById: number;
+        pytestBddCollectionReportsByRoot: number;
         runOriginItems: number;
         activeCancellationSources: number;
         disposed: boolean;
@@ -497,6 +499,8 @@ export class GherkinTestController {
             stepDurationsByUri: this.stepDurationsByUri.size,
             activeStepByUri: this.activeStepByUri.size,
             exampleMetaById: this.exampleMetaById.size,
+            testItemFrameworkMetaById: this.testItemFrameworkMetaById.size,
+            pytestBddCollectionReportsByRoot: this.pytestBddCollectionReportsByRoot.size,
             runOriginItems: this.runOriginItems.size,
             activeCancellationSources: this.activeCancellationSources.size,
             disposed: this.disposed
@@ -2740,29 +2744,31 @@ export class GherkinTestController {
                             const debugProjectRootUri = debugItemMeta?.projectRootCanonicalUri
                                 ? vscode.Uri.parse(debugItemMeta.projectRootCanonicalUri)
                                 : undefined;
-                            const findDebugLeafByNodeId = (
-                                rootNode: vscode.TestItem,
-                                runtimeNodeId: string
-                            ): vscode.TestItem | undefined => {
-                                const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
-                                if (
-                                    isExecutableLeafTestItem(rootNode) &&
-                                    nodeMeta?.collectedNodeIds.includes(runtimeNodeId)
-                                ) {
-                                    return rootNode;
-                                }
-                                for (const [, child] of rootNode.children) {
-                                    const found = findDebugLeafByNodeId(child, runtimeNodeId);
-                                    if (found) {
-                                        return found;
+                            // Pre-index executable leaves once for O(1) nodeid lookup (avoiding O(N^2) on 1,000+ outline rows)
+                            const debugLeafByNodeId = new Map<string, vscode.TestItem>();
+                            const indexDebugLeaves = (rootNode: vscode.TestItem) => {
+                                if (isExecutableLeafTestItem(rootNode)) {
+                                    const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
+                                    if (nodeMeta) {
+                                        for (const nid of nodeMeta.collectedNodeIds) {
+                                            if (!debugLeafByNodeId.has(nid)) {
+                                                debugLeafByNodeId.set(nid, rootNode);
+                                            }
+                                        }
                                     }
+                                    return;
                                 }
-                                return undefined;
+                                rootNode.children.forEach(child => {
+                                    if (!child.id.includes('#error:')) {
+                                        indexDebugLeaves(child);
+                                    }
+                                });
                             };
+                            indexDebugLeaves(item);
                             const resolveDebugDescriptorForNodeId = (
                                 runtimeNodeId: string
                             ): ExecutionScenarioDescriptor | undefined => {
-                                const matched = findDebugLeafByNodeId(item, runtimeNodeId);
+                                const matched = debugLeafByNodeId.get(runtimeNodeId);
                                 if (!matched) {
                                     return undefined;
                                 }
@@ -2791,9 +2797,26 @@ export class GherkinTestController {
                                     token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
                                     resolveNodeId: resolveDebugDescriptorForNodeId,
+                                    onActiveOverheadBytes: (bytes) => {
+                                        if (store && runId) {
+                                            store.updateActiveEventOverhead(runId, bytes);
+                                        }
+                                    },
                                     onOutput: (text) => {
                                         if (store && runId) {
                                             store.applyEvent({ type: 'output_appended', runId, text });
+                                        }
+                                    },
+                                    onEventBatch: (events) => {
+                                        for (const nEvent of events) {
+                                            if (nEvent.type === 'step_started' && typeof nEvent.location?.line === 'number') {
+                                                this.setActiveStepDecoration(debugUri, nEvent.location.line, invocationRunId);
+                                            } else if (nEvent.type === 'step_finished' || nEvent.type === 'scenario_finished') {
+                                                this.clearActiveStepDecoration(debugUri, invocationRunId);
+                                            }
+                                        }
+                                        if (store) {
+                                            store.applyEventBatch(events);
                                         }
                                     },
                                     onEvent: (nEvent: NormalizedExecutionEvent) => {
@@ -2820,6 +2843,10 @@ export class GherkinTestController {
                                 const errMsg = err instanceof Error ? err.message : String(err);
                                 featureProcessErrors.push(`${adapter.displayName} debug error: ${errMsg}`);
                             } finally {
+                                debugLeafByNodeId.clear();
+                                if (store && runId) {
+                                    store.updateActiveEventOverhead(runId, 0);
+                                }
                                 this.clearActiveStepDecoration(debugUri, invocationRunId);
                             }
                         } else if (run) {
@@ -2830,7 +2857,26 @@ export class GherkinTestController {
                                 store.applyEvent({ type: 'output_appended', runId, text: headerText });
                             }
 
+                            const MAX_CAPTURED_FALLBACK_OUTPUT_CHARS = 32 * 1024;
+                            const MAX_ITEM_DIAGNOSTICS = 100;
                             let capturedOutput = '';
+                            let capturedOutputTruncated = false;
+                            const appendCapturedOutput = (chunk: string) => {
+                                if (!chunk || capturedOutputTruncated) {
+                                    return;
+                                }
+                                const remaining = MAX_CAPTURED_FALLBACK_OUTPUT_CHARS - capturedOutput.length;
+                                if (remaining <= 0) {
+                                    capturedOutputTruncated = true;
+                                    return;
+                                }
+                                if (chunk.length <= remaining) {
+                                    capturedOutput += chunk;
+                                } else {
+                                    capturedOutput += chunk.slice(0, remaining) + '\n… [diagnostic output truncated]';
+                                    capturedOutputTruncated = true;
+                                }
+                            };
                             let activeScenarioId: string | undefined;
                             let currentScenarioItem: vscode.TestItem | undefined;
                             let currentScenarioFailed = false;
@@ -2842,6 +2888,35 @@ export class GherkinTestController {
                             let itemEventsReceived = 0;
                             let itemReportedFailure = false;
                             let adapterResult: ExecutionTargetResult = { exitCode: null, executionEventsEmitted: 0 };
+
+                            // Pre-index executable leaves once per target item so 1,000+ outline rows resolve in O(1)
+                            const leafByIdIndex = new Map<string, vscode.TestItem>();
+                            const leafByLineIndex = new Map<number, vscode.TestItem>();
+                            const leafByNodeIdIndex = new Map<string, vscode.TestItem>();
+                            const indexRunLeaves = (rootNode: vscode.TestItem) => {
+                                if (isExecutableLeafTestItem(rootNode)) {
+                                    leafByIdIndex.set(rootNode.id, rootNode);
+                                    const nodeLine = extractLineFromId(rootNode.id);
+                                    if (nodeLine !== undefined && !leafByLineIndex.has(nodeLine)) {
+                                        leafByLineIndex.set(nodeLine, rootNode);
+                                    }
+                                    const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
+                                    if (nodeMeta) {
+                                        for (const nid of nodeMeta.collectedNodeIds) {
+                                            if (!leafByNodeIdIndex.has(nid)) {
+                                                leafByNodeIdIndex.set(nid, rootNode);
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                rootNode.children.forEach(child => {
+                                    if (!child.id.includes('#error:')) {
+                                        indexRunLeaves(child);
+                                    }
+                                });
+                            };
+                            indexRunLeaves(item);
 
                             const resolveNativeItemForScenario = (
                                 scenarioId: string,
@@ -2861,14 +2936,14 @@ export class GherkinTestController {
                                     return currentScenarioItem;
                                 }
                                 if (testItemId) {
-                                    const byTestId = findItemByIdRecursive(item, testItemId);
+                                    const byTestId = leafByIdIndex.get(testItemId) ?? findItemByIdRecursive(item, testItemId);
                                     if (byTestId) return byTestId;
                                 }
-                                const byScenarioId = findItemByIdRecursive(item, baseScenarioId);
+                                const byScenarioId = leafByIdIndex.get(baseScenarioId) ?? findItemByIdRecursive(item, baseScenarioId);
                                 if (byScenarioId) return byScenarioId;
                                 const lineFromId = evLine ?? extractLineFromId(baseScenarioId);
                                 if (lineFromId !== undefined) {
-                                    const byLine = findItemByLine(item, lineFromId);
+                                    const byLine = leafByLineIndex.get(lineFromId) ?? findItemByLine(item, lineFromId);
                                     if (byLine) return byLine;
                                 }
                                 if (evName) {
@@ -2877,12 +2952,9 @@ export class GherkinTestController {
                                 return undefined;
                             };
 
-                            const handleNormalizedEvent = (nEvent: NormalizedExecutionEvent) => {
+                            const processNormalizedEventForNative = (nEvent: NormalizedExecutionEvent) => {
                                 if (nEvent.type !== 'run_metadata_updated' && nEvent.type !== 'output_appended') {
                                     itemEventsReceived++;
-                                }
-                                if (store) {
-                                    store.applyEvent(nEvent);
                                 }
 
                                 // Never mutate native TestRun after cancellation or terminal finalization
@@ -2891,7 +2963,7 @@ export class GherkinTestController {
                                 }
 
                                 if (nEvent.type === 'output_appended') {
-                                    capturedOutput += nEvent.text;
+                                    appendCapturedOutput(nEvent.text);
                                     if (!nativeRunEnded) {
                                         run.appendOutput(nEvent.text, undefined, currentScenarioItem || item);
                                     }
@@ -3083,30 +3155,30 @@ export class GherkinTestController {
                                 }
                             };
 
-                            const itemFwMeta = this.getTestItemFrameworkMetadata(item);
-                            const findLeafByCollectedNodeId = (
-                                rootNode: vscode.TestItem,
-                                runtimeNodeId: string
-                            ): vscode.TestItem | undefined => {
-                                const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
-                                if (
-                                    isExecutableLeafTestItem(rootNode) &&
-                                    nodeMeta?.collectedNodeIds.includes(runtimeNodeId)
-                                ) {
-                                    return rootNode;
+                            const handleNormalizedEvent = (nEvent: NormalizedExecutionEvent) => {
+                                if (store) {
+                                    store.applyEvent(nEvent);
                                 }
-                                for (const [, child] of rootNode.children) {
-                                    const found = findLeafByCollectedNodeId(child, runtimeNodeId);
-                                    if (found) {
-                                        return found;
-                                    }
-                                }
-                                return undefined;
+                                processNormalizedEventForNative(nEvent);
                             };
+
+                            const handleNormalizedEventBatch = (events: readonly NormalizedExecutionEvent[]) => {
+                                if (events.length === 0) {
+                                    return;
+                                }
+                                if (store) {
+                                    store.applyEventBatch(events);
+                                }
+                                for (const nEvent of events) {
+                                    processNormalizedEventForNative(nEvent);
+                                }
+                            };
+
+                            const itemFwMeta = this.getTestItemFrameworkMetadata(item);
                             const resolveDescriptorForNodeId = (
                                 runtimeNodeId: string
                             ): ExecutionScenarioDescriptor | undefined => {
-                                const matched = findLeafByCollectedNodeId(item, runtimeNodeId);
+                                const matched = leafByNodeIdIndex.get(runtimeNodeId);
                                 if (!matched) {
                                     return undefined;
                                 }
@@ -3144,8 +3216,13 @@ export class GherkinTestController {
                                     token: batchToken,
                                     resolveScenario: resolveDescriptorForEvent,
                                     resolveNodeId: resolveDescriptorForNodeId,
+                                    onActiveOverheadBytes: (bytes) => {
+                                        if (store && runId) {
+                                            store.updateActiveEventOverhead(runId, bytes);
+                                        }
+                                    },
                                     onOutput: (text) => {
-                                        capturedOutput += text;
+                                        appendCapturedOutput(text);
                                         if (!runFinalized && !nativeRunEnded) {
                                             run.appendOutput(text, undefined, currentScenarioItem || item);
                                         }
@@ -3158,9 +3235,12 @@ export class GherkinTestController {
                                             });
                                         }
                                     },
+                                    onEventBatch: handleNormalizedEventBatch,
                                     onEvent: handleNormalizedEvent,
                                     onDiagnostic: (diag) => {
-                                        itemDiagnostics.push(diag);
+                                        if (itemDiagnostics.length < MAX_ITEM_DIAGNOSTICS) {
+                                            itemDiagnostics.push(diag);
+                                        }
                                     },
                                     onContextSnapshot: (scenarioId, snapshot) => {
                                         if (batchToken.isCancellationRequested || runFinalized || nativeRunEnded) {
@@ -3190,6 +3270,12 @@ export class GherkinTestController {
                                 });
                                 adapterResult = { exitCode: null, executionEventsEmitted: itemEventsReceived };
                             } finally {
+                                leafByIdIndex.clear();
+                                leafByLineIndex.clear();
+                                leafByNodeIdIndex.clear();
+                                if (store && runId) {
+                                    store.updateActiveEventOverhead(runId, 0);
+                                }
                                 if (itemReservation) {
                                     itemReservation.release();
                                     itemReservations.delete(item);

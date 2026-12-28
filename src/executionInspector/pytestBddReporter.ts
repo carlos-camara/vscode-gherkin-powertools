@@ -53,6 +53,8 @@ const MAX_LABEL_CHARS = 500;
 const MAX_TAGS_PER_SCENARIO = 100;
 const MAX_COLLECTION_ERRORS = 200;
 const MAX_DESELECTED_TRACKED = 5000;
+export const DEFAULT_MAX_STEP_EVENTS_PER_SCENARIO = 256;
+export const DEFAULT_MAX_ORDINARY_NODEIDS_TRACKED = 5000;
 const MAX_SOURCE_URI_CHARS = 2048;
 const ALLOWED_SOURCE_URI_SCHEMES = new Set(['file:', 'untitled:', 'vscode-remote:', 'vscode-vfs:']);
 const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
@@ -94,7 +96,8 @@ export type PytestBddStreamDiagnosticCode =
     | 'oversized_event'
     | 'truncated_trailing_line'
     | 'channel_nonce_mismatch'
-    | 'invalid_nodeid';
+    | 'invalid_nodeid'
+    | 'backpressure_applied';
 
 export interface PytestBddStreamDiagnostic {
     readonly code: PytestBddStreamDiagnosticCode;
@@ -144,6 +147,20 @@ export interface PytestBddNormalizerOptions {
     readonly expectedCaseCount?: number;
     /** Optional per-invocation nonce; when supplied, `session_start.data.channelNonce` must match. */
     readonly expectedChannelNonce?: string;
+    /** Maximum non-failing step lifecycle events emitted per scenario before shedding intermediate noise (default: 256). */
+    readonly maxStepEventsPerScenario?: number;
+    /** Maximum distinct ordinary pytest nodeids kept in the dedup set while still counting exact totals (default: 5,000). */
+    readonly maxOrdinaryTrackedIds?: number;
+}
+
+export interface PytestBddNormalizerRetentionMetrics {
+    readonly activeTrackers: number;
+    readonly finalizedTrackers: number;
+    readonly ordinaryTrackedIds: number;
+    readonly ordinaryItemCount: number;
+    readonly backpressureDroppedEvents: number;
+    readonly estimatedActiveBytes: number;
+    readonly disposed: boolean;
 }
 
 export interface PytestBddNormalizedSessionSummary {
@@ -154,6 +171,7 @@ export interface PytestBddNormalizedSessionSummary {
     readonly channelNonceValid: boolean;
     readonly totalRawEvents: number;
     readonly malformedEventCount: number;
+    readonly backpressureDroppedEvents: number;
     readonly streamDiagnostics: readonly PytestBddStreamDiagnostic[];
     readonly bddCaseCount: number;
     readonly ordinaryItemCount: number;
@@ -477,7 +495,7 @@ function toSafeSourceUri(rawPathOrUri: string | undefined): string | undefined {
 interface NodeCaseTracker {
     readonly nodeid: string;
     readonly scenarioId: string;
-    readonly resolved?: PytestBddResolvedScenarioTarget;
+    resolved?: PytestBddResolvedScenarioTarget;
     started: boolean;
     finalized: boolean;
     featurePath?: string;
@@ -489,6 +507,8 @@ interface NodeCaseTracker {
     reports: PytestPhaseReport[];
     hasBddHookActivity: boolean;
     hadStepFailure: boolean;
+    stepEventsEmitted: number;
+    stepBackpressureWarned: boolean;
 }
 
 /**
@@ -502,6 +522,8 @@ export class PytestBddEventNormalizer {
     private readonly includeOrdinaryPytestItems: boolean;
     private readonly expectedCaseCount: number;
     private readonly expectedChannelNonce?: string;
+    private readonly maxStepEventsPerScenario: number;
+    private readonly maxOrdinaryTrackedIds: number;
 
     private readonly parser = new PytestBddEventStreamParser();
     private readonly normalizerDiagnostics: PytestBddStreamDiagnostic[] = [];
@@ -520,6 +542,9 @@ export class PytestBddEventNormalizer {
     private channelNonceValid = true;
     private totalRawEvents = 0;
     private deselectedOrdinaryCount = 0;
+    private ordinaryOverflowCount = 0;
+    private backpressureDroppedEvents = 0;
+    private disposed = false;
 
     constructor(options: PytestBddNormalizerOptions) {
         this.runId = options.runId;
@@ -527,6 +552,51 @@ export class PytestBddEventNormalizer {
         this.includeOrdinaryPytestItems = Boolean(options.includeOrdinaryPytestItems);
         this.expectedCaseCount = options.expectedCaseCount ?? 0;
         this.expectedChannelNonce = options.expectedChannelNonce;
+        this.maxStepEventsPerScenario = Math.max(
+            4,
+            options.maxStepEventsPerScenario ?? DEFAULT_MAX_STEP_EVENTS_PER_SCENARIO
+        );
+        this.maxOrdinaryTrackedIds = Math.max(
+            16,
+            options.maxOrdinaryTrackedIds ?? DEFAULT_MAX_ORDINARY_NODEIDS_TRACKED
+        );
+    }
+
+    public getRetentionMetrics(): PytestBddNormalizerRetentionMetrics {
+        let activeTrackers = 0;
+        let finalizedTrackers = 0;
+        let estimatedActiveBytes = this.normalizerDiagnostics.length * 160 + this.collectionErrors.length * 384;
+        for (const tracker of this.trackers.values()) {
+            if (tracker.finalized) {
+                finalizedTrackers++;
+                estimatedActiveBytes += 96 + tracker.nodeid.length * 2;
+            } else {
+                activeTrackers++;
+                estimatedActiveBytes += 384 + tracker.nodeid.length * 2 + tracker.reports.length * 256;
+            }
+        }
+        estimatedActiveBytes += this.ordinaryNodeIds.size * 96 + this.deselectedBddNodeIds.size * 96;
+        return Object.freeze({
+            activeTrackers,
+            finalizedTrackers,
+            ordinaryTrackedIds: this.ordinaryNodeIds.size,
+            ordinaryItemCount: this.ordinaryNodeIds.size + this.ordinaryOverflowCount,
+            backpressureDroppedEvents: this.backpressureDroppedEvents,
+            estimatedActiveBytes,
+            disposed: this.disposed
+        });
+    }
+
+    public dispose(): void {
+        this.disposed = true;
+        this.trackers.clear();
+        this.finalizedOutcomes.clear();
+        this.collectionErrors.length = 0;
+        this.runtimeUnsupportedModes.length = 0;
+        this.ordinaryNodeIds.clear();
+        this.deselectedBddNodeIds.clear();
+        this.normalizerDiagnostics.length = 0;
+        this.parser.flush();
     }
 
     private recordNormalizerDiagnostic(code: PytestBddStreamDiagnosticCode, seq: number, message: string): void {
@@ -698,6 +768,19 @@ export class PytestBddEventNormalizer {
             const tracker = this.getOrCreateTracker(nodeid);
             tracker.hasBddHookActivity = true;
             out.push(...this.ensureScenarioStarted(tracker, ts));
+            if (tracker.stepEventsEmitted >= this.maxStepEventsPerScenario) {
+                this.backpressureDroppedEvents++;
+                if (!tracker.stepBackpressureWarned) {
+                    tracker.stepBackpressureWarned = true;
+                    this.recordNormalizerDiagnostic(
+                        'backpressure_applied',
+                        envelope.seq,
+                        `Step event cap (${this.maxStepEventsPerScenario}) reached for '${nodeid}'; shedding intermediate non-failing step progress while preserving failures and terminal outcomes.`
+                    );
+                }
+                return out;
+            }
+            tracker.stepEventsEmitted++;
             const stepIndex = typeof data.stepIndex === 'number' && Number.isFinite(data.stepIndex) && data.stepIndex >= 0 ? Math.floor(data.stepIndex) : 0;
             const stepText = sanitizeUntrustedTextField(data.stepText, MAX_STEP_TEXT_CHARS);
             const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
@@ -764,8 +847,23 @@ export class PytestBddEventNormalizer {
                   : rawStatus === 'skipped'
                     ? 'skipped'
                     : 'failed';
-            if (status === 'failed' || status === 'errored') {
+            const isFailingStep = status === 'failed' || status === 'errored';
+            if (isFailingStep) {
                 tracker.hadStepFailure = true;
+            } else if (tracker.stepEventsEmitted >= this.maxStepEventsPerScenario) {
+                // Shed passing/skipped step progress beyond per-scenario cap; never drop failing or missing steps
+                this.backpressureDroppedEvents++;
+                if (!tracker.stepBackpressureWarned) {
+                    tracker.stepBackpressureWarned = true;
+                    this.recordNormalizerDiagnostic(
+                        'backpressure_applied',
+                        envelope.seq,
+                        `Step event cap (${this.maxStepEventsPerScenario}) reached for '${nodeid}'; shedding intermediate non-failing step events while preserving failures and terminal outcomes.`
+                    );
+                }
+                return out;
+            } else {
+                tracker.stepEventsEmitted++;
             }
             const err: ExecutionError | undefined = rawErr
                 ? {
@@ -821,7 +919,11 @@ export class PytestBddEventNormalizer {
             );
 
             if (!isTrackedBdd && (isOrdinary || !this.includeOrdinaryPytestItems)) {
-                this.ordinaryNodeIds.add(nodeid);
+                if (this.ordinaryNodeIds.size < this.maxOrdinaryTrackedIds) {
+                    this.ordinaryNodeIds.add(nodeid);
+                } else if (!this.ordinaryNodeIds.has(nodeid)) {
+                    this.ordinaryOverflowCount++;
+                }
                 return out;
             }
 
@@ -967,9 +1069,10 @@ export class PytestBddEventNormalizer {
             channelNonceValid: effectiveNonceValid,
             totalRawEvents: this.totalRawEvents,
             malformedEventCount: totalMalformed,
+            backpressureDroppedEvents: this.backpressureDroppedEvents,
             streamDiagnostics: combinedDiagnostics,
             bddCaseCount: this.finalizedOutcomes.size,
-            ordinaryItemCount: this.ordinaryNodeIds.size,
+            ordinaryItemCount: this.ordinaryNodeIds.size + this.ordinaryOverflowCount,
             deselectedBddCount: this.deselectedBddNodeIds.size,
             deselectedOrdinaryCount: this.deselectedOrdinaryCount,
             collectionErrors: Object.freeze([...this.collectionErrors]),
@@ -993,7 +1096,9 @@ export class PytestBddEventNormalizer {
                 finalized: false,
                 reports: [],
                 hasBddHookActivity: false,
-                hadStepFailure: false
+                hadStepFailure: false,
+                stepEventsEmitted: 0,
+                stepBackpressureWarned: false
             };
             this.trackers.set(nodeid, tracker);
         }
@@ -1128,6 +1233,15 @@ export class PytestBddEventNormalizer {
                   ...(failureOrigin ? { failureOrigin } : {})
               }
             : undefined;
+
+        // Compact finalized tracker immediately so completed scenarios in large runs
+        // do not retain duplicate phase reports, resolved descriptors, or tag arrays.
+        tracker.reports.length = 0;
+        tracker.resolved = undefined;
+        tracker.tags = undefined;
+        tracker.featurePath = undefined;
+        tracker.featureName = undefined;
+        tracker.scenarioName = undefined;
 
         return [
             {

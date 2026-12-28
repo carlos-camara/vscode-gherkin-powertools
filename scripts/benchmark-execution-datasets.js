@@ -116,6 +116,7 @@ require.cache[vscodeShimId] = {
 
 const { ExecutionResultStore } = require(path.join(outRoot, 'executionInspector', 'store.js'));
 const { BEHAVE_CAPABILITIES } = require(path.join(outRoot, 'executionInspector', 'behaveAdapter.js'));
+const { PYTEST_BDD_EXECUTION_CAPABILITIES } = require(path.join(outRoot, 'executionInspector', 'pytestOutcomes.js'));
 const { computeRunAnalytics, computeExecutionCounts } = require(path.join(outRoot, 'executionInspector', 'models.js'));
 const { buildInspectorSnapshot } = require(path.join(outRoot, 'executionInspector', 'webview', 'viewModels.js'));
 const { getExecutionInspectorHtml } = require(path.join(outRoot, 'executionInspector', 'webview', 'htmlTemplate.js'));
@@ -146,10 +147,12 @@ function generateDeterministicExecutionEvents(options) {
         outlineRatio = 0.25,
         logLineLength = 80,
         logLinesPerScenario = 1,
+        framework = 'Behave',
         seed = 42,
         baseTime = 1700000000000
     } = options;
 
+    const isPytestBdd = framework === 'pytest-bdd';
     const rand = createPrng(seed);
     const events = [];
     const featureCount = Math.max(1, Math.min(50, Math.ceil(scenarioCount / 20)));
@@ -160,12 +163,12 @@ function generateDeterministicExecutionEvents(options) {
         type: 'run_started',
         runId,
         name: `Benchmark ${scenarioCount} cases`,
-        framework: 'Behave',
+        framework,
         mode: 'run',
         workspaceId,
         workspaceName: 'bench-workspace',
         projectName: 'bench-workspace',
-        capabilities: BEHAVE_CAPABILITIES,
+        capabilities: isPytestBdd ? PYTEST_BDD_EXECUTION_CAPABILITIES : BEHAVE_CAPABILITIES,
         selection: { kind: 'full' },
         totalSelected: scenarioCount,
         timestamp: clock
@@ -223,6 +226,11 @@ function generateDeterministicExecutionEvents(options) {
                 exampleColumns,
                 exampleValues,
                 isOutlineExample: isOutline,
+                ...(isPytestBdd ? {
+                    runtimeNodeId: `tests/test_domain_${featureIdx}.py::test_case_${featureIdx}[row_${i}]`,
+                    customParameterId: `row_${i}`,
+                    bindingName: `test_case_${featureIdx}`
+                } : {}),
                 tags,
                 line
             }
@@ -553,6 +561,19 @@ function runAllBenchmarks() {
             logLinesPerScenario: 2,
             includeBaselineComparison: false,
             thresholds: { maxStoreIngestMs: 2500, maxAnalyticsMs: 700, maxSnapshotBuildMs: 1000, maxHtmlRenderMs: 1000 }
+        },
+        {
+            label: 'pytest-bdd Large Outline (1,200 outline rows)',
+            runId: 'bench-pytest-outline-1200',
+            framework: 'pytest-bdd',
+            scenarioCount: 1200,
+            stepsPerScenario: 3,
+            failureRatio: 0.05,
+            outlineRatio: 1.0,
+            logLineLength: 160,
+            logLinesPerScenario: 1,
+            includeBaselineComparison: false,
+            thresholds: { maxStoreIngestMs: 1500, maxAnalyticsMs: 450, maxSnapshotBuildMs: 600, maxHtmlRenderMs: 600 }
         }
     ];
 

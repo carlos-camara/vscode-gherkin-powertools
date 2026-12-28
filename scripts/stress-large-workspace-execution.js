@@ -185,10 +185,20 @@ function matchesSimpleGlob(relPosix, pattern) {
     return false;
 }
 
+class StressDiagnostic {
+    constructor(range, message, severity = 0) {
+        this.range = range;
+        this.message = message;
+        this.severity = severity;
+    }
+}
+
 const vscodeShim = {
     EventEmitter: StressEventEmitter,
     Position: StressPosition,
     Range: StressRange,
+    Diagnostic: StressDiagnostic,
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
     Uri: StressUri,
     RelativePattern: StressRelativePattern,
     ViewColumn: { Active: -1, Beside: -2, One: 1 },

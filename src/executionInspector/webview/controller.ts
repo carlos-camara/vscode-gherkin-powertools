@@ -298,6 +298,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
         hasPendingOutputPatch: boolean;
         hasCompareRunId: boolean;
         hasDismissedRunId: boolean;
+        cachedSourceProbes: number;
         disposed: boolean;
     }> {
         return Object.freeze({
@@ -308,6 +309,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
             hasPendingOutputPatch: this.pendingOutputPatch !== undefined,
             hasCompareRunId: this.compareRunId !== undefined,
             hasDismissedRunId: this.dismissedRunId !== undefined,
+            cachedSourceProbes: this.cachedSourceProbes.size,
             disposed: this.disposed
         });
     }
@@ -552,6 +554,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
         this.lastSyncedRunId = undefined;
         this.lastSyncedCompareRunId = undefined;
         this.pendingOutputPatch = undefined;
+        this.cachedSourceProbesRunId = undefined;
+        this.cachedSourceProbes.clear();
+        this.cachedSourceProbesAt = 0;
+        this.sourceProbeRefreshInFlight = false;
         while (this.panelDisposables.length > 0) {
             const d = this.panelDisposables.pop();
             try {

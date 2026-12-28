@@ -82,6 +82,10 @@ export interface ExecutionRunContext {
     readonly resolveNodeId?: (runtimeNodeId: string) => ExecutionScenarioDescriptor | undefined;
     /** Emits a framework-independent normalized event consumed by both native Testing and Inspector. */
     readonly onEvent: (event: NormalizedExecutionEvent) => void;
+    /** Optional batched event hook allowing adapters to deliver a poll chunk with coalesced store notifications. */
+    readonly onEventBatch?: (events: readonly NormalizedExecutionEvent[]) => void;
+    /** Optional live memory-pressure callback reporting active adapter/event-queue bytes into the shared global budget. */
+    readonly onActiveOverheadBytes?: (bytes: number) => void;
     /** Emits raw terminal output text for the active target. */
     readonly onOutput: (text: string) => void;
     /** Reports structured startup, stream, or process failure diagnostics. */
