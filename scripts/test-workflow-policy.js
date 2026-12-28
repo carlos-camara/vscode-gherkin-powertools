@@ -273,6 +273,13 @@ function checkStepSecurity(file, context, step, violations) {
         message: `Release workflow job '${context.jobId}' step '${stepName}' must not enable setup-node 'cache: ${stepWith.cache}'.`,
       });
     }
+    if (/^actions\/setup-python@/i.test(usesRef) && stepWith.cache) {
+      violations.push({
+        file,
+        rule: 'cache-poisoning',
+        message: `Release workflow job '${context.jobId}' step '${stepName}' must not enable setup-python 'cache: ${stepWith.cache}'.`,
+      });
+    }
     if (usesRef === './.github/actions/setup-build') {
       const useCache = stepWith['use-cache'];
       if (useCache !== false && useCache !== 'false') {
@@ -383,6 +390,20 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
   const buildJob = jobs['build-and-validate'];
   const publishJob = jobs.publish;
 
+  for (const [jobId, job] of Object.entries(jobs)) {
+    if (!job || typeof job !== 'object' || jobId === 'publish' || jobId === 'build-and-validate') {
+      continue;
+    }
+    const jobPerms = job.permissions || {};
+    if (jobPerms.contents !== 'read' || Object.values(jobPerms).includes('write')) {
+      violations.push({
+        file,
+        rule: 'release-isolation',
+        message: `Non-publish release job '${jobId}' must remain strictly read-only (contents: read).`,
+      });
+    }
+  }
+
   if (!buildJob) {
     violations.push({
       file,
@@ -439,11 +460,11 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
 
     const publishSteps = Array.isArray(publishJob.steps) ? publishJob.steps : [];
     const publishRuns = publishSteps.map((s) => (s && typeof s.run === 'string' ? s.run : '')).join('\n');
-    if (/\bnpm\s+(ci|install)\b|\bnpx\b/i.test(publishRuns)) {
+    if (/\bnpm\s+(ci|install)\b|\bnpx\b|\bpip\s+install\b/i.test(publishRuns)) {
       violations.push({
         file,
         rule: 'release-isolation',
-        message: `Privileged 'publish' job must never execute 'npm install', 'npm ci', or 'npx'.`,
+        message: `Privileged 'publish' job must never execute 'npm install', 'npm ci', 'npx', or 'pip install'.`,
       });
     }
 

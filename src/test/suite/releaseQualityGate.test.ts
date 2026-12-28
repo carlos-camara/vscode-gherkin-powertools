@@ -453,4 +453,137 @@ suite('Mandatory Release Quality Gate Test Suite', () => {
         assert.strictEqual(isolatedSkipped.status, 1, 'Isolated gate must still reject skipped required jobs');
         assert.match(isolatedSkipped.stderr, /\[SKIPPED_REQUIRED_JOB\]/);
     });
+
+    test('Python BDD matrix release gate: enforces SHA-bound matrix attestations, rejects failed/skipped matrix, SHA drift, missing legs, and workflow bypasses', () => {
+        const artifactDir = makeTempDir('gpt-release-gate-matrix-art-');
+        const matrixDir = makeTempDir('gpt-release-gate-matrix-reports-');
+        const fixture = createValidArtifactFixture(artifactDir);
+
+        // Add matching smoke-test-report.json bound to the exact candidate VSIX + commit
+        const smokeReport = {
+            status: 'passed',
+            version: fixture.version,
+            vsixName: fixture.vsixName,
+            sha256: fixture.sha256,
+            commit: fixture.commit
+        };
+        fs.writeFileSync(path.join(artifactDir, 'smoke-test-report.json'), JSON.stringify(smokeReport, null, 2), 'utf8');
+
+        // Record all 4 required Behave + pytest-bdd matrix legs using CLI --mode record-matrix
+        for (const leg of gateModule.REQUIRED_PYTHON_BDD_MATRIX_LEGS) {
+            const outPath = path.join(matrixDir, gateModule.getMatrixReportFilename(leg.os, leg.tier));
+            const recCli = runGateCli([
+                '--mode', 'record-matrix',
+                '--out', outPath,
+                '--expected-commit', fixture.commit,
+                '--matrix-os', leg.os,
+                '--matrix-tier', leg.tier,
+                '--python-version', leg.python
+            ]);
+            assert.strictEqual(recCli.status, 0, `record-matrix CLI failed for ${leg.os}/${leg.tier}: ${recCli.stderr}`);
+        }
+
+        // 1. Positive case: both build-and-validate + python-bdd-matrix succeed with matching SHA attestations and smoke report
+        const fullGateCli = runGateCli([
+            '--mode', 'gate',
+            '--workflow', RELEASE_WORKFLOW_PATH,
+            '--artifact-dir', artifactDir,
+            '--matrix-reports-dir', matrixDir,
+            '--require-matrix-reports',
+            '--require-smoke-report',
+            '--expected-version', fixture.version,
+            '--expected-commit', fixture.commit,
+            '--job', 'build-and-validate=success',
+            '--job', 'python-bdd-matrix=success'
+        ]);
+        assert.strictEqual(fullGateCli.status, 0, `Expected full Python BDD release gate to pass: ${fullGateCli.stderr}`);
+        assert.match(fullGateCli.stdout, /\[Release Gate\] READY \(gate mode\)/);
+
+        // 2. Negative: failed or skipped python-bdd-matrix job blocks publication
+        const skippedMatrix = gateModule.evaluateReleaseQualityGate({
+            mode: 'gate',
+            workflowPath: RELEASE_WORKFLOW_PATH,
+            artifactDir,
+            matrixReportsDir: matrixDir,
+            requireMatrixReports: true,
+            requireSmokeReport: true,
+            expectedVersion: fixture.version,
+            expectedCommit: fixture.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'skipped' }
+        });
+        assert.strictEqual(skippedMatrix.ready, false);
+        assert.ok(
+            skippedMatrix.violations.some((v: GateViolation) => v.code === 'SKIPPED_REQUIRED_JOB' && v.job === 'python-bdd-matrix')
+        );
+
+        const failedMatrix = gateModule.evaluateReleaseQualityGate({
+            mode: 'gate',
+            workflowPath: RELEASE_WORKFLOW_PATH,
+            artifactDir,
+            matrixReportsDir: matrixDir,
+            requireMatrixReports: true,
+            requireSmokeReport: true,
+            expectedVersion: fixture.version,
+            expectedCommit: fixture.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'failure' }
+        });
+        assert.strictEqual(failedMatrix.ready, false);
+        assert.ok(
+            failedMatrix.violations.some((v: GateViolation) => v.code === 'FAILED_JOB' && v.job === 'python-bdd-matrix')
+        );
+
+        // 3. Negative: mismatched commit SHA in provenance, smoke report, or matrix attestation blocks gate
+        const differentSha = 'fedcba9876543210fedcba9876543210fedcba98';
+        const shaDrift = gateModule.evaluateReleaseQualityGate({
+            mode: 'gate',
+            workflowPath: RELEASE_WORKFLOW_PATH,
+            artifactDir,
+            matrixReportsDir: matrixDir,
+            requireMatrixReports: true,
+            requireSmokeReport: true,
+            expectedVersion: fixture.version,
+            expectedCommit: differentSha,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'success' }
+        });
+        assert.strictEqual(shaDrift.ready, false);
+        assert.ok(shaDrift.violations.some((v: GateViolation) => v.code === 'COMMIT_MISMATCH'));
+        assert.ok(shaDrift.violations.some((v: GateViolation) => v.code === 'MATRIX_COMMIT_MISMATCH'));
+
+        // 4. Negative: tampering one matrix leg (wrong commit + missing pytest-bdd framework) and omitting another leg
+        const tamperedMatrixDir = makeTempDir('gpt-release-gate-matrix-tampered-');
+        for (const leg of gateModule.REQUIRED_PYTHON_BDD_MATRIX_LEGS) {
+            if (leg.os === 'windows-latest' && leg.tier === 'minimum') {
+                continue; // Missing mandatory Windows minimum leg
+            }
+            const outPath = path.join(tamperedMatrixDir, gateModule.getMatrixReportFilename(leg.os, leg.tier));
+            const payload = gateModule.recordMatrixAttestation({
+                outPath,
+                commit: leg.os === 'ubuntu-latest' && leg.tier === 'minimum' ? differentSha : fixture.commit,
+                matrixOs: leg.os,
+                matrixTier: leg.tier,
+                pythonVersion: leg.python,
+                frameworks: leg.os === 'ubuntu-latest' && leg.tier === 'current' ? ['behave'] : ['behave', 'pytest-bdd']
+            });
+            assert.strictEqual(payload.status, 'passed');
+        }
+        const tamperedRes = gateModule.verifyMatrixReports(tamperedMatrixDir, { expectedCommit: fixture.commit });
+        assert.strictEqual(tamperedRes.passed, false);
+        assert.ok(tamperedRes.violations.some((v: GateViolation) => v.code === 'MISSING_MATRIX_REPORT' && v.artifact === 'matrix-report-windows-latest-minimum.json'));
+        assert.ok(tamperedRes.violations.some((v: GateViolation) => v.code === 'MATRIX_COMMIT_MISMATCH' && v.artifact === 'matrix-report-ubuntu-latest-minimum.json'));
+        assert.ok(tamperedRes.violations.some((v: GateViolation) => v.code === 'MATRIX_MISSING_FRAMEWORK' && v.artifact === 'matrix-report-ubuntu-latest-current.json'));
+
+        // 5. Anti-bypass workflow policy: dropping python-bdd-matrix dependency or --require-matrix-reports fails policy audit
+        const liveWorkflow = fs.readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
+        const missingMatrixNeeds = liveWorkflow
+            .replace(/      - python-bdd-matrix\r?\n/g, '')
+            .replace(/            --require-matrix-reports \\\r?\n/, '');
+        const bypassAudit = gateModule.auditReleaseWorkflowGate(missingMatrixNeeds);
+        assert.strictEqual(bypassAudit.passed, false);
+        assert.ok(bypassAudit.violations.some((v: GateViolation) => v.code === 'GATE_MISSING_MATRIX_DEPENDENCY'));
+        assert.ok(bypassAudit.violations.some((v: GateViolation) => v.code === 'PUBLISH_MISSING_MATRIX_DEPENDENCY'));
+        assert.ok(bypassAudit.violations.some((v: GateViolation) => v.code === 'MISSING_MATRIX_REPORTS_REQUIREMENT'));
+    });
 });
