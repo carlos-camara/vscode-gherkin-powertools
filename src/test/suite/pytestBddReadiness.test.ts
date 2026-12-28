@@ -88,7 +88,7 @@ suite('pytest-bdd Runtime Readiness & Version Validation Test Suite', () => {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     });
 
-    test('enforces Workspace Trust (SEC-001), virtual host boundaries, zero auto-install, and zero activation probing', async () => {
+    test('enforces Workspace Trust, virtual host boundaries, zero auto-install, and zero activation probing', async () => {
         // 1. Static source policy: readiness module never invokes pip/network and extension activation never probes Python
         const probeScript = buildPytestBddReadinessProbeScript();
         assert.strictEqual(/\b(?:pip|subprocess|urllib|http|socket)\b/i.test(probeScript), false, 'Probe script must remain offline metadata-only');

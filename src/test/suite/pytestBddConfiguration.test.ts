@@ -232,7 +232,7 @@ suite('Project-Scoped pytest-bdd Configuration Test Suite', () => {
         const pytestArgsRange = findConfigKeyRange(multiSectionJson, 'pytest.additionalArguments', 'additionalArguments');
         assert.strictEqual(pytestArgsRange.start.line, 5, 'Must highlight pytest.additionalArguments line, not behave.additionalArguments');
 
-        // 3. Last-valid snapshot preservation across invalid edit & recovery (CFG-003)
+        // 3. Last-valid snapshot preservation across invalid edit & recovery
         sandbox.stub(vscode.workspace, 'getWorkspaceFolder').callsFake(u =>
             ResourceIdentity.isUriUnderRoot(u, rootUri) ? folder : undefined
         );

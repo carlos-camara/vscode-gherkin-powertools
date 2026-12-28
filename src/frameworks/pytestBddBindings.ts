@@ -208,7 +208,7 @@ export interface PytestBddResolvedScenarioBinding {
     /**
      * Canonical cross-run logical test cases produced by this binding:
      * - 1 logical case for a plain Scenario (or Scenario Outline with 0 example rows)
-     * - 1 logical case per `ExampleRowIdentity` for a Scenario Outline (`COR-001` / `INS-003`)
+     * - 1 logical case per `ExampleRowIdentity` for a Scenario Outline
      */
     readonly logicalCases: readonly LogicalCaseIdentity[];
     readonly moduleCanonicalUri: string;

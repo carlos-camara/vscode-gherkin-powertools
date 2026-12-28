@@ -316,7 +316,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
 
     /**
      * Classifies a candidate URI inside `projectRootUri` using unified glob
-     * and exclusion rules (`COR-005`), returning `undefined` for ignored,
+     * and exclusion rules, returning `undefined` for ignored,
      * out-of-root, or unrelated files.
      */
     public classifyFile(

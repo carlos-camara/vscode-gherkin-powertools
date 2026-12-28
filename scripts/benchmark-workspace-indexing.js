@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Repeatable benchmark harness for large Gherkin workspace indexing (PER-005).
+ * Repeatable benchmark harness for large Gherkin workspace indexing.
  *
  * Generates reproducible on-disk `.feature` and Python Behave step-definition fixtures
  * spanning 100 to 10,000 test cases plus excluded-folder noise (`node_modules`, `.venv`,

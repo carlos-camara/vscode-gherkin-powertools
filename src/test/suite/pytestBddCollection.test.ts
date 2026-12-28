@@ -88,7 +88,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
     });
 
     // -----------------------------------------------------------------------
-    // 1. Trust Enforcement, Virtual Host Gate & Argv Validation (`SEC-001`, `SEC-005`)
+    // 1. Trust Enforcement, Virtual Host Gate & Argv Validation
     // -----------------------------------------------------------------------
 
     test('enforces Workspace Trust and virtual-host boundaries with zero process spawns', async () => {
@@ -293,7 +293,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
         const unknownNode = rep.identityMap.resolveRuntimeNodeId('tests/test_dup.py::nonexistent');
         assert.strictEqual(unknownNode.status, 'unresolved');
 
-        // Sensitive token in collection error message is redacted (`SEC-006`)
+        // Sensitive token in collection error message is redacted
         assert.ok(!rep.collectionErrors[0].message.includes('sk-1234567890abcdef'));
         assert.ok(rep.collectionErrors[0].message.includes('<redacted>'));
     });

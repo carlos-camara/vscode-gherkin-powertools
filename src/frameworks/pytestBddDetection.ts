@@ -20,7 +20,7 @@ import {
  *
  * Security & Workspace Trust guarantees:
  * - Never executes Python, never imports workspace modules, and never spawns processes.
- * - Safe to run on activation and inside Restricted / Untrusted Workspaces (`SEC-001`).
+ * - Safe to run on activation and inside Restricted / Untrusted Workspaces.
  * - Strictly distinguishes plain `pytest` projects from `pytest-bdd` projects.
  * - Surfaces malformed `pyproject.toml`, `pytest.ini`, and `setup.cfg` files as
  *   structured non-fatal diagnostics instead of throwing or guessing.

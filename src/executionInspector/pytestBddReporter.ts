@@ -33,8 +33,8 @@ import {
  *   never treating console stdout/stderr text as authoritative execution state.
  * - Bounds line length and handles malformed JSON, unsupported schema versions,
  *   truncated trailing frames, and missing events explicitly without crashing or
- *   fabricating false passes (`INS-005`, `INS-006`).
- * - Sanitizes and redacts every incoming error message/stack frame (`SEC-006`)
+ *   fabricating false passes.
+ * - Sanitizes and redacts every incoming error message/stack frame
  *   and never expects or stores fixture values or environment dumps.
  * - Reconciles `pytest-bdd` scenario/step lifecycle hooks with pytest's authoritative
  *   `setup` / `call` / `teardown` phase reports via `pytestOutcomes.ts`, finalizing

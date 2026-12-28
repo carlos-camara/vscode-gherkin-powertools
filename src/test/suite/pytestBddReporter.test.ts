@@ -350,7 +350,7 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
                 '    # Heavy misleading stdout & stderr noise must NEVER corrupt dedicated events channel',
                 '    print(\'{"schemaVersion":1,"event":"phase_report","data":{"outcome":"failed"}}\')',
                 '    print("FAILED ERROR traceback fake output", file=sys.stderr)',
-                '    # Also invoke reporter plugin BDD hooks directly with secret step_func_args to verify SEC-006',
+                '    # Also invoke reporter plugin BDD hooks directly with secret step_func_args to verify zero value capture',
                 '    plugin = request.config.pluginmanager.get_plugin("gherkin_powertools_pytest_bdd_reporter")',
                 '    assert plugin is not None',
                 '    sc = SimpleNamespace(name="Pass with noise", line_number=3, tags={"smoke"})',
@@ -412,7 +412,7 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
         assert.ok(fs.existsSync(eventsFile), 'Dedicated NDJSON events channel file must be created');
 
         const rawNdjson = fs.readFileSync(eventsFile, 'utf8');
-        // Security (`SEC-006`): neither secret fixture value nor secret env var may appear anywhere in the NDJSON channel!
+        // Privacy invariant: neither secret fixture value nor secret env var may appear anywhere in the NDJSON channel!
         assert.ok(!rawNdjson.includes(secretFixtureToken), 'Secret token/fixture value must NEVER appear in NDJSON channel');
         assert.ok(!rawNdjson.includes(secretEnvMarker), 'Environment variable value must NEVER appear in NDJSON channel');
         assert.ok(!rawNdjson.includes('fake output'), 'stdout/stderr noise must NEVER pollute dedicated NDJSON channel');

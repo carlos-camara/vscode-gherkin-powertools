@@ -1295,7 +1295,7 @@ export function planPytestBddStepGeneration(options: {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Multilingual Dialect Step Span Resolution (`EDT-007`)
+// Pure Multilingual Dialect Step Span Resolution
 // ---------------------------------------------------------------------------
 
 export interface PureResolvedStepTextSpan {
@@ -1435,7 +1435,7 @@ export function resolvePureDialectStepTextSpan(
 }
 
 // ---------------------------------------------------------------------------
-// Safe Step Rename Engine (`EDT-007` + `EDT-008` + Scope Isolation)
+// Safe Step Rename Engine (Multilingual Spans + Scope Isolation)
 // ---------------------------------------------------------------------------
 
 export type PytestBddRenameRejectionCode =
@@ -2164,7 +2164,7 @@ export function planPytestBddStepRename(
         }
     }
 
-    // 2. Plan the exact Python decorator literal/inner edit (`EDT-008`)
+    // 2. Plan the exact Python decorator literal/inner edit
     const encodedPy = encodePytestBddPatternForLiteral(trimmedNewName, {
         prefix: dec.stringPrefix ?? '',
         quoteDelimiter: dec.quoteDelimiter ?? '"',

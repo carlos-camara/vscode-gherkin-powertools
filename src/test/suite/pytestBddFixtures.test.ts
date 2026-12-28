@@ -261,7 +261,7 @@ def step_apply(discount, datatable, docstring, api_client):
         assert.ok(cycleGraph.some(n => n.cycleDetected === true));
     });
 
-    test('surfaces uncertainty for dynamic injection, custom parsers, and external plugins while never capturing fixture values (SEC-006)', () => {
+    test('surfaces uncertainty for dynamic injection, custom parsers, and external plugins while never capturing fixture values', () => {
         const root = '/workspace/sec-dyn';
         const secretParam = 'sk-live-SUPERSECRET-VALUE-999';
         const secretReturn = 'ghp_DO_NOT_CAPTURE_RETURN_888';
@@ -292,7 +292,7 @@ def step_custom(injected_by_parser, mocker, secret_fixture="${secretDefault}"):
             new Map(modules.map(m => [m.uri, m.source]))
         );
 
-        // SEC-006: Serialized index MUST NEVER contain fixture param, return, or default secret values!
+        // Serialized index MUST NEVER contain fixture param, return, or default secret values!
         const serialized = JSON.stringify(fxIndex);
         assert.ok(!serialized.includes(secretParam), 'Fixture params values must never be captured');
         assert.ok(!serialized.includes(secretReturn), 'Fixture return values must never be captured');

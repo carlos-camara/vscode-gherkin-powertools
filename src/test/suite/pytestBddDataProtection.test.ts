@@ -563,7 +563,7 @@ suite('pytest-bdd Data Protection, Event Bounds, Fixture Privacy & Export Securi
         const envSentinel = 'EnvDumpSentinelValue6666666';
         const examplePassSentinel = 'ExampleTablePlainPass555555';
 
-        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-sec38-'));
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-data-prot-'));
         const eventsFile = path.join(tempDir, 'events.ndjson');
         const nonce = crypto.randomBytes(12).toString('hex');
 

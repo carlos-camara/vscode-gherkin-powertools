@@ -1027,25 +1027,28 @@ export class SymbolCache {
         semanticType?: 'given' | 'when' | 'then' | 'step',
         scopeUri?: vscode.Uri
     ): Promise<StepDefinition[]> {
-        await this.ensureInitialized();
-        if (this.unsupportedDefinitions.length === 0) {
-            return [];
+        if (this.state === 'ready') {
+            if (this.unsupportedDefinitions.length === 0) {
+                return [];
+            }
+            const isAllowed = createWorkspaceScopePredicate(scopeUri);
+            const matches: StepDefinition[] = [];
+            for (const def of this.unsupportedDefinitions) {
+                if (def.evaluable) {
+                    continue;
+                }
+                if (isAllowed && !isAllowed(def.uri)) {
+                    continue;
+                }
+                if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
+                    continue;
+                }
+                matches.push(def);
+            }
+            return matches.sort(compareStepDefinitions);
         }
-        const isAllowed = createWorkspaceScopePredicate(scopeUri);
-        const matches: StepDefinition[] = [];
-        for (const def of this.unsupportedDefinitions) {
-            if (def.evaluable) {
-                continue;
-            }
-            if (isAllowed && !isAllowed(def.uri)) {
-                continue;
-            }
-            if (semanticType && semanticType !== 'step' && def.type !== 'step' && def.type !== semanticType) {
-                continue;
-            }
-            matches.push(def);
-        }
-        return matches.sort(compareStepDefinitions);
+        const all = await this.getAllStepDefinitions(semanticType, scopeUri);
+        return all.filter(def => !def.evaluable).sort(compareStepDefinitions);
     }
 }
 

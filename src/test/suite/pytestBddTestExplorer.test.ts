@@ -391,7 +391,7 @@ suite('Framework-Aware Native Test Explorer Integration', () => {
             assert.ok(errCls.errorMessage?.includes('invalid conftest syntax'));
         }
 
-        // Verify multi-root removal isolates Behave root from pytest-bdd root (`CFG-004`)
+        // Verify multi-root removal isolates Behave root from pytest-bdd root
         const behaveUri = vscode.Uri.file(BEHAVE_HELLO_PATH);
         const pytestCoreUri = vscode.Uri.file(PYTEST_CORE_FEATURE);
         await controller.indexFeatureFile(behaveUri);

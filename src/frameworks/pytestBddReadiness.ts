@@ -28,9 +28,9 @@ import { ADVISORY_EXECUTION_MODE_PLUGINS } from './pytestExecutionModeGuard';
  * Trusted, explicit runtime readiness validator for `pytest-bdd` projects.
  *
  * Security & correctness invariants:
- * - Never executes on extension activation or inside Restricted Mode (`SEC-001`).
+ * - Never executes on extension activation or inside Restricted Mode.
  * - Respects the selected Python interpreter (`pytest.pythonInterpreter` ->
- *   `ms-python.python` -> local venv -> optional PATH fallback; `REL-003`).
+ *   `ms-python.python` -> local venv -> optional PATH fallback).
  * - Strips the current working directory from `sys.path` and reads only
  *   `importlib.metadata` distributions so workspace code is never imported.
  * - Strictly distinguishes missing `pytest`, missing `pytest-bdd`, unsupported
@@ -428,7 +428,7 @@ export async function probePytestBddRuntimeReadiness(
 ): Promise<PytestBddReadinessReport> {
     const offline = Boolean(options.offline);
 
-    // 1. Strict Workspace Trust gate (SEC-001): never spawn Python in Restricted Mode
+    // 1. Strict Workspace Trust gate: never spawn Python in Restricted Mode
     const trusted = requireWorkspaceTrust('execution', {
         notify: options.notifyOnUntrusted === true,
         customMessage: 'Runtime readiness probe for pytest-bdd is disabled in an untrusted workspace.'
@@ -483,7 +483,7 @@ export async function probePytestBddRuntimeReadiness(
         });
     }
 
-    // 4. Resolve project-scoped config & selected Python interpreter (REL-003)
+    // 4. Resolve project-scoped config & selected Python interpreter
     const workspaceFolder = options.workspaceFolder ?? vscode.workspace.getWorkspaceFolder(targetUri);
     const effectiveConfig = options.effectiveConfig ?? options.configService?.getEffectivePytestConfig(targetUri);
     const explicitExecutable = options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
