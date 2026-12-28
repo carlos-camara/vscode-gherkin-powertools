@@ -181,9 +181,22 @@ function auditWorkflowReliability(workflowContent, filename = 'workflow.yml') {
             });
         }
 
-        // Matrix fail-fast: false on multi-OS matrices
+        // Matrix fail-fast: false on multi-OS matrices (supports both matrix.os and matrix.include)
         const matrix = job.strategy && job.strategy.matrix;
-        if (matrix && Array.isArray(matrix.os) && matrix.os.length > 1) {
+        const distinctMatrixOses = new Set();
+        if (matrix && Array.isArray(matrix.os)) {
+            for (const osVal of matrix.os) {
+                distinctMatrixOses.add(String(osVal));
+            }
+        }
+        if (matrix && Array.isArray(matrix.include)) {
+            for (const entry of matrix.include) {
+                if (entry && entry.os) {
+                    distinctMatrixOses.add(String(entry.os));
+                }
+            }
+        }
+        if (distinctMatrixOses.size > 1) {
             if (job.strategy['fail-fast'] !== false) {
                 violations.push({
                     file: filename,
@@ -316,6 +329,18 @@ function auditWorkflowReliability(workflowContent, filename = 'workflow.yml') {
                 if (/^actions\/upload-artifact@/i.test(uses)) {
                     const artName = String((step.with && step.with.name) || '');
                     releaseUploadNames.push(artName);
+                    if (/\$\{\{\s*matrix\./.test(artName) && matrix && Array.isArray(matrix.include)) {
+                        for (const entry of matrix.include) {
+                            if (!entry || typeof entry !== 'object') {
+                                continue;
+                            }
+                            const expanded = artName.replace(
+                                /\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}/g,
+                                (match, key) => (Object.prototype.hasOwnProperty.call(entry, key) ? String(entry[key]) : match)
+                            );
+                            releaseUploadNames.push(expanded);
+                        }
+                    }
                     if (!/github\.sha|github\.run_id/.test(artName)) {
                         violations.push({
                             file: filename,

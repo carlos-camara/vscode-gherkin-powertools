@@ -12,10 +12,20 @@ try {
     // Pure Node.js fallback allows running inside unprivileged CI jobs without npm ci
 }
 
-const DEFAULT_REQUIRED_JOBS = ['build-and-validate'];
+const DEFAULT_REQUIRED_JOBS = ['build-and-validate', 'python-bdd-matrix'];
+
+const REQUIRED_PYTHON_BDD_MATRIX_LEGS = [
+    { os: 'ubuntu-latest', tier: 'minimum', python: '3.10' },
+    { os: 'windows-latest', tier: 'minimum', python: '3.10' },
+    { os: 'ubuntu-latest', tier: 'current', python: '3.13' },
+    { os: 'windows-latest', tier: 'current', python: '3.13' }
+];
+
+const REQUIRED_MATRIX_FRAMEWORKS = ['behave', 'pytest-bdd'];
 
 const REQUIRED_RELEASE_CHECKS = [
     { id: 'compile-and-bundle', label: 'Compile & bundle (setup-build)', pattern: /\.\/\.github\/actions\/setup-build|npm run compile/ },
+    { id: 'python-bdd-current-env', label: 'Current Behave & pytest-bdd isolated runtime provisioning', pattern: /toolchain-matrix\/behave-current\/requirements\.txt[\s\S]*toolchain-matrix\/pytest-bdd-current\/requirements\.txt/ },
     { id: 'typecheck', label: 'TypeScript typecheck', pattern: /\bnpm run typecheck\b/ },
     { id: 'lint', label: 'TypeScript static lint', pattern: /\bnpm run lint\b/ },
     { id: 'config-sync', label: 'Configuration schema sync', pattern: /\bnpm run check:config\b/ },
@@ -35,7 +45,9 @@ const REQUIRED_RELEASE_CHECKS = [
     { id: 'stable-compat-tests', label: 'Current stable VS Code compatibility suite', pattern: /\bnpm run test:stable\b/ },
     { id: 'analytics-tests', label: 'Pure execution analytics tests', pattern: /\bnpm run test:analytics\b/ },
     { id: 'e2e-tests', label: 'End-to-end UI tests', pattern: /\bnpm run test:e2e\b/ },
+    { id: 'python-bdd-matrix-tests', label: 'Python BDD Behave & pytest-bdd matrix suite', pattern: /\bnpm run test:python-matrix\b/ },
     { id: 'cli-build', label: 'Standalone CLI bundle build', pattern: /\bnpm run build:cli\b/ },
+    { id: 'cli-fixture-smoke', label: 'Standalone CLI Behave & pytest-bdd SARIF smoke check', pattern: /behave_project[\s\S]*dist-cli\/cli\.js"? analyze --format sarif[\s\S]*pytest_bdd_project[\s\S]*dist-cli\/cli\.js"? analyze --format sarif/ },
     { id: 'vsix-package', label: 'VSIX packaging', pattern: /\bvsce package\b/ },
     { id: 'vsix-integrity', label: 'VSIX integrity verification', pattern: /\bnpm run verify:vsix\b/ },
     { id: 'release-provenance', label: 'Release provenance & changelog extraction', pattern: /\bscripts\/verify-release-candidate\.js\b/ },
@@ -307,6 +319,147 @@ function verifyReleaseArtifacts(artifactDir, options = {}) {
     };
 }
 
+function getMatrixReportFilename(osName, tier) {
+    return `matrix-report-${osName}-${tier}.json`;
+}
+
+/**
+ * Writes a SHA-bound matrix attestation JSON artifact after a Python BDD matrix leg passes.
+ */
+function recordMatrixAttestation(options) {
+    const outPath = options && options.outPath ? path.resolve(options.outPath) : '';
+    const commit = String((options && options.commit) || '').trim();
+    const matrixOs = String((options && options.matrixOs) || '').trim();
+    const matrixTier = String((options && options.matrixTier) || '').trim();
+    const pythonVersion = String((options && options.pythonVersion) || '').trim();
+    const frameworks = Array.isArray(options && options.frameworks) && options.frameworks.length > 0
+        ? options.frameworks.map(String)
+        : [...REQUIRED_MATRIX_FRAMEWORKS];
+
+    if (!outPath) {
+        throw new Error('Missing --out path for matrix attestation.');
+    }
+    if (!/^[a-f0-9]{40}$/i.test(commit)) {
+        throw new Error(`Invalid candidate commit SHA '${commit}' for matrix attestation (expected 40-char hex).`);
+    }
+    if (!matrixOs || !matrixTier || !pythonVersion) {
+        throw new Error('Matrix attestation requires --matrix-os, --matrix-tier, and --python-version.');
+    }
+
+    const payload = {
+        schemaVersion: 1,
+        status: 'passed',
+        commit,
+        os: matrixOs,
+        tier: matrixTier,
+        python: pythonVersion,
+        frameworks,
+        suite: 'python-bdd-matrix',
+        recordedAt: new Date().toISOString()
+    };
+
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    return payload;
+}
+
+/**
+ * Verifies that every mandatory Python BDD matrix leg (Behave + pytest-bdd across
+ * minimum and current toolchains on Linux and Windows) produced a passing attestation
+ * bound to the exact candidate commit SHA.
+ */
+function verifyMatrixReports(matrixReportsDir, options = {}) {
+    const violations = [];
+    const requiredLegs = Array.isArray(options.requiredLegs) && options.requiredLegs.length > 0
+        ? options.requiredLegs
+        : REQUIRED_PYTHON_BDD_MATRIX_LEGS;
+    const expectedCommit = options.expectedCommit ? String(options.expectedCommit).trim().toLowerCase() : '';
+
+    if (!matrixReportsDir || !fs.existsSync(matrixReportsDir)) {
+        violations.push({
+            code: 'MISSING_MATRIX_REPORTS_DIR',
+            message: `Matrix attestation directory does not exist: ${matrixReportsDir || '(empty)'}.`
+        });
+        return { passed: false, violations, reports: [] };
+    }
+
+    const reports = [];
+    for (const leg of requiredLegs) {
+        const filename = getMatrixReportFilename(leg.os, leg.tier);
+        const reportPath = path.join(matrixReportsDir, filename);
+        if (!fs.existsSync(reportPath) || !fs.statSync(reportPath).isFile()) {
+            violations.push({
+                code: 'MISSING_MATRIX_REPORT',
+                artifact: filename,
+                message: `Required Python BDD matrix attestation '${filename}' (${leg.os} / ${leg.tier} / Python ${leg.python}) is missing.`
+            });
+            continue;
+        }
+
+        let report;
+        try {
+            report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+        } catch (err) {
+            violations.push({
+                code: 'INVALID_MATRIX_REPORT',
+                artifact: filename,
+                message: `Failed to parse matrix attestation '${filename}': ${err.message}`
+            });
+            continue;
+        }
+
+        if (!report || typeof report !== 'object' || report.status !== 'passed') {
+            violations.push({
+                code: 'MATRIX_REPORT_FAILED',
+                artifact: filename,
+                message: `Matrix attestation '${filename}' status is '${report && report.status ? report.status : 'unknown'}' (must be 'passed').`
+            });
+        }
+
+        const reportCommit = String((report && report.commit) || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{40}$/i.test(reportCommit)) {
+            violations.push({
+                code: 'INVALID_MATRIX_REPORT',
+                artifact: filename,
+                message: `Matrix attestation '${filename}' is missing a valid 40-hex candidate commit SHA.`
+            });
+        } else if (expectedCommit && reportCommit !== expectedCommit) {
+            violations.push({
+                code: 'MATRIX_COMMIT_MISMATCH',
+                artifact: filename,
+                message: `Matrix attestation '${filename}' commit '${reportCommit}' does not match candidate commit '${expectedCommit}'.`
+            });
+        }
+
+        if (
+            String((report && report.os) || '') !== leg.os ||
+            String((report && report.tier) || '') !== leg.tier ||
+            String((report && report.python) || '') !== leg.python
+        ) {
+            violations.push({
+                code: 'MATRIX_METADATA_MISMATCH',
+                artifact: filename,
+                message: `Matrix attestation '${filename}' metadata (${report && report.os}/${report && report.tier}/${report && report.python}) does not match expected (${leg.os}/${leg.tier}/${leg.python}).`
+            });
+        }
+
+        const reportedFrameworks = Array.isArray(report && report.frameworks) ? report.frameworks.map(String) : [];
+        for (const fw of REQUIRED_MATRIX_FRAMEWORKS) {
+            if (!reportedFrameworks.includes(fw)) {
+                violations.push({
+                    code: 'MATRIX_MISSING_FRAMEWORK',
+                    artifact: filename,
+                    message: `Matrix attestation '${filename}' did not attest required framework '${fw}'.`
+                });
+            }
+        }
+
+        reports.push(report);
+    }
+
+    return { passed: violations.length === 0, violations, reports };
+}
+
 function checkTextForBypassPatterns(text, scopeLabel, violations) {
     if (typeof text !== 'string' || !text.trim()) {
         return;
@@ -356,6 +509,7 @@ function auditReleaseWorkflowGate(workflowContent) {
 
         const jobs = doc.jobs;
         const buildJob = jobs['build-and-validate'];
+        const matrixJob = jobs['python-bdd-matrix'];
         const gateJob = jobs['release-quality-gate'];
         const publishJob = jobs.publish;
 
@@ -421,6 +575,85 @@ function auditReleaseWorkflowGate(workflowContent) {
             }
         }
 
+        if (!matrixJob) {
+            violations.push({
+                code: 'MISSING_MATRIX_JOB',
+                message: "Release workflow must define a mandatory 'python-bdd-matrix' job covering Behave and pytest-bdd toolchains."
+            });
+        } else {
+            if (matrixJob['continue-on-error'] === true || matrixJob['continue-on-error'] === 'true') {
+                violations.push({
+                    code: 'BYPASS_CONTINUE_ON_ERROR',
+                    message: "Job 'python-bdd-matrix' must not set 'continue-on-error: true'."
+                });
+            }
+            const matrixPerms = matrixJob.permissions || {};
+            if (matrixPerms.contents !== 'read' || Object.values(matrixPerms).includes('write')) {
+                violations.push({
+                    code: 'MATRIX_JOB_PRIVILEGES',
+                    message: "Job 'python-bdd-matrix' must remain strictly read-only (contents: read)."
+                });
+            }
+            const matrixStrategy = matrixJob.strategy || {};
+            if (matrixStrategy['fail-fast'] !== false) {
+                violations.push({
+                    code: 'MATRIX_FAIL_FAST_ENABLED',
+                    message: "Job 'python-bdd-matrix' must set 'strategy.fail-fast: false'."
+                });
+            }
+            const includeEntries = Array.isArray(matrixStrategy.matrix && matrixStrategy.matrix.include)
+                ? matrixStrategy.matrix.include
+                : [];
+            for (const reqLeg of REQUIRED_PYTHON_BDD_MATRIX_LEGS) {
+                const matched = includeEntries.some(
+                    entry =>
+                        entry &&
+                        String(entry.os) === reqLeg.os &&
+                        String(entry.tier) === reqLeg.tier &&
+                        String(entry.python) === reqLeg.python
+                );
+                if (!matched) {
+                    violations.push({
+                        code: 'MISSING_REQUIRED_MATRIX_LEG',
+                        message: `Release 'python-bdd-matrix' job is missing mandatory matrix leg (${reqLeg.os} / ${reqLeg.tier} / Python ${reqLeg.python}).`
+                    });
+                }
+            }
+            const matrixSteps = Array.isArray(matrixJob.steps) ? matrixJob.steps : [];
+            for (const step of matrixSteps) {
+                if (!step || typeof step !== 'object') continue;
+                const stepName = step.name || step.uses || 'unnamed-step';
+                if (step['continue-on-error'] === true || step['continue-on-error'] === 'true') {
+                    violations.push({
+                        code: 'BYPASS_CONTINUE_ON_ERROR',
+                        message: `Step '${stepName}' in 'python-bdd-matrix' must not set 'continue-on-error: true'.`
+                    });
+                }
+                checkTextForBypassPatterns(step.run, `python-bdd-matrix step '${stepName}'`, violations);
+            }
+            const matrixRuns = matrixSteps.map(s => (s && typeof s.run === 'string' ? s.run : '')).join('\n');
+            if (!/\bnpm run test:python-matrix\b/.test(matrixRuns)) {
+                violations.push({
+                    code: 'MISSING_REQUIRED_CHECK',
+                    checkId: 'python-bdd-matrix-job-tests',
+                    message: "Release 'python-bdd-matrix' job must execute 'npm run test:python-matrix'."
+                });
+            }
+            if (!/scripts\/release-quality-gate\.js[\s\S]*--mode record-matrix/.test(matrixRuns)) {
+                violations.push({
+                    code: 'MISSING_MATRIX_ATTESTATION_STEP',
+                    message: "Release 'python-bdd-matrix' job must record a SHA-bound matrix attestation via 'scripts/release-quality-gate.js --mode record-matrix'."
+                });
+            }
+            const matrixUpload = matrixSteps.find(s => s && typeof s.uses === 'string' && /actions\/upload-artifact@/i.test(s.uses));
+            if (!matrixUpload || !(matrixUpload.with && matrixUpload.with['if-no-files-found'] === 'error')) {
+                violations.push({
+                    code: 'MISSING_MATRIX_UPLOAD_STEP',
+                    message: "Release 'python-bdd-matrix' job must upload its SHA-bound attestation with 'if-no-files-found: error'."
+                });
+            }
+        }
+
         if (!gateJob) {
             violations.push({
                 code: 'MISSING_GATE_JOB',
@@ -445,6 +678,12 @@ function auditReleaseWorkflowGate(workflowContent) {
                 violations.push({
                     code: 'GATE_MISSING_DEPENDENCY',
                     message: "Job 'release-quality-gate' must depend on 'build-and-validate' via 'needs'."
+                });
+            }
+            if (!gateNeeds.includes('python-bdd-matrix')) {
+                violations.push({
+                    code: 'GATE_MISSING_MATRIX_DEPENDENCY',
+                    message: "Job 'release-quality-gate' must depend on 'python-bdd-matrix' via 'needs'."
                 });
             }
             const gateIf = String(gateJob.if || '');
@@ -479,6 +718,18 @@ function auditReleaseWorkflowGate(workflowContent) {
                     message: "Job 'release-quality-gate' must pass 'needs.build-and-validate.result' into the gate evaluator."
                 });
             }
+            if (!/needs\.python-bdd-matrix\.result/.test(gateRuns)) {
+                violations.push({
+                    code: 'MISSING_MATRIX_RESULT_CHECK',
+                    message: "Job 'release-quality-gate' must pass 'needs.python-bdd-matrix.result' into the gate evaluator."
+                });
+            }
+            if (!/--require-matrix-reports\b/.test(gateRuns)) {
+                violations.push({
+                    code: 'MISSING_MATRIX_REPORTS_REQUIREMENT',
+                    message: "Job 'release-quality-gate' must pass '--require-matrix-reports' to validate every Python BDD matrix attestation."
+                });
+            }
         }
 
         if (!publishJob) {
@@ -508,6 +759,12 @@ function auditReleaseWorkflowGate(workflowContent) {
                 violations.push({
                     code: 'PUBLISH_MISSING_BUILD_DEPENDENCY',
                     message: "Job 'publish' must depend on 'build-and-validate' via 'needs'."
+                });
+            }
+            if (!publishNeeds.includes('python-bdd-matrix')) {
+                violations.push({
+                    code: 'PUBLISH_MISSING_MATRIX_DEPENDENCY',
+                    message: "Job 'publish' must depend on 'python-bdd-matrix' via 'needs'."
                 });
             }
             const publishSteps = Array.isArray(publishJob.steps) ? publishJob.steps : [];
@@ -544,16 +801,40 @@ function auditReleaseWorkflowGate(workflowContent) {
             });
         }
     }
+    if (!/^\s{2}python-bdd-matrix:/m.test(workflowContent)) {
+        violations.push({
+            code: 'MISSING_MATRIX_JOB',
+            message: "Release workflow must define a mandatory 'python-bdd-matrix' job covering Behave and pytest-bdd toolchains."
+        });
+    }
     if (!/^\s{2}release-quality-gate:/m.test(workflowContent)) {
         violations.push({
             code: 'MISSING_GATE_JOB',
             message: "Release workflow must define a dedicated 'release-quality-gate' job."
         });
     }
+    if (!/needs\.python-bdd-matrix\.result/.test(workflowContent)) {
+        violations.push({
+            code: 'MISSING_MATRIX_RESULT_CHECK',
+            message: "Job 'release-quality-gate' must pass 'needs.python-bdd-matrix.result' into the gate evaluator."
+        });
+    }
+    if (!/--require-matrix-reports\b/.test(workflowContent)) {
+        violations.push({
+            code: 'MISSING_MATRIX_REPORTS_REQUIREMENT',
+            message: "Job 'release-quality-gate' must pass '--require-matrix-reports' to validate every Python BDD matrix attestation."
+        });
+    }
     if (!/^\s{2}publish:[\s\S]*?release-quality-gate/m.test(workflowContent)) {
         violations.push({
             code: 'PUBLISH_MISSING_GATE_DEPENDENCY',
             message: "Job 'publish' must depend on 'release-quality-gate' via 'needs'."
+        });
+    }
+    if (!/^\s{2}publish:[\s\S]*?python-bdd-matrix/m.test(workflowContent)) {
+        violations.push({
+            code: 'PUBLISH_MISSING_MATRIX_DEPENDENCY',
+            message: "Job 'publish' must depend on 'python-bdd-matrix' via 'needs'."
         });
     }
 
@@ -598,6 +879,14 @@ function evaluateReleaseQualityGate(input) {
             requireSmokeReport: Boolean(input.requireSmokeReport)
         });
         violations.push(...artifactEval.violations);
+
+        if (input.requireMatrixReports || input.matrixReportsDir) {
+            const matrixEval = verifyMatrixReports(input.matrixReportsDir, {
+                expectedCommit: input.expectedCommit || (artifactEval.provenance && artifactEval.provenance.commit),
+                requiredLegs: input.requiredMatrixLegs
+            });
+            violations.push(...matrixEval.violations);
+        }
     }
 
     return {
@@ -612,11 +901,17 @@ function parseCliArgs(argv) {
         mode: 'policy',
         workflowPath: path.resolve(__dirname, '..', '.github', 'workflows', 'release.yml'),
         artifactDir: undefined,
+        matrixReportsDir: undefined,
+        requireMatrixReports: false,
         expectedVersion: undefined,
         expectedCommit: undefined,
         requireSmokeReport: false,
         requiredJobs: [],
-        jobResults: {}
+        jobResults: {},
+        outPath: undefined,
+        matrixOs: undefined,
+        matrixTier: undefined,
+        pythonVersion: undefined
     };
 
     for (let i = 0; i < argv.length; i++) {
@@ -627,12 +922,24 @@ function parseCliArgs(argv) {
             parsed.workflowPath = path.resolve(argv[++i]);
         } else if (arg === '--artifact-dir' && argv[i + 1]) {
             parsed.artifactDir = path.resolve(argv[++i]);
+        } else if (arg === '--matrix-reports-dir' && argv[i + 1]) {
+            parsed.matrixReportsDir = path.resolve(argv[++i]);
+        } else if (arg === '--require-matrix-reports') {
+            parsed.requireMatrixReports = true;
         } else if (arg === '--expected-version' && argv[i + 1]) {
             parsed.expectedVersion = argv[++i];
         } else if (arg === '--expected-commit' && argv[i + 1]) {
             parsed.expectedCommit = argv[++i];
         } else if (arg === '--require-smoke-report') {
             parsed.requireSmokeReport = true;
+        } else if (arg === '--out' && argv[i + 1]) {
+            parsed.outPath = path.resolve(argv[++i]);
+        } else if (arg === '--matrix-os' && argv[i + 1]) {
+            parsed.matrixOs = argv[++i];
+        } else if (arg === '--matrix-tier' && argv[i + 1]) {
+            parsed.matrixTier = argv[++i];
+        } else if (arg === '--python-version' && argv[i + 1]) {
+            parsed.pythonVersion = argv[++i];
         } else if (arg === '--job' && argv[i + 1]) {
             const pair = argv[++i];
             const eq = pair.indexOf('=');
@@ -662,8 +969,28 @@ function parseCliArgs(argv) {
 
 function main() {
     const args = parseCliArgs(process.argv.slice(2));
+    if (args.mode === 'record-matrix') {
+        const commit = args.expectedCommit || (process.env.GITHUB_SHA ? process.env.GITHUB_SHA.trim() : '');
+        try {
+            const payload = recordMatrixAttestation({
+                outPath: args.outPath,
+                commit,
+                matrixOs: args.matrixOs,
+                matrixTier: args.matrixTier,
+                pythonVersion: args.pythonVersion
+            });
+            console.log(
+                `[Release Gate] Recorded matrix attestation (${payload.os}/${payload.tier}/Python ${payload.python}, commit=${payload.commit}).`
+            );
+            return;
+        } catch (err) {
+            console.error(`[Release Gate] Failed to record matrix attestation: ${err.message}`);
+            process.exit(1);
+        }
+    }
+
     if (args.mode !== 'policy' && args.mode !== 'gate') {
-        console.error(`[Release Gate] Invalid --mode '${args.mode}'. Expected 'policy' or 'gate'.`);
+        console.error(`[Release Gate] Invalid --mode '${args.mode}'. Expected 'policy', 'gate', or 'record-matrix'.`);
         process.exit(2);
     }
 
@@ -699,8 +1026,13 @@ if (require.main === module) {
 
 module.exports = {
     DEFAULT_REQUIRED_JOBS,
+    REQUIRED_PYTHON_BDD_MATRIX_LEGS,
+    REQUIRED_MATRIX_FRAMEWORKS,
     REQUIRED_RELEASE_CHECKS,
     IGNORED_FAILURE_PATTERNS,
+    getMatrixReportFilename,
+    recordMatrixAttestation,
+    verifyMatrixReports,
     auditReleaseWorkflowGate,
     evaluateReleaseJobResults,
     verifyReleaseArtifacts,

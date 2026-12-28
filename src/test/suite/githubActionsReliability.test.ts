@@ -335,5 +335,24 @@ suite('GitHub Actions Reliability Audit Suite', () => {
         for (const cmd of ['npm run check:release-notes', 'npm run check:media', 'npm run check:marketplace', 'npm run check:recovery']) {
             assert.ok(lintYaml.includes(cmd), `lint.yml must run '${cmd}'`);
         }
+
+        // Verify release.yml multi-OS matrix.include enforces fail-fast: false and exact matrix artifact matching
+        const releaseYaml = fs.readFileSync(path.join(WORKFLOWS_DIR, 'release.yml'), 'utf8');
+        const badReleaseMatrix = releaseYaml
+            .replace('fail-fast: false', 'fail-fast: true')
+            .replace(
+                'name: python-bdd-matrix-windows-latest-current-${{ github.sha }}',
+                'name: python-bdd-matrix-macos-latest-current-${{ github.sha }}'
+            );
+        const badMatrixRes = reliabilityModule.auditWorkflowReliability(badReleaseMatrix, 'release.yml');
+        assert.strictEqual(badMatrixRes.passed, false);
+        assert.ok(
+            badMatrixRes.violations.some((v: ReliabilityViolation) => v.code === 'MATRIX_FAIL_FAST_ENABLED' && v.job === 'python-bdd-matrix'),
+            `Expected MATRIX_FAIL_FAST_ENABLED on python-bdd-matrix, got: ${JSON.stringify(badMatrixRes.violations)}`
+        );
+        assert.ok(
+            badMatrixRes.violations.some((v: ReliabilityViolation) => v.code === 'MISMATCHED_RELEASE_ARTIFACT_NAME'),
+            `Expected MISMATCHED_RELEASE_ARTIFACT_NAME, got: ${JSON.stringify(badMatrixRes.violations)}`
+        );
     });
 });

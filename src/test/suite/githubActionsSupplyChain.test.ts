@@ -403,4 +403,77 @@ jobs:
         assert.strictEqual(healthyResult.passed, true);
         assert.strictEqual(healthyResult.violations.length, 0);
     });
+
+    test('Release Python BDD matrix hardening: rejects setup-python cache, privileged matrix job, and pip install in publish', () => {
+        const PINNED_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0';
+        const unsafePythonRelease = `---
+name: Unsafe Python Release
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  build-and-validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: ${PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Validate
+        run: |
+          npm run verify:vsix -- pkg.vsix
+          node scripts/verify-release-candidate.js
+  python-bdd-matrix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: ${PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Cached Python
+        uses: ${PINNED_PYTHON}
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+  publish:
+    needs:
+      - build-and-validate
+      - python-bdd-matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Unsafe Pip In Publish
+        run: python -m pip install behave==1.3.3
+      - name: Verify
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/verify-publish-artifact.js
+      - name: Release
+        if: \${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+        run: gh release upload v1.9.0 pkg.vsix
+`;
+        const violations = workflowPolicy.auditWorkflowContent('.github/workflows/release.yml', unsafePythonRelease);
+        assert.ok(
+            violations.some((v) => v.rule === 'cache-poisoning' && v.message.includes('setup-python')),
+            `Expected setup-python cache-poisoning violation, got: ${JSON.stringify(violations)}`
+        );
+        assert.ok(
+            violations.some((v) => v.rule === 'release-isolation' && v.message.includes("Non-publish release job 'python-bdd-matrix'")),
+            `Expected non-publish release job isolation violation, got: ${JSON.stringify(violations)}`
+        );
+        assert.ok(
+            violations.some((v) => v.rule === 'release-isolation' && v.message.includes('pip install')),
+            `Expected pip install in publish violation, got: ${JSON.stringify(violations)}`
+        );
+    });
 });
