@@ -1018,7 +1018,7 @@ export class GherkinTestController {
                     projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
                     configService: this.configService,
                     explicitInterpreter: options.explicitInterpreter,
-                    extensionPath: options.extensionPath,
+                    extensionPath: options.extensionPath ?? this.extensionPath,
                     token
                 });
                 if (result.report) {

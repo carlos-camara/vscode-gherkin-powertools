@@ -1735,12 +1735,12 @@ export class ConfigurationService {
             config.behave.ignoreGlobs = ignoreGlobs;
         }
 
-        const additionalArguments = getOverride<string[]>('behave.additionalArguments');
+        const additionalArguments = getOverride<string[]>('behave.additionalArguments', true);
         if (additionalArguments !== undefined && Array.isArray(additionalArguments) && additionalArguments.every(i => typeof i === 'string')) {
             config.behave.additionalArguments = additionalArguments;
         }
 
-        const execution = getOverride<{ executable: string; arguments: string[] }>('behave.execution');
+        const execution = getOverride<{ executable: string; arguments: string[] }>('behave.execution', true);
         if (execution !== undefined && typeof execution === 'object' && execution !== null) {
             if (typeof execution.executable === 'string') {
                 config.behave.execution.executable = execution.executable;
@@ -1750,7 +1750,7 @@ export class ConfigurationService {
             }
         }
 
-        const localExecutable = getOverride<string>('behave.localExecutable');
+        const localExecutable = getOverride<string>('behave.localExecutable', true);
         if (localExecutable !== undefined && typeof localExecutable === 'string') {
             config.behave.localExecutable = localExecutable;
         }

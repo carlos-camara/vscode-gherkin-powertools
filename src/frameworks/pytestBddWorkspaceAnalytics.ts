@@ -1287,9 +1287,36 @@ export function createStaticPytestBddRoutingProvider(options: {
             const rootCanonicalUri = toFileCanonicalUri(rootFsPath);
             const relFiles = await scanStaticProjectFilesAsync(rootFsPath);
 
+            const MAX_STATIC_FILE_BYTES = 2 * 1024 * 1024;
+            const resolvedRootPath = path.resolve(rootFsPath);
+            let realRootPath = resolvedRootPath;
+            try {
+                realRootPath = await fs.promises.realpath(resolvedRootPath);
+            } catch {
+                // Keep resolvedRootPath when realpath fails
+            }
+
             const readFile = async (rel: string) => {
                 try {
-                    const content = await fs.promises.readFile(path.join(rootFsPath, rel), 'utf8');
+                    const candidate = path.resolve(resolvedRootPath, rel);
+                    const normRoot = process.platform === 'win32' ? resolvedRootPath.toLowerCase() : resolvedRootPath;
+                    const normCand = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+                    const relCheck = path.relative(normRoot, normCand);
+                    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+                        return { ok: false as const, kind: 'missing' as const };
+                    }
+                    const lstat = await fs.promises.lstat(candidate);
+                    if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > MAX_STATIC_FILE_BYTES) {
+                        return { ok: false as const, kind: 'missing' as const };
+                    }
+                    const realCand = await fs.promises.realpath(candidate);
+                    const normRealRoot = process.platform === 'win32' ? realRootPath.toLowerCase() : realRootPath;
+                    const normRealCand = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+                    const realRel = path.relative(normRealRoot, normRealCand);
+                    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+                        return { ok: false as const, kind: 'missing' as const };
+                    }
+                    const content = await fs.promises.readFile(candidate, 'utf8');
                     return { ok: true as const, content };
                 } catch {
                     return { ok: false as const, kind: 'missing' as const };

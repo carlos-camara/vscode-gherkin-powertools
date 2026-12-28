@@ -744,10 +744,317 @@ export interface ManagedTempResource {
     cleanup(): Promise<void>;
 }
 
+export const PYTEST_CHANNEL_NONCE_ENV = 'GHERKIN_POWERTOOLS_CHANNEL_NONCE';
+
+const INTERNAL_CHANNEL_ENV_VARS: readonly string[] = Object.freeze([
+    'GHERKIN_POWERTOOLS_COLLECTION_REPORT',
+    'GHERKIN_POWERTOOLS_PYTEST_EVENTS',
+    PYTEST_CHANNEL_NONCE_ENV,
+    'GHERKIN_PT_DEBUG_SESSION_ID'
+]);
+
+const HAZARDOUS_PYTHON_ENV_VARS: readonly string[] = Object.freeze([
+    'PYTHONSTARTUP',
+    'PYTHONINSPECT'
+]);
+
+const MAX_PROCESS_LINE_BUFFER_CHARS = 512 * 1024;
+const CONTROL_CHAR_PATH_RE = /[\x00-\x1F\x7F]/;
+
+export interface SanitizePythonEnvOptions {
+    /** When true, clears inherited `PYTHONPATH` (e.g., side-effect-free readiness probes). */
+    readonly scrubPythonPath?: boolean;
+    /** When true, sets `PYTHONBREAKPOINT=0` so non-interactive runs cannot hang on `breakpoint()`. */
+    readonly disableBreakpoint?: boolean;
+}
+
 /**
- * Creates a private (`0o600`) temporary file inside `os.tmpdir()` with an
- * idempotent `cleanup()` handle that removes the file cleanly across normal
- * exits, cancellations, timeouts, and spawn failures.
+ * Produces a sanitized child-process environment for Python invocations:
+ * - Strips hazardous interactive hooks (`PYTHONSTARTUP`, `PYTHONINSPECT`).
+ * - Strips stale internal Gherkin PowerTools channel env vars so unrelated runs
+ *   cannot cross-contaminate temp report/event channels.
+ * - Optionally scrubs `PYTHONPATH` (readiness probes) and disables `breakpoint()`.
+ * - Enforces UTF-8 I/O and `PYTHONDONTWRITEBYTECODE=1` before applying explicit overrides.
+ */
+export function sanitizePythonChildEnv(
+    baseEnv: NodeJS.ProcessEnv = process.env,
+    overrides?: NodeJS.ProcessEnv,
+    options?: SanitizePythonEnvOptions
+): NodeJS.ProcessEnv {
+    const clean: NodeJS.ProcessEnv = { ...baseEnv };
+    for (const key of HAZARDOUS_PYTHON_ENV_VARS) {
+        delete clean[key];
+    }
+    for (const key of INTERNAL_CHANNEL_ENV_VARS) {
+        delete clean[key];
+    }
+    if (options?.scrubPythonPath) {
+        delete clean.PYTHONPATH;
+    }
+    clean.PYTHONDONTWRITEBYTECODE = '1';
+    clean.PYTHONIOENCODING = baseEnv.PYTHONIOENCODING || 'utf-8';
+    clean.PYTHONUTF8 = baseEnv.PYTHONUTF8 || '1';
+    if (options?.disableBreakpoint) {
+        clean.PYTHONBREAKPOINT = '0';
+    }
+    if (overrides) {
+        for (const [k, v] of Object.entries(overrides)) {
+            if (v === undefined) {
+                delete clean[k];
+            } else {
+                clean[k] = v;
+            }
+        }
+    }
+    return clean;
+}
+
+function isRealPathWithinRoot(candidatePath: string, rootPath: string): boolean {
+    const normRoot = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath;
+    const normCandidate = process.platform === 'win32' ? candidatePath.toLowerCase() : candidatePath;
+    const rel = path.relative(normRoot, normCandidate);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export type ExecutionDirectoryValidationResult =
+    | { readonly ok: true; readonly resolvedCwd: string }
+    | {
+          readonly ok: false;
+          readonly code: 'invalid_cwd' | 'cwd_not_found' | 'cwd_not_directory' | 'cwd_escapes_workspace';
+          readonly message: string;
+      };
+
+/**
+ * Validates an execution/collection working directory (`cwd`):
+ * - Rejects empty paths and ASCII control characters / NUL bytes.
+ * - Verifies local filesystem existence and that the target is a directory.
+ * - When `workspaceRootPath` is provided, verifies both lexical and `realpath`
+ *   containment so symlinked `pytest.rootDir` entries cannot escape the workspace.
+ */
+export function validateExecutionDirectory(
+    cwd: string | undefined,
+    options?: {
+        readonly workspaceRootPath?: string;
+        readonly skipFsChecks?: boolean;
+    }
+): ExecutionDirectoryValidationResult {
+    if (!cwd || typeof cwd !== 'string' || !cwd.trim()) {
+        return {
+            ok: false,
+            code: 'invalid_cwd',
+            message: 'Execution working directory (cwd) must be a non-empty path.'
+        };
+    }
+    if (CONTROL_CHAR_PATH_RE.test(cwd)) {
+        return {
+            ok: false,
+            code: 'invalid_cwd',
+            message: 'Execution working directory (cwd) contains disallowed control characters or NUL bytes.'
+        };
+    }
+    const trimmed = cwd.trim();
+    if (options?.skipFsChecks) {
+        return { ok: true, resolvedCwd: trimmed };
+    }
+
+    const resolvedCwd = path.resolve(trimmed);
+    let stat: fs.Stats;
+    try {
+        stat = fs.statSync(resolvedCwd);
+    } catch {
+        return {
+            ok: false,
+            code: 'cwd_not_found',
+            message: `Configured execution working directory does not exist on disk: "${redactCommandLogText(trimmed)}".`
+        };
+    }
+    if (!stat.isDirectory()) {
+        return {
+            ok: false,
+            code: 'cwd_not_directory',
+            message: `Configured execution working directory is not a directory: "${redactCommandLogText(trimmed)}".`
+        };
+    }
+
+    if (options?.workspaceRootPath && options.workspaceRootPath.trim()) {
+        const resolvedRoot = path.resolve(options.workspaceRootPath.trim());
+        if (!isRealPathWithinRoot(resolvedCwd, resolvedRoot)) {
+            return {
+                ok: false,
+                code: 'cwd_escapes_workspace',
+                message: `Refusing execution working directory outside workspace root: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+        try {
+            const realRoot = fs.realpathSync(resolvedRoot);
+            const realCwd = fs.realpathSync(resolvedCwd);
+            if (!isRealPathWithinRoot(realCwd, realRoot)) {
+                return {
+                    ok: false,
+                    code: 'cwd_escapes_workspace',
+                    message: `Refusing execution working directory that resolves via symlink outside workspace root: "${redactCommandLogText(trimmed)}".`
+                };
+            }
+        } catch {
+            return {
+                ok: false,
+                code: 'cwd_not_found',
+                message: `Unable to resolve execution working directory safely: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+    }
+
+    return { ok: true, resolvedCwd };
+}
+
+export type WorkspaceScopedFileValidationResult =
+    | { readonly ok: true; readonly resolvedPath: string }
+    | {
+          readonly ok: false;
+          readonly code: 'invalid_path' | 'path_escapes_workspace' | 'symlink_escape' | 'not_a_file';
+          readonly message: string;
+      };
+
+/**
+ * Validates a workspace-scoped file path (such as `pytest.configFile` or explicit `-c`)
+ * against control characters, `..` traversal, directories, and symlink escapes outside
+ * `boundaryRootPath`.
+ */
+export function validateWorkspaceScopedFilePath(
+    filePath: string,
+    boundaryRootPath: string,
+    label: string = 'configuration file'
+): WorkspaceScopedFileValidationResult {
+    if (!filePath || typeof filePath !== 'string' || !filePath.trim()) {
+        return {
+            ok: false,
+            code: 'invalid_path',
+            message: `Invalid ${label}: path must be non-empty.`
+        };
+    }
+    if (CONTROL_CHAR_PATH_RE.test(filePath)) {
+        return {
+            ok: false,
+            code: 'invalid_path',
+            message: `Invalid ${label}: path contains disallowed control characters or NUL bytes.`
+        };
+    }
+
+    const trimmed = filePath.trim();
+    const resolvedRoot = path.resolve(boundaryRootPath);
+    const resolvedTarget = path.isAbsolute(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(resolvedRoot, trimmed);
+
+    if (!isRealPathWithinRoot(resolvedTarget, resolvedRoot)) {
+        return {
+            ok: false,
+            code: 'path_escapes_workspace',
+            message: `Refusing ${label} outside workspace boundary: "${redactCommandLogText(trimmed)}".`
+        };
+    }
+
+    let realRoot = resolvedRoot;
+    try {
+        realRoot = fs.realpathSync(resolvedRoot);
+    } catch {
+        // Keep lexical root if boundary is virtual/uncreated in unit test
+    }
+
+    try {
+        const lstat = fs.lstatSync(resolvedTarget);
+        if (lstat.isDirectory()) {
+            return {
+                ok: false,
+                code: 'not_a_file',
+                message: `Configured ${label} points to a directory instead of a file: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+        const realTarget = fs.realpathSync(resolvedTarget);
+        if (!isRealPathWithinRoot(realTarget, realRoot)) {
+            return {
+                ok: false,
+                code: 'symlink_escape',
+                message: `Refusing ${label} that resolves via symlink outside workspace boundary: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+        const realStat = fs.statSync(realTarget);
+        if (!realStat.isFile()) {
+            return {
+                ok: false,
+                code: 'not_a_file',
+                message: `Configured ${label} is not a regular file: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+    } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== 'ENOENT') {
+            return {
+                ok: false,
+                code: 'invalid_path',
+                message: `Unable to inspect ${label} "${redactCommandLogText(trimmed)}" (${code || 'FS_ERROR'}).`
+            };
+        }
+        // Check existing ancestor segments for symlink escape even if leaf does not exist yet
+        let cursor = path.dirname(resolvedTarget);
+        while (cursor && cursor !== path.dirname(cursor) && isRealPathWithinRoot(cursor, resolvedRoot)) {
+            try {
+                const realAncestor = fs.realpathSync(cursor);
+                if (!isRealPathWithinRoot(realAncestor, realRoot)) {
+                    return {
+                        ok: false,
+                        code: 'symlink_escape',
+                        message: `Refusing ${label} whose parent directory resolves via symlink outside workspace boundary: "${redactCommandLogText(trimmed)}".`
+                    };
+                }
+                break;
+            } catch {
+                cursor = path.dirname(cursor);
+            }
+        }
+    }
+
+    return { ok: true, resolvedPath: resolvedTarget };
+}
+
+/**
+ * Detects whether `cwd` contains a top-level Python module (`<moduleName>.py`)
+ * or package directory (`<moduleName>`) that would shadow our bundled internal
+ * plugin because `python -m pytest` places `cwd` ahead of `PYTHONPATH` on `sys.path`.
+ */
+export function detectWorkspacePluginShadowing(
+    cwd: string,
+    moduleName: string
+): { readonly shadowed: false } | { readonly shadowed: true; readonly conflictingPath: string; readonly message: string } {
+    if (!cwd || !moduleName) {
+        return { shadowed: false };
+    }
+    const candidates = [
+        path.join(cwd, `${moduleName}.py`),
+        path.join(cwd, moduleName)
+    ];
+    for (const candidate of candidates) {
+        try {
+            const stat = fs.lstatSync(candidate);
+            if (stat.isFile() || stat.isDirectory() || stat.isSymbolicLink()) {
+                return {
+                    shadowed: true,
+                    conflictingPath: candidate,
+                    message:
+                        `Refusing to load internal plugin '${moduleName}' because the project directory contains a conflicting '${path.basename(candidate)}' entry that would shadow the bundled Gherkin PowerTools plugin. Remove or rename it to continue.`
+                };
+            }
+        } catch {
+            // Entry does not exist — safe
+        }
+    }
+    return { shadowed: false };
+}
+
+/**
+ * Creates a private (`0o600`), exclusively-created (`wx` / `O_CREAT | O_EXCL`)
+ * temporary file inside `os.tmpdir()` with an idempotent `cleanup()` handle that
+ * removes the file cleanly across normal exits, cancellations, timeouts, and spawn failures.
  */
 export async function createManagedTempFile(
     prefix: string,
@@ -756,11 +1063,27 @@ export async function createManagedTempFile(
 ): Promise<ManagedTempResource> {
     const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, '-') || 'gherkin-pt';
     const safeExt = extension.startsWith('.') ? extension : `.${extension}`;
-    const filePath = path.join(
-        os.tmpdir(),
-        `${safePrefix}-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${safeExt}`
-    );
-    await fs.promises.writeFile(filePath, initialContent, { mode: 0o600 });
+    const tmpRoot = os.tmpdir();
+
+    let filePath = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+        filePath = path.join(
+            tmpRoot,
+            `${safePrefix}-${process.pid}-${Date.now()}-${crypto.randomBytes(12).toString('hex')}${safeExt}`
+        );
+        try {
+            await fs.promises.writeFile(filePath, initialContent, {
+                mode: 0o600,
+                flag: 'wx'
+            });
+            break;
+        } catch (err: unknown) {
+            if ((err as NodeJS.ErrnoException | undefined)?.code === 'EEXIST' && attempt < 2) {
+                continue;
+            }
+            throw err;
+        }
+    }
 
     let cleaned = false;
     return {
@@ -787,6 +1110,7 @@ export interface ManagedPythonProcessOptions {
     readonly args: readonly string[];
     readonly cwd: string;
     readonly env?: NodeJS.ProcessEnv;
+    readonly envPolicy?: SanitizePythonEnvOptions;
     readonly frameworkLabel?: string;
     readonly source?: ExecutionResolutionSource;
     readonly token: vscode.CancellationToken;
@@ -855,12 +1179,7 @@ export async function runManagedPythonProcess(
         return { exitCode: null, cancelled: false, timedOut: false, spawned: false };
     }
 
-    const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
-        PYTHONUTF8: process.env.PYTHONUTF8 || '1',
-        ...(options.env ?? {})
-    };
+    const env = sanitizePythonChildEnv(process.env, options.env, options.envPolicy);
 
     logger.debug(
         `Spawning ${frameworkLabel} process: ${formatRedactedCommandForLog(options.executable, options.args)}`
@@ -924,6 +1243,11 @@ export async function runManagedPythonProcess(
                 stdoutBuffer = stdoutBuffer.substring(newlineIndex + 1);
                 emitStdoutLine(outLine, false);
             }
+            if (!settled && stdoutBuffer.length > MAX_PROCESS_LINE_BUFFER_CHARS) {
+                const chunk = stdoutBuffer.slice(0, MAX_PROCESS_LINE_BUFFER_CHARS) + '\n';
+                stdoutBuffer = '';
+                emitStdoutLine(chunk, false);
+            }
         };
 
         const handleStderr = (data: Buffer | string) => {
@@ -936,6 +1260,11 @@ export async function runManagedPythonProcess(
                 const errLine = stderrBuffer.substring(0, newlineIndex + 1);
                 stderrBuffer = stderrBuffer.substring(newlineIndex + 1);
                 emitStderrLine(errLine, false);
+            }
+            if (!settled && stderrBuffer.length > MAX_PROCESS_LINE_BUFFER_CHARS) {
+                const chunk = stderrBuffer.slice(0, MAX_PROCESS_LINE_BUFFER_CHARS) + '\n';
+                stderrBuffer = '';
+                emitStderrLine(chunk, false);
             }
         };
 

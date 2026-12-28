@@ -236,8 +236,8 @@ export class DiagnosticEngine {
         }
 
         if (workspaceFolders.some(f => isVirtualWorkspaceUri(f.uri))) {
-            warnings.push(`Virtual workspace detected (${workspaceSchemes.join(', ')}): Behave test execution and debugging are unavailable without a local or remote OS host.`);
-            recommendations.push('Open this repository locally or in WSL, Remote-SSH, Dev Containers, or GitHub Codespaces to run or debug Behave scenarios.');
+            warnings.push(`Virtual workspace detected (${workspaceSchemes.join(', ')}): Behave and pytest-bdd collection, test execution, and debugging are unavailable without a local or remote OS host.`);
+            recommendations.push('Open this repository locally or in WSL, Remote-SSH, Dev Containers, or GitHub Codespaces to collect, run, or debug Behave or pytest-bdd scenarios.');
         }
 
         const configuredLocalExe = (config.behave as { localExecutable?: string }).localExecutable;

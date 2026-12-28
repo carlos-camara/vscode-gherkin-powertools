@@ -19,6 +19,7 @@ import {
     resolveUniquePythonFunctionName
 } from '../utils/stepDefinitionGenerator';
 import { resolveWorkspaceRootForUri } from '../utils/workspaceScope';
+import { isWorkspaceTrusted, WorkspaceTrustRequiredError } from '../utils/workspaceTrust';
 import {
     DetectionConfidence,
     FrameworkOperationResult,
@@ -2477,6 +2478,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         readonly edit: vscode.WorkspaceEdit;
         readonly plan: PytestBddStepGenerationPlan;
     } | undefined {
+        if (!isWorkspaceTrusted()) {
+            return undefined;
+        }
         const targetUri = this.resolveModuleUriFromCanonical(options.targetModuleCanonicalUri);
         if (!targetUri) {
             return undefined;
@@ -2577,6 +2581,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     ): Promise<{ range: vscode.Range; placeholder: string } | undefined> {
         if (token?.isCancellationRequested || document.isClosed) {
             return undefined;
+        }
+        if (!isWorkspaceTrusted()) {
+            throw new WorkspaceTrustRequiredError(
+                'refactoring',
+                'Renaming steps modifies Python code and requires Workspace Trust.'
+            );
         }
         const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
         const isPython = isPythonResourceUri(document.uri) || document.languageId === 'python';

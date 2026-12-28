@@ -6,14 +6,18 @@ import * as vscode from 'vscode';
 import { tryReserveExecution } from '../execution';
 import {
     InvalidExecutionExecutableError,
+    PYTEST_CHANNEL_NONCE_ENV,
     ProcessFailureDiagnostic,
     PythonInterpreterResolution,
     buildPythonModuleInvocation,
     createManagedTempFile,
+    detectWorkspacePluginShadowing,
     redactCommandLogText,
     resolvePythonInterpreter,
     runManagedPythonProcess,
-    validateExecutionArgv
+    validateExecutionArgv,
+    validateExecutionDirectory,
+    validateWorkspaceScopedFilePath
 } from '../pythonRuntime';
 import { ResourceIdentity } from '../utils/resourceIdentity';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
@@ -64,6 +68,21 @@ import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGu
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
 const EVENT_CHANNEL_POLL_MS = 100;
+const MAX_CHANNEL_READ_CHUNK_BYTES = 1024 * 1024;
+const MAX_TOTAL_CHANNEL_BYTES = 16 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+
+function hasNodeIdPathTraversal(nodeid: string): boolean {
+    const filePart = nodeid.split('::', 1)[0];
+    if (!filePart) {
+        return false;
+    }
+    const normalized = filePart.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized)) {
+        return true;
+    }
+    return normalized.split('/').some(seg => seg === '..');
+}
 
 export interface PytestDebugPrerequisitesResult {
     readonly available: boolean;
@@ -151,16 +170,20 @@ export function buildPytestDebugConfiguration(options: {
     readonly reporterAssetsDir: string;
     readonly eventsFilePath: string;
     readonly debugSessionId: string;
+    readonly channelNonce?: string;
     readonly configFile?: string;
     readonly additionalArguments?: readonly string[];
     readonly debuggerType?: 'debugpy' | 'python';
     readonly targetLabel?: string;
 }): { readonly ok: true; readonly config: vscode.DebugConfiguration } | { readonly ok: false; readonly error: string } {
-    if (!options.cwd || !options.cwd.trim()) {
-        return { ok: false, error: 'Unable to determine project working directory for pytest-bdd debugging.' };
+    if (!options.cwd || !options.cwd.trim() || CONTROL_CHAR_RE.test(options.cwd)) {
+        return { ok: false, error: 'Unable to determine a valid project working directory for pytest-bdd debugging.' };
     }
-    if (!options.pythonExecutable || !options.pythonExecutable.trim()) {
-        return { ok: false, error: 'No Python interpreter resolved for pytest-bdd debugging.' };
+    if (!options.pythonExecutable || !options.pythonExecutable.trim() || CONTROL_CHAR_RE.test(options.pythonExecutable)) {
+        return { ok: false, error: 'No valid Python interpreter resolved for pytest-bdd debugging.' };
+    }
+    if (!options.eventsFilePath || CONTROL_CHAR_RE.test(options.eventsFilePath)) {
+        return { ok: false, error: 'Invalid structured event channel path for pytest-bdd debugging.' };
     }
 
     const argvResult = buildPytestExecutionArgv({
@@ -193,8 +216,12 @@ export function buildPytestDebugConfiguration(options: {
             PYTHONDONTWRITEBYTECODE: '1',
             PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
             PYTHONUTF8: process.env.PYTHONUTF8 || '1',
+            PYTHONSTARTUP: '',
+            PYTHONINSPECT: '',
             PYTHONPATH: pythonPath,
+            GHERKIN_POWERTOOLS_COLLECTION_REPORT: '',
             [PYTEST_EVENTS_CHANNEL_ENV]: options.eventsFilePath,
+            ...(options.channelNonce ? { [PYTEST_CHANNEL_NONCE_ENV]: options.channelNonce } : {}),
             GHERKIN_PT_DEBUG_SESSION_ID: options.debugSessionId
         },
         __gherkinPowerToolsSessionId: options.debugSessionId
@@ -232,10 +259,16 @@ export function buildPytestExecutionArgv(options: {
                 error: `Invalid pytest nodeid "${redactCommandLogText(trimmed)}": nodeid cannot start with '-'.`
             };
         }
-        if (/[\0\r\n]/.test(trimmed)) {
+        if (CONTROL_CHAR_RE.test(trimmed)) {
             return {
                 ok: false,
                 error: 'Invalid pytest nodeid containing control characters.'
+            };
+        }
+        if (hasNodeIdPathTraversal(trimmed)) {
+            return {
+                ok: false,
+                error: `Refusing pytest nodeid with unsafe path traversal or absolute path outside project root: "${redactCommandLogText(trimmed)}".`
             };
         }
         if (!seen.has(trimmed)) {
@@ -403,12 +436,61 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
+        const isLocalHost = effectiveRootUri.scheme === 'file';
+        const boundaryRootPath =
+            context.workspaceFolder?.uri.scheme === 'file'
+                ? context.workspaceFolder.uri.fsPath
+                : undefined;
+        const cwdCheck = validateExecutionDirectory(cwd, {
+            workspaceRootPath: boundaryRootPath,
+            skipFsChecks: !isLocalHost
+        });
+        if (!cwdCheck.ok) {
+            context.onDiagnostic?.({ kind: 'invalid_cwd', message: cwdCheck.message, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: cwdCheck.message
+            };
+        }
+        const safeCwd = cwdCheck.resolvedCwd;
+
+        if (isLocalHost) {
+            const shadowCheck = detectWorkspacePluginShadowing(safeCwd, PYTEST_REPORTER_PLUGIN_MODULE);
+            if (shadowCheck.shadowed) {
+                context.onDiagnostic?.({ kind: 'plugin_shadowed', message: shadowCheck.message, priority: 'startup' });
+                return {
+                    exitCode: null,
+                    executionEventsEmitted: 0,
+                    abortedBeforeStart: true,
+                    classifiedFailureMessage: shadowCheck.message
+                };
+            }
+            if (effectiveConfig?.resolvedConfigFile) {
+                const cfgCheck = validateWorkspaceScopedFilePath(
+                    effectiveConfig.resolvedConfigFile,
+                    boundaryRootPath ?? safeCwd,
+                    'pytest configuration file'
+                );
+                if (!cfgCheck.ok) {
+                    context.onDiagnostic?.({ kind: 'invalid_arguments', message: cfgCheck.message, priority: 'startup' });
+                    return {
+                        exitCode: null,
+                        executionEventsEmitted: 0,
+                        abortedBeforeStart: true,
+                        classifiedFailureMessage: cfgCheck.message
+                    };
+                }
+            }
+        }
+
         // 3. Strictly validate serial execution mode (config addopts, PYTEST_ADDOPTS, CLI args)
         //    and exact collected nodeids (zero broad fallback, never mutating project config)
         const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
         const modeEval = evaluatePytestExecutionMode({
             operation: 'run',
-            cwd,
+            cwd: safeCwd,
             configFile: effectiveConfig?.resolvedConfigFile,
             additionalArguments: effectiveExtraArgs,
             env: process.env
@@ -491,11 +573,12 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         // 5. Provision dedicated mode-0600 NDJSON channel and build python -m pytest invocation
         const tempEvents = await createManagedTempFile('gpt-pytest-events-', '.ndjson');
+        const channelNonce = crypto.randomBytes(12).toString('hex');
         const invocation = buildPythonModuleInvocation({
             interpreter,
             framework: PYTEST_BDD_FRAMEWORK_ID,
             moduleName: 'pytest',
-            projectCwd: cwd,
+            projectCwd: safeCwd,
             moduleArgs: argvResult.args
         });
 
@@ -550,23 +633,44 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             }
         };
 
-        // Incremental serialized reader for dedicated NDJSON channel so final drain
-        // always waits for any in-flight poll tick and reads completely to EOF.
+        // Incremental serialized, bounded reader for dedicated NDJSON channel so final drain
+        // always waits for any in-flight poll tick and untrusted oversized output cannot OOM.
         let readOffset = 0;
+        let channelOverflowed = false;
         let drainQueue: Promise<void> = Promise.resolve();
         const drainEventsChannel = (): Promise<void> => {
             drainQueue = drainQueue.then(async () => {
+                if (channelOverflowed) {
+                    return;
+                }
                 try {
-                    const stat = await fs.promises.stat(tempEvents.filePath).catch(() => undefined);
-                    if (!stat || stat.size <= readOffset) {
+                    const stat = await fs.promises.lstat(tempEvents.filePath).catch(() => undefined);
+                    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
                         return;
                     }
-                    const bytesToRead = stat.size - readOffset;
                     const fh = await fs.promises.open(tempEvents.filePath, 'r');
                     try {
-                        const buf = Buffer.alloc(bytesToRead);
-                        const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
-                        if (bytesRead > 0) {
+                        while (readOffset < stat.size) {
+                            const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
+                            if (remainingBudget <= 0) {
+                                channelOverflowed = true;
+                                context.onDiagnostic?.({
+                                    kind: 'truncated_stream',
+                                    message: `pytest-bdd event channel exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
+                                    priority: 'stream'
+                                });
+                                break;
+                            }
+                            const bytesToRead = Math.min(
+                                stat.size - readOffset,
+                                MAX_CHANNEL_READ_CHUNK_BYTES,
+                                remainingBudget
+                            );
+                            const buf = Buffer.alloc(bytesToRead);
+                            const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
+                            if (bytesRead <= 0) {
+                                break;
+                            }
                             readOffset += bytesRead;
                             const chunk = buf.subarray(0, bytesRead).toString('utf8');
                             forwardEvents(normalizer.feedChunk(chunk));
@@ -592,12 +696,14 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             const proc = await runManagedPythonProcess({
                 executable: invocation.executable,
                 args: invocation.args,
-                cwd,
+                cwd: safeCwd,
                 env: {
                     PYTHONDONTWRITEBYTECODE: '1',
                     PYTHONPATH: pythonPath,
-                    [PYTEST_EVENTS_CHANNEL_ENV]: tempEvents.filePath
+                    [PYTEST_EVENTS_CHANNEL_ENV]: tempEvents.filePath,
+                    [PYTEST_CHANNEL_NONCE_ENV]: channelNonce
                 },
+                envPolicy: { disableBreakpoint: true },
                 frameworkLabel: PYTEST_BDD_DISPLAY_NAME,
                 source: interpreter.source,
                 token: context.token,
@@ -893,10 +999,59 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
+        const isLocalHost = effectiveRootUri.scheme === 'file';
+        const boundaryRootPath =
+            context.workspaceFolder?.uri.scheme === 'file'
+                ? context.workspaceFolder.uri.fsPath
+                : undefined;
+        const cwdCheck = validateExecutionDirectory(cwd, {
+            workspaceRootPath: boundaryRootPath,
+            skipFsChecks: !isLocalHost
+        });
+        if (!cwdCheck.ok) {
+            context.onDiagnostic?.({ kind: 'invalid_cwd', message: cwdCheck.message, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: cwdCheck.message
+            };
+        }
+        const safeCwd = cwdCheck.resolvedCwd;
+
+        if (isLocalHost) {
+            const shadowCheck = detectWorkspacePluginShadowing(safeCwd, PYTEST_REPORTER_PLUGIN_MODULE);
+            if (shadowCheck.shadowed) {
+                context.onDiagnostic?.({ kind: 'plugin_shadowed', message: shadowCheck.message, priority: 'startup' });
+                return {
+                    exitCode: null,
+                    executionEventsEmitted: 0,
+                    abortedBeforeStart: true,
+                    classifiedFailureMessage: shadowCheck.message
+                };
+            }
+            if (effectiveConfig?.resolvedConfigFile) {
+                const cfgCheck = validateWorkspaceScopedFilePath(
+                    effectiveConfig.resolvedConfigFile,
+                    boundaryRootPath ?? safeCwd,
+                    'pytest configuration file'
+                );
+                if (!cfgCheck.ok) {
+                    context.onDiagnostic?.({ kind: 'invalid_arguments', message: cfgCheck.message, priority: 'startup' });
+                    return {
+                        exitCode: null,
+                        executionEventsEmitted: 0,
+                        abortedBeforeStart: true,
+                        classifiedFailureMessage: cfgCheck.message
+                    };
+                }
+            }
+        }
+
         const effectiveExtraArgs = context.additionalArgs ?? effectiveConfig?.additionalArguments;
         const debugModeEval = evaluatePytestExecutionMode({
             operation: 'debug',
-            cwd,
+            cwd: safeCwd,
             configFile: effectiveConfig?.resolvedConfigFile,
             additionalArguments: effectiveExtraArgs,
             env: process.env
@@ -972,13 +1127,15 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         const tempEvents = await createManagedTempFile('gpt-pytest-debug-events-', '.ndjson');
         const debugSessionId = crypto.randomBytes(6).toString('hex');
+        const debugChannelNonce = crypto.randomBytes(12).toString('hex');
         const debugConfigRes = buildPytestDebugConfiguration({
             nodeIds: context.targetNodeIds ?? [],
-            cwd,
+            cwd: safeCwd,
             pythonExecutable: interpreter.executable,
             reporterAssetsDir,
             eventsFilePath: tempEvents.filePath,
             debugSessionId,
+            channelNonce: debugChannelNonce,
             configFile: effectiveConfig?.resolvedConfigFile,
             additionalArguments: effectiveExtraArgs,
             debuggerType: debugPrereq.debuggerType
@@ -1069,20 +1226,41 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         };
 
         let readOffset = 0;
+        let debugChannelOverflowed = false;
         let drainQueue: Promise<void> = Promise.resolve();
         const drainEventsChannel = (): Promise<void> => {
             drainQueue = drainQueue.then(async () => {
+                if (debugChannelOverflowed) {
+                    return;
+                }
                 try {
-                    const stat = await fs.promises.stat(tempEvents.filePath).catch(() => undefined);
-                    if (!stat || stat.size <= readOffset) {
+                    const stat = await fs.promises.lstat(tempEvents.filePath).catch(() => undefined);
+                    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
                         return;
                     }
-                    const bytesToRead = stat.size - readOffset;
                     const fh = await fs.promises.open(tempEvents.filePath, 'r');
                     try {
-                        const buf = Buffer.alloc(bytesToRead);
-                        const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
-                        if (bytesRead > 0) {
+                        while (readOffset < stat.size) {
+                            const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
+                            if (remainingBudget <= 0) {
+                                debugChannelOverflowed = true;
+                                context.onDiagnostic?.({
+                                    kind: 'truncated_stream',
+                                    message: `pytest-bdd debug event channel exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
+                                    priority: 'stream'
+                                });
+                                break;
+                            }
+                            const bytesToRead = Math.min(
+                                stat.size - readOffset,
+                                MAX_CHANNEL_READ_CHUNK_BYTES,
+                                remainingBudget
+                            );
+                            const buf = Buffer.alloc(bytesToRead);
+                            const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
+                            if (bytesRead <= 0) {
+                                break;
+                            }
                             readOffset += bytesRead;
                             const chunk = buf.subarray(0, bytesRead).toString('utf8');
                             forwardEvents(normalizer.feedChunk(chunk));
