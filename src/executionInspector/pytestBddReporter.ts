@@ -185,11 +185,16 @@ const KNOWN_EVENT_TYPES = new Set<string>([
  */
 export function resolveBundledPytestReporterPath(extensionPath?: string): string | undefined {
     const candidates: string[] = [];
-    if (extensionPath) {
-        candidates.push(path.join(extensionPath, 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+    if (extensionPath !== undefined) {
+        const trimmed = extensionPath.trim();
+        if (!trimmed) {
+            return undefined;
+        }
+        candidates.push(path.join(trimmed, 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+    } else {
+        candidates.push(path.resolve(__dirname, '..', '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
+        candidates.push(path.resolve(__dirname, '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
     }
-    candidates.push(path.resolve(__dirname, '..', '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
-    candidates.push(path.resolve(__dirname, '..', 'assets', `${PYTEST_REPORTER_PLUGIN_MODULE}.py`));
 
     for (const candidate of candidates) {
         try {

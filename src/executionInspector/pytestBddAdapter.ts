@@ -755,6 +755,17 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 });
             }
 
+            const unsupportedSchemaDiag = finalized.summary.streamDiagnostics.find(
+                d => d.code === 'unsupported_schema'
+            );
+            if (unsupportedSchemaDiag) {
+                context.onDiagnostic?.({
+                    kind: 'malformed_event',
+                    message: `Incompatible pytest-bdd event protocol version: ${unsupportedSchemaDiag.message}`,
+                    priority: 'stream'
+                });
+            }
+
             if (finalized.summary.malformedEventCount > 0) {
                 context.onDiagnostic?.({
                     kind: 'malformed_event',

@@ -8,6 +8,47 @@ const cp = require('child_process');
 
 const VALID_SEVERITIES = new Set(['info', 'low', 'moderate', 'high', 'critical']);
 const SEVERITY_RANK = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };
+const DEFAULT_ALLOWED_RUNTIME_LICENSES = ['MIT', 'ISC', 'BSD-2-Clause', 'BSD-3-Clause', 'Apache-2.0', '0BSD'];
+
+/**
+ * Verifies that every direct and transitive runtime package in `graph.runtimePackages`
+ * declares a license permitted by `policy.allowedRuntimeLicenses`.
+ */
+function verifyRuntimeLicenses(packageLock, graph, policy) {
+    const allowedList = Array.isArray(policy && policy.allowedRuntimeLicenses) && policy.allowedRuntimeLicenses.length > 0
+        ? policy.allowedRuntimeLicenses
+        : DEFAULT_ALLOWED_RUNTIME_LICENSES;
+    const allowedSet = new Set(allowedList.map(l => String(l).trim()));
+    const packages = (packageLock && packageLock.packages) || {};
+    const issues = [];
+
+    for (const [pkgName, record] of graph.runtimePackages.entries()) {
+        const lockKeys = Array.isArray(record.lockKeys) ? record.lockKeys : [];
+        if (lockKeys.length === 0) {
+            issues.push({
+                package: pkgName,
+                license: 'UNKNOWN',
+                issue: `Runtime package "${pkgName}" is missing from package-lock.json packages map.`
+            });
+            continue;
+        }
+        for (const lk of lockKeys) {
+            const entry = packages[lk];
+            const rawLicense = entry && typeof entry.license === 'string' ? entry.license.trim() : '';
+            const license = rawLicense || 'UNKNOWN';
+            if (!allowedSet.has(license)) {
+                issues.push({
+                    package: pkgName,
+                    version: entry && entry.version ? entry.version : null,
+                    license,
+                    issue: `Runtime package "${pkgName}" declares disallowed or unknown license "${license}".`
+                });
+            }
+        }
+    }
+
+    return issues;
+}
 
 /**
  * Extracts package name from a lockfile v2/v3 `packages` entry key
@@ -439,6 +480,7 @@ function evaluateDependencyAudit(params) {
     const graph = buildRuntimeDependencyGraph(packageJson, packageLock);
     const policyCheck = validatePolicy(policy, now);
     const vendoredAssetIssues = vendoredAssetChecks.filter(c => !c.ok);
+    const runtimeLicenseIssues = verifyRuntimeLicenses(packageLock, graph, policy);
 
     if (!policyCheck.valid) {
         return {
@@ -453,6 +495,7 @@ function evaluateDependencyAudit(params) {
             policyErrors: policyCheck.errors,
             expiredExceptions: policyCheck.expiredExceptions,
             vendoredAssetIssues,
+            runtimeLicenseIssues,
             scannerError: null
         };
     }
@@ -470,6 +513,7 @@ function evaluateDependencyAudit(params) {
             policyErrors: [],
             expiredExceptions: policyCheck.expiredExceptions,
             vendoredAssetIssues,
+            runtimeLicenseIssues,
             scannerError: auditResult || { available: false, code: 'UNAVAILABLE', reason: 'Scanner not invoked.' }
         };
     }
@@ -533,7 +577,8 @@ function evaluateDependencyAudit(params) {
     const hasFailure =
         blockingFindings.length > 0 ||
         policyCheck.expiredExceptions.length > 0 ||
-        vendoredAssetIssues.length > 0;
+        vendoredAssetIssues.length > 0 ||
+        runtimeLicenseIssues.length > 0;
 
     return {
         status: hasFailure ? 'fail' : 'pass',
@@ -547,6 +592,7 @@ function evaluateDependencyAudit(params) {
         policyErrors: [],
         expiredExceptions: policyCheck.expiredExceptions,
         vendoredAssetIssues,
+        runtimeLicenseIssues,
         scannerError: null
     };
 }
@@ -659,6 +705,12 @@ if (require.main === module) {
                 console.error(`  - ${item.issue}`);
             }
         }
+        if (evaluation.runtimeLicenseIssues && evaluation.runtimeLicenseIssues.length > 0) {
+            console.error('Runtime license policy violations:');
+            for (const item of evaluation.runtimeLicenseIssues) {
+                console.error(`  - ${item.issue}`);
+            }
+        }
         if (evaluation.findings.length > 0) {
             console.log(`Advisories evaluated: ${evaluation.findings.length} (${evaluation.blockingFindings.length} blocking, ${evaluation.mitigatedFindings.length} mitigated)`);
             for (const f of evaluation.findings) {
@@ -683,6 +735,7 @@ module.exports = {
     validatePolicy,
     parseNpmAuditOutput,
     verifyVendoredAssets,
+    verifyRuntimeLicenses,
     evaluateDependencyAudit,
     runNpmAuditScanner,
     runDependencyAuditCli
