@@ -41,4 +41,7 @@ def pytest_bdd_apply_tag(tag, function):
     if tag == "xpass_strict":
         pytest.mark.xfail(reason="Deterministic strict xpass", strict=True)(function)
         return True
+    if tag == "parametrized_fixture":
+        pytest.mark.usefixtures("execution_mode")(function)
+        return True
     return None

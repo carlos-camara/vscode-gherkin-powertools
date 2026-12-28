@@ -16,6 +16,7 @@ import {
     computeRunAnalytics,
     computeRunDurationMs,
     extractExceptionType,
+    extractSensitiveExampleValues,
     extractStackTraceLocations,
     formatRedactedExampleRowSummary,
     getExecutableLeafScenarios,
@@ -23,6 +24,7 @@ import {
     normalizeCanonicalComparisonUri,
     redactExampleLabel,
     redactExampleRowValues,
+    redactSensitiveExampleValuesInText,
     redactSensitiveFailureText,
     stripAnsi
 } from '../models';
@@ -377,6 +379,7 @@ export function buildInspectorSnapshot(
                 const sourceFreshness = canonicalKey && sourceFreshnessByUri[canonicalKey]
                     ? sourceFreshnessByUri[canonicalKey]
                     : { state: 'unknown' as const, reason: 'Source file identity was not recorded for this execution.' };
+                const scSensitiveValues = extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues);
                 const redactedExampleValues =
                     Array.isArray(sc.exampleValues) && sc.exampleValues.length > 0
                         ? redactExampleRowValues(sc.exampleColumns, sc.exampleValues)
@@ -393,12 +396,16 @@ export function buildInspectorSnapshot(
                     exampleRowValues: redactedExampleRowValues,
                     exampleLabel: redactedExampleLabel,
                     customParameterId: sc.customParameterId
-                        ? redactSensitiveFailureText(sc.customParameterId)
+                        ? redactSensitiveExampleValuesInText(
+                              redactSensitiveFailureText(sc.customParameterId),
+                              scSensitiveValues
+                          )
                         : sc.customParameterId,
                     skipReason: sc.skipReason ? redactCommandLogText(sc.skipReason) : sc.skipReason,
                     sourceFreshness,
                     steps: sc.steps.map(st => ({
                         ...st,
+                        text: redactSensitiveExampleValuesInText(st.text, scSensitiveValues),
                         output: st.output ? stripAnsi(redactCommandLogText(st.output)) : undefined,
                         error: enrichErrorForView(st.error, workspaceRoot)
                     })),

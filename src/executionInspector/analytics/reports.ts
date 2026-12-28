@@ -24,7 +24,9 @@ import {
 } from './statistics';
 import {
     computeFailureClusters,
+    extractSensitiveExampleValues,
     formatRedactedExampleRowSummary,
+    redactSensitiveExampleValuesInText,
     redactSensitiveFailureText
 } from './grouping';
 import { formatBoundedDisplayLabel } from '../vocabulary';
@@ -267,9 +269,24 @@ export function buildSanitizedExecutionReport(
         .filter((h): h is string => typeof h === 'string' && h.length > 0)
         .sort();
 
+    const runSensitiveValuesSet = new Set<string>();
+    for (const sc of leaves) {
+        for (const val of extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues)) {
+            if (val.length >= 3) {
+                runSensitiveValuesSet.add(val);
+            }
+        }
+    }
+    const runSensitiveValues = [...runSensitiveValuesSet].sort((a, b) => b.length - a.length);
+    const redactRunText = (raw: unknown, maxChars: number = 400): string =>
+        sanitizeExportText(
+            typeof raw === 'string' ? redactSensitiveExampleValuesInText(raw, runSensitiveValues) : raw,
+            maxChars
+        );
+
     const sanitizedStepCosts: SanitizedReportStepCost[] = stepCosts.map(cost => ({
-        implementationId: sanitizeExportText(cost.implementationId, 180),
-        displayLabel: sanitizeExportText(cost.displayLabel, 180),
+        implementationId: redactRunText(cost.implementationId, 180),
+        displayLabel: redactRunText(cost.displayLabel, 180),
         resolutionState: cost.resolutionState,
         callCount: cost.callCount,
         measuredCount: cost.measuredCount,
@@ -292,8 +309,8 @@ export function buildSanitizedExecutionReport(
     const sanitizedClusters = clusters.map(c => ({
         fingerprint: c.fingerprint,
         count: c.count,
-        signature: sanitizeExportText(c.signature, 240),
-        ...(c.sourceFrame ? { sourceFrame: sanitizeExportText(c.sourceFrame, 120) } : {}),
+        signature: redactRunText(c.signature, 240),
+        ...(c.sourceFrame ? { sourceFrame: redactRunText(c.sourceFrame, 120) } : {}),
         isAmbiguous: c.isAmbiguous
     }));
 
@@ -301,7 +318,10 @@ export function buildSanitizedExecutionReport(
         const measuredDur =
             sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs);
         const origin = sc.failureOrigin ?? sc.error?.failureOrigin;
-        const failureMsg = sc.error?.message ? sanitizeExportText(sc.error.message, 300) : undefined;
+        const scSensitiveValues = extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues);
+        const redactScenarioField = (raw: string, maxChars: number): string =>
+            sanitizeExportText(redactSensitiveExampleValuesInText(raw, scSensitiveValues), maxChars);
+        const failureMsg = sc.error?.message ? redactScenarioField(sc.error.message, 300) : undefined;
         const bucket = classifyScenarioComparisonBucket(sc.id, delta);
         const redactedExampleSummary = formatRedactedExampleRowSummary(
             sc.exampleColumns,
@@ -309,16 +329,16 @@ export function buildSanitizedExecutionReport(
             sc.exampleRowValues
         );
         return {
-            id: sanitizeExportText(sc.id, 180),
+            id: redactScenarioField(sc.id, 180),
             featureName: sanitizeExportText(sc.featureName, 140),
-            scenarioName: sanitizeExportText(sc.scenarioName, 180),
+            scenarioName: redactScenarioField(sc.scenarioName, 180),
             status: sc.status,
             ...(sc.outcomeAnnotation ? { outcomeAnnotation: sc.outcomeAnnotation } : {}),
             ...(origin ? { failureOrigin: origin } : {}),
             ...(sc.exampleGroup ? { exampleGroup: sanitizeExportText(sc.exampleGroup, 100) } : {}),
             ...(redactedExampleSummary ? { exampleRowValues: sanitizeExportText(redactedExampleSummary, 200) } : {}),
-            ...(sc.bindingName ? { bindingName: sanitizeExportText(sc.bindingName, 120) } : {}),
-            ...(sc.customParameterId ? { customParameterId: sanitizeExportText(sc.customParameterId, 120) } : {}),
+            ...(sc.bindingName ? { bindingName: redactScenarioField(sc.bindingName, 120) } : {}),
+            ...(sc.customParameterId ? { customParameterId: redactScenarioField(sc.customParameterId, 120) } : {}),
             ...(measuredDur !== undefined ? { durationMs: Math.round(measuredDur) } : {}),
             timingSource: measuredDur !== undefined ? (sc.timingSource ?? 'observed') : 'unavailable',
             ...(bucket ? { comparisonBucket: bucket } : {}),
@@ -327,9 +347,9 @@ export function buildSanitizedExecutionReport(
     });
 
     const sanitizedTransitions: ComparisonOutcomeTransition[] = (delta?.outcomeTransitions ?? []).map(t => ({
-        scenarioId: sanitizeExportText(t.scenarioId, 180),
-        previousScenarioId: sanitizeExportText(t.previousScenarioId, 180),
-        label: sanitizeExportText(t.label, 200),
+        scenarioId: redactRunText(t.scenarioId, 180),
+        previousScenarioId: redactRunText(t.previousScenarioId, 180),
+        label: redactRunText(t.label, 200),
         previousStatus: t.previousStatus,
         currentStatus: t.currentStatus,
         ...(t.previousAnnotation ? { previousAnnotation: t.previousAnnotation } : {}),

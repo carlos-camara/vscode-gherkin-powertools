@@ -68,9 +68,11 @@ jobs:
           "${BEHAVE_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt
           "${PYTEST_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
           python -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
-          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_MATRIX_TIER=current" >> "${GITHUB_ENV}"
+          {
+            echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}"
+            echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}"
+            echo "GHERKIN_PT_MATRIX_TIER=current"
+          } >> "${GITHUB_ENV}"
 
       - name: 🧪 Run Tests & Generate Coverage (Linux)
         if: runner.os == 'Linux'
@@ -174,9 +176,11 @@ jobs:
           python -m venv "${PYTEST_VENV}"
           "${BEHAVE_VENV}/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-current/requirements.txt
           "${PYTEST_VENV}/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-current/requirements.txt
-          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_VENV}/bin/python" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_VENV}/bin/python" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_MATRIX_TIER=current" >> "${GITHUB_ENV}"
+          {
+            echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_VENV}/bin/python"
+            echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_VENV}/bin/python"
+            echo "GHERKIN_PT_MATRIX_TIER=current"
+          } >> "${GITHUB_ENV}"
 
       - name: 🧪 Run Critical Compatibility Suite on Current Stable VS Code
         run: xvfb-run -a npm run test:stable
@@ -237,9 +241,11 @@ jobs:
           fi
           "${BEHAVE_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/behave-minimum/requirements.txt
           "${PYTEST_PY}" -m pip install --disable-pip-version-check --no-cache-dir -r src/test/fixtures/toolchain-matrix/pytest-bdd-minimum/requirements.txt
-          echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}" >> "${GITHUB_ENV}"
-          echo "GHERKIN_PT_MATRIX_TIER=minimum" >> "${GITHUB_ENV}"
+          {
+            echo "GHERKIN_PT_BEHAVE_PYTHON=${BEHAVE_PY}"
+            echo "GHERKIN_PT_PYTEST_BDD_PYTHON=${PYTEST_PY}"
+            echo "GHERKIN_PT_MATRIX_TIER=minimum"
+          } >> "${GITHUB_ENV}"
 
       - name: 🧪 Run Python BDD Matrix Suite (Linux)
         if: runner.os == 'Linux'

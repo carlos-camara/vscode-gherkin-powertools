@@ -249,6 +249,53 @@ export function redactExampleRowValues(
 }
 
 /**
+ * Collects unique non-empty cell values from sensitive `Examples:` columns
+ * (such as `password`, `secret`, `token`, `api_key`), sorted longest-first
+ * so compound secrets are redacted cleanly before shorter substrings.
+ */
+export function extractSensitiveExampleValues(
+    columns: readonly string[] | undefined,
+    values: readonly string[] | undefined
+): string[] {
+    if (!Array.isArray(columns) || !Array.isArray(values)) {
+        return [];
+    }
+    const seen = new Set<string>();
+    const len = Math.min(columns.length, values.length);
+    for (let i = 0; i < len; i++) {
+        if (!isSensitiveExampleColumn(columns[i])) {
+            continue;
+        }
+        const rawVal = String(values[i] ?? '').trim();
+        if (rawVal) {
+            seen.add(rawVal);
+        }
+    }
+    return [...seen].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Replaces any sensitive `Examples:` cell values embedded inside derived
+ * identifiers or rendered step text (for example pytest-bdd `[user-pass]`
+ * nodeids or substituted step lines) with `<redacted>`.
+ */
+export function redactSensitiveExampleValuesInText(
+    text: string,
+    sensitiveValues: readonly string[]
+): string {
+    if (!text || sensitiveValues.length === 0) {
+        return text;
+    }
+    let result = text;
+    for (const secret of sensitiveValues) {
+        if (secret && result.includes(secret)) {
+            result = result.split(secret).join('<redacted>');
+        }
+    }
+    return result;
+}
+
+/**
  * Redacts a compact `exampleLabel` in place using both inline secret patterns
  * and column-aware sensitive cell replacement, without expanding long cell
  * payloads into the label.
@@ -261,20 +308,8 @@ export function redactExampleLabel(
     if (!label) {
         return label;
     }
-    let result = redactSensitiveFailureText(label);
-    if (Array.isArray(columns) && Array.isArray(values)) {
-        const len = Math.min(columns.length, values.length);
-        for (let i = 0; i < len; i++) {
-            if (!isSensitiveExampleColumn(columns[i])) {
-                continue;
-            }
-            const rawVal = String(values[i] ?? '').trim();
-            if (rawVal && result.includes(rawVal)) {
-                result = result.split(rawVal).join('<redacted>');
-            }
-        }
-    }
-    return result;
+    const result = redactSensitiveFailureText(label);
+    return redactSensitiveExampleValuesInText(result, extractSensitiveExampleValues(columns, values));
 }
 
 /**

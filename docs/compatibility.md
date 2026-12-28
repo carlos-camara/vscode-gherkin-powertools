@@ -15,9 +15,11 @@ The core editing features (Formatting, Semantic Folding, Native Editing Ergonomi
 - Any framework that adheres to the standard Gherkin syntax.
 
 ### Python Behave & `pytest-bdd` (Supported & Tested)
-The advanced Python BDD integrations (Go to Definition, Hover, Autocomplete, Step Generation & Refactoring, Fixture Intelligence, Native Test Explorer Execution, Debugging, Execution Inspector, Project Health Dashboard, Impact Analysis, and CLI/SARIF) support both **Python Behave** and **`pytest-bdd`** with strict per-project framework ownership (`auto`, `behave`, or `pytest-bdd` via `gherkinPowerTools.framework`):
+The advanced Python BDD integrations (Go to Definition, Hover, Autocomplete, Step Generation & Refactoring, Fixture Intelligence, Native Test Explorer Execution, Debugging, Execution Inspector, Project Health Dashboard, Impact Analysis, and CLI/SARIF) support both **Python Behave** and **`pytest-bdd`**.
+Framework ownership is scoped strictly per project (`auto`, `behave`, or `pytest-bdd` via `gherkinPowerTools.framework`):
 - **Python Behave:** Parses `@given`, `@when`, `@then`, and `@step` decorators (`parse`, `cfparse`, `re`), executes via `python -m behave` with the bundled `VSCodeFormatter`, and preserves all legacy Behave settings and workflows.
-- **Python `pytest-bdd`:** Statically resolves `@scenario` / `scenarios()` bindings, `conftest.py` fixture hierarchies, and `literal` / `parse` / `cfparse` / `re` step matchers without executing workspace code, and runs trusted `python -m pytest` collection, execution, and debugging strictly against collected BDD `nodeid`s via the bundled `vscode_pytest_bdd_collector` and `vscode_pytest_bdd_reporter` plugins.
+- **Python `pytest-bdd`:** Statically resolves `@scenario` / `scenarios()` bindings, `conftest.py` fixture hierarchies, and `literal` / `parse` / `cfparse` / `re` step matchers without executing workspace code.
+  Trusted `python -m pytest` collection, execution, and debugging run strictly against collected BDD `nodeid`s via the bundled `vscode_pytest_bdd_collector` and `vscode_pytest_bdd_reporter` plugins.
 
 *Note: The extension does not provide step definitions or execution integration for Cucumber.js, SpecFlow, or other non-Python frameworks. You can use Gherkin PowerTools alongside the official Cucumber extension for those frameworks.*
 
