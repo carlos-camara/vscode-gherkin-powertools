@@ -16,8 +16,8 @@ The **Gherkin Execution Inspector** works directly on top of the native **VS Cod
 ## First-Run Workflow
 
 1. **Open a project folder** containing `.feature` files (if no folder is open, the sidebar prompts you to open one first).
-2. **Run a test from VS Code Testing** (a full feature, single scenario, or `Scenario Outline` example row).
-3. **Inspect live results:** Switch between **Overview** (pass rate, execution map, bottlenecks), **Timeline** (step waterfall and `Scenario Outline` results table), **Failures** (grouped causes, diffs, and stack links), and the **Output** drawer.
+2. **Run a Behave or `pytest-bdd` test from VS Code Testing** (for `pytest-bdd`, click **Refresh** first to run trusted `pytest --collect-only` collection; then run a feature, scenario, or `Scenario Outline` example row).
+3. **Inspect live results:** Switch between **Overview** (pass rate, framework identity, execution map, bottlenecks), **Timeline** (step waterfall and `Scenario Outline` results table), **Failures** (grouped `step` vs `setup`/`teardown`/`scenario_body` causes, `xfail`/`xpass`, diffs, and stack links), and the **Output** drawer.
 
 ---
 

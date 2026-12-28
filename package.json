@@ -1,7 +1,7 @@
 {
   "name": "vscode-gherkin-powertools",
-  "displayName": "Gherkin PowerTools - BDD & Python Behave Toolkit",
-  "description": "Gherkin editing, AST formatting & linting (70+ dialects), Python Behave Test Explorer, Execution Inspector, Impact Analysis, and Project Health Dashboard.",
+  "displayName": "Gherkin PowerTools - BDD, Behave & pytest-bdd Toolkit",
+  "description": "Gherkin editing, AST formatting & linting (70+ dialects), Python Behave & pytest-bdd Test Explorer, Execution Inspector, Impact Analysis, and Project Health.",
   "version": "1.9.0",
   "engines": {
     "vscode": "^1.93.0"
@@ -17,6 +17,8 @@
     "bdd",
     "python",
     "behave",
+    "pytest",
+    "pytest-bdd",
     "cucumber",
     "test-explorer",
     "test-runner",
@@ -938,8 +940,8 @@
           },
           {
             "id": "execution",
-            "title": "Execute Behave Tests",
-            "description": "Run and Debug your features directly from the Test Explorer. [Open Test Explorer](command:workbench.view.testing.focus)",
+            "title": "Execute Behave & pytest-bdd Tests",
+            "description": "Run and Debug your Behave or pytest-bdd features directly from the Test Explorer. [Open Test Explorer](command:workbench.view.testing.focus)",
             "media": {
               "markdown": "assets/walkthrough/8_execution.md"
             },

@@ -85,6 +85,12 @@ suite('Execution Inspector Walkthrough Suite', () => {
             expectedStepIds
         );
 
+        // Ensure the extension is active before checking contributed commands (supports isolated --grep runs)
+        const ext = vscode.extensions.getExtension(`${pkg.publisher}.${pkg.name}`);
+        if (ext && !ext.isActive) {
+            await ext.activate();
+        }
+
         // Verify all commands referenced by the walkthrough are registered in VS Code
         const registeredCommands = new Set(await vscode.commands.getCommands(true));
         const builtinCommands = new Set([

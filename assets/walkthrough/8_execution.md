@@ -24,13 +24,16 @@ The tree updates **as you type** (with a 400 ms debounce) — no save required. 
 
 ---
 
-## Running Tests
+## Running Tests (Behave & `pytest-bdd`)
 
 Click **▶** next to any item to run it:
 
-- **Feature file** — runs the entire file with `behave <path>`
-- **Scenario** — runs only that scenario by line number: `behave --no-skipped <path>:<line>`
+- **Feature file** — runs the entire `.feature` file (Behave `<path>`, or exact collected BDD `nodeid`s for `pytest-bdd`)
+- **Scenario** — runs only that scenario without broadening scope
 - **Example row** — runs only that specific parameterized case
+
+For **`pytest-bdd`** workspaces, click **Refresh** in the Testing sidebar inside a trusted workspace to run `python -m pytest --collect-only` first.
+Ordinary non-BDD pytest unit tests stay excluded from the Gherkin tree and never execute, and `pytest-bdd` runs require serial mode (active `pytest-xdist` / retry flags are explicitly guarded rather than silently altering project config).
 
 Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `○ skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
 

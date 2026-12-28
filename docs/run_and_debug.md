@@ -243,6 +243,8 @@ Gherkin Execution Inspector complements the native VS Code **Testing** view and 
 | **Failure Analysis & Clustered Stack Traces** | ![Execution Inspector Failure Analysis and Step Trail](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-failures.png) |
 | **Narrow Split Editor Layout (`540px`)** | ![Execution Inspector responsive narrow split-editor layout](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-narrow.png) |
 | **Overview (Dark Theme)** | ![Execution Inspector Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-overview-dark.png) |
+| **`pytest-bdd` Overview (Light Theme)** | ![Execution Inspector pytest-bdd Overview in VS Code Light theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-light.png) |
+| **`pytest-bdd` Overview (Dark Theme)** | ![Execution Inspector pytest-bdd Overview in VS Code Dark theme](https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/execution-inspector-pytest-bdd-dark.png) |
 
 ```mermaid
 flowchart LR
