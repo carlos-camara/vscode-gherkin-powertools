@@ -1643,7 +1643,11 @@ export function getDashboardHtml(
         body.vscode-high-contrast .spotlight-search,
         body.vscode-high-contrast-light .spotlight-search,
         body.vscode-high-contrast .refresh-btn,
-        body.vscode-high-contrast-light .refresh-btn {
+        body.vscode-high-contrast-light .refresh-btn,
+        body.vscode-high-contrast .header .badge,
+        body.vscode-high-contrast-light .header .badge,
+        body.vscode-high-contrast .badge-suppressed,
+        body.vscode-high-contrast-light .badge-suppressed {
             border-color: var(--vscode-contrastBorder, currentColor);
             box-shadow: none;
         }
@@ -2347,10 +2351,10 @@ export function getDashboardHtml(
         <h1>Gherkin Health</h1>
         <div class="header-controls">
             ${metrics.frameworkSummary && metrics.frameworkSummary.frameworksDetected.length > 0
-                ? `<span class="badge" title="Detected BDD framework(s) in workspace">${escapeHtml(metrics.frameworkSummary.frameworksDetected.join(' + '))}</span>`
+                ? `<span class="badge" title="Detected BDD framework(s) in workspace" aria-label="${escapeHtmlAttribute(`Detected BDD frameworks: ${metrics.frameworkSummary.frameworksDetected.join(', ')}`)}">${escapeHtml(metrics.frameworkSummary.frameworksDetected.join(' + '))}</span>`
                 : ''}
             ${metrics.frameworkSummary?.staticCompleteness === 'partial'
-                ? `<span class="badge badge-suppressed" style="cursor: help;" title="${escapeHtmlAttribute(`Static analysis is partial (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s))`)}">Partial Static Analysis (${sanitizeNonNegativeInt(metrics.frameworkSummary.uncertainties.length)})</span>`
+                ? `<span class="badge badge-suppressed" tabindex="0" role="status" style="cursor: help;" title="${escapeHtmlAttribute(`Static analysis is partial (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s))`)}" aria-label="${escapeHtmlAttribute(`Partial static analysis: ${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s)`)}">Partial Static Analysis (${sanitizeNonNegativeInt(metrics.frameworkSummary.uncertainties.length)})</span>`
                 : ''}
             ${suppressedCount > 0
                 ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)

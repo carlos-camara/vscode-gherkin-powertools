@@ -2754,6 +2754,10 @@ body.vscode-high-contrast .run-picker-menu,
 body.vscode-high-contrast-light .run-picker-menu,
 body.vscode-high-contrast .map-cell,
 body.vscode-high-contrast-light .map-cell,
+body.vscode-high-contrast .meta-pill,
+body.vscode-high-contrast-light .meta-pill,
+body.vscode-high-contrast .banner,
+body.vscode-high-contrast-light .banner,
 body.vscode-high-contrast .btn,
 body.vscode-high-contrast-light .btn {
     border-color: var(--vscode-contrastBorder, currentColor);
@@ -2843,7 +2847,7 @@ body.vscode-high-contrast-light .meta-pill.status-unknown {
 }
 
 @media (forced-colors: active) {
-    .map-cell, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot {
+    .map-cell, .meta-pill, .banner, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot {
         border: 1px solid CanvasText;
     }
     .btn:disabled, .chip:disabled, .page-btn:disabled {
