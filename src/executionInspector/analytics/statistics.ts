@@ -7,6 +7,7 @@ import {
     ExecutionStatusCategory,
     FeatureBreakdownEntry,
     PerformanceSummary,
+    PytestOutcomeSummary,
     ScenarioExecution,
     SourceLocationRef,
     StepExecution,
@@ -218,6 +219,59 @@ export function computeExecutionCounts(run: ExecutionRun): ExecutionCounts {
 }
 
 /**
+ * Summarizes framework-normalized pytest outcomes (`xfail`, `xpass`, `strict_xpass`)
+ * and failure origins (`setup`, `teardown`, `collection`, `scenario_body`, `step`)
+ * strictly over deduplicated executable leaf scenarios so report breakdowns reconcile
+ * cleanly with `computeExecutionCounts(run)` without double counting.
+ */
+export function computePytestOutcomeSummary(run: ExecutionRun): PytestOutcomeSummary {
+    let xfail = 0;
+    let xpass = 0;
+    let strictXpass = 0;
+    let setupFailures = 0;
+    let teardownFailures = 0;
+    let collectionFailures = 0;
+    let scenarioBodyFailures = 0;
+    let stepFailures = 0;
+
+    for (const sc of getExecutableLeafScenarios(run)) {
+        if (sc.outcomeAnnotation === 'xfail') {
+            xfail++;
+        } else if (sc.outcomeAnnotation === 'xpass') {
+            xpass++;
+        } else if (sc.outcomeAnnotation === 'strict_xpass') {
+            strictXpass++;
+        }
+
+        if (isFailureStatus(sc.status)) {
+            const origin = sc.failureOrigin ?? sc.error?.failureOrigin;
+            if (origin === 'setup') {
+                setupFailures++;
+            } else if (origin === 'teardown') {
+                teardownFailures++;
+            } else if (origin === 'collection') {
+                collectionFailures++;
+            } else if (origin === 'scenario_body') {
+                scenarioBodyFailures++;
+            } else if (origin === 'step') {
+                stepFailures++;
+            }
+        }
+    }
+
+    return Object.freeze({
+        xfail,
+        xpass,
+        strictXpass,
+        setupFailures,
+        teardownFailures,
+        collectionFailures,
+        scenarioBodyFailures,
+        stepFailures
+    });
+}
+
+/**
  * Validates that a duration value is a finite, non-negative number.
  * Returns `undefined` for `undefined`, `null`, `NaN`, `Infinity`, or negative values
  * so invalid or skewed timings never silently collapse to `0`.
@@ -322,7 +376,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
     let timingIncomplete = false;
 
     for (const scenario of leaves) {
-        const validScDur = sanitizeDurationMs(scenario.durationMs);
+        const validScDur = scenario.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(scenario.durationMs);
         if (validScDur !== undefined) {
             totalScenarioDurationMs += validScDur;
             scenarioProvenances.push(scenario.timingSource ?? 'observed');
@@ -379,7 +433,7 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
                 seenStepIds.add(step.id);
             }
             totalSteps++;
-            const validStDur = sanitizeDurationMs(step.durationMs);
+            const validStDur = step.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(step.durationMs);
             if (validStDur !== undefined) {
                 stepProvenances.push(step.timingSource ?? 'framework');
                 measuredStepList.push({
@@ -747,7 +801,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
             if (st.id) {
                 seenStepIds.add(st.id);
             }
-            const validDur = sanitizeDurationMs(st.durationMs);
+            const validDur = st.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(st.durationMs);
             const didExecute =
                 validDur !== undefined ||
                 (Boolean(run.capabilities?.stepDurations) && (

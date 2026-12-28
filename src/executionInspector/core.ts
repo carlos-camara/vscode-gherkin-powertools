@@ -499,12 +499,39 @@ export type ComparisonIncompatibilityReason =
     | 'scope_changed'
     | 'ambiguous_identities';
 
+export interface ComparisonOutcomeTransition {
+    readonly scenarioId: string;
+    readonly previousScenarioId: string;
+    readonly label: string;
+    readonly previousStatus: ExecutionStatus;
+    readonly currentStatus: ExecutionStatus;
+    readonly previousAnnotation?: ExecutionOutcomeAnnotation;
+    readonly currentAnnotation?: ExecutionOutcomeAnnotation;
+    readonly previousFailureOrigin?: ExecutionFailureOrigin;
+    readonly currentFailureOrigin?: ExecutionFailureOrigin;
+}
+
+export interface PytestOutcomeSummary {
+    readonly xfail: number;
+    readonly xpass: number;
+    readonly strictXpass: number;
+    readonly setupFailures: number;
+    readonly teardownFailures: number;
+    readonly collectionFailures: number;
+    readonly scenarioBodyFailures: number;
+    readonly stepFailures: number;
+}
+
 export interface RunComparisonDelta {
     previousRunId: string;
     previousSequenceNumber: number;
     previousRunName: string;
     comparability: RunComparability;
     comparabilityReasons: ComparisonIncompatibilityReason[];
+    /** True only when the caller explicitly requested a cross-framework parity comparison. */
+    isCrossFramework?: boolean;
+    previousFramework?: string;
+    currentFramework?: string;
     passRateDelta?: number;
     passRateDenominator: number;
     commonCurrentPassed: number;
@@ -523,6 +550,10 @@ export interface RunComparisonDelta {
     regressionScenarioIds: string[];
     fixedScenarioIds: string[];
     stillFailingScenarioIds: string[];
+    /** Common cases that remained expected failures (`xfail`) across both runs (not classified as unknown). */
+    xfailScenarioIds?: string[];
+    /** Explicit outcome/annotation/failure-origin transitions (and cross-framework differences). */
+    outcomeTransitions?: ComparisonOutcomeTransition[];
     addedScenarioIds: string[];
     removedScenarioIds: string[];
     notSelectedScenarioIds: string[];
