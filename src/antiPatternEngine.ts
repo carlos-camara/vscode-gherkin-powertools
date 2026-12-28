@@ -551,6 +551,44 @@ class UnsupportedStepMatcherRule implements AntiPatternRule {
     }
 }
 
+class StaticAnalysisCompletenessRule implements AntiPatternRule {
+    metadata: RuleMetadata = {
+        id: 'static-analysis-completeness',
+        title: 'Partial Static BDD Analysis',
+        category: 'Reliability',
+        rationale:
+            'Dynamic scenario bindings, custom parsers, unbound features, dynamic plugins, or ambiguous framework ownership prevent complete zero-execution static analysis without running user code.',
+        defaultSeverity: 'info'
+    };
+
+    analyze(_graph: WorkspaceGraph, metrics: ProjectHealthMetrics, severity: AntiPatternSeverity): AntiPattern[] {
+        const fwSummary = metrics.frameworkSummary;
+        if (severity === 'off' || !fwSummary || fwSummary.staticCompleteness !== 'partial' || fwSummary.uncertainties.length === 0) {
+            return [];
+        }
+        const affectedItems = fwSummary.uncertainties.slice(0, 50).map(u => ({
+            label: `[${u.kind}] ${u.uri.split('/').pop() || u.uri}`,
+            description: u.message,
+            uri: u.uri,
+            line: u.line ?? 1
+        }));
+        return [
+            {
+                id: this.metadata.id,
+                title: this.metadata.title,
+                category: this.metadata.category,
+                rationale: this.metadata.rationale,
+                explanation: `Static analysis is partial (${fwSummary.uncertainties.length} uncertainty notice(s); ${fwSummary.uncertainStepCount} uncertain step(s) excluded from false undefined-step errors).`,
+                severity,
+                affectedFiles: Array.from(new Set(fwSummary.uncertainties.map(u => u.uri))),
+                affectedItems,
+                suggestedFix:
+                    'Bind features statically with @scenario/scenarios(), use supported literal/parse/cfparse/re parsers, or set gherkinPowerTools.framework explicitly in mixed roots.'
+            }
+        ];
+    }
+}
+
 type TeamProfile = 'default' | 'strict' | 'relaxed';
 
 export interface AntiPatternConfiguration {
@@ -574,6 +612,7 @@ export class AntiPatternEngine {
         this.registerRule(new InconsistentFormattingRule());
         this.registerRule(new SyntaxErrorsRule());
         this.registerRule(new UnsupportedStepMatcherRule());
+        this.registerRule(new StaticAnalysisCompletenessRule());
     }
 
     registerRule(rule: AntiPatternRule) {

@@ -1,6 +1,27 @@
 import { StepNode } from './graph';
 import { StepAnalysisResult } from './stepAnalyzer';
 
+export interface WorkspaceFrameworkUncertainty {
+    readonly kind: string;
+    readonly uri: string;
+    readonly line?: number;
+    readonly message: string;
+}
+
+export interface WorkspaceFrameworkHealthSummary {
+    readonly frameworksDetected: readonly ('behave' | 'pytest-bdd')[];
+    readonly featureCountsByFramework: {
+        readonly behave: number;
+        readonly pytestBdd: number;
+        readonly ambiguous: number;
+    };
+    readonly staticCompleteness: 'complete' | 'partial';
+    readonly uncertainStepCount: number;
+    readonly unboundFeatureCount: number;
+    readonly dynamicBindingCount: number;
+    readonly uncertainties: readonly WorkspaceFrameworkUncertainty[];
+}
+
 /**
  * Aggregated workspace health metrics shared across `statistics.ts`,
  * `antiPatternEngine.ts`, `history.ts`, and CLI reporters (`sarif.ts`).
@@ -27,6 +48,8 @@ export interface ProjectHealthMetrics {
 
     stepAnalysis: StepAnalysisResult;
     parseErrors: { uri: string; errors: any[] }[];
+    /** Optional multi-framework ownership and static completeness summary (populated when framework-aware routing is active). */
+    frameworkSummary?: WorkspaceFrameworkHealthSummary;
 
     scores: {
         complexity: number;

@@ -396,6 +396,15 @@ export function formatAntiPatternsAsMarkdown(
     lines.push(`| Maintainability Score | ${metrics.scores.maintainability}/100 |`);
     lines.push(`| Complexity Score | ${metrics.scores.complexity}/100 |`);
     lines.push(`| Feature Files / Scenarios / Steps | ${metrics.totalFiles} / ${metrics.totalScenarios} / ${metrics.totalSteps} |`);
+    if (metrics.frameworkSummary) {
+        const fwLabel =
+            metrics.frameworkSummary.frameworksDetected.length > 0
+                ? metrics.frameworkSummary.frameworksDetected.join(', ')
+                : 'ambiguous';
+        lines.push(
+            `| Frameworks / Static Completeness | ${escapeMarkdownTableCell(fwLabel)} · **${escapeMarkdownTableCell(metrics.frameworkSummary.staticCompleteness)}** |`
+        );
+    }
     lines.push(`| Active Findings | **${antiPatterns.length}** |`);
     lines.push('');
 
