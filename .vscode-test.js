@@ -53,7 +53,8 @@ module.exports = defineConfig([
       'out/test/suite/workspaceTrustEnforcement.test.js',
       'out/test/suite/testController.test.js',
       'out/test/suite/pytestBddExecutionAdapter.test.js',
-      'out/test/suite/mixedWorkspacePlatformMatrix.test.js'
+      'out/test/suite/mixedWorkspacePlatformMatrix.test.js',
+      'out/test/suite/behaveSharedRegressionGuard.test.js'
     ],
     version: 'stable',
     workspaceFolder: './',
