@@ -23,8 +23,10 @@ import {
     createLogicalCaseIdentity
 } from '../../frameworks/identities';
 
+import { probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
-const PYTHON_CMD = process.platform === 'win32' ? 'python' : 'python3';
+const PYTHON_CMD = probeLocalPytest().pythonExe || (process.platform === 'win32' ? 'python' : 'python3');
 
 interface CapturedPytestReport {
     nodeid: string;

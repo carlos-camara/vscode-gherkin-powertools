@@ -34,7 +34,7 @@ suite('E2E UI Test Suite', () => {
         await vscode.languages.setTextDocumentLanguage(document, 'feature');
 
         // Give the extension a moment to activate if it hasn't already
-        const ext = vscode.extensions.getExtension('carlos-camara.vscode-gherkin-powertools');
+        const ext = vscode.extensions.getExtension('carloscamara.vscode-gherkin-powertools');
         if (ext && !ext.isActive) {
             await ext.activate();
         }
@@ -379,9 +379,12 @@ Feature: Tags
         // It will fail gracefully because no workspace or QuickPick is interactive in tests.
         let errorThrown = false;
         try {
-            // We run it async and don't await its UI parts if it blocks, but it shouldn't block without user input API mocks.
-            vscode.commands.executeCommand('gherkinPowerTools.createStepDefinition');
-            await new Promise(resolve => setTimeout(resolve, 500));
+            // Race command execution against a short UI-prompt cap so async rejections are caught
+            // without hanging if an interactive QuickPick opens in headless E2E tests.
+            await Promise.race([
+                Promise.resolve(vscode.commands.executeCommand('gherkinPowerTools.createStepDefinition')),
+                new Promise<void>(resolve => setTimeout(resolve, 500))
+            ]);
         } catch (e) {
             errorThrown = true;
         }
@@ -417,7 +420,7 @@ Feature: Tags
     });
 
     test('Simulate Code Action execution (Auto-correct missing colon)', async () => {
-        const ext = vscode.extensions.getExtension('carlos-camara.vscode-gherkin-powertools');
+        const ext = vscode.extensions.getExtension('carloscamara.vscode-gherkin-powertools');
         if (ext && !ext.isActive) {
             await ext.activate();
         }

@@ -20,11 +20,7 @@ const ALLOWLISTED_SKIP_FILES = new Set([
 ]);
 
 const ALLOWLISTED_LONG_SLEEP_FILES = new Set([
-    // Explicit timeout / debounce / slow-process simulation tests where wall-clock duration is the subject
-    'src/test/suite/execution.test.ts',
-    'src/test/suite/staleLintDiagnostics.test.ts',
-    'src/test/suite/indexingFeedbackAudit.test.ts',
-    'src/test/suite/memoryRecovery.test.ts'
+    // Reserved for explicit timeout/debounce tests when wall-clock sleeps >= 1500ms are unavoidable
 ]);
 
 /**

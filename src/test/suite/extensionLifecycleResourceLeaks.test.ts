@@ -518,7 +518,8 @@ suite('Extension Lifecycle & Resource Leak Test Suite', () => {
             },
             eventBus,
             discoveryService: { setupWatchers: () => [] },
-            featureDiscoveryService: { setupWatchers: () => [] }
+            featureDiscoveryService: { setupWatchers: () => [] },
+            pytestBddDiscovery: { setupWatchers: () => [] }
         };
 
         const bootstrap = new DeferredBootstrap(components, 0);

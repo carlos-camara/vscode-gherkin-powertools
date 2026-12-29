@@ -1,5 +1,4 @@
 import * as assert from 'assert';
-import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -31,30 +30,9 @@ import {
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { ExecutionInspectorController } from '../../executionInspector/webview/controller';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim() === 'True') {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
 
 function deepFreeze<T>(obj: T): T {
     if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
@@ -737,7 +715,7 @@ suite('Extended Comparisons, Step Costs & Sanitized Reports', () => {
 
     test('live pytest two-run comparison and sanitized report exports reconcile real pass, fail, and xfail outcomes', async function () {
         this.timeout(30000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestComparisonsAndReports' })) {
             return;
         }
 

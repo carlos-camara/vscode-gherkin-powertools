@@ -1,5 +1,4 @@
 import * as assert from 'assert';
-import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -25,22 +24,9 @@ import { GherkinExecutionSidebar } from '../../executionInspector/sidebarProvide
 import { computeExecutionCounts } from '../../executionInspector/models';
 import { ConfigurationService } from '../../configuration';
 
-const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
-function probeLocalPytest(): { readonly pythonExe?: string; readonly hasPytest: boolean } {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(candidate, ['-m', 'pytest', '--version'], {
-            encoding: 'utf8',
-            timeout: 8000,
-            windowsHide: true,
-            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-        });
-        if (res.status === 0) {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 function makeTempDir(prefix: string, createdDirs: string[]): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -877,7 +863,7 @@ suite('pytest-bdd Execution Retention, Backpressure & Memory Recovery Test Suite
 
     test('Real pytest execution fixture: repeated parametrized outline runs with large stdout stay bounded and clean up resources', async function () {
         this.timeout(30000);
-        if (!localPytest.pythonExe || !localPytest.hasPytest) {
+        if (!ensureLocalPytestAvailable(localPytest, { context: 'pytestBddExecutionRetention' })) {
             return;
         }
 

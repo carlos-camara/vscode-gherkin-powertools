@@ -25,30 +25,9 @@ import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEd
 import { GherkinTestController } from '../../testController';
 import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim() === 'True') {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
 
 function makeCollectedItem(
     overrides: Partial<PytestBddCollectedItem> & { nodeid: string }
@@ -348,7 +327,7 @@ suite('pytest-bdd Debugging Integration', () => {
 
     test('debugs exact selected Scenario Outline row with live pytest, hits real breakpoint hook in step & fixture, never runs sentinel, and keeps debug lifecycle distinct from run', async function () {
         this.timeout(30000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddDebugging' })) {
             return;
         }
 

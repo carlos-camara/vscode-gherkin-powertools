@@ -625,6 +625,7 @@ export class GherkinTestController {
         }
         this.windowDisposables.length = 0;
         this.controller.dispose();
+        this.adapterRegistry.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
         this.debounceTimers.clear();
         this.fileParseGeneration.clear();
