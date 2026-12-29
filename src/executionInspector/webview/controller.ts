@@ -1001,12 +1001,18 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 await vscode.commands.executeCommand(ALLOWED_INSPECTOR_HOST_COMMANDS[msg.type]);
                 return;
 
-            case 'openExecutionSettings':
+            case 'openExecutionSettings': {
+                const selectedRun = this.store.getSelectedRun();
+                const isPytestRun = selectedRun?.framework?.toLowerCase().includes('pytest');
+                const query = isPytestRun
+                    ? '@ext:carloscamara.vscode-gherkin-powertools pytest.'
+                    : '@ext:carloscamara.vscode-gherkin-powertools behave.execution';
                 await vscode.commands.executeCommand(
                     ALLOWED_INSPECTOR_HOST_COMMANDS.openExecutionSettings,
-                    '@ext:carloscamara.vscode-gherkin-powertools behave.execution'
+                    query
                 );
                 return;
+            }
 
             case 'copyText':
                 try {

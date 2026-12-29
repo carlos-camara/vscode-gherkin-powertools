@@ -1103,10 +1103,11 @@ export class ExecutionResultStore implements vscode.Disposable {
                     return;
                 }
                 const hasFailingScenario = run.scenarios.some(s => isFailureStatus(s.status));
+                const hasUnknownScenario = run.scenarios.some(s => s.status === 'unknown');
                 let derivedStatus: ExecutionRunStatus;
                 if (event.status && isTerminalRunStatus(event.status)) {
-                    if (event.status === 'passed' && (run.processError || hasFailingScenario)) {
-                        derivedStatus = run.processError ? 'errored' : 'failed';
+                    if (event.status === 'passed' && (run.processError || hasFailingScenario || hasUnknownScenario)) {
+                        derivedStatus = run.processError || (!hasFailingScenario && hasUnknownScenario) ? 'errored' : 'failed';
                         if (!isTerminalRunStatus(run.status)) {
                             this.recordLateDiagnostic(run, {
                                 timestamp: event.timestamp,
@@ -1115,7 +1116,7 @@ export class ExecutionResultStore implements vscode.Disposable {
                                 targetId: run.id,
                                 currentStatus: run.status,
                                 attemptedStatus: 'passed',
-                                reason: `Upgraded inconsistent run_finished ('passed') to '${derivedStatus}' to preserve recorded failure outcomes.`
+                                reason: `Upgraded inconsistent run_finished ('passed') to '${derivedStatus}' to preserve recorded failure or incomplete outcomes.`
                             });
                         }
                     } else {
@@ -1125,6 +1126,8 @@ export class ExecutionResultStore implements vscode.Disposable {
                     derivedStatus = 'errored';
                 } else if (hasFailingScenario) {
                     derivedStatus = 'failed';
+                } else if (hasUnknownScenario) {
+                    derivedStatus = 'errored';
                 } else {
                     derivedStatus = 'passed';
                 }

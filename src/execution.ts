@@ -774,21 +774,33 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
     }
 }
 
-export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undefined, configService: ConfigurationService) {
+export async function promptExecutionArgs(
+    uri: vscode.Uri,
+    configService: ConfigurationService,
+    framework: 'behave' | 'pytest-bdd' = 'behave'
+): Promise<void> {
     if (!requireWorkspaceTrust('execution')) {
         return;
     }
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-    const existingSessionArgs = getSessionExecutionArgs(uri, 'behave', workspaceFolder);
+    const existingSessionArgs = getSessionExecutionArgs(uri, framework, workspaceFolder);
     const config = configService.getConfiguration(uri);
 
+    const configuredArgs =
+        framework === 'pytest-bdd'
+            ? (config.pytest?.additionalArguments ?? [])
+            : (config.behave?.additionalArguments ?? []);
     const defaultArgsStr = existingSessionArgs !== undefined
         ? formatArgsVectorForPrompt(existingSessionArgs)
-        : formatArgsVectorForPrompt(config.behave.additionalArguments);
+        : formatArgsVectorForPrompt(configuredArgs);
+
+    const displayFramework = framework === 'pytest-bdd' ? 'pytest-bdd' : 'Behave';
+    const exampleHint = framework === 'pytest-bdd' ? '-m smoke -v' : '--tags=@wip --no-capture';
+    const settingsSection = framework === 'pytest-bdd' ? 'gherkinPowerTools.pytest' : 'gherkinPowerTools.behave';
 
     const scopeLabel = workspaceFolder ? ` for "${workspaceFolder.name}"` : '';
     const newArgsStr = await vscode.window.showInputBox({
-        prompt: `Edit Behave additional arguments${scopeLabel} (e.g., --tags=@wip --no-capture)`,
+        prompt: `Edit ${displayFramework} additional arguments${scopeLabel} (e.g., ${exampleHint})`,
         value: defaultArgsStr,
         placeHolder: "Enter additional arguments..."
     });
@@ -806,24 +818,28 @@ export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undef
             const argsArray = parseArgsStringToVector(newArgsStr);
             if (containsSensitiveExecutionArg(argsArray)) {
                 // Never persist secret-like arguments into Workspace Settings on disk
-                setSessionExecutionArgs(uri, argsArray, 'behave', workspaceFolder);
+                setSessionExecutionArgs(uri, argsArray, framework, workspaceFolder);
                 vscode.window.showWarningMessage(
                     'Detected potential secret values in execution arguments. Kept in memory for this session only and not saved to Workspace Settings.'
                 );
                 return;
             }
             const target = workspaceFolder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
-            await vscode.workspace.getConfiguration('gherkinPowerTools.behave', uri).update('additionalArguments', argsArray, target);
-            clearSessionExecutionArgs(uri, 'behave', workspaceFolder);
+            await vscode.workspace.getConfiguration(settingsSection, uri).update('additionalArguments', argsArray, target);
+            clearSessionExecutionArgs(uri, framework, workspaceFolder);
             vscode.window.showInformationMessage('Execution arguments saved.');
         } else if (action === 'Just for this session') {
-            setSessionExecutionArgs(uri, newArgsStr, 'behave', workspaceFolder);
+            setSessionExecutionArgs(uri, newArgsStr, framework, workspaceFolder);
             vscode.window.showInformationMessage('Execution arguments updated for this session.');
         } else if (action === 'Reset to Workspace Settings') {
-            clearSessionExecutionArgs(uri, 'behave', workspaceFolder);
+            clearSessionExecutionArgs(uri, framework, workspaceFolder);
             vscode.window.showInformationMessage('Session execution arguments reset to Workspace Settings.');
         }
     }
+}
+
+export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undefined, configService: ConfigurationService) {
+    return promptExecutionArgs(uri, configService, 'behave');
 }
 
 export function parseArgsStringToVector(argsString: string): string[] {
@@ -963,6 +979,27 @@ export async function debugBehave(
             return false;
         }
 
+        // Validate explicitly configured Behave executable if set instead of silently ignoring invalid values
+        const behaveCfg = configService.getConfiguration(uri).behave;
+        const explicitDebugExe = (behaveCfg.localExecutable || behaveCfg.execution?.executable || '').trim();
+        let resolvedDebugPython: string | undefined;
+        if (explicitDebugExe) {
+            try {
+                await validateExplicitExecutable(
+                    explicitDebugExe,
+                    behaveCfg.localExecutable ? 'localExecutable' : 'behaveExecution',
+                    uri
+                );
+                if (isPythonExecutableName(explicitDebugExe)) {
+                    resolvedDebugPython = explicitDebugExe;
+                }
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                vscode.window.showErrorMessage(msg);
+                return false;
+            }
+        }
+
         const additionalArgs = [...launchAdditionalArgs];
 
         let pathArg = resolveRelativeExecutionTargetPath(uri, workspaceFolder);
@@ -1028,10 +1065,12 @@ export async function debugBehave(
 
         const debugConfig: vscode.DebugConfiguration = {
             name: "Debug Behave (PowerTools)",
-            type: "python",
+            type: pythonExtension ? "python" : "debugpy",
             request: "launch",
             module: "behave",
             args: debugArgs,
+            cwd: workspaceFolder.uri.fsPath,
+            ...(resolvedDebugPython ? { python: resolvedDebugPython } : {}),
             console: "internalConsole",
             justMyCode: true,
             env: debugEnv,
@@ -1195,6 +1234,18 @@ export async function debugBehave(
                 cancelDisposable = token.onCancellationRequested(() => {
                     if (activeSession) {
                         void vscode.debug.stopDebugging(activeSession);
+                    } else {
+                        let lateStartTimer: ReturnType<typeof setTimeout> | undefined;
+                        const lateStartSub = vscode.debug.onDidStartDebugSession(session => {
+                            if (matchesDebugSession(session)) {
+                                if (lateStartTimer) { clearTimeout(lateStartTimer); }
+                                lateStartSub.dispose();
+                                void vscode.debug.stopDebugging(session);
+                            }
+                        });
+                        lateStartTimer = setTimeout(() => {
+                            lateStartSub.dispose();
+                        }, 5000);
                     }
                     cleanupAndResolve(false);
                 });
@@ -1311,9 +1362,15 @@ export async function runBehaveForTestRun(
             details = await resolveBehaveExecutionDetails(uri, line, configService, launchAdditionalArgs);
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            const isPermErr = /\b(EACCES|EPERM|permission denied|not executable)\b/i.test(msg);
+            const diagKind = isPermErr
+                ? 'permission_denied'
+                : err instanceof InvalidExecutionExecutableError
+                    ? 'missing_executable'
+                    : 'spawn_error';
             onDiagnostic?.({
-                kind: err instanceof InvalidExecutionExecutableError ? 'missing_executable' : 'spawn_error',
-                code: err instanceof InvalidExecutionExecutableError ? 'ENOENT' : undefined,
+                kind: diagKind,
+                code: isPermErr ? 'EACCES' : err instanceof InvalidExecutionExecutableError ? 'ENOENT' : undefined,
                 message: msg
             });
             onOutput(`\r\n\x1b[31m[Gherkin PowerTools] Failed to resolve Python/Behave execution details: ${msg}\x1b[0m\r\n`);

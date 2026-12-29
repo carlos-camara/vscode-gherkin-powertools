@@ -9,6 +9,7 @@ import {
     parseArgsStringToVector,
     formatArgsVectorForPrompt,
     debugBehave,
+    promptExecutionArgs,
     clearMemoryArgs,
     setSessionExecutionArgs,
     getSessionExecutionArgs,
@@ -2067,6 +2068,52 @@ suite('Execution Test Suite', () => {
             (vscode.debug as any).onDidStartDebugSession = origOnStart;
             (vscode.debug as any).onDidTerminateDebugSession = origOnTerminate;
             (vscode.debug as any).stopDebugging = origStopDebugging;
+        }
+    });
+
+    test('debugBehave rejects invalid explicit executable and promptExecutionArgs isolates pytest-bdd session args', async () => {
+        const featPath = path.join(tempRoot, 'features', 'interp.feature');
+        fs.mkdirSync(path.dirname(featPath), { recursive: true });
+        fs.writeFileSync(featPath, 'Feature: Interp\n  Scenario: Check\n    Given a step\n', 'utf8');
+        const uri = vscode.Uri.file(featPath);
+        const errors: string[] = [];
+        const origErr = vscode.window.showErrorMessage;
+        const origInput = vscode.window.showInputBox;
+        const origInfo = vscode.window.showInformationMessage;
+        (vscode.window as any).showErrorMessage = async (msg: string) => {
+            errors.push(msg);
+            return undefined;
+        };
+        try {
+            // 1. Invalid explicit behave.localExecutable is rejected before launching debug session
+            const badCfg = {
+                getConfiguration: () => ({
+                    behave: {
+                        localExecutable: 'python; echo pwn',
+                        execution: { executable: '', arguments: [] },
+                        additionalArguments: []
+                    },
+                    pytest: { additionalArguments: [] }
+                })
+            } as any;
+            startDebuggingCalledWith = undefined;
+            const started = await debugBehave(uri, 2, badCfg);
+            assert.strictEqual(started, false);
+            assert.strictEqual(startDebuggingCalledWith, undefined, 'Invalid explicit executable must block debug launch');
+            assert.ok(errors.some(e => e.includes('metacharacters')));
+            assert.strictEqual(activeExecutions.size, 0, 'Reservation must be released after invalid executable rejection');
+
+            // 2. promptExecutionArgs for pytest-bdd updates pytest-bdd session args without mutating Behave args
+            setSessionExecutionArgs(uri, ['--tags=@behave-only'], 'behave');
+            (vscode.window as any).showInputBox = async () => '-m smoke -v';
+            (vscode.window as any).showInformationMessage = async () => 'Just for this session';
+            await promptExecutionArgs(uri, mockConfigService, 'pytest-bdd');
+            assert.deepStrictEqual(getSessionExecutionArgs(uri, 'pytest-bdd'), ['-m', 'smoke', '-v']);
+            assert.deepStrictEqual(getSessionExecutionArgs(uri, 'behave'), ['--tags=@behave-only']);
+        } finally {
+            (vscode.window as any).showErrorMessage = origErr;
+            (vscode.window as any).showInputBox = origInput;
+            (vscode.window as any).showInformationMessage = origInfo;
         }
     });
 });

@@ -641,4 +641,103 @@ suite('pytest-bdd Debugging Integration', () => {
         assert.ok(reReserve, 'Debug reservation must be released cleanly on cancel');
         reReserve?.release();
     });
+
+    test('rejects wrapper interpreter prefixArgs and marks missing-session-finish debug crash as non-zero error', async () => {
+        const root = makeTempDir('gpt-pytest-dbg-edge-');
+        const featPath = path.join(root, 'features', 'edge.feature');
+        fs.mkdirSync(path.dirname(featPath), { recursive: true });
+        fs.writeFileSync(featPath, 'Feature: Edge\n  Scenario: S\n    Given a\n', 'utf8');
+        const featUri = vscode.Uri.file(featPath);
+        const rootUri = vscode.Uri.file(root);
+        const cts = new vscode.CancellationTokenSource();
+        disposables.push(cts);
+
+        // 1. Wrapper interpreter (e.g. poetry run python) is rejected cleanly rather than dropping prefixArgs
+        const wrapperDiags: Array<{ kind: string; message: string }> = [];
+        const wrapperAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: process.execPath,
+            explicitPrefixArgs: ['run', 'python'],
+            isWorkspaceTrustedOverride: true,
+            debugHarness: {
+                debuggerType: 'debugpy',
+                startDebugging: async () => false,
+                stopDebugging: async () => {},
+                onDidStartDebugSession: () => ({ dispose: () => {} }),
+                onDidTerminateDebugSession: () => ({ dispose: () => {} })
+            }
+        });
+        const wrapperRes = await wrapperAdapter.debugTarget({
+            runId: 'dbg-wrapper-1',
+            targetUri: featUri,
+            targetLine: 2,
+            projectRootUri: rootUri,
+            targetNodeIds: ['tests/test_edge.py::test_s'],
+            configService: createConfigService(),
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onEvent: () => {},
+            onOutput: () => {},
+            onDiagnostic: d => wrapperDiags.push(d)
+        });
+        assert.strictEqual(wrapperRes.abortedBeforeStart, true);
+        assert.ok(wrapperDiags.some(d => d.kind === 'invalid_interpreter'));
+        const reReserve1 = tryReserveExecution(featUri, 2, 'debug');
+        assert.ok(reReserve1, 'Debug reservation must be released when wrapper interpreter is rejected');
+        reReserve1?.release();
+
+        // 2. Debug session terminating before session_finish returns non-zero exitCode and missing_events diagnostic
+        const startListeners: Array<(session: vscode.DebugSession) => void> = [];
+        const terminateListeners: Array<(session: vscode.DebugSession) => void> = [];
+        const crashDiags: Array<{ kind: string; message: string }> = [];
+        const crashAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: process.execPath,
+            isWorkspaceTrustedOverride: true,
+            debugHarness: {
+                debuggerType: 'debugpy',
+                startDebugging: async (_folder, config) => {
+                    const fakeSession = {
+                        id: 'crash-sess-1',
+                        type: config.type,
+                        name: config.name,
+                        configuration: config,
+                        workspaceFolder: undefined,
+                        customRequest: async () => undefined,
+                        getDebugProtocolBreakpoint: async () => undefined
+                    } as unknown as vscode.DebugSession;
+                    queueMicrotask(() => {
+                        for (const l of startListeners) l(fakeSession);
+                        for (const l of terminateListeners) l(fakeSession);
+                    });
+                    return true;
+                },
+                stopDebugging: async () => {},
+                onDidStartDebugSession: l => {
+                    startListeners.push(l);
+                    return { dispose: () => {} };
+                },
+                onDidTerminateDebugSession: l => {
+                    terminateListeners.push(l);
+                    return { dispose: () => {} };
+                }
+            }
+        });
+
+        const crashRes = await crashAdapter.debugTarget({
+            runId: 'dbg-crash-no-events',
+            targetUri: featUri,
+            targetLine: 2,
+            projectRootUri: rootUri,
+            targetNodeIds: ['tests/test_edge.py::test_s'],
+            configService: createConfigService(),
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onEvent: () => {},
+            onOutput: () => {},
+            onDiagnostic: d => crashDiags.push(d)
+        });
+        assert.strictEqual(crashRes.exitCode, 1, 'Debuggee crash without session_finish must not return exitCode 0');
+        assert.ok(crashDiags.some(d => d.kind === 'missing_events'));
+    });
 });

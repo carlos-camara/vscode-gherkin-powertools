@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { registerProductionCommands } from '../../activation/commands';
 import { ConfigurationService } from '../../configuration';
 import { GherkinTestController, getCanonicalId } from '../../testController';
 import { ExecutionAdapter, ExecutionAdapterRegistry } from '../../executionInspector/adapter';
@@ -402,5 +403,83 @@ suite('Framework-Aware Native Test Explorer Integration', () => {
         assert.ok(remaining.some(i => i.id === getCanonicalId(behaveUri)), 'Behave root must remain intact');
         assert.ok(!remaining.some(i => i.id === getCanonicalId(pytestCoreUri)), 'Removed pytest-bdd root must be purged');
         assert.strictEqual(controller.getTestItemFrameworkMetadata(getCanonicalId(pytestCoreUri)), undefined);
+    });
+
+    test('editor and palette execution commands route pytest-bdd and ambiguous features through TestController without falling back to Behave', async () => {
+        const registered = new Map<string, (...args: any[]) => any>();
+        const origRegister = vscode.commands.registerCommand;
+        const origExecuteTask = vscode.tasks.executeTask;
+        const origStartDebugging = vscode.debug.startDebugging;
+        const origWarn = vscode.window.showWarningMessage;
+
+        let behaveTaskLaunched = false;
+        let behaveDebugLaunched = false;
+        const routedCalls: Array<{ mode: 'run' | 'debug'; uri: string; line?: number }> = [];
+        const warnings: string[] = [];
+
+        (vscode.commands as any).registerCommand = (id: string, cb: (...args: any[]) => any) => {
+            registered.set(id, cb);
+            return { dispose: () => registered.delete(id) };
+        };
+        (vscode.tasks as any).executeTask = async () => {
+            behaveTaskLaunched = true;
+            throw new Error('must not launch Behave task for pytest-bdd');
+        };
+        (vscode.debug as any).startDebugging = async () => {
+            behaveDebugLaunched = true;
+            return false;
+        };
+        (vscode.window as any).showWarningMessage = async (msg: string) => {
+            warnings.push(msg);
+            return undefined;
+        };
+
+        const mockConfigService = {
+            getConfiguration: () => ({ framework: 'pytest-bdd', behave: { additionalArguments: [] }, pytest: { additionalArguments: [] } })
+        } as unknown as ConfigurationService;
+        const mockTestController = {
+            rerunTarget: async (uri: vscode.Uri, line?: number) => {
+                routedCalls.push({ mode: 'run', uri: uri.toString(), line });
+                return { executed: true };
+            },
+            debugTarget: async (uri: vscode.Uri, line?: number) => {
+                routedCalls.push({ mode: 'debug', uri: uri.toString(), line });
+                return { executed: true };
+            }
+        } as unknown as GherkinTestController;
+
+        const cmdDisposables = registerProductionCommands({
+            configService: mockConfigService,
+            refactoringService: {} as any,
+            symbolCache: {} as any,
+            eventBus: {} as any,
+            testController: mockTestController
+        });
+        try {
+            const featUri = vscode.Uri.file(PYTEST_CORE_FEATURE);
+            await registered.get('gherkinPowerTools.runFeature')!(featUri);
+            await registered.get('gherkinPowerTools.runScenario')!(featUri, 13);
+            await registered.get('gherkinPowerTools.debugFeature')!(featUri);
+            await registered.get('gherkinPowerTools.debugScenario')!(featUri, 13);
+
+            assert.strictEqual(behaveTaskLaunched, false, 'pytest-bdd runFeature/runScenario must never fall back to Behave task');
+            assert.strictEqual(behaveDebugLaunched, false, 'pytest-bdd debugFeature/debugScenario must never fall back to debugBehave');
+            assert.strictEqual(routedCalls.length, 4, 'All 4 editor execution commands must route through TestController');
+            assert.strictEqual(routedCalls[0].mode, 'run');
+            assert.strictEqual(routedCalls[0].line, undefined);
+            assert.strictEqual(routedCalls[1].mode, 'run');
+            assert.strictEqual(routedCalls[1].line, 13);
+            assert.strictEqual(routedCalls[2].mode, 'debug');
+            assert.strictEqual(routedCalls[2].line, undefined);
+            assert.strictEqual(routedCalls[3].mode, 'debug');
+            assert.strictEqual(routedCalls[3].line, 13);
+            assert.strictEqual(warnings.length, 0);
+        } finally {
+            cmdDisposables.forEach(d => d.dispose());
+            (vscode.commands as any).registerCommand = origRegister;
+            (vscode.tasks as any).executeTask = origExecuteTask;
+            (vscode.debug as any).startDebugging = origStartDebugging;
+            (vscode.window as any).showWarningMessage = origWarn;
+        }
     });
 });

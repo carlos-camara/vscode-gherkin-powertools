@@ -622,4 +622,68 @@ suite('Execution State Machine & Native Finalization Regression Suite', () => {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }
     });
+
+    test('Incomplete unknown scenario outcome upgrades run_finished from passed to errored', () => {
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'run-unknown-upgrade',
+                name: 'Unknown Upgrade Run',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws',
+                capabilities: BEHAVE_CAPABILITIES,
+                totalSelected: 2,
+                timestamp: 1000
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-pass',
+                featureName: 'Core',
+                featureUri: 'file:///ws/features/core.feature',
+                scenarioName: 'Pass',
+                line: 2,
+                timestamp: 1010
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-pass',
+                status: 'passed',
+                endTime: 1020
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-unknown',
+                featureName: 'Core',
+                featureUri: 'file:///ws/features/core.feature',
+                scenarioName: 'Incomplete',
+                line: 6,
+                timestamp: 1025
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'run-unknown-upgrade',
+                scenarioId: 'sc-unknown',
+                status: 'unknown',
+                endTime: 1030
+            });
+            store.applyEvent({
+                type: 'run_finished',
+                runId: 'run-unknown-upgrade',
+                status: 'passed',
+                timestamp: 1040
+            });
+
+            const run = store.getRun('run-unknown-upgrade')!;
+            assert.strictEqual(run.status, 'errored', 'Run with an unknown scenario must never finalize as passed');
+            assert.ok(run.lateDiagnostics?.some(d => d.eventType === 'run_finished'));
+            assertTerminalRunInvariants(run, 'unknown-scenario-upgrade');
+        } finally {
+            store.dispose();
+        }
+    });
 });
