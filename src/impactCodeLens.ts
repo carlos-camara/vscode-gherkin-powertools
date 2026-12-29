@@ -14,9 +14,10 @@ class ImpactCodeLens extends vscode.CodeLens {
     }
 }
 
-export class ImpactCodeLensProvider implements vscode.CodeLensProvider {
+export class ImpactCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
     private onDidChangeCodeLensesEmitter = new vscode.EventEmitter<void>();
     public readonly onDidChangeCodeLenses = this.onDidChangeCodeLensesEmitter.event;
+    private disposed = false;
 
     private analyzer: ImpactAnalyzer;
 
@@ -27,7 +28,17 @@ export class ImpactCodeLensProvider implements vscode.CodeLensProvider {
     }
 
     public refresh() {
-        this.onDidChangeCodeLensesEmitter.fire();
+        if (!this.disposed) {
+            this.onDidChangeCodeLensesEmitter.fire();
+        }
+    }
+
+    public dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.onDidChangeCodeLensesEmitter.dispose();
     }
 
     public provideCodeLenses(

@@ -24,6 +24,7 @@ class AstRepository {
     private cache = new Map<string, CacheEntry>();
     private canonicalToKeys = new Map<string, Set<string>>();
     private uriGenerations = new Map<string, number>();
+    private nextGeneration = 1;
     private eventBusDisposable?: vscode.Disposable;
     
     // Soft memory budget (approx. 50MB)
@@ -35,7 +36,7 @@ class AstRepository {
     }
 
     private bumpGeneration(canonicalKey: string): number {
-        const next = (this.uriGenerations.get(canonicalKey) ?? 0) + 1;
+        const next = this.nextGeneration++;
         this.uriGenerations.set(canonicalKey, next);
         return next;
     }
@@ -149,7 +150,7 @@ class AstRepository {
     public invalidate(uri: vscode.Uri): void {
         const uriStr = uri.toString();
         const canonicalKey = this.getCanonicalKey(uri);
-        this.bumpGeneration(canonicalKey);
+        this.uriGenerations.delete(canonicalKey);
 
         const keysToDelete = new Set<string>([uriStr]);
         const mappedKeys = this.canonicalToKeys.get(canonicalKey);
@@ -180,12 +181,15 @@ class AstRepository {
      */
     public invalidateUnderRoot(rootUri: vscode.Uri): void {
         const canonicalRoot = this.getCanonicalKey(rootUri);
-        this.bumpGeneration(canonicalRoot);
+        for (const key of Array.from(this.uriGenerations.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.uriGenerations.delete(key);
+            }
+        }
 
         const keysToDelete = new Set<string>();
         for (const [canonicalKey, mappedKeys] of Array.from(this.canonicalToKeys.entries())) {
             if (ResourceIdentity.isUriUnderRoot(canonicalKey, canonicalRoot)) {
-                this.bumpGeneration(canonicalKey);
                 for (const k of mappedKeys) {
                     keysToDelete.add(k);
                 }
@@ -216,9 +220,7 @@ class AstRepository {
      * Clears all cached ASTs and bumps generations so any in-flight parse is rejected.
      */
     public clear(): void {
-        for (const key of this.uriGenerations.keys()) {
-            this.bumpGeneration(key);
-        }
+        this.uriGenerations.clear();
         this.cache.clear();
         this.canonicalToKeys.clear();
         this.currentCacheBytes = 0;

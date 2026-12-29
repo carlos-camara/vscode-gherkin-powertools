@@ -465,7 +465,15 @@ export function getOutputAndEventsScript(): string {
                 '</ul>';
         } else if (kind === 'wallclock') {
             const stepMs = typeof perf.totalMeasuredStepDurationMs === 'number' ? perf.totalMeasuredStepDurationMs : null;
-            const overheadMs = (typeof run.durationMs === 'number' && stepMs !== null && run.durationMs > stepMs + 20)
+            const canComputeOverhead = Boolean(
+                !perf.hasParallelOverlap &&
+                !perf.timingIncomplete &&
+                run.capabilities &&
+                run.capabilities.stepDurations &&
+                perf.totalSteps > 0 &&
+                perf.measuredSteps === perf.totalSteps
+            );
+            const overheadMs = (canComputeOverhead && typeof run.durationMs === 'number' && stepMs !== null && run.durationMs > stepMs + 20)
                 ? (run.durationMs - stepMs)
                 : null;
             html = '<div class="popover-title"><span style="color:var(--ei-running);">' + svgIcon('clock', 12) + '</span><span>Wall-Clock Time & Overhead</span></div>' +

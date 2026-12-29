@@ -281,7 +281,7 @@ export function getFailuresViewScript(): string {
         const activeAnnLabel = outcomeAnnotationLabel(selected.outcomeAnnotation);
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
         const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
-        const isStaleFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'stale');
+        const isStaleFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'modified');
         const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebug = Boolean(canRerun && run.capabilities.debugging);
         const rerunHint = !snapshot.isWorkspaceTrusted
@@ -395,9 +395,10 @@ export function getFailuresViewScript(): string {
         const errLocDuplicatesGherkin = Boolean(
             errLoc &&
             selected.featureUri &&
-            errLoc.uri.toLowerCase() === selected.featureUri.toLowerCase() &&
+            errLoc.uri === selected.featureUri &&
             (errLoc.line || 1) === gherkinLine
         );
+        const isPytestRun = String(run.framework || '').toLowerCase().includes('pytest');
         const isParseErr = Boolean(
             (activeError && activeError.exceptionType && /ParserError/i.test(activeError.exceptionType)) ||
             /ParserError|Failed to parse/i.test(cleanErrMsg)
@@ -417,9 +418,13 @@ export function getFailuresViewScript(): string {
         const noStepsBody = isParseErr
             ? 'The test runner could not parse the Gherkin feature file, so none of its scenarios executed. Fixing the syntax error resolves all affected scenarios in this file.'
             : (selectedOrigin === 'setup'
-                ? 'A pytest fixture or setup hook raised an error before any Gherkin step executed. Inspect the stack trace and conftest/test links above.'
+                ? (isPytestRun
+                    ? 'A pytest fixture or setup hook raised an error before any Gherkin step executed. Inspect the stack trace and conftest/test links above.'
+                    : 'A setup hook or test fixture raised an error before any Gherkin step executed. Inspect the stack trace and source links above.')
                 : (selectedOrigin === 'teardown'
-                    ? 'A pytest fixture or teardown hook failed during cleanup after the scenario body completed.'
+                    ? (isPytestRun
+                        ? 'A pytest fixture or teardown hook failed during cleanup after the scenario body completed.'
+                        : 'A teardown hook or test fixture failed during cleanup after the scenario body completed.')
                     : (selectedOrigin === 'scenario_body'
                         ? 'The scenario test function raised an exception outside a Gherkin step definition.'
                         : (!run.capabilities.stepStatus

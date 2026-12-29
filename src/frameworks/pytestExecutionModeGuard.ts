@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
+import { isResourceUriCaseSensitive } from '../utils/uriCanonicalizer';
 
 /**
  * Pure, zero-execution guard detecting unsupported pytest plugins and
@@ -657,8 +659,9 @@ const PYTEST_CONFIG_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 function isPathContainedInCwd(candidate: string, cwd: string): boolean {
     const resolvedCwd = path.resolve(cwd);
     const resolvedCand = path.resolve(candidate);
-    const normCwd = process.platform === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd;
-    const normCand = process.platform === 'win32' ? resolvedCand.toLowerCase() : resolvedCand;
+    const caseSensitive = isResourceUriCaseSensitive(pathToFileURL(resolvedCwd).toString());
+    const normCwd = caseSensitive ? resolvedCwd : resolvedCwd.toLowerCase();
+    const normCand = caseSensitive ? resolvedCand : resolvedCand.toLowerCase();
     const rel = path.relative(normCwd, normCand);
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }

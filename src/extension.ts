@@ -193,7 +193,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             return;
         }
 
-        metricsLogger.bind(context);
+        if (!lifecycle.register(metricsLogger.bindForLifecycle())) {
+            return;
+        }
         if (!lifecycle.register(...registerExecutionListeners())) {
             return;
         }
@@ -332,6 +334,9 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         const renameProvider = new GherkinRenameProvider(refactoringService, workspaceGraph, pytestBddEditor);
         const referenceProvider = new GherkinReferenceProvider(workspaceGraph, symbolCache, pytestBddEditor);
         const impactCodeLensProvider = new ImpactCodeLensProvider(workspaceGraph);
+        if (!lifecycle.register(impactCodeLensProvider)) {
+            return;
+        }
         const formatter = new GherkinFormattingEditProvider(configService);
         const symbolProvider = new GherkinDocumentSymbolProvider();
 
@@ -344,7 +349,8 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 impactCodeLensProvider,
                 eventBus,
                 discoveryService,
-                featureDiscoveryService
+                featureDiscoveryService,
+                pytestBddDiscovery
             },
             options.bootstrapDelayMs ?? 2000,
             {
@@ -500,6 +506,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             antiPatternDiagnostics,
             executionStore,
             pytestBddDiscovery,
+            pytestBddEditor,
             eventBus
         });
         if (!lifecycle.register(fileLifecycle)) {
@@ -738,6 +745,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     }
                     discoveryService.setupWatchers();
                     featureDiscoveryService.setupWatchers();
+                    pytestBddDiscovery.setupWatchers();
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {

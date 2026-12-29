@@ -22,6 +22,15 @@ class MetricsLogger implements vscode.Disposable {
     }
 
     public bind(context: vscode.ExtensionContext): void {
+        this.bindForLifecycle();
+        context.subscriptions.push(this);
+    }
+
+    /**
+     * Binds configuration listener and returns `this` as a Disposable so
+     * `ExtensionLifecycle` owns its disposal without bypassing lifecycle guards.
+     */
+    public bindForLifecycle(): vscode.Disposable {
         this.dispose(); // Ensure no duplicate listeners if bound multiple times
 
         this.updateConfiguration();
@@ -30,8 +39,7 @@ class MetricsLogger implements vscode.Disposable {
                 this.updateConfiguration();
             }
         });
-
-        context.subscriptions.push(this);
+        return this;
     }
 
     private updateConfiguration(): void {
