@@ -9,7 +9,8 @@ import { WorkspaceGraph } from './graph';
 import { RuleDiagnostic, RULES_REGISTRY, diagnosticRegistry, getRuleSeverity, resolveRuleOverride } from './rules';
 import { SuppressionEngine } from './suppressions';
 import { ResourceIdentity } from './utils/resourceIdentity';
-import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
+import { isPythonResourceUri } from './utils/sourceNavigation';
+import { areInSameWorkspaceRoot, resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { logger } from './logger';
 import {
     buildFeatureUncertainStepMessage,
@@ -18,10 +19,11 @@ import {
 import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
 
 const COMMON_PROSE_WORDS = new Set([
-    // English articles, prepositions, pronouns, conjunctions, and common prose plurals
+    // English articles, prepositions, pronouns, conjunctions, and common prose plurals/nouns
     'the', 'an', 'in', 'as', 'so', 'at', 'on', 'to', 'of', 'or', 'if', 'is', 'it', 'we', 'be', 'by', 'no', 'for',
     'all', 'are', 'can', 'may', 'per', 'via', 'this', 'that', 'with', 'from', 'into', 'where', 'while', 'what',
-    'rules', 'features', 'backgrounds', 'steps', 'users', 'system',
+    'they', 'give', 'gives', 'role', 'roles', 'fixture', 'fixtures', 'failure', 'failures', 'future', 'nature',
+    'sample', 'samples', 'rules', 'features', 'scenarios', 'backgrounds', 'steps', 'users', 'system',
     // Spanish common prose words (excludes exact Gherkin keywords like 'y', 'e', 'dado', 'cuando', 'entonces', 'pero')
     'en', 'un', 'el', 'la', 'de', 'es', 'si', 'se', 'al', 'lo', 'su', 'ya', 'por', 'con', 'los', 'las', 'del',
     'una', 'para', 'como', 'esta', 'este', 'reglas',
@@ -134,7 +136,20 @@ export class GherkinLinter {
             } else if (e.type === 'featureFileDeleted') {
                 this.clearUri(e.uri);
             } else if (e.type === 'filesCreated') {
-                if (e.hasStepFiles) {
+                const hasPytestRelevantFile =
+                    Boolean(this.pytestBddEditor) &&
+                    e.files.some(u => {
+                        const p = (u.path || u.fsPath || '').toLowerCase();
+                        return (
+                            p.endsWith('.py') ||
+                            p.endsWith('/pyproject.toml') ||
+                            p.endsWith('/pytest.ini') ||
+                            p.endsWith('/.pytest.ini') ||
+                            p.endsWith('/setup.cfg') ||
+                            p.endsWith('/tox.ini')
+                        );
+                    });
+                if (e.hasStepFiles || hasPytestRelevantFile) {
                     const affected = vscode.workspace.textDocuments.map(d => d.uri);
                     this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
                 }
@@ -224,6 +239,25 @@ export class GherkinLinter {
         }
         if (reason.type === 'documentOpened' || reason.type === 'documentChanged') {
             if (reason.document.languageId !== 'feature' && reason.document.languageId !== 'gherkin') {
+                // Re-lint open `.feature` documents in the same root when a Python buffer changes
+                // (e.g. unsaved `pytest-bdd` edits or applying a `pytest-bdd` Quick Fix).
+                if (
+                    reason.type === 'documentChanged' &&
+                    this.pytestBddEditor &&
+                    isPythonResourceUri(reason.document.uri)
+                ) {
+                    const affected = vscode.workspace.textDocuments
+                        .filter(
+                            d =>
+                                !d.isClosed &&
+                                (d.languageId === 'feature' || d.languageId === 'gherkin') &&
+                                areInSameWorkspaceRoot(d.uri, reason.document.uri)
+                        )
+                        .map(d => d.uri);
+                    if (affected.length > 0) {
+                        this.queueInvalidation({ type: 'stepDefinitionsUpdated', affectedFeatureUris: affected });
+                    }
+                }
                 return;
             }
             const canonicalUri = ResourceIdentity.getCanonicalUriString(reason.document.uri);
@@ -645,7 +679,20 @@ export class GherkinLinter {
                     } else if (message.includes('inconsistent cell count')) {
                         code = 'table-inconsistency';
                         const tLine = document.lineAt(lineIndex).text.trim();
-                        if (tLine.startsWith('|') && !tLine.endsWith('|')) {
+                        let lastUnescapedPipe = -1;
+                        for (let p = 0; p < tLine.length; p++) {
+                            if (tLine[p] === '\\') {
+                                p++;
+                                continue;
+                            }
+                            if (tLine[p] === '|') {
+                                lastUnescapedPipe = p;
+                            }
+                        }
+                        const afterLastPipe = lastUnescapedPipe >= 0 ? tLine.slice(lastUnescapedPipe + 1).trim() : '';
+                        const hasClosingPipe =
+                            lastUnescapedPipe > 0 && (afterLastPipe.length === 0 || afterLastPipe.startsWith('#'));
+                        if (tLine.startsWith('|') && !hasClosingPipe) {
                             message = "Table row is missing a closing pipe ('|'). All rows must begin and end with a pipe.";
                         } else {
                             message = "Inconsistent table row: The number of cells (separated by '|') doesn't match the header. Check for missing or extra cells.";
@@ -697,7 +744,7 @@ export class GherkinLinter {
             const blockKeywords = dialectService.getBlockKeywords(dialect);
 
             const pytestRouting = this.pytestBddEditor
-                ? await this.pytestBddEditor.resolveRoutingForUri(document.uri)
+                ? await this.pytestBddEditor.resolveRoutingForUri(document.uri, runCts.token)
                 : undefined;
             if (isStale()) {
                 return;
@@ -1012,15 +1059,15 @@ export class GherkinLinter {
             if (bestMatch) {
                 const firstNonWhitespace = line.search(/\S/);
                 const startChar = firstNonWhitespace !== -1 ? firstNonWhitespace : 0;
-                const endChar = startChar + firstWord.length;
-                const range = new vscode.Range(i, startChar, i, endChar);
                 const isBlockKeyword = blockKeywords.includes(bestMatch);
+                const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
+                const matchedLen = isExactMatch ? bestMatch.length : firstWord.length;
+                const endChar = Math.min(line.length, startChar + matchedLen);
+                const range = new vscode.Range(i, startChar, i, endChar);
 
                 let code = 'invalid-keyword';
                 let message = '';
                 let suggestedEdit = '';
-
-                const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
 
                 if (isExactMatch || normalizedFirst === bestMatch.toLowerCase()) {
                     if (isBlockKeyword) {
@@ -1162,15 +1209,15 @@ export class GherkinLinter {
                 if (bestMatch) {
                     const documentLineText = document.lineAt(currentLineIdx).text;
                     const firstNonWhitespace = documentLineText.search(/\S/);
+                    const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
+                    const isBlockKeyword = blockKeywords.includes(bestMatch);
                     let startChar = firstNonWhitespace !== -1 ? firstNonWhitespace : 0;
-                    let endChar = startChar + firstWord.length;
+                    const matchedLen = isExactMatch ? bestMatch.length : firstWord.length;
+                    let endChar = Math.min(documentLineText.length, startChar + matchedLen);
 
                     let code = 'invalid-keyword';
                     let message = `Misspelled or incomplete keyword: '${firstWord}'. Did you mean '${bestMatch}'?`;
                     let suggestedEdit = bestMatch;
-
-                    const isExactMatch = startsWithWholeKeyword(normalizedTrimmed, bestMatch.toLowerCase());
-                    const isBlockKeyword = blockKeywords.includes(bestMatch);
 
                     if (
                         isBlockKeyword &&
@@ -1334,7 +1381,7 @@ export class GherkinLinter {
             }
             const fullLine = document.lineAt(lineIndex).text;
             let cursor = Math.max(0, searchFromCol);
-            for (const match of this.extractOutlinePlaceholders(text)) {
+            for (const match of this.extractOutlinePlaceholders(text, allHeaderNames)) {
                 usedColumnNames.add(match.name);
                 const foundCol = fullLine.indexOf(match.token, cursor);
                 const startCol = foundCol !== -1 ? foundCol : Math.max(0, searchFromCol + match.index);
@@ -1347,6 +1394,15 @@ export class GherkinLinter {
             }
         };
 
+        // Collect all Examples header column names up front so non-placeholder angle-bracket
+        // tokens (HTML/XML tags, emails, URLs) are ignored unless they match an actual column.
+        const allHeaderNames = new Set<string>();
+        for (const t of tables) {
+            for (const h of t.headers) {
+                allHeaderNames.add(h);
+            }
+        }
+
         // 1. Collect placeholders from Scenario Outline title
         if (scenario.name && scenario.location?.line) {
             const titleLine = Math.max(0, scenario.location.line - 1);
@@ -1355,12 +1411,6 @@ export class GherkinLinter {
         }
 
         // 2. Collect placeholders from steps, step DataTables, and check DocStrings for used columns
-        const allHeaderNames = new Set<string>();
-        for (const t of tables) {
-            for (const h of t.headers) {
-                allHeaderNames.add(h);
-            }
-        }
 
         for (const step of scenario.steps || []) {
             const stepLine = Math.max(0, (step.location?.line || 1) - 1);
@@ -1463,7 +1513,10 @@ export class GherkinLinter {
      * Extracts Gherkin Scenario Outline `<placeholder>` tokens in O(N) time without
      * using angle-bracket regular expressions (avoiding ReDoS and CodeQL HTML-filter false positives).
      */
-    private extractOutlinePlaceholders(text: string): Array<{ token: string; name: string; index: number }> {
+    private extractOutlinePlaceholders(
+        text: string,
+        knownHeaderNames?: ReadonlySet<string>
+    ): Array<{ token: string; name: string; index: number }> {
         const results: Array<{ token: string; name: string; index: number }> = [];
         for (let i = 0; i < text.length; i++) {
             if (text[i] !== '<') {
@@ -1482,7 +1535,18 @@ export class GherkinLinter {
             }
             const inner = text.slice(i + 1, j);
             if (inner.length > 0 && !/\s/.test(inner[0]) && !/\s/.test(inner[inner.length - 1])) {
-                results.push({ token: text.slice(i, j + 1), name: inner, index: i });
+                const isKnownHeader = Boolean(knownHeaderNames?.has(inner));
+                const looksLikeMarkupOrUri =
+                    inner.startsWith('/') ||
+                    inner.endsWith('/') ||
+                    inner.includes('://') ||
+                    inner.includes('=') ||
+                    inner.includes(',') ||
+                    inner.includes(';') ||
+                    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inner);
+                if (isKnownHeader || !looksLikeMarkupOrUri) {
+                    results.push({ token: text.slice(i, j + 1), name: inner, index: i });
+                }
             }
             i = j;
         }

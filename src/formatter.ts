@@ -450,6 +450,7 @@ export class GherkinFormattingEditProvider
         const tableColWidthsByGroup = this.computeTableColumnWidths(astMap);
 
         const out: FormattedLine[] = [];
+        let droppedBlankLineNums: number[] = [];
 
         for (let i = 0; i < lines.length; i++) {
             if (token.isCancellationRequested) return null;
@@ -470,7 +471,12 @@ export class GherkinFormattingEditProvider
                     if (blankCount > node.emptyLinesBefore) {
                         for (let j = 0; j < blankCount - node.emptyLinesBefore; j++) out.pop();
                     } else if (blankCount < node.emptyLinesBefore) {
-                        for (let j = 0; j < node.emptyLinesBefore - blankCount; j++) out.push({ text: '', originalLine: lineNum });
+                        for (let j = 0; j < node.emptyLinesBefore - blankCount; j++) {
+                            // Reuse previously collapsed raw blank line numbers first so range formatting
+                            // on a single Scenario/Rule/Examples line stays idempotent when emptyLinesBefore >= 2.
+                            const mappedBlankLine = droppedBlankLineNums.shift() ?? lineNum;
+                            out.push({ text: '', originalLine: mappedBlankLine });
+                        }
                     }
                 }
             }
@@ -483,9 +489,13 @@ export class GherkinFormattingEditProvider
                 // Preserve at most 1 empty line in the middle of blocks (e.g. between steps)
                 if (out.length > 0 && out[out.length - 1].text.trim() !== '') {
                     out.push({ text: '', originalLine: lineNum });
+                } else if (out.length > 0) {
+                    droppedBlankLineNums.push(lineNum);
                 }
                 continue;
             }
+
+            droppedBlankLineNums = [];
 
             // 4. Handle Tables (using precomputed per-group column widths and preserving trailing inline comments)
             if (node && node.type === 'TableRow' && node.cells) {
@@ -631,17 +641,31 @@ export class GherkinFormattingEditProvider
             if (step.dataTable) {
                 const tableIndent = options.alignTableToKeyword ? stepIndent + (step.keyword?.length || 6) : stepIndent + 2;
                 const groupId = `table-${step.location.line}`;
-                step.dataTable.rows?.forEach(r => map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId }));
+                const rowLines: number[] = [];
+                step.dataTable.rows?.forEach(r => {
+                    map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId });
+                    rowLines.push(r.location.line);
+                });
+                if (rowLines.length > 1) {
+                    const minRow = Math.min(...rowLines);
+                    const maxRow = Math.max(...rowLines);
+                    for (let ln = minRow + 1; ln < maxRow; ln++) {
+                        const existing = map.get(ln);
+                        if (existing && existing.type === 'Comment' && !existing.groupId) {
+                            map.set(ln, { ...existing, groupId });
+                        }
+                    }
+                }
             }
             if (step.docString) {
                 const startLine = step.docString.location.line;
                 const delimiter = step.docString.delimiter;
 
-                // Locate the actual closing delimiter line in the source text so empty DocStrings
-                // ("""\n""") never overshoot originalEndLine and swallow the line after them.
+                // Locate the actual closing delimiter line in the source text using @cucumber/gherkin's
+                // startsWith(delimiter) rule so empty DocStrings and 4+ delimiter fences (e.g. """") match.
                 let originalEndLine: number | undefined;
                 for (let j = startLine + 1; j <= sourceLines.length; j++) {
-                    if (sourceLines[j - 1].trim() === delimiter) {
+                    if (sourceLines[j - 1].trim().startsWith(delimiter)) {
                         originalEndLine = j;
                         break;
                     }
@@ -697,10 +721,25 @@ export class GherkinFormattingEditProvider
 
                 const tableIndent = examplesIndent + 2;
                 const groupId = `table-${ex.location.line}`;
+                const rowLines: number[] = [];
                 if (ex.tableHeader) {
                     map.set(ex.tableHeader.location.line, { type: 'TableRow', indent: tableIndent, cells: ex.tableHeader.cells, groupId });
+                    rowLines.push(ex.tableHeader.location.line);
                 }
-                ex.tableBody?.forEach(r => map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId }));
+                ex.tableBody?.forEach(r => {
+                    map.set(r.location.line, { type: 'TableRow', indent: tableIndent, cells: r.cells, groupId });
+                    rowLines.push(r.location.line);
+                });
+                if (rowLines.length > 1) {
+                    const minRow = Math.min(...rowLines);
+                    const maxRow = Math.max(...rowLines);
+                    for (let ln = minRow + 1; ln < maxRow; ln++) {
+                        const existing = map.get(ln);
+                        if (existing && existing.type === 'Comment' && !existing.groupId) {
+                            map.set(ln, { ...existing, groupId });
+                        }
+                    }
+                }
             });
         }
     }
@@ -767,13 +806,17 @@ export class GherkinFormattingEditProvider
             }
         }
         // Collapse blank lines strictly between multi-line tag blocks so merged tags
-        // never leave an unintended gap before the tagged Scenario, Rule, or Feature.
+        // never leave an unintended gap before the tagged Scenario, Rule, or Feature,
+        // and bind intervening comments to the same groupId for safe range expansion.
         if (tagLines.length > 1) {
             const firstTagLine = tagLines[0];
             const lastTagLine = tagLines[tagLines.length - 1];
             for (let line = firstTagLine + 1; line < lastTagLine; line++) {
-                if (!map.has(line) && (sourceLines[line - 1] ?? '').trim() === '') {
+                const existing = map.get(line);
+                if (!existing && (sourceLines[line - 1] ?? '').trim() === '') {
                     map.set(line, { type: 'Skip', indent: 0, groupId });
+                } else if (existing && existing.type === 'Comment' && !existing.groupId) {
+                    map.set(line, { ...existing, groupId });
                 }
             }
         }

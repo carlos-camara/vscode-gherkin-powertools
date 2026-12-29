@@ -399,4 +399,77 @@ suite('Quick Fix & Fix All Validation Test Suite', function () {
             }
         }
     });
+
+    test('Table Quick Fixes scan headers across intervening # comments and missing-example-column ignores pipes inside trailing # comments', () => {
+        // 1. Table with intervening `# comment` still offers missing closing pipe Quick Fix
+        const commentedTableDoc = createFakeDoc(
+            [
+                'Feature: Commented Table',
+                '  Scenario: S',
+                '    Given users:',
+                '      | id | name |',
+                '      # admin row',
+                '      | 1  | Alice'
+            ].join('\n'),
+            'file:///quickfix/commented-table.feature',
+            1
+        );
+        const tableDiag = new RuleDiagnostic(
+            new vscode.Range(5, 0, 5, 18),
+            'Table row missing closing pipe',
+            vscode.DiagnosticSeverity.Error,
+            'table-inconsistency',
+            1
+        );
+        diagnosticRegistry.set(commentedTableDoc.uri.toString(), [tableDiag]);
+        const tableActions = provider.provideCodeActions(
+            commentedTableDoc,
+            new vscode.Range(5, 0, 5, 18),
+            { diagnostics: [tableDiag] } as unknown as vscode.CodeActionContext,
+            {} as vscode.CancellationToken
+        );
+        const closePipeAction = tableActions.find(a => a.title === "Insert missing closing '|'");
+        assert.ok(closePipeAction && closePipeAction.edit, 'Must offer closing-pipe Quick Fix below intervening # comment');
+
+        // 2. missing-example-column Quick Fix inserts before trailing `# comment | with pipe`
+        const exCommentDoc = createFakeDoc(
+            [
+                'Feature: Ex Comment',
+                '  Scenario Outline: S',
+                '    Given <a> and <b>',
+                '    Examples:',
+                '      | a | # note | pipe',
+                '      | 1 | # row | note'
+            ].join('\n'),
+            'file:///quickfix/ex-comment.feature',
+            1
+        );
+        const missingColDiag = new RuleDiagnostic(
+            new vscode.Range(2, 18, 2, 21),
+            'Missing column b',
+            vscode.DiagnosticSeverity.Error,
+            'missing-example-column',
+            1,
+            {
+                columnName: 'b',
+                exampleTables: [{ headerLine: 4, bodyLines: [5] }]
+            }
+        );
+        diagnosticRegistry.set(exCommentDoc.uri.toString(), [missingColDiag]);
+        const colActions = provider.provideCodeActions(
+            exCommentDoc,
+            new vscode.Range(2, 18, 2, 21),
+            { diagnostics: [missingColDiag] } as unknown as vscode.CodeActionContext,
+            {} as vscode.CancellationToken
+        );
+        const addColAction = colActions.find(a => a.title === "Add '<b>' column to Examples");
+        assert.ok(addColAction?.edit);
+        const headerEdit = addColAction.edit.get(exCommentDoc.uri).find(e => e.range.start.line === 4);
+        assert.ok(headerEdit);
+        assert.strictEqual(
+            headerEdit.range.start.character,
+            '      | a |'.length,
+            'Must insert new Examples column right after the table closing pipe, not inside the trailing # comment'
+        );
+    });
 });

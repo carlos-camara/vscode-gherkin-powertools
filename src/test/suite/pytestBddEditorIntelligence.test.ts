@@ -10,7 +10,10 @@ import { GherkinCodeActionProvider } from '../../codeAction';
 import { diagnosticRegistry, RuleDiagnostic } from '../../rules';
 import { GherkinDefinitionProvider } from '../../definition';
 import { GherkinHoverProvider } from '../../hover';
+import { GherkinCompletionProvider, CompletionContextCache } from '../../completion';
+import { CompletionRankingService } from '../../completionRanking';
 import { SymbolCache, FeatureCache } from '../../cache';
+import { WorkspaceGraph } from '../../graph';
 import {
     PytestBddEditorIntelligenceService,
     buildPytestBddQuickFixStub
@@ -894,5 +897,122 @@ def step_beta_ok():
             false,
             'Tag hover on pytest-bdd feature must never display Behave environment.py hooks'
         );
+
+        // 3. Tag completion on pytest-bdd feature must NOT leak Behave environment.py @fixture hooks
+        const compProvider = new GherkinCompletionProvider(
+            fakeSymbolCache,
+            new CompletionRankingService(new WorkspaceGraph(fakeSymbolCache)),
+            new CompletionContextCache(),
+            fakeFeatureCache,
+            {
+                getAllSymbols: async () => [
+                    {
+                        name: 'db_session',
+                        kind: 'fixture',
+                        uri: fakeEnvUri,
+                        line: 1,
+                        matchedTags: [],
+                        matchedTagPrefixes: []
+                    }
+                ]
+            } as any,
+            serviceStub
+        );
+        const tagLineDoc = createTextDocument(featureDoc.uri, 'feature', '@\nFeature: T\n');
+        const tagComps = await compProvider.provideCompletionItems(
+            tagLineDoc,
+            new vscode.Position(0, 1),
+            new vscode.CancellationTokenSource().token,
+            {} as vscode.CompletionContext
+        );
+        const compItems = Array.isArray(tagComps) ? tagComps : tagComps?.items ?? [];
+        assert.strictEqual(
+            compItems.some(i => String(i.label).includes('@fixture.db_session')),
+            false,
+            'Tag completions on pytest-bdd feature must never leak Behave environment.py @fixture items'
+        );
+    });
+
+    test('pytest-bdd completions disclose same-tier ambiguity, hover reports exact unique ambiguous count on Outlines, and references ignore DocStrings', async () => {
+        const root = makeTempProject('pytest-bdd-edt-intel-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        const featurePath = writeFile(
+            root,
+            'features/intel.feature',
+            `Feature: Intel
+  Scenario Outline: Repeated rows
+    Given dup <v>
+      """
+      Given dup a
+      """
+
+    Examples:
+      | v |
+      | a |
+      | b |
+`
+        );
+        writeFile(
+            root,
+            'tests/test_intel.py',
+            `from pytest_bdd import given, parsers, scenarios
+
+scenarios("../features/intel.feature")
+
+@given(parsers.parse("dup {v}"))
+def step_dup_one(v):
+    pass
+
+@given(parsers.parse("dup {v}"))
+def step_dup_two(v):
+    pass
+`
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // 1. Completions preserve same-tier ambiguity disclosure instead of silently hiding duplicate defs
+        const compItems = await service.provideCompletions(
+            featureDoc,
+            new vscode.Position(2, 13),
+            'given',
+            'dup',
+            routing.snapshot
+        );
+        const dupItem = compItems.find(i => String(i.label).includes('dup'));
+        assert.ok(dupItem, 'Expected completion item for dup step');
+        assert.ok(
+            String(dupItem.detail).includes('Ambiguous (2 definitions)'),
+            `Expected ambiguity disclosure in completion detail, got: ${dupItem.detail}`
+        );
+
+        // 2. Hover on Scenario Outline step reports 2 unique definitions (not 2 * 2 rows = 4)
+        const hover = await service.provideHover(featureDoc, new vscode.Position(2, 12), routing.snapshot);
+        assert.ok(hover);
+        const hoverMd = (hover.contents[0] as vscode.MarkdownString).value;
+        assert.ok(
+            hoverMd.includes('Matches **2** overlapping definitions'),
+            `Expected exact unique count 2 in ambiguity banner, got: ${hoverMd}`
+        );
+
+        // 3. Find References inside a DocString returns null
+        const docStringRefs = await service.provideReferences(
+            featureDoc,
+            new vscode.Position(4, 10),
+            { includeDeclaration: true },
+            routing.snapshot
+        );
+        assert.strictEqual(docStringRefs, null, 'Find References inside a DocString must return null');
     });
 });

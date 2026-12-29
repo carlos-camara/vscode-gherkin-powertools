@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 
+import { dialectService } from '../dialect';
 import { logger } from '../logger';
 
 /**
@@ -25,15 +26,14 @@ export class GherkinContextService implements vscode.Disposable {
 
     private updateCursorContext(editor: vscode.TextEditor | undefined) {
         try {
-            if (!editor || editor.document.languageId !== 'feature') {
+            if (!editor || (editor.document.languageId !== 'feature' && editor.document.languageId !== 'gherkin')) {
                 vscode.commands.executeCommand('setContext', 'gherkinPowerTools.isCursorOnStep', false);
                 return;
             }
             if (!editor.selection || !editor.selection.active) return;
-            const lineText = editor.document.lineAt(editor.selection.active.line).text.trimStart();
-            // A simple regex to detect a Gherkin step keyword. It does not need full dialect 
-            // awareness just to show/hide the menu, but covering English is a good baseline.
-            const isStep = /^(?:Given|When|Then|And|But|\*)\s/.test(lineText);
+            const rawLine = editor.document.lineAt(editor.selection.active.line).text;
+            const dialect = dialectService.getDialect(editor.document);
+            const isStep = dialectService.getStepRegex(dialect).test(rawLine);
             vscode.commands.executeCommand('setContext', 'gherkinPowerTools.isCursorOnStep', isStep);
         } catch (e) {
             logger.debug(`Error updating cursor context: ${e}`);

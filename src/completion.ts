@@ -836,10 +836,24 @@ export class GherkinCompletionProvider implements vscode.CompletionItemProvider 
             return candidate;
         };
 
-        // 1. Behave environment.py fixtures and lifecycle hooks (strictly scoped to the owning workspace root)
+        // 1. Behave environment.py fixtures and lifecycle hooks (strictly scoped to Behave-owned roots)
         let envSymbols: EnvironmentSymbol[] = [];
         let isIncomplete = false;
-        if (this.environmentIndex) {
+        let skipBehaveEnv = false;
+        if (this.pytestBddEditor) {
+            try {
+                const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
+                if (token.isCancellationRequested) {
+                    return [];
+                }
+                if (routing.decision === 'pytest-bdd' || routing.decision === 'ambiguous') {
+                    skipBehaveEnv = true;
+                }
+            } catch {
+                // Leave Behave env lookup intact if routing probe fails
+            }
+        }
+        if (this.environmentIndex && !skipBehaveEnv) {
             try {
                 envSymbols = await this.environmentIndex.getAllSymbols(document.uri);
             } catch {

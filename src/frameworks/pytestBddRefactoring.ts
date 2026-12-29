@@ -1592,7 +1592,7 @@ export function resolvePytestBddPatternAtPosition(
                 message: 'Cannot safely rename an implicitly concatenated multi-part string literal in a pytest-bdd step decorator.'
             };
         }
-        if (spanContainsPosition(dec.literalSpan, line, character) || spanContainsPosition(dec.patternSpan, line, character)) {
+        if (spanContainsPosition(dec.patternSpan, line, character)) {
             return {
                 kind: 'valid',
                 decorator: dec,
@@ -1600,14 +1600,9 @@ export function resolvePytestBddPatternAtPosition(
                 literalSpan: dec.literalSpan
             };
         }
-        // Cursor is on `@given(...)` outside the pattern string itself: still allow safe rename
-        // targeting `dec.patternSpan` if inside the decorator call.
-        return {
-            kind: 'valid',
-            decorator: dec,
-            patternSpan: dec.patternSpan,
-            literalSpan: dec.literalSpan
-        };
+        // Cursor is outside the pattern string (e.g. on `@given(`, `parsers.parse(`,
+        // `target_fixture=...`, `converters=...`, quotes, or closing `)`): reject cleanly.
+        return { kind: 'outside' };
     }
     return { kind: 'outside' };
 }

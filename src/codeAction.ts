@@ -153,8 +153,8 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
 
                     for (const table of tables) {
                         if (table.headerLine >= 0 && table.headerLine < document.lineCount && !editedLines.has(table.headerLine)) {
-                            const headerText = document.lineAt(table.headerLine).text;
-                            const headerPipes = findUnescapedPipes(headerText);
+                            const { content: headerContent } = splitTrailingTableComment(document.lineAt(table.headerLine).text);
+                            const headerPipes = findUnescapedPipes(headerContent);
                             const lastPipe = headerPipes.length > 0 ? headerPipes[headerPipes.length - 1] : -1;
                             if (lastPipe !== -1) {
                                 action.edit.insert(document.uri, new vscode.Position(table.headerLine, lastPipe + 1), ` ${colName} |`);
@@ -164,8 +164,8 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
 
                         for (const bodyLine of table.bodyLines) {
                             if (bodyLine >= 0 && bodyLine < document.lineCount && !editedLines.has(bodyLine)) {
-                                const rowText = document.lineAt(bodyLine).text;
-                                const rowPipes = findUnescapedPipes(rowText);
+                                const { content: rowContent } = splitTrailingTableComment(document.lineAt(bodyLine).text);
+                                const rowPipes = findUnescapedPipes(rowContent);
                                 const lastPipe = rowPipes.length > 0 ? rowPipes[rowPipes.length - 1] : -1;
                                 if (lastPipe !== -1) {
                                     action.edit.insert(document.uri, new vscode.Position(bodyLine, lastPipe + 1), '  |');
@@ -237,14 +237,19 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                 const lineText = line.text;
                 const fullLineRange = line.range ?? new vscode.Range(lineIndex, 0, lineIndex, lineText.length);
 
-                // Find the header row to determine expected cell count
+                // Find the header row to determine expected cell count (skipping intervening `#` comments)
                 let headerLineIndex = lineIndex;
-                while (headerLineIndex > 0) {
-                    const prevLineText = document.lineAt(headerLineIndex - 1).text.trim();
-                    if (!prevLineText.startsWith('|')) {
+                let scanLine = lineIndex;
+                while (scanLine > 0) {
+                    const prevLineText = document.lineAt(scanLine - 1).text.trim();
+                    if (prevLineText.startsWith('|')) {
+                        headerLineIndex = scanLine - 1;
+                        scanLine--;
+                    } else if (prevLineText.startsWith('#')) {
+                        scanLine--;
+                    } else {
                         break;
                     }
-                    headerLineIndex--;
                 }
 
                 if (headerLineIndex !== lineIndex) {
@@ -349,63 +354,73 @@ export class GherkinCodeActionProvider implements vscode.CodeActionProvider {
                             `Create pytest-bdd step definition in '${targetRel}'`,
                             vscode.CodeActionKind.QuickFix
                         );
+                        let skipDuplicateAction = false;
                         if (!vscode.workspace.isTrusted) {
                             // Never attach cross-file Python WorkspaceEdits in Restricted Mode
                             action.disabled = { reason: 'Workspace Trust is required to modify Python code' };
-                        } else {
-                            const singleBuilt = this.pytestBddEditor?.buildStepGenerationWorkspaceEdit({
+                        } else if (this.pytestBddEditor) {
+                            const singleBuilt = this.pytestBddEditor.buildStepGenerationWorkspaceEdit({
                                 steps: [{ stepText, semanticType: pyKeyword }],
                                 targetModuleCanonicalUri: targetCanonical,
                                 targetModuleRelativePath: targetRel
                             });
-
-                            let edit = singleBuilt?.edit;
-                            if (!edit) {
-                                const openModDoc = vscode.workspace.textDocuments.find(
-                                    d => !d.isClosed && d.uri.toString() === targetUri.toString()
-                                );
-                                const existingSource = openModDoc ? openModDoc.getText() : '';
-                                const fallbackPlan = planPytestBddStepGeneration({
-                                    steps: [{ stepText, semanticType: pyKeyword }],
-                                    targetModuleCanonicalUri: targetCanonical,
-                                    targetModuleRelativePath: targetRel,
-                                    targetModuleSource: existingSource
-                                });
-                                if (fallbackPlan.ok && fallbackPlan.edits.length > 0) {
-                                    edit = new vscode.WorkspaceEdit();
-                                    for (const planned of fallbackPlan.edits) {
-                                        edit.replace(
-                                            targetUri,
-                                            new vscode.Range(
-                                                planned.range.startLine,
-                                                planned.range.startCol,
-                                                planned.range.endLine,
-                                                planned.range.endCol
-                                            ),
-                                            planned.newText,
-                                            {
-                                                needsConfirmation: planned.needsConfirmation,
-                                                label: planned.label
-                                            }
-                                        );
-                                    }
-                                } else {
-                                    const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
-                                    edit = new vscode.WorkspaceEdit();
-                                    if (stub.importStatement) {
-                                        edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
-                                    }
-                                    const insertLine = openModDoc ? openModDoc.lineCount : 999999;
-                                    edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
-                                }
+                            if (singleBuilt?.edit) {
+                                action.edit = singleBuilt.edit;
+                            } else {
+                                // Do not fall back to inserting duplicate/top-of-file stubs when the
+                                // planner rejected a duplicate or no safe edit could be constructed.
+                                skipDuplicateAction = true;
                             }
-                            action.edit = edit;
+                        } else {
+                            const openModDoc = vscode.workspace.textDocuments.find(
+                                d => !d.isClosed && d.uri.toString() === targetUri.toString()
+                            );
+                            const existingSource = openModDoc ? openModDoc.getText() : '';
+                            const fallbackPlan = planPytestBddStepGeneration({
+                                steps: [{ stepText, semanticType: pyKeyword }],
+                                targetModuleCanonicalUri: targetCanonical,
+                                targetModuleRelativePath: targetRel,
+                                targetModuleSource: existingSource
+                            });
+                            if (fallbackPlan.ok && fallbackPlan.edits.length > 0) {
+                                const edit = new vscode.WorkspaceEdit();
+                                for (const planned of fallbackPlan.edits) {
+                                    edit.replace(
+                                        targetUri,
+                                        new vscode.Range(
+                                            planned.range.startLine,
+                                            planned.range.startCol,
+                                            planned.range.endLine,
+                                            planned.range.endCol
+                                        ),
+                                        planned.newText,
+                                        {
+                                            needsConfirmation: planned.needsConfirmation,
+                                            label: planned.label
+                                        }
+                                    );
+                                }
+                                action.edit = edit;
+                            } else if (fallbackPlan.skippedDuplicateCount > 0) {
+                                skipDuplicateAction = true;
+                            } else {
+                                const stub = buildPytestBddQuickFixStub(stepText, pyKeyword, existingSource);
+                                const edit = new vscode.WorkspaceEdit();
+                                if (stub.importStatement) {
+                                    edit.insert(targetUri, new vscode.Position(0, 0), stub.importStatement);
+                                }
+                                const insertLine = openModDoc ? openModDoc.lineCount : 999999;
+                                edit.insert(targetUri, new vscode.Position(insertLine, 0), stub.insertText);
+                                action.edit = edit;
+                            }
                         }
-                        action.diagnostics = [diagnostic];
-                        if (suggestedTypes.length === 0) {
-                            action.isPreferred = true;
+                        if (!skipDuplicateAction) {
+                            action.diagnostics = [diagnostic];
+                            if (suggestedTypes.length === 0) {
+                                action.isPreferred = true;
+                            }
+                            actions.push(action);
                         }
-                        actions.push(action);
 
                         if (!addedBatchUndefinedFix) {
                             const batchDiagnostics = allRichDiagnostics.filter(
@@ -1432,12 +1447,17 @@ export function computeSafeMissingClosingPipeEdit(
     }
 
     let headerLineIndex = lineIndex;
-    while (headerLineIndex > 0) {
-        const prevLineText = document.lineAt(headerLineIndex - 1).text.trim();
-        if (!prevLineText.startsWith('|')) {
+    let scanLine = lineIndex;
+    while (scanLine > 0) {
+        const prevLineText = document.lineAt(scanLine - 1).text.trim();
+        if (prevLineText.startsWith('|')) {
+            headerLineIndex = scanLine - 1;
+            scanLine--;
+        } else if (prevLineText.startsWith('#')) {
+            scanLine--;
+        } else {
             break;
         }
-        headerLineIndex--;
     }
 
     if (headerLineIndex === lineIndex) {
@@ -1488,15 +1508,24 @@ function splitTrailingTableComment(lineText: string): { content: string; trailin
     if (pipes.length === 0) {
         return { content: lineText, trailingComment: '' };
     }
-    const afterLastPipe = lineText.slice(pipes[pipes.length - 1] + 1);
-    const commentMatch = afterLastPipe.match(/^(\s*#.*)$/);
-    if (!commentMatch) {
+    // If the trimmed line ends with an unescaped '|', any '#' inside the line is cell content.
+    const trimmedRight = lineText.trimEnd();
+    if (pipes[pipes.length - 1] === trimmedRight.length - 1) {
         return { content: lineText, trailingComment: '' };
     }
-    return {
-        content: lineText.slice(0, pipes[pipes.length - 1] + 1),
-        trailingComment: commentMatch[1]
-    };
+    // Otherwise locate the first closing pipe (after the opening pipe) followed by a '#' comment,
+    // handling inline comments that themselves contain '|' characters (e.g. `| a | # note | extra`).
+    for (let k = pipes.length >= 2 ? 1 : 0; k < pipes.length; k++) {
+        const afterPipe = lineText.slice(pipes[k] + 1);
+        const commentMatch = afterPipe.match(/^(\s*#.*)$/);
+        if (commentMatch) {
+            return {
+                content: lineText.slice(0, pipes[k] + 1),
+                trailingComment: commentMatch[1]
+            };
+        }
+    }
+    return { content: lineText, trailingComment: '' };
 }
 
 /**

@@ -213,11 +213,22 @@ function canRepresentInRawQuote(body: string, delimiter: PythonQuoteDelimiter): 
     return !body.includes(delimiter) && !body.endsWith(delimiter[0]);
 }
 
+function escapeControlCharactersForPython(input: string): string {
+    return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/g, ch => {
+        const code = ch.charCodeAt(0);
+        if (code <= 0xff) {
+            return `\\x${code.toString(16).padStart(2, '0')}`;
+        }
+        return `\\u${code.toString(16).padStart(4, '0')}`;
+    });
+}
+
 function encodeNonRawBody(value: string, delimiter: PythonQuoteDelimiter, isFString: boolean): string {
     let encoded = isFString
         ? value.replace(/\{/g, '{{').replace(/\}/g, '}}')
         : value;
     encoded = encoded.replace(/\\/g, '\\\\');
+    encoded = escapeControlCharactersForPython(encoded);
 
     if (delimiter.length === 1) {
         encoded = encoded

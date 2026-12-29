@@ -162,7 +162,7 @@ export function resolveUniquePythonFunctionName(
     let suffix = 1;
     while (
         reservedNames?.has(funcName) ||
-        new RegExp(`^\\s*def\\s+${escapeRegexLiteral(funcName)}\\s*\\(`, 'm').test(existingContent)
+        new RegExp(`^\\s*(?:async\\s+)?def\\s+${escapeRegexLiteral(funcName)}\\s*\\(`, 'm').test(existingContent)
     ) {
         funcName = `${baseName}_${suffix}`;
         suffix++;
