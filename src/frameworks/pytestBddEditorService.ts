@@ -22,7 +22,8 @@ import {
 } from '../utils/sourceNavigation';
 import {
     generateStepFunctionName,
-    resolveUniquePythonFunctionName
+    resolveUniquePythonFunctionName,
+    sanitizePythonParameterName
 } from '../utils/stepDefinitionGenerator';
 import { resolveWorkspaceRootForUri } from '../utils/workspaceScope';
 import { isWorkspaceTrusted, WorkspaceTrustRequiredError } from '../utils/workspaceTrust';
@@ -323,14 +324,15 @@ function normalizePosixRel(rootFsPath: string, targetFsPath: string): string | u
 async function scanProjectFilesAsync(
     rootFsPath: string,
     rootUri: vscode.Uri,
-    ignoreGlobs: readonly string[] = []
+    ignoreGlobs: readonly string[] = [],
+    token?: vscode.CancellationToken
 ): Promise<string[]> {
     const out: string[] = [];
     const caseSensitive = isResourceUriCaseSensitive(rootUri.toString());
     const hasIgnoreGlobs = ignoreGlobs.length > 0;
 
     const walk = async (dirFsPath: string, depth: number): Promise<void> => {
-        if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES) {
+        if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_FILES || token?.isCancellationRequested) {
             return;
         }
         let entries: fs.Dirent[];
@@ -341,7 +343,7 @@ async function scanProjectFilesAsync(
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for (const entry of entries) {
-            if (out.length >= MAX_SCAN_FILES) {
+            if (out.length >= MAX_SCAN_FILES || token?.isCancellationRequested) {
                 return;
             }
             if (entry.isSymbolicLink()) {
@@ -539,7 +541,13 @@ function serializePython3String(text: string): string {
         .replace(/"/g, '\\"')
         .replace(/\n/g, '\\n')
         .replace(/\r/g, '\\r')
-        .replace(/\t/g, '\\t');
+        .replace(/\t/g, '\\t')
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u2028\u2029]/g, ch => {
+            const code = ch.charCodeAt(0);
+            return code <= 0xff
+                ? `\\x${code.toString(16).padStart(2, '0')}`
+                : `\\u${code.toString(16).padStart(4, '0')}`;
+        });
     return `"${escaped}"`;
 }
 
@@ -583,25 +591,57 @@ export function buildPytestBddQuickFixStub(
 
     // Convert `<placeholder>` tokens (if present from an outline step) into `parsers.parse("{placeholder}")`
     const placeholders: string[] = [];
+    const usedParams = new Set<string>();
+    const paramByRawName = new Map<string, string>();
     let hasPlaceholders = false;
-    let parsePattern = '';
+    const rawTokens: Array<{ kind: 'literal'; text: string } | { kind: 'param'; name: string }> = [];
+    let litBuf = '';
+    const flushLit = () => {
+        if (litBuf) {
+            rawTokens.push({ kind: 'literal', text: litBuf });
+            litBuf = '';
+        }
+    };
     for (let i = 0; i < stepText.length; i++) {
         if (stepText[i] === '<') {
             const closeIdx = stepText.indexOf('>', i + 1);
             if (closeIdx > i + 1) {
                 const rawName = stepText.slice(i + 1, closeIdx).trim();
-                if (rawName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rawName)) {
+                const looksLikeMarkup =
+                    rawName.startsWith('/') ||
+                    rawName.endsWith('/') ||
+                    rawName.includes('://') ||
+                    rawName.includes('=') ||
+                    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawName);
+                if (rawName && !looksLikeMarkup && !rawName.includes('<')) {
                     hasPlaceholders = true;
-                    if (!placeholders.includes(rawName)) {
-                        placeholders.push(rawName);
+                    let safeParam = paramByRawName.get(rawName);
+                    if (!safeParam) {
+                        safeParam = sanitizePythonParameterName(rawName, usedParams);
+                        paramByRawName.set(rawName, safeParam);
+                        placeholders.push(safeParam);
                     }
-                    parsePattern += `{${rawName}}`;
+                    flushLit();
+                    rawTokens.push({ kind: 'param', name: safeParam });
                     i = closeIdx;
                     continue;
                 }
             }
         }
-        parsePattern += stepText[i];
+        litBuf += stepText[i];
+    }
+    flushLit();
+
+    let parsePattern = '';
+    for (const tok of rawTokens) {
+        if (tok.kind === 'param') {
+            parsePattern += `{${tok.name}}`;
+        } else {
+            // Escape literal `{` / `}` braces inside `parsers.parse(...)` so they don't break parse syntax
+            parsePattern += hasPlaceholders
+                ? tok.text.replace(/\{/g, '{{').replace(/\}/g, '}}')
+                : tok.text;
+        }
     }
 
     const decoratorArg = hasPlaceholders
@@ -611,16 +651,19 @@ export function buildPytestBddQuickFixStub(
     const insertText = `\n\n@${pyKeyword}(${decoratorArg})\ndef ${functionName}(${paramList}):\n    raise NotImplementedError(${serializePython3String(`Step not implemented: ${stepText}`)})\n`;
 
     const neededImports: string[] = [];
-    const hasPytestBddImport = (sym: string): boolean => {
-        const lines = targetModuleContent.split(/\r?\n/);
-        for (const line of lines) {
-            const t = line.trim();
-            if (t.startsWith('from pytest_bdd import') && t.includes(sym)) {
-                return true;
+    const importedSymbols = new Set<string>();
+    const importRe = /^\s*from\s+pytest_bdd\s+import\s+(?:\(([\s\S]*?)\)|([^\r\n#]+))/gm;
+    let impMatch: RegExpExecArray | null;
+    while ((impMatch = importRe.exec(targetModuleContent)) !== null) {
+        const body = (impMatch[1] ?? impMatch[2] ?? '').replace(/#[^\r\n]*/g, '');
+        for (const part of body.split(',')) {
+            const clean = part.trim().split(/\s+as\s+/)[0]?.trim();
+            if (clean) {
+                importedSymbols.add(clean);
             }
         }
-        return false;
-    };
+    }
+    const hasPytestBddImport = (sym: string): boolean => importedSymbols.has(sym);
     if (!hasPytestBddImport(pyKeyword)) {
         neededImports.push(pyKeyword);
     }
@@ -654,7 +697,17 @@ function expandStepTextForRowDetailed(
     const text = stepText.replace(/<([^<>\r\n]+)>/g, (raw, name: string) => {
         const val = valueByCol.get(name);
         if (val === undefined) {
-            hasMissingPlaceholder = true;
+            const looksLikeMarkupOrUri =
+                name.startsWith('/') ||
+                name.endsWith('/') ||
+                name.includes('://') ||
+                name.includes('=') ||
+                name.includes(',') ||
+                name.includes(';') ||
+                /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(name);
+            if (!looksLikeMarkupOrUri) {
+                hasMissingPlaceholder = true;
+            }
             return raw;
         }
         return val;
@@ -1183,7 +1236,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             const ignoreGlobs = this.discoveryService
                 ? this.discoveryService.getIgnoreGlobs(rootUri)
                 : (this.configService?.getConfiguration(rootUri)?.behave?.ignoreGlobs ?? []);
-            candidateRelPaths = await scanProjectFilesAsync(rootFsPath, rootUri, ignoreGlobs);
+            candidateRelPaths = await scanProjectFilesAsync(rootFsPath, rootUri, ignoreGlobs, token);
         } else {
             // Non-file (remote/virtual) workspaces: discover via vscode.workspace.findFiles + open documents without probing local fs
             const ignoreGlobs = this.discoveryService
@@ -1777,10 +1830,11 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const itemsByKey = new Map<
             string,
             {
-                readonly item: vscode.CompletionItem;
-                readonly tierRank: number;
-                readonly matchScore: number;
-                readonly label: string;
+                item: vscode.CompletionItem;
+                tierRank: number;
+                matchScore: number;
+                label: string;
+                defs: PytestBddScopedStepDefinition[];
             }
         >();
 
@@ -1796,6 +1850,10 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             let label = dec.pattern;
             let insertText: string | vscode.SnippetString = dec.pattern;
             let badge = dec.parserKind as string;
+            const isNonStaticMatcher =
+                dec.evaluationStatus === 'custom_parser' ||
+                dec.evaluationStatus === 'dynamic' ||
+                !scopedDef.compiled.ok;
 
             if (dec.evaluationStatus === 'custom_parser') {
                 badge = `custom: ${dec.customParserName || 'unknown'}`;
@@ -1821,20 +1879,61 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
             const labelLower = label.toLowerCase();
             let matchScore = 2;
-            if (!typedLower) {
-                matchScore = 1;
-            } else if (labelLower.startsWith(typedLower)) {
+            if (isNonStaticMatcher) {
+                matchScore = 4;
+            } else if (!typedLower) {
+                matchScore = 2;
+            } else if (labelLower === typedLower) {
                 matchScore = 0;
-            } else if (labelLower.includes(typedLower)) {
+            } else if (
+                scopedDef.compiled.ok &&
+                dec.parserKind !== 'literal' &&
+                matchPytestBddStep(scopedDef.compiled, typedText.trim()).matched
+            ) {
+                matchScore = 0;
+            } else if (labelLower.startsWith(typedLower)) {
                 matchScore = 1;
+            } else if (labelLower.includes(typedLower)) {
+                matchScore = 2;
             } else {
                 matchScore = 3;
             }
 
             const dedupeKey = `${label}::${dec.type}::${dec.parserKind}`;
             const existing = itemsByKey.get(dedupeKey);
-            if (existing && existing.tierRank <= scopedDef.tierRank) {
-                continue;
+            if (existing) {
+                if (existing.tierRank < scopedDef.tierRank) {
+                    // Nearer scope shadows ancestor scope
+                    continue;
+                }
+                if (existing.tierRank === scopedDef.tierRank) {
+                    // Preserve same-tier duplicate definitions and disclose ambiguity honestly
+                    const alreadyIncluded = existing.defs.some(
+                        d =>
+                            d.sourceModuleCanonicalUri === scopedDef.sourceModuleCanonicalUri &&
+                            d.compiled.decorator.decoratorRange.startLine === dec.decoratorRange.startLine &&
+                            d.compiled.decorator.decoratorRange.startCol === dec.decoratorRange.startCol
+                    );
+                    if (!alreadyIncluded) {
+                        existing.defs.push(scopedDef);
+                        const unboundSuffix = isUnboundFallback
+                            ? lineCtx.bindingState === 'dynamic_possible'
+                                ? ' · dynamic binding'
+                                : ' · unbound feature'
+                            : '';
+                        existing.item.detail = `⚠️ Ambiguous (${existing.defs.length} definitions) · (pytest-bdd · ${badge}) @${dec.type}${unboundSuffix}`;
+                        const ambMd = new vscode.MarkdownString();
+                        ambMd.appendMarkdown(
+                            `> ⚠️ **Ambiguous pytest-bdd Step:** **${existing.defs.length}** definitions share this pattern at the same visibility tier.\n\n`
+                        );
+                        for (const d of existing.defs) {
+                            ambMd.appendMarkdown(`- \`${d.sourceRelativePath}:${d.compiled.decorator.decoratorRange.startLine + 1}\`\n`);
+                            ambMd.appendCodeblock(formatPytestBddDecoratorPreview(d.compiled.decorator), 'python');
+                        }
+                        existing.item.documentation = ambMd;
+                    }
+                    continue;
+                }
             }
 
             let kind = vscode.CompletionItemKind.Function;
@@ -1844,6 +1943,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
             const item = new vscode.CompletionItem(label, kind);
             item.insertText = insertText;
+            item.filterText = label;
             const unboundSuffix = isUnboundFallback
                 ? lineCtx.bindingState === 'dynamic_possible'
                     ? ' · dynamic binding'
@@ -1870,13 +1970,17 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 item,
                 tierRank: scopedDef.tierRank,
                 matchScore,
-                label
+                label,
+                defs: [scopedDef]
             });
         }
 
-        const sorted = Array.from(itemsByKey.values()).sort((a, b) =>
-            (a.item.sortText ?? '').localeCompare(b.item.sortText ?? '')
-        );
+        const sorted = Array.from(itemsByKey.values()).sort((a, b) => {
+            const sa = a.item.sortText ?? '';
+            const sb = b.item.sortText ?? '';
+            if (sa !== sb) return sa < sb ? -1 : 1;
+            return a.label < b.label ? -1 : a.label > b.label ? 1 : 0;
+        });
         return sorted.map(e => e.item);
     }
 
@@ -2000,21 +2104,26 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return new vscode.Hover(md, stepRange);
         }
 
-        if (isAmbiguous) {
-            md.appendMarkdown(
-                `> ⚠️ **Ambiguous pytest-bdd Step:** Matches **${resolvedMatches.length}** overlapping definitions at the same visibility tier.\n\n`
-            );
-        }
-
-        const seenDefs = new Set<string>();
-        let printedCount = 0;
+        const uniqueMatches: typeof resolvedMatches = [];
+        const uniqueMatchKeys = new Set<string>();
         for (const m of resolvedMatches) {
             const dec = m.definition.compiled.decorator;
             const defKey = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
-            if (seenDefs.has(defKey)) {
-                continue;
+            if (!uniqueMatchKeys.has(defKey)) {
+                uniqueMatchKeys.add(defKey);
+                uniqueMatches.push(m);
             }
-            seenDefs.add(defKey);
+        }
+
+        if (isAmbiguous) {
+            md.appendMarkdown(
+                `> ⚠️ **Ambiguous pytest-bdd Step:** Matches **${uniqueMatches.length}** overlapping definitions at the same visibility tier.\n\n`
+            );
+        }
+
+        let printedCount = 0;
+        for (const m of uniqueMatches) {
+            const dec = m.definition.compiled.decorator;
             if (printedCount > 0) {
                 md.appendMarkdown(`\n\n---\n\n`);
             }
@@ -2476,7 +2585,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
             }
 
-            const indexedMod = snapshot.visibilityIndex.modulesByUri[modCanonical];
+            const indexedMod =
+                snapshot.visibilityIndex.modulesByUri[modCanonical] ??
+                snapshot.visibilityIndex.modulesByUri[canonicalizeResourceUri(modCanonical)];
             if (!indexedMod) {
                 return null;
             }
@@ -2491,6 +2602,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
             }
         } else {
+            if (isLineInsideDocString(document, position.line)) {
+                return null;
+            }
             const lineCtx = await this.resolveContextForFeatureLine(document, position.line, snapshot);
             if (token?.isCancellationRequested) {
                 return null;
@@ -2567,6 +2681,15 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return s;
         };
 
+        const openFeatureDocsByCanonical = new Map<string, vscode.TextDocument>();
+        for (const doc of vscode.workspace.textDocuments) {
+            if (!doc.isClosed && (doc.languageId === 'feature' || doc.languageId === 'gherkin')) {
+                const docCanon = ResourceIdentity.getCanonicalUriString(doc.uri);
+                openFeatureDocsByCanonical.set(docCanon, doc);
+                openFeatureDocsByCanonical.set(canonicalizeResourceUri(docCanon), doc);
+            }
+        }
+
         for (const [featureCanonical, featureState] of Object.entries(snapshot.bindingGraph.featuresByUri)) {
             if (token?.isCancellationRequested) {
                 return null;
@@ -2574,12 +2697,32 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             if (!featureState.runnable) {
                 continue;
             }
-            const docAst = snapshot.featureAstByCanonicalUri.get(featureCanonical);
             const featureUri = snapshot.featureUriByCanonicalUri.get(featureCanonical);
-            if (!docAst?.feature || !featureUri) {
+            if (!featureUri) {
                 continue;
             }
-            const featureSource = snapshot.featureSourcesByCanonicalUri.get(featureCanonical);
+            let docAst = snapshot.featureAstByCanonicalUri.get(featureCanonical);
+            let featureSource = snapshot.featureSourcesByCanonicalUri.get(featureCanonical);
+            const liveOpenDoc =
+                openFeatureDocsByCanonical.get(featureCanonical) ??
+                openFeatureDocsByCanonical.get(canonicalizeResourceUri(featureCanonical));
+            if (liveOpenDoc && typeof liveOpenDoc.getText === 'function') {
+                const liveText = liveOpenDoc.getText();
+                if (liveText !== featureSource) {
+                    featureSource = liveText;
+                    try {
+                        const parsed = await astRepository.getAST(liveOpenDoc);
+                        if (parsed.document) {
+                            docAst = parsed.document;
+                        }
+                    } catch {
+                        // Fall back to snapshot AST if unsaved buffer has syntax errors
+                    }
+                }
+            }
+            if (!docAst?.feature) {
+                continue;
+            }
             const featureLines = featureSource !== undefined ? featureSource.split(/\r?\n/) : undefined;
 
             const checkStepsAgainstScopes = (
@@ -3222,7 +3365,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     // 6. Safe Step Rename Routing (both `.feature` and `.py`)
     // -----------------------------------------------------------------------
 
-    private buildRenameWorkspaceContext(
+    private async buildRenameWorkspaceContext(
         document: vscode.TextDocument,
         snapshot: PytestBddProjectIntelligenceSnapshot,
         token?: vscode.CancellationToken
@@ -3230,7 +3373,42 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
         const normCanonical = canonicalizeResourceUri(canonical);
         const featureSources = new Map(snapshot.featureSourcesByCanonicalUri);
+        const featureAsts = new Map(snapshot.featureAstByCanonicalUri);
         const moduleSources = new Map(snapshot.moduleSourcesByCanonicalUri);
+
+        // Overlay all open dirty documents in this project so step-only edits never use stale AST/text
+        for (const openDoc of vscode.workspace.textDocuments) {
+            if (openDoc.isClosed || typeof openDoc.getText !== 'function') {
+                continue;
+            }
+            const openCanon = ResourceIdentity.getCanonicalUriString(openDoc.uri);
+            const openNorm = canonicalizeResourceUri(openCanon);
+            if (isPythonResourceUri(openDoc.uri) || openDoc.languageId === 'python') {
+                if (moduleSources.has(openCanon) || moduleSources.has(openNorm)) {
+                    const liveText = openDoc.getText();
+                    moduleSources.set(openCanon, liveText);
+                    moduleSources.set(openNorm, liveText);
+                }
+            } else if (openDoc.languageId === 'feature' || openDoc.languageId === 'gherkin') {
+                if (featureSources.has(openCanon) || featureSources.has(openNorm)) {
+                    const liveText = openDoc.getText();
+                    const prevText = featureSources.get(openCanon) ?? featureSources.get(openNorm);
+                    if (liveText !== prevText) {
+                        featureSources.set(openCanon, liveText);
+                        featureSources.set(openNorm, liveText);
+                        try {
+                            const parsed = await astRepository.getAST(openDoc);
+                            if (parsed.document) {
+                                featureAsts.set(openCanon, parsed.document);
+                                featureAsts.set(openNorm, parsed.document);
+                            }
+                        } catch {
+                            // Keep snapshot AST if unsaved buffer cannot parse
+                        }
+                    }
+                }
+            }
+        }
 
         if (typeof document.getText === 'function') {
             const liveText = document.getText();
@@ -3238,15 +3416,27 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 moduleSources.set(canonical, liveText);
                 moduleSources.set(normCanonical, liveText);
             } else {
+                const prevText = featureSources.get(canonical) ?? featureSources.get(normCanonical);
                 featureSources.set(canonical, liveText);
                 featureSources.set(normCanonical, liveText);
+                if (liveText !== prevText || !featureAsts.has(canonical)) {
+                    try {
+                        const parsed = await astRepository.getAST(document);
+                        if (parsed.document) {
+                            featureAsts.set(canonical, parsed.document);
+                            featureAsts.set(normCanonical, parsed.document);
+                        }
+                    } catch {
+                        // Keep snapshot AST if unsaved buffer cannot parse
+                    }
+                }
             }
         }
 
         return {
             bindingGraph: snapshot.bindingGraph,
             visibilityIndex: snapshot.visibilityIndex,
-            featureAstByCanonicalUri: snapshot.featureAstByCanonicalUri,
+            featureAstByCanonicalUri: featureAsts,
             featureSourcesByCanonicalUri: featureSources,
             moduleSourcesByCanonicalUri: moduleSources,
             isCancelled: () => Boolean(token?.isCancellationRequested)
@@ -3270,7 +3460,10 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
         const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
         const isPython = isPythonResourceUri(document.uri) || document.languageId === 'python';
-        const ctx = this.buildRenameWorkspaceContext(document, snapshot, token);
+        const ctx = await this.buildRenameWorkspaceContext(document, snapshot, token);
+        if (token?.isCancellationRequested || document.isClosed) {
+            return undefined;
+        }
         const prepared = preparePytestBddStepRename(
             ctx,
             canonical,
@@ -3304,7 +3497,10 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const initialVersion = document.version;
         const canonical = ResourceIdentity.getCanonicalUriString(document.uri);
         const isPython = isPythonResourceUri(document.uri) || document.languageId === 'python';
-        const ctx = this.buildRenameWorkspaceContext(document, snapshot, token);
+        const ctx = await this.buildRenameWorkspaceContext(document, snapshot, token);
+        if (token?.isCancellationRequested || document.isClosed || document.version !== initialVersion) {
+            return undefined;
+        }
         const plan = planPytestBddStepRename(
             ctx,
             canonical,

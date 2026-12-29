@@ -275,6 +275,81 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 return;
             }
 
+            if (targetDocUri) {
+                const fw = await resolveCommandFrameworkForUri(targetDocUri, configService, pytestBddEditor);
+                if (token?.isCancellationRequested) return;
+                if (fw === 'ambiguous') {
+                    vscode.window.showWarningMessage(
+                        'Framework ownership is ambiguous for this feature. Set "gherkinPowerTools.framework" explicitly before generating step definitions.'
+                    );
+                    return;
+                }
+                if (fw === 'pytest-bdd') {
+                    if (!pytestBddEditor) {
+                        vscode.window.showWarningMessage('pytest-bdd editor intelligence is not available to generate step definitions.');
+                        return;
+                    }
+                    const richDiags = diagnosticRegistry.get(targetDocUri.toString()) || [];
+                    const grouped = new Map<
+                        string,
+                        {
+                            targetRel: string;
+                            steps: Array<{ stepText: string; semanticType: 'given' | 'when' | 'then' }>;
+                        }
+                    >();
+                    for (const d of richDiags) {
+                        if (
+                            d.ruleId === 'undefined-step' &&
+                            d.actionPayload?.framework === 'pytest-bdd' &&
+                            typeof d.actionPayload?.targetModuleUri === 'string' &&
+                            typeof d.actionPayload?.stepText === 'string' &&
+                            d.actionPayload.stepText.trim().length > 0
+                        ) {
+                            const modUri: string = d.actionPayload.targetModuleUri;
+                            const entry = grouped.get(modUri) ?? {
+                                targetRel: d.actionPayload.targetModuleRelativePath || 'test module',
+                                steps: []
+                            };
+                            const kw =
+                                d.actionPayload.effectiveKeyword === 'when' || d.actionPayload.effectiveKeyword === 'then'
+                                    ? d.actionPayload.effectiveKeyword
+                                    : 'given';
+                            entry.steps.push({ stepText: d.actionPayload.stepText, semanticType: kw });
+                            grouped.set(modUri, entry);
+                        }
+                    }
+                    if (grouped.size === 0) {
+                        vscode.window.showInformationMessage(
+                            'No statically bound pytest-bdd target module was found for the missing steps in this feature.'
+                        );
+                        return;
+                    }
+                    let totalAdded = 0;
+                    for (const [targetCanonical, group] of grouped.entries()) {
+                        if (token?.isCancellationRequested) return;
+                        const built = pytestBddEditor.buildStepGenerationWorkspaceEdit({
+                            steps: group.steps,
+                            targetModuleCanonicalUri: targetCanonical,
+                            targetModuleRelativePath: group.targetRel
+                        });
+                        if (built?.edit) {
+                            const applied = await vscode.workspace.applyEdit(built.edit);
+                            if (applied) {
+                                totalAdded += built.plan.generatedStubs.length;
+                            }
+                        }
+                    }
+                    if (totalAdded > 0) {
+                        vscode.window.showInformationMessage(
+                            `Created ${totalAdded} pytest-bdd step definition${totalAdded === 1 ? '' : 's'}.`
+                        );
+                    } else {
+                        vscode.window.showInformationMessage('All missing pytest-bdd step definitions already exist or could not be applied.');
+                    }
+                    return;
+                }
+            }
+
             const uri = await batchCreateStepDefinitions(stepsToCreate, targetDocUri, token);
             if (uri) {
                 await symbolCache.updateFile(uri);

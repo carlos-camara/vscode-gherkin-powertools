@@ -204,12 +204,13 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
     }
 
     public async provideRenameEdits(document: vscode.TextDocument, position: vscode.Position, newName: string, token: vscode.CancellationToken): Promise<vscode.WorkspaceEdit | undefined> {
-        if (token?.isCancellationRequested || !vscode.workspace.isTrusted) {
+        if (token?.isCancellationRequested || !vscode.workspace.isTrusted || document.isClosed) {
             return undefined;
         }
+        const initialVersion = document.version;
         if (this.pytestBddEditor) {
             const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
-            if (token?.isCancellationRequested) {
+            if (token?.isCancellationRequested || document.isClosed || document.version !== initialVersion) {
                 return undefined;
             }
             if (routing.decision === 'ambiguous') {
@@ -227,6 +228,9 @@ export class GherkinRenameProvider implements vscode.RenameProvider {
                     token
                 );
             }
+        }
+        if (token?.isCancellationRequested || document.isClosed || document.version !== initialVersion) {
+            return undefined;
         }
         return this.refactoringService.renameStep(document, position, newName, token);
     }

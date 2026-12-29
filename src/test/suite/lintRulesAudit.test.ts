@@ -13,7 +13,7 @@ import { WorkspaceEventBus } from '../../eventBus';
 import { StepAnalyzer } from '../../stepAnalyzer';
 import { calculateHealthMetrics } from '../../statistics';
 import { DEFAULT_CONFIG, ConfigurationService } from '../../configuration';
-import { RULES_REGISTRY, RuleConfigValue, diagnosticRegistry, antiPatternRegistry } from '../../rules';
+import { RULES_REGISTRY, RuleConfigValue, RuleDiagnostic, diagnosticRegistry, antiPatternRegistry } from '../../rules';
 
 type LinterConfig = typeof DEFAULT_CONFIG;
 
@@ -694,6 +694,91 @@ suite('Comprehensive Lint Rules & False-Positive Audit Test Suite', function () 
             } else {
                 delete (vscode.workspace as unknown as { workspaceFolders?: unknown }).workspaceFolders;
             }
+        }
+    });
+
+    test('Multi-word missing-colon ranges cover full keyword, common prose words and non-placeholder angle brackets avoid false positives, and trailing table comments are not mislabeled as missing closing pipe', async () => {
+        const cache = new SymbolCache();
+        cache.state = 'ready';
+        (cache as unknown as { initPromise: Promise<void> }).initPromise = Promise.resolve();
+        const col = new InMemoryDiagnosticCollection('lint-audit-extra');
+        const linter = new GherkinLinter(cache, createStubConfigService().service);
+        (linter as unknown as { diagnosticCollection: vscode.DiagnosticCollection }).diagnosticCollection = col;
+
+        try {
+            // 1. Multi-word `Scenario Outline My Test` produces exact replacement covering full keyword
+            const multiWordUri = vscode.Uri.parse('file:///lint-audit/multiword-colon.feature');
+            await linter.lint(createFakeDoc(multiWordUri, 'Feature: MW\n  Scenario Outline My Test\n    Given a\n', 1));
+            const multiDiags = (col.get(multiWordUri) || []) as RuleDiagnostic[];
+            const missingColon = multiDiags.find(d => d.code === 'missing-colon');
+            assert.ok(missingColon, 'Expected missing-colon on Scenario Outline without colon');
+            const lineText = '  Scenario Outline My Test';
+            const replaced =
+                lineText.slice(0, missingColon.range.start.character) +
+                String(missingColon.actionPayload?.replacementText ?? '') +
+                lineText.slice(missingColon.range.end.character);
+            assert.strictEqual(replaced, '  Scenario Outline: My Test', 'Applying missing-colon fix must not duplicate "Outline"');
+
+            // 2. Common English prose words in descriptions do not trigger false invalid-keyword/missing-colon
+            const proseUri = vscode.Uri.parse('file:///lint-audit/common-prose.feature');
+            await linter.lint(
+                createFakeDoc(
+                    proseUri,
+                    [
+                        'Feature: Prose Check',
+                        '  Scenarios in this suite validate payments.',
+                        '  They cover normal and failure paths.',
+                        '  Role permissions and fixture states are checked.',
+                        '  Sample payloads are kept minimal.',
+                        '',
+                        '  Scenario Outline: Email & Markup',
+                        '    Given notify <noreply@example.com> with <b><user></b>',
+                        '    Examples:',
+                        '      | user  |',
+                        '      | alice |',
+                        ''
+                    ].join('\n'),
+                    1
+                )
+            );
+            const proseDiags = col.get(proseUri) || [];
+            assert.strictEqual(
+                proseDiags.filter(d => d.code === 'invalid-keyword' || d.code === 'missing-colon').length,
+                0,
+                `Common prose words must not emit keyword errors: ${proseDiags.map(d => d.message).join(' | ')}`
+            );
+            assert.strictEqual(
+                proseDiags.filter(d => d.code === 'missing-example-column' && (d.message.includes('noreply@example.com') || d.message.includes('/b'))).length,
+                0,
+                'Emails and closing HTML tags in Scenario Outline steps must not emit missing-example-column'
+            );
+
+            // 3. Inconsistent table row ending with `| # comment` is not mislabeled as missing closing pipe
+            const tableCommentUri = vscode.Uri.parse('file:///lint-audit/table-comment.feature');
+            await linter.lint(
+                createFakeDoc(
+                    tableCommentUri,
+                    [
+                        'Feature: Table Comment',
+                        '  Scenario: S',
+                        '    Given items:',
+                        '      | a | b |',
+                        '      | 1 | # trailing comment',
+                        ''
+                    ].join('\n'),
+                    1
+                )
+            );
+            const tableDiag = (col.get(tableCommentUri) || []).find(d => d.code === 'table-inconsistency');
+            assert.ok(tableDiag, 'Expected table-inconsistency diagnostic');
+            assert.strictEqual(
+                tableDiag.message.includes('missing a closing pipe'),
+                false,
+                'Row ending with `| # comment` already has a closing pipe and must not be mislabeled'
+            );
+        } finally {
+            linter.dispose();
+            cache.dispose();
         }
     });
 });

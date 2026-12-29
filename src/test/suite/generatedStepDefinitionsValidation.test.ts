@@ -22,6 +22,8 @@ import { discoveryService } from '../../discovery';
 import { WorkspaceGraph } from '../../graph';
 import { StepRefactoringService, formatPythonStringLiteral } from '../../refactoring';
 import { detectActiveStepMatcher } from '../../tokenizer';
+import { resolveUniquePythonFunctionName } from '../../utils/stepDefinitionGenerator';
+import { buildPytestBddQuickFixStub } from '../../frameworks/pytestBddEditorService';
 
 function findPythonBinary(): string | undefined {
     const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
@@ -514,5 +516,40 @@ suite('Generated Step Definitions Validation Suite', () => {
         assert.strictEqual(await batchCreateStepDefinitions([{ text: 'cancelled step', keyword: 'Then' }], undefined, cts.token), undefined);
         assert.strictEqual(applyStub.called, false);
         cts.dispose();
+    });
+
+    test('resolveUniquePythonFunctionName avoids async def collisions and buildPytestBddQuickFixStub generates valid Python 3 for keyword placeholders, braces, control chars, and multiline imports', () => {
+        const asyncSource = [
+            'from pytest_bdd import (',
+            '    given,',
+            '    parsers,',
+            ')',
+            '',
+            'async def step_user_ready():',
+            '    pass',
+            ''
+        ].join('\n');
+
+        assert.strictEqual(
+            resolveUniquePythonFunctionName('step_user_ready', asyncSource),
+            'step_user_ready_1',
+            'Must avoid colliding with existing async def function'
+        );
+
+        const stub = buildPytestBddQuickFixStub(
+            'payload {raw} for <class> and <user-name>\u0007',
+            'given',
+            asyncSource
+        );
+        assert.strictEqual(
+            stub.importStatement,
+            undefined,
+            'Multiline parenthesized from pytest_bdd import (given, parsers) must be detected'
+        );
+        assert.ok(stub.insertText.includes('{{raw}}'), 'Literal braces must be escaped inside parsers.parse');
+        assert.ok(stub.insertText.includes('param_class'), 'Python keyword placeholder <class> must be sanitized');
+        assert.ok(stub.insertText.includes('user_name'), 'Hyphenated placeholder <user-name> must be sanitized');
+        assert.ok(stub.insertText.includes('\\x07'), 'Control characters must be safely escaped');
+        assertValidPythonSyntax(`${asyncSource}\n${stub.insertText}`, 'pytest-bdd quick fix stub with keyword placeholder and braces');
     });
 });

@@ -450,6 +450,66 @@ interface TokenizedExecuteStep {
     line: number;
 }
 
+let cachedAllDialectStepKeywordsDesc: readonly string[] | undefined;
+
+function getAllDialectStepKeywordsDesc(): readonly string[] {
+    if (cachedAllDialectStepKeywordsDesc) {
+        return cachedAllDialectStepKeywordsDesc;
+    }
+    const keywords = new Set<string>(['given', 'when', 'then', 'and', 'but', '*']);
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const langs = require('@cucumber/gherkin/dist/gherkin-languages.json') as Record<
+            string,
+            Record<string, unknown>
+        >;
+        for (const dialect of Object.values(langs)) {
+            for (const key of ['given', 'when', 'then', 'and', 'but']) {
+                const list = dialect[key];
+                if (!Array.isArray(list)) {
+                    continue;
+                }
+                for (const raw of list) {
+                    const norm = String(raw ?? '').trim().toLowerCase();
+                    if (norm) {
+                        keywords.add(norm);
+                    }
+                }
+            }
+        }
+    } catch {
+        // Keep English + '*' fallback if dialect JSON is unavailable
+    }
+    cachedAllDialectStepKeywordsDesc = Array.from(keywords).sort((a, b) => b.length - a.length);
+    return cachedAllDialectStepKeywordsDesc;
+}
+
+function matchExecuteStepLine(trimmed: string): { keyword: string; text: string } | undefined {
+    const englishMatch = trimmed.match(/^(Given|When|Then|And|But|\*)\s+(.*)$/i);
+    if (englishMatch) {
+        return { keyword: englishMatch[1], text: englishMatch[2] };
+    }
+    const lower = trimmed.toLowerCase();
+    for (const kw of getAllDialectStepKeywordsDesc()) {
+        if (!lower.startsWith(kw)) {
+            continue;
+        }
+        const rest = trimmed.slice(kw.length);
+        if (kw.endsWith("'")) {
+            const text = rest.trim();
+            if (text) {
+                return { keyword: trimmed.slice(0, kw.length), text };
+            }
+        } else if (rest.length > 0 && /^\s/.test(rest)) {
+            const text = rest.trim();
+            if (text) {
+                return { keyword: trimmed.slice(0, kw.length), text };
+            }
+        }
+    }
+    return undefined;
+}
+
 export function parseExecuteSteps(content: string): TokenizedExecuteStep[][] {
     const blocks: TokenizedExecuteStep[][] = [];
     const regex = /execute_steps\s*\(\s*(?:u|f|r|b)?(?:'''|"""|'|")([\s\S]*?)(?:'''|"""|'|")\s*\)/g;
@@ -471,11 +531,11 @@ export function parseExecuteSteps(content: string): TokenizedExecuteStep[][] {
         const blockSteps: TokenizedExecuteStep[] = [];
         for (let i = 0; i < stringLines.length; i++) {
             const trimmed = stringLines[i].trim();
-            const keywordMatch = trimmed.match(/^(Given|When|Then|And|But)\s+(.*)$/i);
-            if (keywordMatch) {
+            const parsed = matchExecuteStepLine(trimmed);
+            if (parsed) {
                 blockSteps.push({
-                    keyword: keywordMatch[1],
-                    text: keywordMatch[2],
+                    keyword: parsed.keyword,
+                    text: parsed.text,
                     line: currentLine + i
                 });
             }

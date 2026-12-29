@@ -452,4 +452,57 @@ suite('Formatter Idempotence Test Suite', () => {
         );
         assert.strictEqual(recovered, 'Feature: Valid\n\n  Scenario: S\n      Given a\n');
     });
+
+    test('Range formatting stays idempotent with emptyLines.betweenScenarios >= 2, expands intervening comments inside tables/tags, and formats 4-quote DocStrings', async () => {
+        const provider = createProvider({
+            ...SETTING_MATRIX[0].cfg,
+            emptyLines: { betweenScenarios: 2 }
+        });
+
+        // 1. Repeated single-line range format on Scenario preceded by 2 blank lines must produce 0 edits (never grow blank lines)
+        const spacedDocText = [
+            'Feature: Spaced Scenarios',
+            '',
+            '  Scenario: First',
+            '    Given one',
+            '',
+            '',
+            '  Scenario: Second',
+            '    Given two',
+            ''
+        ].join('\n');
+        const spacedDoc = createFakeDocument(spacedDocText, '\n');
+        const scenarioTwoRange = new vscode.Range(6, 0, 6, spacedDoc.lineAt(6).text.length);
+        const editsPass1 = await provider.provideDocumentRangeFormattingEdits(spacedDoc, scenarioTwoRange, {} as vscode.FormattingOptions, TOKEN_ACTIVE);
+        assert.strictEqual(editsPass1.length, 0, 'Already-formatted Scenario with 2 blank lines must produce 0 range edits');
+
+        // 2. Selection starting on an intervening # comment inside a table expands to the whole table
+        const commentedTable = [
+            'Feature: Table Comment Boundary',
+            '  Scenario: S',
+            '    Given table:',
+            '      | id | name |',
+            '      # middle comment',
+            '      | 1000 | long-name |',
+            ''
+        ].join('\n');
+        const tableDoc = createFakeDocument(commentedTable, '\n');
+        const commentToRowRange = new vscode.Range(4, 0, 5, tableDoc.lineAt(5).text.length);
+        const tableRangeEdits = await provider.provideDocumentRangeFormattingEdits(tableDoc, commentToRowRange, {} as vscode.FormattingOptions, TOKEN_ACTIVE);
+        assert.strictEqual(tableRangeEdits.length, 1);
+        assert.strictEqual(tableRangeEdits[0].range.start.line, 3, 'Range starting on intervening table comment must expand up to table header');
+
+        // 3. 4-quote DocString closing fence (`""""`) formats cleanly and is idempotent
+        const fourQuoteDoc = [
+            'Feature: Four Quotes',
+            '  Scenario: S',
+            '    Given text:',
+            '      """"',
+            '      hello',
+            '      """"',
+            ''
+        ].join('\n');
+        const formattedFourQuote = await assertIdempotentDocumentFormat(provider, fourQuoteDoc, '\n', 'four-quote-docstring');
+        assert.ok(formattedFourQuote.includes('hello'));
+    });
 });

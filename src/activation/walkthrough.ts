@@ -99,9 +99,11 @@ export function registerWalkthroughCommands(
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.format', async () => {
+            const isGherkinDoc = (doc: vscode.TextDocument) =>
+                doc.languageId === 'feature' || doc.languageId === 'gherkin';
             let editor = vscode.window.activeTextEditor;
-            if (!editor || editor.document.languageId !== 'feature') {
-                const featureEditor = vscode.window.visibleTextEditors.find(e => e.document.languageId === 'feature');
+            if (!editor || !isGherkinDoc(editor.document)) {
+                const featureEditor = vscode.window.visibleTextEditors.find(e => isGherkinDoc(e.document));
                 if (featureEditor) {
                     editor = featureEditor;
                 } else {
@@ -123,13 +125,28 @@ export function registerWalkthroughCommands(
                 return;
             }
 
-            const edits = await formatter.provideDocumentFormattingEdits(editor.document, {} as any, new vscode.CancellationTokenSource().token);
+            const initialVersion = editor.document.version;
+            const cts = new vscode.CancellationTokenSource();
+            let edits: vscode.TextEdit[] | undefined;
+            try {
+                edits = await formatter.provideDocumentFormattingEdits(editor.document, {} as any, cts.token);
+            } finally {
+                cts.dispose();
+            }
+
+            if (editor.document.isClosed || editor.document.version !== initialVersion) {
+                return;
+            }
+
             if (edits && edits.length > 0) {
-                await editor.edit(editBuilder => {
-                    for (const edit of edits) {
+                const applied = await editor.edit(editBuilder => {
+                    for (const edit of edits!) {
                         editBuilder.replace(edit.range, edit.newText);
                     }
                 });
+                if (!applied) {
+                    vscode.window.showWarningMessage("Formatting edits could not be applied because the document changed.");
+                }
             } else {
                 const { errors } = await astRepository.getAST(editor.document);
                 if (errors.length > 0) {
