@@ -452,5 +452,12 @@ suite('Responsive & Split Editor Layout Validation Suite', () => {
         assert.strictEqual(appClasses.has('layout-wide'), true, 'Invalid zero/NaN widths must keep previous layout-wide tier');
         assert.strictEqual(appClasses.has('layout-compact'), false);
         assert.strictEqual(renderCalls, baselineRenders, 'Zero/NaN widths must not trigger spurious re-renders');
+
+        // Verify responsive CSS primitives for narrow split panes, output drawer wrapping, and popover clamping
+        const inspectorCss = require('../../executionInspector/webview/styles').getExecutionInspectorStyles();
+        assert.ok(inspectorCss.includes('.output-drawer-actions {') && inspectorCss.includes('flex-wrap: wrap;'), 'Output drawer actions must wrap cleanly on narrow panels');
+        assert.ok(inspectorCss.includes('.outline-search-wrap {'), 'Outline search input must use responsive CSS class instead of fixed inline min-width');
+        assert.ok(inspectorCss.includes('max-width: min(315px, calc(100vw - 16px));'), 'Map popover must clamp width to narrow viewport');
+        assert.ok(inspectorCss.includes('.hero-bento { grid-template-columns: minmax(0, 1fr); }'), 'Single-column responsive grids must use minmax(0, 1fr) to prevent overflow');
     });
 });

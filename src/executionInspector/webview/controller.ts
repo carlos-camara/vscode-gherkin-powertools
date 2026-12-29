@@ -376,7 +376,13 @@ export class ExecutionInspectorController implements vscode.Disposable {
         }
         this.uiState = {
             ...createDefaultInspectorUiState(),
-            ...persisted.uiPreferences
+            ...persisted.uiPreferences,
+            collapsedSections: persisted.uiPreferences.collapsedSections
+                ? {
+                    ...createDefaultInspectorUiState().collapsedSections,
+                    ...persisted.uiPreferences.collapsedSections
+                }
+                : createDefaultInspectorUiState().collapsedSections
         };
         this.suppressSelectionPush = true;
         try {
@@ -990,7 +996,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'syncUiState':
                 this.uiState = {
                     ...this.uiState,
-                    ...msg.uiState
+                    ...msg.uiState,
+                    collapsedSections: msg.uiState.collapsedSections
+                        ? {
+                            ...createDefaultInspectorUiState().collapsedSections,
+                            ...this.uiState.collapsedSections,
+                            ...msg.uiState.collapsedSections
+                        }
+                        : this.uiState.collapsedSections
                 };
                 this.persistCurrentViewState();
                 return;

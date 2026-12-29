@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { BootstrapHealthSummary, CapabilityStatus, DeferredBootstrap } from './bootstrap';
 import { GherkinPowerToolsCommands } from './commands';
+import type { WorkspaceGraphRebuildStatus } from './graph';
 import { logger } from './logger';
 
 export type IndexingFeedbackKind =
@@ -26,9 +27,22 @@ export interface IndexingFeedbackViewModel {
     readonly cancelledCapabilities: readonly string[];
     readonly canRetry: boolean;
     readonly actions: readonly IndexingFeedbackActionId[];
+    readonly staleGraphReason?: string;
+    readonly isGraphRebuilding?: boolean;
+}
+
+export interface IndexingGraphStatusProvider {
+    getRebuildStatus(): WorkspaceGraphRebuildStatus;
+    rebuildGraph?(): Promise<unknown>;
+}
+
+export interface IndexingFeedbackExtraStatus {
+    readonly graphStatus?: WorkspaceGraphRebuildStatus;
 }
 
 export interface IndexingFeedbackControllerOptions {
+    /** Optional workspace graph status provider to surface post-bootstrap rebuilds or stale graph state. */
+    readonly workspaceGraph?: IndexingGraphStatusProvider;
     /** Delay in ms before showing the indexing spinner so fast startups never flicker (default 250 ms). */
     readonly slowIndexThresholdMs?: number;
     /** Duration in ms to briefly display Ready after slow indexing completes before hiding (default 4000 ms). */
@@ -71,7 +85,8 @@ function summarizeErrorReason(raw: string | undefined): string {
  */
 export function buildIndexingFeedbackViewModel(
     summary: BootstrapHealthSummary,
-    capabilities: readonly CapabilityStatus[]
+    capabilities: readonly CapabilityStatus[],
+    extra?: IndexingFeedbackExtraStatus
 ): IndexingFeedbackViewModel {
     const safeCaps = Array.isArray(capabilities) ? capabilities : [];
     const totalCount = safeCaps.length;
@@ -79,11 +94,15 @@ export function buildIndexingFeedbackViewModel(
     const runningCapabilities = safeCaps.filter(c => c.state === 'running').map(c => c.id);
     const failedCapabilities = safeCaps.filter(c => c.state === 'failed');
     const cancelledCapabilities = safeCaps.filter(c => c.state === 'cancelled').map(c => c.id);
+    const graphStatus = extra?.graphStatus;
+    const isGraphRebuilding = Boolean(graphStatus?.isRebuilding);
+    const isGraphStale = Boolean(graphStatus?.isStale);
+    const staleGraphReason = isGraphStale ? summarizeErrorReason(graphStatus?.lastError) : undefined;
 
     let kind: IndexingFeedbackKind;
     if (summary.state === 'disposed' || summary.health === 'cancelled') {
         kind = 'cancelled';
-    } else if (summary.state === 'running') {
+    } else if (summary.state === 'running' || (summary.state === 'finished' && isGraphRebuilding)) {
         kind = 'indexing';
     } else if (summary.state === 'waiting') {
         kind = 'waiting';
@@ -91,14 +110,14 @@ export function buildIndexingFeedbackViewModel(
         kind = 'idle';
     } else if (summary.health === 'failed' || summary.failedEssential.length > 0) {
         kind = 'failed';
-    } else if (summary.health === 'degraded' || failedCapabilities.length > 0) {
+    } else if (summary.health === 'degraded' || failedCapabilities.length > 0 || isGraphStale) {
         kind = 'degraded';
     } else {
         kind = 'ready';
     }
 
-    // Retry is supported strictly when bootstrap is finished and at least one capability failed
-    const canRetry = summary.state === 'finished' && failedCapabilities.length > 0;
+    // Retry is supported strictly when bootstrap is finished and at least one capability failed or graph is stale
+    const canRetry = summary.state === 'finished' && (failedCapabilities.length > 0 || isGraphStale);
     const actions: IndexingFeedbackActionId[] = canRetry
         ? ['retry', 'diagnostics', 'logs']
         : ['diagnostics', 'logs'];
@@ -111,10 +130,18 @@ export function buildIndexingFeedbackViewModel(
 
     switch (kind) {
         case 'indexing': {
-            statusBarText = '$(sync~spin) Gherkin: Indexing';
-            tooltipLines.push(`Gherkin PowerTools: Indexing workspace (${countSummary})`);
+            statusBarText = isGraphRebuilding && summary.state === 'finished'
+                ? '$(sync~spin) Gherkin: Rebuilding Index'
+                : '$(sync~spin) Gherkin: Indexing';
+            tooltipLines.push(
+                isGraphRebuilding && summary.state === 'finished'
+                    ? `Gherkin PowerTools: Rebuilding workspace graph (${countSummary})`
+                    : `Gherkin PowerTools: Indexing workspace (${countSummary})`
+            );
             if (runningCapabilities.length > 0) {
                 tooltipLines.push(`Active: ${runningCapabilities.map(labelForCapability).join(', ')}`);
+            } else if (isGraphRebuilding) {
+                tooltipLines.push('Active: Workspace Graph');
             }
             tooltipLines.push('The editor remains fully usable while indexing finishes.');
             tooltipLines.push('Click to inspect service readiness.');
@@ -127,15 +154,27 @@ export function buildIndexingFeedbackViewModel(
             for (const cap of failedCapabilities) {
                 tooltipLines.push(`- ${labelForCapability(cap.id)} (${cap.criticality}): ${summarizeErrorReason(cap.error)}`);
             }
+            if (staleGraphReason) {
+                tooltipLines.push(`- Workspace Graph (stale snapshot): ${staleGraphReason}`);
+            }
             tooltipLines.push(canRetry ? 'Click to retry failed services or open diagnostics.' : 'Click to inspect diagnostics.');
             break;
         }
         case 'degraded': {
-            statusBarText = '$(warning) Gherkin: Degraded';
+            statusBarText = isGraphStale && failedCapabilities.length === 0
+                ? '$(warning) Gherkin: Stale Index'
+                : '$(warning) Gherkin: Degraded';
             severity = 'warning';
-            tooltipLines.push(`Gherkin PowerTools: Running in degraded mode (${countSummary})`);
+            tooltipLines.push(
+                isGraphStale && failedCapabilities.length === 0
+                    ? `Gherkin PowerTools: Workspace graph is preserving the last valid snapshot (${countSummary})`
+                    : `Gherkin PowerTools: Running in degraded mode (${countSummary})`
+            );
             for (const cap of failedCapabilities) {
                 tooltipLines.push(`- ${labelForCapability(cap.id)} (${cap.criticality}): ${summarizeErrorReason(cap.error)}`);
+            }
+            if (staleGraphReason) {
+                tooltipLines.push(`- Workspace Graph (stale snapshot): ${staleGraphReason}`);
             }
             tooltipLines.push('Core editing remains available. Click to retry failed services or open diagnostics.');
             break;
@@ -178,7 +217,9 @@ export function buildIndexingFeedbackViewModel(
         failedCapabilities: Object.freeze(failedCapabilities.map(c => ({ ...c }))),
         cancelledCapabilities: Object.freeze(cancelledCapabilities),
         canRetry,
-        actions: Object.freeze(actions)
+        actions: Object.freeze(actions),
+        ...(staleGraphReason ? { staleGraphReason } : {}),
+        ...(isGraphRebuilding ? { isGraphRebuilding } : {})
     });
 }
 
@@ -199,6 +240,7 @@ export class IndexingFeedbackController implements vscode.Disposable {
     private readonly showQuickPickFn: NonNullable<IndexingFeedbackControllerOptions['showQuickPick']>;
     private readonly executeCommandFn: NonNullable<IndexingFeedbackControllerOptions['executeCommand']>;
     private readonly showLogsFn: () => void;
+    private readonly workspaceGraph?: IndexingGraphStatusProvider;
 
     private slowTimer?: NodeJS.Timeout;
     private readyHideTimer?: NodeJS.Timeout;
@@ -220,6 +262,7 @@ export class IndexingFeedbackController implements vscode.Disposable {
         this.showQuickPickFn = options.showQuickPick ?? ((items, opts) => vscode.window.showQuickPick(items, opts));
         this.executeCommandFn = options.executeCommand ?? ((cmd, ...args) => vscode.commands.executeCommand(cmd, ...args));
         this.showLogsFn = options.showLogs ?? (() => logger.show());
+        this.workspaceGraph = options.workspaceGraph;
 
         this.statusBarItem = options.createStatusBarItem
             ? options.createStatusBarItem()
@@ -244,9 +287,16 @@ export class IndexingFeedbackController implements vscode.Disposable {
     }
 
     private computeCurrentViewModel(): IndexingFeedbackViewModel {
+        let graphStatus: WorkspaceGraphRebuildStatus | undefined;
+        try {
+            graphStatus = this.workspaceGraph?.getRebuildStatus();
+        } catch {
+            graphStatus = undefined;
+        }
         return buildIndexingFeedbackViewModel(
             this.bootstrap.getHealthSummary(),
-            this.bootstrap.getDiagnostics()
+            this.bootstrap.getDiagnostics(),
+            graphStatus ? { graphStatus } : undefined
         );
     }
 
@@ -372,9 +422,13 @@ export class IndexingFeedbackController implements vscode.Disposable {
         const items: StatusQuickPickItem[] = [];
 
         if (vm.canRetry) {
+            const retryTargets = [
+                ...vm.failedCapabilities.map(c => labelForCapability(c.id)),
+                ...(vm.staleGraphReason ? ['Workspace Graph'] : [])
+            ];
             items.push({
                 label: '$(refresh) Retry Failed Indexing Services',
-                description: vm.failedCapabilities.map(c => labelForCapability(c.id)).join(', '),
+                description: Array.from(new Set(retryTargets)).join(', '),
                 detail: 'Re-run only the services that failed without blocking editor input.',
                 action: 'retry'
             });
@@ -414,6 +468,14 @@ export class IndexingFeedbackController implements vscode.Disposable {
             });
         }
 
+        if (vm.staleGraphReason) {
+            items.push({
+                label: '$(warning) Workspace Graph (Stale Snapshot)',
+                description: 'preserving last valid generation',
+                detail: vm.staleGraphReason
+            });
+        }
+
         const picked = await this.showQuickPickFn(items, {
             title: 'Gherkin PowerTools Indexing Status',
             placeHolder: vm.kind === 'indexing'
@@ -428,7 +490,16 @@ export class IndexingFeedbackController implements vscode.Disposable {
         }
 
         if (picked.action === 'retry') {
-            await this.bootstrap.retryFailedCapabilities();
+            if (vm.failedCapabilities.length > 0) {
+                await this.bootstrap.retryFailedCapabilities();
+            }
+            if (vm.staleGraphReason && typeof this.workspaceGraph?.rebuildGraph === 'function') {
+                try {
+                    await this.workspaceGraph.rebuildGraph();
+                } catch {
+                    // rebuildGraph preserves last known-good generation and records error
+                }
+            }
             this.syncFromBootstrap();
         } else if (picked.action === 'diagnostics') {
             await this.executeCommandFn(GherkinPowerToolsCommands.diagnoseWorkspace.id);

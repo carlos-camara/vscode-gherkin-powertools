@@ -24,6 +24,7 @@ import {
 } from './executionInspector/adapter';
 import { createDefaultExecutionAdapterRegistry } from './executionInspector/defaultAdapters';
 import {
+    ExecutionStatus,
     NormalizedExecutionEvent,
     SourceFileSnapshot,
     SourceLocationRef,
@@ -32,6 +33,7 @@ import {
     isSensitiveExampleColumn,
     stripAnsi
 } from './executionInspector/models';
+import { getExecutionStatusSpec } from './executionInspector/vocabulary';
 import { redactCommandLogText } from './utils/secretRedaction';
 import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
@@ -89,27 +91,47 @@ export function getCanonicalId(uri: vscode.Uri): string {
 
 /**
  * Formats an inline step execution duration badge shown at the end of executed Gherkin step lines.
+ * Uses canonical symbols and labels from `vocabulary.ts` and omits fabricated durations when missing.
  */
 export function formatStepDurationBadge(
-    durationSeconds: number,
+    durationSeconds: number | undefined,
     status: string,
     slowThresholdMs: number = 1000
 ): { text: string; isSlow: boolean; isFailed: boolean } {
-    const ms = Math.max(0, Math.round(durationSeconds * 1000));
-    const formatted = ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`;
-    const isFailed = ['failed', 'error', 'undefined', 'hook_error'].includes(status);
-    const isSkipped = status === 'skipped' || status === 'untested';
-    const isSlow = !isFailed && !isSkipped && ms >= slowThresholdMs;
+    const rawStatus = typeof status === 'string' ? status.trim().toLowerCase() : '';
+    const normalizedStatus = rawStatus === 'error' || rawStatus === 'hook_error'
+        ? 'errored'
+        : rawStatus === 'untested'
+            ? 'not_executed'
+            : (rawStatus || 'unknown');
+    const spec = getExecutionStatusSpec(normalizedStatus);
+
+    const hasDuration = typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds >= 0;
+    const ms = hasDuration ? Math.max(0, Math.round(durationSeconds * 1000)) : undefined;
+    const formatted = ms !== undefined ? (ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms}ms`) : undefined;
+    const isFailed = isFailureStatus(spec.id as ExecutionStatus);
 
     if (isFailed) {
-        return { text: `  ✗ ${formatted}`, isSlow: false, isFailed: true };
+        return {
+            text: formatted !== undefined ? `  ${spec.symbol} ${formatted}` : `  ${spec.symbol} ${spec.label.toLowerCase()}`,
+            isSlow: false,
+            isFailed: true
+        };
     }
-    if (isSkipped) {
-        return { text: `  ○ skipped`, isSlow: false, isFailed: false };
+    if (normalizedStatus === 'passed') {
+        const isSlow = ms !== undefined && ms >= slowThresholdMs;
+        if (formatted === undefined) {
+            return { text: `  ${spec.symbol} passed`, isSlow: false, isFailed: false };
+        }
+        return {
+            text: isSlow ? `  ${spec.symbol} ${formatted} 🐢` : `  ${spec.symbol} ${formatted}`,
+            isSlow,
+            isFailed: false
+        };
     }
     return {
-        text: isSlow ? `  ✓ ${formatted} 🐢` : `  ✓ ${formatted}`,
-        isSlow,
+        text: `  ${spec.symbol} ${spec.label.toLowerCase()}`,
+        isSlow: false,
         isFailed: false
     };
 }
@@ -614,7 +636,7 @@ export class GherkinTestController {
         this.runOriginItems.clear();
     }
 
-    private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number, status: string) {
+    private recordStepDuration(uri: vscode.Uri, oneBasedLine: number, durationSeconds: number | undefined, status: string) {
         const cfg = vscode.workspace.getConfiguration('gherkinPowerTools', uri);
         if (!cfg.get<boolean>('execution.showStepDurations', true)) {
             return;
@@ -3105,8 +3127,10 @@ export class GherkinTestController {
                                             this.recordStepDuration(
                                                 currentScenarioItem.uri,
                                                 nEvent.location.line,
-                                                typeof nEvent.durationMs === 'number' ? nEvent.durationMs / 1000 : 0,
-                                                nEvent.status || 'passed'
+                                                typeof nEvent.durationMs === 'number' && Number.isFinite(nEvent.durationMs) && nEvent.durationMs >= 0
+                                                    ? nEvent.durationMs / 1000
+                                                    : undefined,
+                                                nEvent.status || 'unknown'
                                             );
                                         }
                                     }

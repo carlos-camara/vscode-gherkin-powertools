@@ -94,7 +94,7 @@ As each step completes during a Test Explorer **Run**, Gherkin PowerTools displa
 - Passed step: `✓ 14ms`
 - Slow step (exceeding `gherkinPowerTools.execution.slowStepThresholdMs`, default `1000` ms): `✓ 1.85s 🐢`
 - Failed step: `✗ 310ms`
-- Skipped step: `○ skipped`
+- Skipped step: `– skipped`
 
 Badges automatically clear when you start a new run or edit the `.feature` file, and can be toggled with `gherkinPowerTools.execution.showStepDurations`.
 

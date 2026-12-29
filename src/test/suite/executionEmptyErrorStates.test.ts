@@ -388,6 +388,18 @@ suite('Execution Inspector Empty, Unsupported, Cancelled & Error States Suite', 
             const afterClear = buildInspectorSnapshot(store);
             assert.strictEqual(afterClear.selectedRun, undefined);
             assert.strictEqual(classifyOverviewState({ ...afterClear, isWorkspaceTrusted: true, hasWorkspaceFolders: true }).kind, 'no-run');
+
+            // Failures view preserves runner processError banner alongside scenario failures, and Overview Similar Failures tile is actionable
+            const failuresJs = require('../../executionInspector/webview/renderers/failuresView').getFailuresViewScript();
+            assert.ok(
+                failuresJs.includes('role="alert" data-state-kind="process-error"') && failuresJs.includes('Runner Process Error:'),
+                'Failures view must surface runner processError alert banner even when scenario failures also exist'
+            );
+            const overviewJs = require('../../executionInspector/webview/renderers/overviewView').getOverviewViewScript();
+            assert.ok(
+                overviewJs.includes('<button type="button" class="insight-tile" data-hover-insight="errors" data-action="select-tab" data-tab="failures"'),
+                'Overview Similar Failures tile must render as an actionable button when failures exist'
+            );
         } finally {
             controller.dispose();
             symbolCache.dispose();

@@ -227,4 +227,37 @@ suite('Onboarding Engine Test Suite', () => {
             stub.restore();
         }
     });
+
+    test('BehaveDetector and OnboardingEngine do not misclassify pytest-bdd modules as uncovered Behave step files', async () => {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-onboarding-pytest-'));
+        try {
+            fs.mkdirSync(path.join(tmpDir, 'tests'), { recursive: true });
+            fs.writeFileSync(
+                path.join(tmpDir, 'pyproject.toml'),
+                '[project]\ndependencies = ["pytest>=8.3.5", "pytest-bdd>=8.1.0"]\n',
+                'utf8'
+            );
+            fs.writeFileSync(
+                path.join(tmpDir, 'tests', 'test_login.py'),
+                'from pytest_bdd import scenarios, given, when, then\n\nscenarios("../features/login.feature")\n\n@given("a user")\ndef a_user():\n    pass\n',
+                'utf8'
+            );
+
+            const folderUri = vscode.Uri.file(tmpDir);
+            const detection = await BehaveDetector.detectBehaveUsage(folderUri);
+            assert.strictEqual(detection.isBehaveProject, false, 'Pure pytest-bdd project must not be misidentified as Behave');
+            assert.strictEqual(detection.isPytestBddProject, true, 'Pure pytest-bdd project should be recognized as pytest-bdd');
+
+            const engine = new OnboardingEngine();
+            const analysis = await engine.analyzeWorkspaceFolder(
+                folderUri,
+                ['**/steps/**/*.py'],
+                ['**/.venv/**']
+            );
+            assert.strictEqual(analysis.isBehaveProject, false);
+            assert.strictEqual(analysis.uncoveredStepFiles.length, 0);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+    });
 });

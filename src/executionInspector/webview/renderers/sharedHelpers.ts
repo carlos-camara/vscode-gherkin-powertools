@@ -45,7 +45,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         mapViewMode: initialUi.mapViewMode || 'auto',
         mapSort: initialUi.mapSort || 'default',
         featureSort: initialUi.featureSort || 'default',
-        collapsedSections: { map: false, failed: false, features: false, perf: false },
+        collapsedSections: {
+            map: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.map),
+            failed: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.failed),
+            features: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.features),
+            perf: Boolean(initialUi.collapsedSections && initialUi.collapsedSections.perf)
+        },
         tagsExpanded: false,
         siblingsExpanded: false,
         mapPage: 1,
@@ -91,6 +96,12 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             mapViewMode: ui.mapViewMode,
             mapSort: ui.mapSort,
             featureSort: ui.featureSort,
+            collapsedSections: {
+                map: Boolean(ui.collapsedSections && ui.collapsedSections.map),
+                failed: Boolean(ui.collapsedSections && ui.collapsedSections.failed),
+                features: Boolean(ui.collapsedSections && ui.collapsedSections.features),
+                perf: Boolean(ui.collapsedSections && ui.collapsedSections.perf)
+            },
             failedSummaryView: ui.failedSummaryView,
             perfView: ui.perfView,
             timelineSearch: ui.timelineSearch,
@@ -611,7 +622,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const paramFilter = (!opts || !opts.skipParamFilter) && ui.outlineParamFilter && ui.outlineParamFilter.param
             ? ui.outlineParamFilter
             : null;
-        const paramFilterValNorm = paramFilter ? String(paramFilter.value || '').trim().toLowerCase() : '';
+        const paramFilterExactVal = paramFilter ? String(paramFilter.value ?? '') : '';
         const syntheticBlocks = paramFilter ? new Set() : null;
         const paramColMap = paramFilter ? new Map() : null;
         if (paramFilter) {
@@ -650,7 +661,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 if (paramFilter) {
                     const read = readOutlineEntryParamValue({ block, row }, paramFilter.param, syntheticBlocks, paramColMap);
-                    if (read.state !== 'present' || read.value.trim().toLowerCase() !== paramFilterValNorm) {
+                    if (read.state !== 'present' || read.value !== paramFilterExactVal) {
                         continue;
                     }
                 }
@@ -947,7 +958,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                     const isActive = Boolean(
                         (ui.outlineParamFilter &&
                             ui.outlineParamFilter.param === insights.selectedParameter &&
-                            ui.outlineParamFilter.value.trim().toLowerCase() === bNorm) ||
+                            ui.outlineParamFilter.value === b.value) ||
                         (!ui.outlineParamFilter && activeSearchNorm && activeSearchNorm === bNorm)
                     );
                     const countBits = [];
@@ -1153,7 +1164,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const controlsHtml = (view.totalRows > 10 || hasOutlineFilter || hasMixedStatus)
             ? '<div class="outline-toolbar">' +
                 '<div class="outline-toolbar-left">' +
-                    '<span class="search-wrap" style="min-width:210px;max-width:300px;">' +
+                    '<span class="search-wrap outline-search-wrap">' +
                         '<span class="search-ico">' + svgIcon('search', 12) + '</span>' +
                         '<input class="search-input" type="search" placeholder="Filter rows or cell values..." value="' + esc(ui.outlineSearch) + '" data-action="outline-search" aria-label="Filter Scenario Outline rows"/>' +
                         (ui.outlineSearch
@@ -1602,7 +1613,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             '<nav class="bar-center" aria-label="Inspector sections">' +
                 '<div class="segmented-control" role="tablist" aria-label="Execution Inspector views">' +
                     tabDef.map(t =>
-                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" tabindex="' + (activeTab === t.id ? '0' : '-1') + '" aria-controls="ei-main-slot" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
+                        '<button class="seg-btn" role="tab" type="button" id="tab-' + t.id + '" tabindex="' + (activeTab === t.id ? '0' : '-1') + '" aria-controls="ei-main-content" aria-selected="' + (activeTab === t.id ? 'true' : 'false') + '" data-action="select-tab" data-tab="' + t.id + '"' + (t.title ? ' title="' + esc(t.title) + '"' : '') + '>' +
                             '<span>' + esc(t.label) + '</span>' +
                             (t.badge ? '<span class="seg-badge' + (t.isFail ? ' has-failures' : '') + '">' + esc(t.badge) + '</span>' : '') +
                         '</button>'

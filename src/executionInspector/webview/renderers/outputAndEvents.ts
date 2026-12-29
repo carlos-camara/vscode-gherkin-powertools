@@ -77,14 +77,14 @@ export function getOutputAndEventsScript(): string {
             '<div class="output-drawer-header">' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                     '<strong style="font-size:12px;">Execution Output</strong>' +
-                    '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="run">Complete Run</button>' +
-                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
+                    '<button class="chip' + (ui.outputScope === 'run' ? ' active' : '') + '" type="button" aria-pressed="' + (ui.outputScope === 'run' ? 'true' : 'false') + '" data-action="output-scope" data-scope="run">Complete Run</button>' +
+                    '<button class="chip' + (ui.outputScope === 'scenario' ? ' active' : '') + '" type="button" aria-pressed="' + (ui.outputScope === 'scenario' ? 'true' : 'false') + '" data-action="output-scope" data-scope="scenario"' + (selectedScenario ? '' : ' disabled') + ' title="' + esc(scenarioTitleHint) + '">Selected Scenario</button>' +
                     truncationNotice +
                     budgetEvictionNotice +
                 '</div>' +
-                '<div style="display:flex;align-items:center;gap:6px;">' +
+                '<div class="output-drawer-actions">' +
                     matchInfo +
-                    '<input class="search-input" style="min-width:140px;max-width:210px;padding:3px 8px;" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
+                    '<input class="search-input output-filter-input" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
                     '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-copy-source="execution-output">Copy</button>' +
                     '<button class="btn compact" type="button" data-action="open-native-output" title="Open native VS Code Test Results output panel">VS Code Output</button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">Close</button>' +
@@ -134,7 +134,7 @@ export function getOutputAndEventsScript(): string {
         if (!toolbarSlot || !mainSlot || !mainContent || !outputSlot) {
             app.innerHTML =
                 '<div id="ei-toolbar-slot" class="ei-slot-contents"></div>' +
-                '<main id="ei-main-slot" class="main-content" role="tabpanel" aria-labelledby="tab-overview" tabindex="-1"><div id="ei-main-content" class="content-wrap"></div></main>' +
+                '<main id="ei-main-slot" class="main-content" tabindex="-1"><div id="ei-main-content" class="content-wrap" role="tabpanel" aria-labelledby="tab-overview"></div></main>' +
                 '<div id="ei-output-slot" class="ei-slot-contents"></div>';
             toolbarSlot = document.getElementById('ei-toolbar-slot');
             mainSlot = document.getElementById('ei-main-slot');
@@ -170,6 +170,17 @@ export function getOutputAndEventsScript(): string {
         const candidates = container.querySelectorAll('[data-row-key]');
         for (let i = 0; i < candidates.length; i++) {
             if (candidates[i].getAttribute && candidates[i].getAttribute('data-row-key') === rowKey) {
+                return candidates[i];
+            }
+        }
+        return null;
+    }
+
+    function findElementByStepKey(container, stepKey) {
+        if (!container || !stepKey || typeof container.querySelectorAll !== 'function') { return null; }
+        const candidates = container.querySelectorAll('[data-step-key]');
+        for (let i = 0; i < candidates.length; i++) {
+            if (candidates[i].getAttribute && candidates[i].getAttribute('data-step-key') === stepKey) {
                 return candidates[i];
             }
         }
@@ -222,8 +233,8 @@ export function getOutputAndEventsScript(): string {
 
         const run = snapshot.selectedRun || null;
         const curTab = snapshot.selection.tab || 'overview';
-        if (slots.mainSlot && typeof slots.mainSlot.setAttribute === 'function') {
-            slots.mainSlot.setAttribute('aria-labelledby', 'tab-' + curTab);
+        if (slots.mainContent && typeof slots.mainContent.setAttribute === 'function') {
+            slots.mainContent.setAttribute('aria-labelledby', 'tab-' + curTab);
         }
         const curRunId = run ? run.id : null;
         const sameContext = lastRenderedTab === curTab && lastRenderedRunId === curRunId;
@@ -411,7 +422,8 @@ export function getOutputAndEventsScript(): string {
             tagsHtml;
         const rect = cell.getBoundingClientRect();
         const top = Math.max(8, rect.top > 120 ? rect.top - pop.offsetHeight - 8 : rect.bottom + 8);
-        const left = Math.max(8, Math.min(window.innerWidth - 320, rect.left - 20));
+        const popWidth = Math.min(315, Math.max(180, window.innerWidth - 16));
+        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, rect.left - 20));
         pop.style.top = top + 'px';
         pop.style.left = left + 'px';
         pop.setAttribute('aria-hidden', 'false');
@@ -425,8 +437,8 @@ export function getOutputAndEventsScript(): string {
         const top = spaceBelow >= popHeight + 16
             ? rect.bottom + 8
             : Math.max(8, rect.top - popHeight - 8);
-        const popWidth = Math.min(315, pop.offsetWidth || 315);
-        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 10, rect.left));
+        const popWidth = Math.min(315, Math.max(180, Math.min(pop.offsetWidth || 315, window.innerWidth - 16)));
+        const left = Math.max(8, Math.min(window.innerWidth - popWidth - 8, rect.left));
         pop.style.top = top + 'px';
         pop.style.left = left + 'px';
         pop.setAttribute('aria-hidden', 'false');
@@ -692,6 +704,7 @@ export function getOutputAndEventsScript(): string {
                 if (sec && Object.prototype.hasOwnProperty.call(ui.collapsedSections, sec)) {
                     ui.collapsedSections[sec] = !ui.collapsedSections[sec];
                     hideMapPopover();
+                    persistUiState();
                     render();
                 }
                 break;
@@ -958,7 +971,7 @@ export function getOutputAndEventsScript(): string {
                 const sameActiveParam = Boolean(
                     ui.outlineParamFilter &&
                     ui.outlineParamFilter.param === paramName &&
-                    ui.outlineParamFilter.value.trim().toLowerCase() === nextNorm
+                    ui.outlineParamFilter.value === rawVal
                 );
                 if (sameActiveParam) {
                     ui.outlineParamFilter = null;
@@ -1452,14 +1465,22 @@ export function getOutputAndEventsScript(): string {
                 }
                 return;
             }
-            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && snapshot.selection.tab === 'failures' && snapshot.selectedRun) {
+            const inOutputDrawer = Boolean(target && typeof target.closest === 'function' && target.closest('.output-drawer'));
+            const inTablist = Boolean(target && typeof target.closest === 'function' && target.closest('[role="tablist"]'));
+            const inFailureList = Boolean(target && typeof target.closest === 'function' && target.closest('.failure-list'));
+            const allowFailureKey = (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+                ? (!inOutputDrawer && !inTablist)
+                : (inFailureList && (e.key === 'Home' || e.key === 'End'));
+            if (allowFailureKey && snapshot.selection.tab === 'failures' && snapshot.selectedRun) {
                 const failedList = getFilteredFailures(snapshot.selectedRun);
                 if (failedList.length > 1) {
                     e.preventDefault();
                     const curIdx = Math.max(0, failedList.findIndex(s => s.id === snapshot.selection.scenarioId));
                     const nextIdx = e.key === 'ArrowDown'
                         ? Math.min(failedList.length - 1, curIdx + 1)
-                        : Math.max(0, curIdx - 1);
+                        : (e.key === 'ArrowUp'
+                            ? Math.max(0, curIdx - 1)
+                            : (e.key === 'Home' ? 0 : failedList.length - 1));
                     if (nextIdx !== curIdx) {
                         const nextId = failedList[nextIdx].id;
                         snapshot.selection.scenarioId = nextId;
@@ -1474,27 +1495,40 @@ export function getOutputAndEventsScript(): string {
                     return;
                 }
             }
-            if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
+            const inWaterfall = Boolean(target && typeof target.closest === 'function' && target.closest('.waterfall-row'));
+            const allowWaterfallKey = (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+                ? (!inOutputDrawer && !inTablist)
+                : (inWaterfall && (e.key === 'Home' || e.key === 'End'));
+            if (allowWaterfallKey && snapshot.selection.tab === 'timeline' && snapshot.selectedRun) {
                 const sc = getSelectedScenario(snapshot.selectedRun, false);
                 if (sc && sc.steps && sc.steps.length > 1) {
                     e.preventDefault();
                     const curIdx = Math.max(0, sc.steps.findIndex(s => s.id === ui.selectedStepId));
                     const nextIdx = e.key === 'ArrowDown'
                         ? Math.min(sc.steps.length - 1, curIdx + 1)
-                        : Math.max(0, curIdx - 1);
+                        : (e.key === 'ArrowUp'
+                            ? Math.max(0, curIdx - 1)
+                            : (e.key === 'Home' ? 0 : sc.steps.length - 1));
                     if (nextIdx !== curIdx) {
                         const nextStepId = sc.steps[nextIdx].id;
                         ui.selectedStepId = nextStepId;
                         snapshot.selection.scenarioId = sc.id;
                         postToHost({ type: 'selectScenario', scenarioId: sc.id, tab: 'timeline', stepId: nextStepId });
-                        render();
+                        render({ onlySlot: 'main' });
+                        if (inWaterfall) {
+                            const appEl = document.getElementById('app');
+                            const nextStepEl = findElementByStepKey(appEl, nextStepId);
+                            if (nextStepEl && typeof nextStepEl.focus === 'function') {
+                                nextStepEl.focus({ preventScroll: false });
+                            }
+                        }
                     }
                     return;
                 }
             }
         }
 
-        if (!target || target.getAttribute('role') !== 'tab') { return; }
+        if (!target || typeof target.getAttribute !== 'function' || target.getAttribute('role') !== 'tab') { return; }
         const order = ['overview', 'timeline', 'failures'];
         const current = target.getAttribute('data-tab');
         const idx = order.indexOf(current);

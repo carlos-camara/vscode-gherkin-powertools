@@ -1456,13 +1456,15 @@ export function getDashboardHtml(
             padding: 0 20px;
             max-height: 0;
             overflow: hidden;
-            transition: max-height 0.3s ease, padding 0.3s ease, opacity 0.3s ease;
+            visibility: hidden;
+            transition: max-height 0.3s ease, padding 0.3s ease, opacity 0.3s ease, visibility 0.3s ease;
             opacity: 0;
         }
         .metric-panel.expanded .metric-body {
             max-height: 500px;
             padding: 12px 20px 20px 20px;
             opacity: 1;
+            visibility: visible;
             overflow-y: auto;
         }
 
@@ -1494,7 +1496,7 @@ export function getDashboardHtml(
         .leaderboard-item-btn:last-child { border-bottom: none; }
         .leaderboard-rank {
             font-size: 0.9rem; font-weight: 600; width: 24px; height: 24px;
-            background: rgba(128,128,128,0.08); border-radius: 6px;
+            background: var(--gpt-btn2-bg); border-radius: 6px;
             display: flex; align-items: center; justify-content: center;
             color: var(--text-secondary);
         }
@@ -1572,7 +1574,7 @@ export function getDashboardHtml(
         .file-link:hover { text-decoration: underline; }
 
         details {
-            background: rgba(128, 128, 128, 0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-md);
             padding: 10px 14px;
@@ -1588,7 +1590,7 @@ export function getDashboardHtml(
             margin-top: 4px;
             font-size: 12px;
             font-family: var(--vscode-editor-font-family);
-            background: rgba(128,128,128,0.06);
+            background: var(--gpt-code-bg);
             padding: 4px 8px;
             border-radius: 6px;
             display: inline-block;
@@ -1603,7 +1605,7 @@ export function getDashboardHtml(
 
         .overview-stats { margin-top: 12px; animation: fadeInUp 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards 0.35s; }
         .stat-pill {
-            background: rgba(128,128,128,0.03);
+            background: var(--gpt-card);
             border: 1px solid var(--glass-border);
             padding: 8px 16px;
             border-radius: 20px;
@@ -1613,6 +1615,49 @@ export function getDashboardHtml(
             margin-bottom: 8px;
         }
         .stat-pill strong { color: var(--text-primary); font-weight: 600; opacity: 0.9; }
+
+        .trends-chart-card {
+            padding: 32px;
+            margin-bottom: 60px;
+        }
+        .trends-chart-wrap {
+            position: relative;
+            width: 100%;
+            height: 250px;
+        }
+        .antipatterns-subtitle {
+            color: var(--vscode-descriptionForeground);
+            margin-bottom: 16px;
+            animation: fadeInUp 0.6s ease-out backwards 0.4s;
+        }
+        .antipatterns-badge-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 24px;
+            animation: fadeInUp 0.6s ease-out backwards 0.45s;
+        }
+        .anti-pattern-badge {
+            cursor: pointer;
+            color: inherit;
+            font-family: inherit;
+            background: var(--gpt-btn2-bg);
+            border: 1px solid var(--glass-border);
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 0.9em;
+            font-weight: 600;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: background 0.2s, border-color 0.2s, color 0.2s;
+        }
+        .anti-pattern-badge[aria-pressed="true"] {
+            background: var(--vscode-button-background);
+            color: var(--vscode-button-foreground);
+            border-color: var(--vscode-focusBorder, var(--vscode-contrastBorder, currentColor));
+            box-shadow: 0 0 0 2px var(--vscode-focusBorder);
+        }
 
         .load-more-btn {
             background: none; border: none;
@@ -1646,13 +1691,32 @@ export function getDashboardHtml(
         body.vscode-high-contrast .header .badge,
         body.vscode-high-contrast-light .header .badge,
         body.vscode-high-contrast .badge-suppressed,
-        body.vscode-high-contrast-light .badge-suppressed {
+        body.vscode-high-contrast-light .badge-suppressed,
+        body.vscode-high-contrast .anti-pattern-badge,
+        body.vscode-high-contrast-light .anti-pattern-badge {
             border-color: var(--vscode-contrastBorder, currentColor);
             box-shadow: none;
+        }
+        body.vscode-high-contrast .anti-pattern-badge[aria-pressed="true"],
+        body.vscode-high-contrast-light .anti-pattern-badge[aria-pressed="true"] {
+            border-width: 2px;
+            border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder, currentColor));
+        }
+        @media (forced-colors: active) {
+            .anti-pattern-badge {
+                border: 1px solid ButtonText;
+            }
+            .anti-pattern-badge[aria-pressed="true"] {
+                border: 2px solid Highlight;
+            }
         }
 
         /* Narrow-panel responsive layout */
         @media (max-width: 720px) {
+            .trends-chart-card {
+                padding: 16px;
+                margin-bottom: 36px;
+            }
             body {
                 padding: 24px 16px;
             }
@@ -2028,17 +2092,6 @@ export function getDashboardHtml(
                     countSpan.textContent = newCount;
                     const isPressed = query.length > 0 && query === type.toLowerCase();
                     badge.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
-                    if (isPressed) {
-                        badge.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
-                        badge.style.border = '1px solid transparent';
-                        badge.style.background = 'var(--vscode-button-background)';
-                        badge.style.color = 'var(--vscode-button-foreground)';
-                    } else {
-                        badge.style.boxShadow = '';
-                        badge.style.border = '1px solid var(--glass-border)';
-                        badge.style.background = 'rgba(128,128,128,0.15)';
-                        badge.style.color = '';
-                    }
                     if (newCount === 0 && !isPressed) {
                         badge.style.display = 'none';
                     } else {
@@ -2222,26 +2275,14 @@ export function getDashboardHtml(
                 searchInput.value = '';
                 applyFilters();
                 el.setAttribute('aria-pressed', 'false');
-                el.style.boxShadow = '';
-                el.style.border = '1px solid var(--glass-border)';
-                el.style.background = 'rgba(128,128,128,0.15)';
-                el.style.color = '';
                 announceDashboardStatus('Cleared anti-pattern filter');
             } else {
                 searchInput.value = type;
                 applyFilters();
                 document.querySelectorAll('.anti-pattern-badge').forEach(b => {
                     b.setAttribute('aria-pressed', 'false');
-                    b.style.boxShadow = '';
-                    b.style.border = '1px solid var(--glass-border)';
-                    b.style.background = 'rgba(128,128,128,0.15)';
-                    b.style.color = '';
                 });
                 el.setAttribute('aria-pressed', 'true');
-                el.style.boxShadow = '0 0 0 2px var(--vscode-focusBorder)';
-                el.style.border = '1px solid transparent';
-                el.style.background = 'var(--vscode-button-background)';
-                el.style.color = 'var(--vscode-button-foreground)';
                 announceDashboardStatus('Filtered by ' + type);
             }
 
@@ -2456,15 +2497,17 @@ export function getDashboardHtml(
 
     ${snapshots.length > 1 ? `
     <h2 class="section-title">Historical Trends</h2>
-    <div class="premium-card" style="padding: 32px; margin-bottom: 60px;">
-        <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
+    <div class="premium-card trends-chart-card">
+        <div class="trends-chart-wrap">
+            <canvas id="trendsChart" width="1000" height="250" role="img" aria-label="Historical quality trends chart"></canvas>
+        </div>
     </div>
     ` : ''}
 
     </div> <!-- end hide-on-search -->
     ${recommendations.length > 0 ? `
     <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns</h2>
-    <p style="color: var(--vscode-descriptionForeground); margin-bottom: 16px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.4s;">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
+    <p class="antipatterns-subtitle">Prioritized anti-patterns affecting the health, maintenance, and reliability of your Gherkin tests.</p>
 
     <div class="search-container" role="search">
         <div class="search-input-wrap">
@@ -2483,7 +2526,7 @@ export function getDashboardHtml(
         <button type="button" id="clear-all-filters-btn" class="filter-reset-btn" data-action="clear-filters" style="display: none;">Clear Filters</button>
     </div>
 
-    <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; opacity: 0; animation: fadeInUp 0.6s ease-out forwards 0.45s;">
+    <div class="antipatterns-badge-bar">
         ${(() => {
             const aggregated: Record<string, number> = {};
             recommendations.forEach(r => {
@@ -2505,7 +2548,7 @@ export function getDashboardHtml(
             };
             return Object.entries(aggregated).map(([type, count]) => {
                 const emoji = emojis[type] || '⚠️';
-                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}" style="cursor: pointer; color: inherit; font-family: inherit; background: rgba(128,128,128,0.15); border: 1px solid var(--glass-border); padding: 4px 12px; border-radius: 20px; font-size: 0.9em; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                return `<button type="button" class="anti-pattern-badge" aria-pressed="false" data-action="filter-type" data-type="${escapeHtmlAttribute(type)}">
                     <span aria-hidden="true">${emoji}</span> <span class="badge-count">${count}</span> ${escapeHtml(type)}
                 </button>`;
             }).join('');
@@ -2756,6 +2799,9 @@ export function getDashboardHtml(
             return {
                 textColor: readToken('--gpt-fg', readToken('--vscode-foreground', 'currentColor')),
                 gridColor: readToken('--gpt-border-strong', readToken('--vscode-editorWidget-border', 'rgba(128,128,128,0.2)')),
+                tooltipBg: readToken('--vscode-editorHoverWidget-background', readToken('--gpt-surface', '#1e1e1e')),
+                tooltipFg: readToken('--vscode-editorHoverWidget-foreground', readToken('--gpt-fg', '#ffffff')),
+                tooltipBorder: readToken('--vscode-contrastBorder', readToken('--gpt-border-strong', 'rgba(128,128,128,0.35)')),
                 fontFamily: readToken('--gpt-font-family', 'sans-serif'),
                 passedColor: readToken('--gpt-status-passed', '#2da44e'),
                 warningColor: readToken('--gpt-status-errored', '#d97706'),
@@ -2791,8 +2837,16 @@ export function getDashboardHtml(
                             if (trendsChart.options.scales.y.ticks) trendsChart.options.scales.y.ticks.color = palette.textColor;
                         }
                     }
-                    if (trendsChart.options && trendsChart.options.plugins && trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
-                        trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                    if (trendsChart.options && trendsChart.options.plugins) {
+                        if (trendsChart.options.plugins.legend && trendsChart.options.plugins.legend.labels) {
+                            trendsChart.options.plugins.legend.labels.color = palette.textColor;
+                        }
+                        if (trendsChart.options.plugins.tooltip) {
+                            trendsChart.options.plugins.tooltip.backgroundColor = palette.tooltipBg;
+                            trendsChart.options.plugins.tooltip.titleColor = palette.tooltipFg;
+                            trendsChart.options.plugins.tooltip.bodyColor = palette.tooltipFg;
+                            trendsChart.options.plugins.tooltip.borderColor = palette.tooltipBorder;
+                        }
                     }
                     trendsChart.update('none');
                 }
@@ -2834,7 +2888,16 @@ export function getDashboardHtml(
                             x: { grid: { color: initialPalette.gridColor, display: false }, ticks: { color: initialPalette.textColor } },
                             y: { min: 0, max: 100, grid: { color: initialPalette.gridColor, borderDash: [5, 5] }, ticks: { color: initialPalette.textColor } }
                         },
-                        plugins: { legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } } },
+                        plugins: {
+                            legend: { labels: { color: initialPalette.textColor, usePointStyle: true, padding: 20, font: { weight: '500' } } },
+                            tooltip: {
+                                backgroundColor: initialPalette.tooltipBg,
+                                titleColor: initialPalette.tooltipFg,
+                                bodyColor: initialPalette.tooltipFg,
+                                borderColor: initialPalette.tooltipBorder,
+                                borderWidth: 1
+                            }
+                        },
                         interaction: { mode: 'index', intersect: false }
                     }
                 });

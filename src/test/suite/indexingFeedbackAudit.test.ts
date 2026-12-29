@@ -376,4 +376,70 @@ suite('Loading & Indexing Feedback Audit Suite', () => {
             eventBus.dispose();
         }
     });
+
+    test('Post-bootstrap stale or rebuilding WorkspaceGraph surfaces truthful status and supports safe rebuild retry', async () => {
+        const { components, eventBus } = createMockComponents();
+        const mockBar = createMockStatusBar();
+        const bootstrap = new DeferredBootstrap(components, 5);
+        let stale = true;
+        let rebuilding = false;
+        let rebuildCalls = 0;
+
+        const mockGraph = {
+            getRebuildStatus: () => ({
+                isRebuilding: rebuilding,
+                isStale: stale,
+                lastError: stale ? 'Disk I/O timeout during incremental rebuild' : undefined,
+                currentVersion: 4
+            }),
+            rebuildGraph: async () => {
+                rebuildCalls++;
+                stale = false;
+            }
+        };
+
+        let quickPickInvoked = false;
+        const controller = new IndexingFeedbackController(bootstrap, {
+            slowIndexThresholdMs: 0,
+            readyDisplayMs: 0,
+            workspaceGraph: mockGraph,
+            createStatusBarItem: () => mockBar.item,
+            showQuickPick: async (items) => {
+                quickPickInvoked = true;
+                return items.find(i => (i as { action?: string }).action === 'retry');
+            }
+        });
+
+        try {
+            bootstrap.start();
+            await bootstrap.whenFinished();
+
+            const staleVm = controller.getCurrentViewModel();
+            assert.strictEqual(staleVm.kind, 'degraded');
+            assert.strictEqual(staleVm.severity, 'warning');
+            assert.strictEqual(staleVm.canRetry, true);
+            assert.strictEqual(staleVm.statusBarText, '$(warning) Gherkin: Stale Index');
+            assert.ok(staleVm.tooltip.includes('Disk I/O timeout'));
+
+            // Active post-bootstrap rebuild surfaces non-blocking rebuilding state without fabricated percentage
+            rebuilding = true;
+            controller.syncFromBootstrap();
+            const rebuildingVm = controller.getCurrentViewModel();
+            assert.strictEqual(rebuildingVm.kind, 'indexing');
+            assert.strictEqual(rebuildingVm.statusBarText, '$(sync~spin) Gherkin: Rebuilding Index');
+
+            // Picking Retry invokes workspaceGraph.rebuildGraph() and returns cleanly to Ready
+            rebuilding = false;
+            controller.syncFromBootstrap();
+            await controller.showStatusQuickPick();
+            assert.strictEqual(quickPickInvoked, true);
+            assert.strictEqual(rebuildCalls, 1);
+            assert.strictEqual(controller.getCurrentViewModel().kind, 'ready');
+            assert.strictEqual(controller.getCurrentViewModel().canRetry, false);
+        } finally {
+            controller.dispose();
+            bootstrap.dispose();
+            eventBus.dispose();
+        }
+    });
 });

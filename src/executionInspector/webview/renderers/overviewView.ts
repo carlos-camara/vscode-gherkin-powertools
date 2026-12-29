@@ -329,11 +329,13 @@ export function getOverviewViewScript(): string {
                                         : (c.executed === 0
                                             ? '0 executed'
                                             : (avail && avail.isIncompleteRun ? 'incomplete run' : 'clean execution')))));
-                        return '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' +
+                        const failTileInner =
                             '<div class="kpi-label"><span class="kpi-label-left"><span style="color:' + (failedTotal > 0 ? 'var(--ei-failed)' : (failTileSub === 'clean execution' ? 'var(--ei-passed)' : 'var(--ei-muted)')) + ';">' + svgIcon('alert', 12) + '</span><span>Similar Failures</span></span><span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></div>' +
                             '<div class="kpi-value">' + (run.failureClusters ? run.failureClusters.length : 0) + '</div>' +
-                            '<div class="kpi-sub">' + esc(failTileSub) + '</div>' +
-                        '</div>';
+                            '<div class="kpi-sub">' + esc(failTileSub) + '</div>';
+                        return failedTotal > 0
+                            ? '<button type="button" class="insight-tile" data-hover-insight="errors" data-action="select-tab" data-tab="failures" aria-label="Open similar failures tab">' + failTileInner + '</button>'
+                            : '<div class="insight-tile" tabindex="0" data-hover-insight="errors">' + failTileInner + '</div>';
                     })()) +
             '</div>' +
         '</section>';
@@ -413,7 +415,7 @@ export function getOverviewViewScript(): string {
             const title = formatBoundedTooltip(sc.featureName + ' › ' + formatScenarioTitle(sc) + ' · ' + statusLabel(sc.status) + (sc.durationMs !== undefined ? ' · ' + fmtMs(sc.durationMs) : '') + (isSlowest ? ' · Slowest' : ''));
             const isSel = snapshot.selection.scenarioId === sc.id;
             return '<button type="button" class="map-cell ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + (isSlowest ? ' slowest' : '') + '" ' +
-                'role="gridcell" data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
+                'role="option" data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
                 'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + ' ' +
                 'aria-label="' + escAttr(title) + '">' + statusSymbol(sc.status) + '</button>';
         };
@@ -440,7 +442,7 @@ export function getOverviewViewScript(): string {
                     ? '<span class="meta-pill status-errored" style="padding:0 5px;font-size:9.5px;">' + esc(nonStepOriginLabel) + '</span>'
                     : '');
             return '<button type="button" class="map-list-card ' + safeCssToken(sc.status) + (isSel ? ' selected' : '') + '" ' +
-                'data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
+                'role="option" data-map-nav-item="1" data-row-key="' + escAttr(sc.id) + '" aria-selected="' + (isSel ? 'true' : 'false') + '" ' +
                 'data-action="inspect-scenario" data-hover-scenario="' + escAttr(sc.id) + '" data-scenario-id="' + escAttr(sc.id) + '" data-failed="' + (isFail(sc.status) ? '1' : '0') + '"' + (isSlowest ? ' data-slowest="1"' : '') + '>' +
                 '<span class="map-card-badge ' + safeCssToken(sc.status) + '" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                 '<span class="map-card-body">' +
@@ -511,8 +513,8 @@ export function getOverviewViewScript(): string {
                 mapBodyHtml += '<div class="map-group">' +
                     '<div class="map-group-title"><span>' + esc(featureName) + '</span><span style="color:var(--ei-muted);font-weight:400;font-size:11px;font-variant-numeric:tabular-nums;">' + gMeta + '</span></div>' +
                     (useCardsInGroups && list.length <= 20
-                        ? '<div class="map-list-grid">' + visibleList.map(sc => renderListCard(sc, true)).join('') + '</div>'
-                        : '<div class="exec-map-grid" role="grid">' + visibleList.map(renderCell).join('') + '</div>') +
+                        ? '<div class="map-list-grid" role="listbox" aria-label="' + escAttr(featureName + ' scenarios') + '">' + visibleList.map(sc => renderListCard(sc, true)).join('') + '</div>'
+                        : '<div class="exec-map-grid" role="listbox" aria-label="' + escAttr(featureName + ' execution map') + '">' + visibleList.map(renderCell).join('') + '</div>') +
                     (remainingInGroup > 0
                         ? '<div style="margin-top:6px;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--ei-muted);"><span>Showing first ' + visibleList.length + ' of ' + list.length + ' cases in this feature.</span><button type="button" class="btn compact" data-action="filter-feature-paginated" data-feature="' + esc(featureName) + '">Browse All ' + list.length + ' (Paginated)</button></div>'
                         : '') +
@@ -541,8 +543,8 @@ export function getOverviewViewScript(): string {
             const pageScenarios = sortedFiltered.slice(startIdx, startIdx + pageSize);
 
             mapBodyHtml = isList
-                ? '<div class="map-list-grid" aria-label="Execution scenario list">' + pageScenarios.map(sc => renderListCard(sc, false)).join('') + '</div>'
-                : '<div class="exec-map-grid" role="grid" aria-label="Execution map">' + pageScenarios.map(renderCell).join('') + '</div>' +
+                ? '<div class="map-list-grid" role="listbox" aria-label="Execution scenario list">' + pageScenarios.map(sc => renderListCard(sc, false)).join('') + '</div>'
+                : '<div class="exec-map-grid" role="listbox" aria-label="Execution map">' + pageScenarios.map(renderCell).join('') + '</div>' +
                   (markSlowest && pageScenarios.some(s => s.id === slowestScId)
                       ? '<div class="map-grid-legend"><span class="map-legend-dot" aria-hidden="true"></span><span>Slowest scenario in run</span></div>'
                       : '');
@@ -744,9 +746,9 @@ export function getOverviewViewScript(): string {
                             '<option value="name"' + (ui.mapSort === 'name' ? ' selected' : '') + '>Sort: Name</option>' +
                         '</select>' +
                         '<div class="mini-seg" role="group" aria-label="Execution map view">' +
-                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'list' ? ' active' : '') + '" data-action="set-map-view" data-view="list">List</button>' +
-                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'grid' ? ' active' : '') + '" data-action="set-map-view" data-view="grid">Grid</button>' +
-                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'features' ? ' active' : '') + '" data-action="set-map-view" data-view="features">Features</button>' +
+                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'list' ? ' active' : '') + '" aria-pressed="' + (resolvedMapView === 'list' ? 'true' : 'false') + '" data-action="set-map-view" data-view="list">List</button>' +
+                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'grid' ? ' active' : '') + '" aria-pressed="' + (resolvedMapView === 'grid' ? 'true' : 'false') + '" data-action="set-map-view" data-view="grid">Grid</button>' +
+                            '<button type="button" class="mini-seg-btn' + (resolvedMapView === 'features' ? ' active' : '') + '" aria-pressed="' + (resolvedMapView === 'features' ? 'true' : 'false') + '" data-action="set-map-view" data-view="features">Features</button>' +
                         '</div>' +
                       '</div>'
                     : '') +
@@ -762,7 +764,7 @@ export function getOverviewViewScript(): string {
                     '</span>' +
                     '<div class="chip-group" role="group" aria-label="Filter by status">' +
                         filterChips.map(ch =>
-                            '<button type="button" class="chip' + (ui.mapFilter === ch.id ? ' active' : '') + '" data-action="map-filter" data-filter="' + ch.id + '"' + (ch.id !== 'all' ? (' title="' + escAttr(statusLabel(ch.id) + ': ' + statusDescription(ch.id)) + '"') : '') + '>' +
+                            '<button type="button" class="chip' + (ui.mapFilter === ch.id ? ' active' : '') + '" aria-pressed="' + (ui.mapFilter === ch.id ? 'true' : 'false') + '" data-action="map-filter" data-filter="' + ch.id + '"' + (ch.id !== 'all' ? (' title="' + escAttr(statusLabel(ch.id) + ': ' + statusDescription(ch.id)) + '"') : '') + '>' +
                                 (ch.dot ? '<span class="chip-dot ' + ch.dot + '" aria-hidden="true"></span>' : '') +
                                 '<span>' + esc(ch.label) + '</span>' +
                                 '<span style="opacity:0.75;">' + ch.count + '</span>' +
@@ -1086,8 +1088,8 @@ export function getOverviewViewScript(): string {
 
             const failViewSwitchHtml = (!failedCollapsed && clusterCount > 0 && failedScenarios.length > 1)
                 ? '<div class="mini-seg" role="group" aria-label="Failed scenarios view">' +
-                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'grouped' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="grouped" title="Group similar failures by deterministic fingerprint">Similar (' + clusterCount + ')</button>' +
-                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'scenarios' ? ' active' : '') + '" data-action="set-failed-summary-view" data-view="scenarios">Scenarios (' + failedScenarios.length + ')</button>' +
+                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'grouped' ? ' active' : '') + '" aria-pressed="' + (activeFailView === 'grouped' ? 'true' : 'false') + '" data-action="set-failed-summary-view" data-view="grouped" title="Group similar failures by deterministic fingerprint">Similar (' + clusterCount + ')</button>' +
+                    '<button type="button" class="mini-seg-btn' + (activeFailView === 'scenarios' ? ' active' : '') + '" aria-pressed="' + (activeFailView === 'scenarios' ? 'true' : 'false') + '" data-action="set-failed-summary-view" data-view="scenarios">Scenarios (' + failedScenarios.length + ')</button>' +
                   '</div>'
                 : '';
 
@@ -1284,9 +1286,9 @@ export function getOverviewViewScript(): string {
                     '</div>' +
                     (!perfCollapsed
                         ? '<div class="mini-seg" role="group" aria-label="Performance view">' +
-                            (cumSteps.length > 0 ? '<button type="button" class="mini-seg-btn' + (activePerf === 'cumulative' ? ' active' : '') + '" data-action="perf-view" data-view="cumulative">Total Cost</button>' : '') +
-                            '<button type="button" class="mini-seg-btn' + (activePerf === 'scenarios' ? ' active' : '') + '" data-action="perf-view" data-view="scenarios">Scenarios</button>' +
-                            (canShowStepsPerf ? '<button type="button" class="mini-seg-btn' + (activePerf === 'steps' ? ' active' : '') + '" data-action="perf-view" data-view="steps">Steps</button>' : '') +
+                            (cumSteps.length > 0 ? '<button type="button" class="mini-seg-btn' + (activePerf === 'cumulative' ? ' active' : '') + '" aria-pressed="' + (activePerf === 'cumulative' ? 'true' : 'false') + '" data-action="perf-view" data-view="cumulative">Total Cost</button>' : '') +
+                            '<button type="button" class="mini-seg-btn' + (activePerf === 'scenarios' ? ' active' : '') + '" aria-pressed="' + (activePerf === 'scenarios' ? 'true' : 'false') + '" data-action="perf-view" data-view="scenarios">Scenarios</button>' +
+                            (canShowStepsPerf ? '<button type="button" class="mini-seg-btn' + (activePerf === 'steps' ? ' active' : '') + '" aria-pressed="' + (activePerf === 'steps' ? 'true' : 'false') + '" data-action="perf-view" data-view="steps">Steps</button>' : '') +
                           '</div>'
                         : '') +
                 '</div>' +

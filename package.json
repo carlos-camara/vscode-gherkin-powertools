@@ -1016,7 +1016,7 @@
           {
             "id": "runFromNativeTesting",
             "title": "Run Scenarios from Native Testing",
-            "description": "Open the native VS Code Testing sidebar to run or debug a feature, scenario, or example row on demand, or check your environment first. [Open Testing View](command:workbench.view.testing.focus)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)\n[Configure Runner](command:workbench.action.openSettings?%22gherkinPowerTools.behave.execution%22)",
+            "description": "Open the native VS Code Testing sidebar to run or debug a feature, scenario, or example row on demand, or check your environment first. [Open Testing View](command:workbench.view.testing.focus)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)\n[Configure Runner](command:workbench.action.openSettings?%22gherkinPowerTools.framework%22)",
             "media": {
               "markdown": "assets/walkthrough/17_inspector_run.md"
             },
@@ -1042,7 +1042,7 @@
           {
             "id": "triageFailuresAndLimits",
             "title": "Triage Failures, Output & Capability Limits",
-            "description": "Inspect root-cause failure clusters, view bounded run output, and see how missing runners, Restricted Mode, or partial adapters are surfaced safely. [Show Execution Failures](command:gherkinPowerTools.execution.showFailures)\n[Show Execution Output](command:gherkinPowerTools.execution.showOutput)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)",
+            "description": "Inspect similar failure groups, view bounded run output, and see how missing runners, Restricted Mode, or partial adapters are surfaced safely. [Show Execution Failures](command:gherkinPowerTools.execution.showFailures)\n[Show Execution Output](command:gherkinPowerTools.execution.showOutput)\n[Diagnose Workspace](command:gherkinPowerTools.diagnoseWorkspace)",
             "media": {
               "markdown": "assets/walkthrough/19_inspector_failures.md"
             },

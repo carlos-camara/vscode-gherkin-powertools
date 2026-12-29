@@ -304,6 +304,21 @@ export function validateInspectorMessage(
                 sanitized.outputScope = rawUi.outputScope as InspectorUiState['outputScope'];
                 acceptedCount++;
             }
+            if (isPlainRecord(rawUi.collapsedSections)) {
+                const rawCol = rawUi.collapsedSections;
+                const cleanCol: NonNullable<InspectorUiState['collapsedSections']> = {};
+                let colCount = 0;
+                for (const key of ['map', 'failed', 'features', 'perf'] as const) {
+                    if (typeof rawCol[key] === 'boolean') {
+                        cleanCol[key] = rawCol[key] as boolean;
+                        colCount++;
+                    }
+                }
+                if (colCount > 0) {
+                    sanitized.collapsedSections = cleanCol;
+                    acceptedCount++;
+                }
+            }
             if (typeof rawUi.outputSearch === 'string' && rawUi.outputSearch.length <= MAX_FILTER_STRING_LENGTH && !hasControlChars(rawUi.outputSearch)) {
                 sanitized.outputSearch = rawUi.outputSearch;
                 acceptedCount++;

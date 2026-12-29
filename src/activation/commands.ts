@@ -235,7 +235,68 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
         // Custom command for creating step definitions
         vscode.commands.registerCommand('gherkinPowerTools.createStepDefinition', async (...args) => {
             if (!checkWorkspaceTrust('step_generation')) return;
-            const uri = await createStepDefinition(...args as [string, string, vscode.Uri?, vscode.CancellationToken?]);
+            let stepText = typeof args[0] === 'string' ? args[0] : '';
+            let keyword = typeof args[1] === 'string' ? args[1] : '';
+            let documentUri = args[2] as vscode.Uri | undefined;
+            const token = args[3] as vscode.CancellationToken | undefined;
+
+            if (!stepText) {
+                const activeEditor = vscode.window.activeTextEditor;
+                const activeDoc = activeEditor?.document;
+                if (
+                    !activeEditor ||
+                    !activeDoc ||
+                    (activeDoc.languageId !== 'feature' && !isFeatureResourceUri(activeDoc.uri))
+                ) {
+                    vscode.window.showInformationMessage('Open a .feature file and place the cursor on a Gherkin step to create a step definition.');
+                    return;
+                }
+                const cursorLine = activeEditor.selection.active.line;
+                const diagnostics = diagnosticRegistry.get(activeDoc.uri.toString()) || [];
+                const diagOnLine = diagnostics.find(
+                    d => d.ruleId === 'undefined-step' && d.range.start.line <= cursorLine && d.range.end.line >= cursorLine
+                );
+                if (diagOnLine?.actionPayload?.stepText) {
+                    stepText = diagOnLine.actionPayload.stepText;
+                    keyword = diagOnLine.actionPayload.effectiveKeyword || diagOnLine.actionPayload.stepKeyword || 'Given';
+                    documentUri = activeDoc.uri;
+                } else {
+                    const { document: ast } = await parseGherkin(activeDoc.getText());
+                    const targetOneBased = cursorLine + 1;
+                    let matchedStep: { text: string; keyword: string } | undefined;
+                    const inspectSteps = (steps: readonly { keyword: string; text: string; location: { line: number } }[] | undefined) => {
+                        if (!steps || matchedStep) { return; }
+                        let lastPrimary = 'Given';
+                        for (const s of steps) {
+                            const kw = s.keyword.trim();
+                            if (/^(Given|When|Then)$/i.test(kw)) {
+                                lastPrimary = kw;
+                            }
+                            if (s.location.line === targetOneBased) {
+                                matchedStep = { text: s.text, keyword: /^(And|But|\*)$/i.test(kw) ? lastPrimary : kw };
+                                return;
+                            }
+                        }
+                    };
+                    for (const child of ast?.feature?.children || []) {
+                        inspectSteps(child.background?.steps);
+                        inspectSteps(child.scenario?.steps);
+                        for (const ruleChild of child.rule?.children || []) {
+                            inspectSteps(ruleChild.background?.steps);
+                            inspectSteps(ruleChild.scenario?.steps);
+                        }
+                    }
+                    if (!matchedStep) {
+                        vscode.window.showInformationMessage('Place the cursor on a Gherkin step line to create a step definition.');
+                        return;
+                    }
+                    stepText = matchedStep.text;
+                    keyword = matchedStep.keyword;
+                    documentUri = activeDoc.uri;
+                }
+            }
+
+            const uri = await createStepDefinition(stepText, keyword, documentUri, token);
             if (uri) {
                 await symbolCache.updateFile(uri);
                 eventBus.publish({ type: 'stepFileChanged', uri });

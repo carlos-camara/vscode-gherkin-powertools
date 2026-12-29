@@ -152,7 +152,28 @@ suite('IDE Enhancements (environment.py, Inlay Hints, Outline Preview & Step Dur
         assert.strictEqual(failed.isFailed, true);
 
         const skipped = formatStepDurationBadge(0, 'skipped', 1000);
-        assert.strictEqual(skipped.text, '  ○ skipped');
+        assert.strictEqual(skipped.text, '  – skipped');
+        assert.strictEqual(skipped.isFailed, false);
+
+        const errored = formatStepDurationBadge(0.12, 'errored', 1000);
+        assert.strictEqual(errored.text, '  ! 120ms');
+        assert.strictEqual(errored.isFailed, true);
+
+        const notExecuted = formatStepDurationBadge(undefined, 'not_executed', 1000);
+        assert.strictEqual(notExecuted.text, '  ◦ not executed');
+        assert.strictEqual(notExecuted.isFailed, false);
+
+        const cancelled = formatStepDurationBadge(undefined, 'cancelled', 1000);
+        assert.strictEqual(cancelled.text, '  ⊘ cancelled');
+        assert.strictEqual(cancelled.isFailed, false);
+
+        const ambiguous = formatStepDurationBadge(undefined, 'ambiguous', 1000);
+        assert.strictEqual(ambiguous.text, '  ≈ ambiguous');
+        assert.strictEqual(ambiguous.isFailed, true);
+
+        const passedNoDuration = formatStepDurationBadge(undefined, 'passed', 1000);
+        assert.strictEqual(passedNoDuration.text, '  ✓ passed');
+        assert.strictEqual(passedNoDuration.isSlow, false);
     });
 
     test('VSCodeFormatter resets step queue across skipped scenarios and emits trailing skipped steps', () => {
