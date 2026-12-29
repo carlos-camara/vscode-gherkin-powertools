@@ -293,9 +293,13 @@ suite('Keyboard Navigation & Accessibility Audit Suite', () => {
         assert.strictEqual(inspectorHtml.includes('role="application"'), false, 'Inspector must not use role="application" which blocks screen-reader browsing');
         assert.ok(inspectorHtml.includes('href="#ei-main-slot" class="gpt-skip-link">Skip to main content</a>'), 'Inspector must include skip link to main content');
         assert.ok(inspectorHtml.includes('id="ei-live-region" class="gpt-sr-only" role="status" aria-live="polite" aria-atomic="true"'), 'Inspector must include polite live region');
-        assert.ok(inspectorHtml.includes('aria-labelledby="tab-overview" tabindex="-1"'), 'Inspector main tabpanel must link aria-labelledby and accept skip focus');
+        assert.ok(inspectorHtml.includes('<main id="ei-main-slot" class="main-content" tabindex="-1"><div id="ei-main-content" class="content-wrap" role="tabpanel" aria-labelledby="tab-overview"></div></main>'), 'Inspector must keep <main> as a pure landmark and bind tabpanel semantics to #ei-main-content');
         assert.ok(inspectorHtml.includes('role="tablist" aria-label="Execution Inspector views"'), 'Inspector tablist must have an accessible name');
-        assert.ok(inspectorHtml.includes('aria-controls="ei-main-slot"'), 'Inspector tabs must bind aria-controls to tabpanel');
+        assert.ok(inspectorHtml.includes('aria-controls="ei-main-content"'), 'Inspector tabs must bind aria-controls to tabpanel');
+        assert.ok(inspectorHtml.includes('role="listbox" aria-label="Execution map"'), 'Execution map must use valid listbox semantics');
+        assert.ok(inspectorHtml.includes('role="option" data-map-nav-item="1"'), 'Execution map items must use valid option role');
+        assert.ok(inspectorHtml.includes('aria-pressed="\' + (resolvedMapView === \'list\''), 'Execution map view toggles must expose aria-pressed');
+        assert.ok(inspectorHtml.includes('data-step-key="\' + escAttr(st.id) + \'" aria-current="\' + (isSel ? \'step\' : \'false\') + \'" tabindex="\' + (isSel ? \'0\' : \'-1\')'), 'Timeline waterfall rows must expose roving tabindex and aria-current');
         assert.ok(inspectorHtml.includes('aria-label="\' + escAttr(\'Open source for row #'), 'Outline row Open Source icon button must have explicit aria-label');
         assert.ok(inspectorHtml.includes('aria-label="\' + escAttr(\'Rerun row #'), 'Outline row Rerun icon button must have explicit aria-label');
         assert.ok(inspectorHtml.includes('aria-label="\' + escAttr(\'Debug row #'), 'Outline row Debug icon button must have explicit aria-label');
@@ -321,6 +325,9 @@ suite('Keyboard Navigation & Accessibility Audit Suite', () => {
         assert.ok(dashboardHtml.includes('aria-label="Open file at line 5"'), 'Icon link to open file must have descriptive aria-label');
         assert.ok(dashboardHtml.includes('aria-label="Fix step automatically at line 5"'), 'Icon link to auto-fix step must have descriptive aria-label');
         assert.ok(dashboardHtml.includes('getDashboardScrollBehavior()'), 'Dashboard smooth scrolling must honor prefers-reduced-motion');
+        assert.ok(dashboardHtml.includes('.metric-body {') && dashboardHtml.includes('visibility: hidden;'), 'Collapsed Dashboard accordion bodies must use visibility:hidden so hidden links are not focusable');
+        assert.ok(dashboardHtml.includes('.metric-panel.expanded .metric-body {') && dashboardHtml.includes('visibility: visible;'), 'Expanded Dashboard accordion bodies must restore visibility:visible');
+        assert.strictEqual(dashboardHtml.includes('style="animation-delay: 0.2s; opacity: 0;"'), false, 'Dashboard animated subtitles must not use inline opacity:0 that hides content under prefers-reduced-motion');
     });
 
     test('Keyboard-only table navigation: navigates outline rows, moves into row action buttons with ArrowRight, and does not hijack Enter/Space on action buttons', () => {

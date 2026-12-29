@@ -153,12 +153,13 @@ export function getFailuresViewScript(): string {
             : 'Filter to runtime step exceptions such as RuntimeError or TimeoutError (excluding assertion failures)';
         const maxInlineClusters = (ui.clustersExpanded || clusters.length <= 6) ? clusters.length : 5;
         const hiddenClusters = Math.max(0, clusters.length - maxInlineClusters);
-        let chipsHtml = '<button type="button" class="chip' + (ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
+        const allFailuresChipActive = ui.failureClusterId === 'all' && !ui.regressionsOnly && !ui.erroredOnly;
+        let chipsHtml = '<button type="button" class="chip' + (allFailuresChipActive ? ' active' : '') + '" aria-pressed="' + (allFailuresChipActive ? 'true' : 'false') + '" data-action="failure-cluster" data-cluster-id="all">All Failures (' + allFailed.length + ')</button>';
         if (erroredOnlyCount > 0 && (erroredOnlyCount < allFailed.length || ui.erroredOnly)) {
-            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" data-action="toggle-errored-only" title="' + escAttr(erroredChipTitle) + '"><span class="chip-dot failed" aria-hidden="true"></span><span>' + esc(erroredChipLabel + ' (' + erroredOnlyCount + ')') + '</span></button>';
+            chipsHtml += '<button type="button" class="chip' + (ui.erroredOnly ? ' active' : '') + '" aria-pressed="' + (ui.erroredOnly ? 'true' : 'false') + '" data-action="toggle-errored-only" title="' + escAttr(erroredChipTitle) + '"><span class="chip-dot failed" aria-hidden="true"></span><span>' + esc(erroredChipLabel + ' (' + erroredOnlyCount + ')') + '</span></button>';
         }
         if (regressionIds.size > 0) {
-            chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
+            chipsHtml += '<button type="button" class="chip' + (ui.regressionsOnly ? ' active' : '') + '" aria-pressed="' + (ui.regressionsOnly ? 'true' : 'false') + '" data-action="toggle-regressions-only">Regressions (' + regressionIds.size + ')</button>';
         }
         if (clusters.length > 1 || (clusters.length === 1 && clusters[0].count > 1)) {
             const visibleClusters = clusters.slice(0, maxInlineClusters);
@@ -203,7 +204,7 @@ export function getFailuresViewScript(): string {
                     const trimmed = cl.signature.length > maxMsgLen ? cl.signature.slice(0, maxMsgLen - 1) + '…' : cl.signature;
                     displaySig = trimmed + ' · ' + suffix;
                 }
-                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
+                return '<button type="button" class="chip' + (ui.failureClusterId === cl.id ? ' active' : '') + '" aria-pressed="' + (ui.failureClusterId === cl.id ? 'true' : 'false') + '" data-action="failure-cluster" data-cluster-id="' + esc(cl.id) + '" title="' + esc('Similar failures (' + (cl.fingerprint || cl.id) + '): ' + cl.signature) + '"><span class="cluster-count">' + cl.count + '×</span><span>' + esc(displaySig) + '</span></button>';
             }).join('');
             if (hiddenClusters > 0) {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">+' + hiddenClusters + ' more</button>';
@@ -211,7 +212,26 @@ export function getFailuresViewScript(): string {
                 chipsHtml += '<button type="button" class="chip" data-action="toggle-clusters-expand">Show less</button>';
             }
         }
-        const clusterBarHtml = '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
+        const processErrorAlertBanner = run.processError
+            ? (function () {
+                const procMsg = (run.processError && typeof run.processError.message === 'string' && run.processError.message.trim())
+                    ? run.processError.message
+                    : 'The test runner reported a process error alongside scenario failures.';
+                return '<section class="banner error" role="alert" data-state-kind="process-error" style="margin-bottom:10px;align-items:flex-start;flex-wrap:wrap;gap:8px;">' +
+                    '<div style="flex:1 1 280px;min-width:0;">' +
+                        '<strong>Runner Process Error:</strong> ' + esc(formatBoundedCellText(procMsg, 220)) +
+                    '</div>' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                        '<button class="btn compact" type="button" data-action="toggle-output">View Execution Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-native-output">VS Code Output</button>' +
+                        '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
+                        '<button class="btn compact" type="button" data-action="open-execution-settings">Execution Settings</button>' +
+                        '<button class="btn compact" type="button" data-action="copy-text" data-label="Process error" data-text="' + esc(procMsg) + '">Copy Error</button>' +
+                    '</div>' +
+                '</section>';
+            })()
+            : '';
+        const clusterBarHtml = processErrorAlertBanner + '<div class="failures-top-bar" role="group" aria-label="Filter by similar failure group">' +
             '<div class="cluster-chips">' + chipsHtml + '</div>' +
             '<div class="failures-top-actions">' +
                 '<button type="button" class="btn compact primary" data-action="rerun-failed" data-run-id="' + esc(run.id) + '" title="' + esc(failBatchHint) + '"' + (canBatchRerun ? '' : ' disabled') + '>' + svgIcon('refresh', 12) + '<span>Rerun All Failed (' + allFailed.length + ')</span></button>' +
@@ -252,7 +272,7 @@ export function getFailuresViewScript(): string {
                             : '';
                         const navAnnLabel = outcomeAnnotationLabel(sc.outcomeAnnotation);
                         const metaSub = sc.featureName + (typeof sc.durationMs === 'number' ? ' · ' + fmtMs(sc.durationMs) : '');
-                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
+                        return '<button type="button" class="failure-nav-item' + (active ? ' selected' : '') + '" role="option" tabindex="' + (active ? '0' : '-1') + '" aria-selected="' + (active ? 'true' : 'false') + '" data-row-key="' + esc(sc.id) + '" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
                             '<span class="failure-nav-badge" aria-hidden="true">' + statusSymbol(sc.status) + '</span>' +
                             '<span class="failure-nav-body">' +
                                 '<div class="failure-nav-title">' +

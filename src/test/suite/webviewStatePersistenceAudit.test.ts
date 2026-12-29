@@ -424,4 +424,62 @@ suite('Webview State Persistence Across Navigation Audit Suite', () => {
             symbolCache.dispose();
         }
     });
+
+    test('Persists Inspector collapsedSections and space-separated Dashboard anti-pattern filter titles safely', () => {
+        const sig = computeWorkspaceStateSignature(['file:///workspace/demo']);
+
+        // Inspector collapsedSections persists and sanitizes invalid types
+        const built = buildPersistedInspectorViewState(
+            sig,
+            { tab: 'overview', showOutput: false },
+            {
+                ...createDefaultInspectorUiState(),
+                collapsedSections: { map: true, failed: false, features: true, perf: false }
+            }
+        );
+        const restored = parsePersistedInspectorViewState(built, sig);
+        assert.ok(restored);
+        assert.deepStrictEqual(restored?.uiPreferences.collapsedSections, {
+            map: true,
+            failed: false,
+            features: true,
+            perf: false
+        });
+
+        // Message validator accepts valid collapsedSections booleans and ignores invalid entries
+        const { validateInspectorMessage } = require('../../executionInspector/webview/messageValidation');
+        const validSync = validateInspectorMessage({
+            protocolVersion: 1,
+            type: 'syncUiState',
+            uiState: { collapsedSections: { map: true, perf: true, extra: true } }
+        });
+        assert.ok(validSync && validSync.type === 'syncUiState');
+        assert.deepStrictEqual(validSync.uiState.collapsedSections, { map: true, perf: true });
+
+        // Dashboard space-separated anti-pattern titles survive messaging and state persistence while rejecting hostile input
+        const { validateHealthDashboardMessage } = require('../../webview/healthDashboardMessaging');
+        const { buildPersistedHealthDashboardViewState, parsePersistedHealthDashboardViewState } = require('../../webview/statePersistence');
+        const validDashMsg = validateHealthDashboardMessage({
+            command: 'saveViewState',
+            expandedPanels: ['scenarios'],
+            activeFilterType: 'Undefined Steps'
+        }, { validateUri: () => undefined });
+        assert.ok(validDashMsg && validDashMsg.command === 'saveViewState');
+        assert.strictEqual(validDashMsg.activeFilterType, 'Undefined Steps');
+
+        const persistedDash = buildPersistedHealthDashboardViewState(
+            sig,
+            ['scenarios'],
+            'Excessive Tags on Feature'
+        );
+        const parsedDash = parsePersistedHealthDashboardViewState(persistedDash, sig);
+        assert.strictEqual(parsedDash?.activeFilterType, 'Excessive Tags on Feature');
+
+        const hostileDashMsg = validateHealthDashboardMessage({
+            command: 'saveViewState',
+            expandedPanels: [],
+            activeFilterType: '<script>alert(1)</script>'
+        }, { validateUri: () => undefined });
+        assert.strictEqual(hostileDashMsg, undefined, 'Hostile Dashboard filter payload must be rejected');
+    });
 });

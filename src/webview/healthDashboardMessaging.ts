@@ -46,6 +46,7 @@ const OPEN_FILE_KEYS = new Set(['protocolVersion', 'command', 'uri', 'line']);
 const AUTO_FIX_KEYS = new Set(['protocolVersion', 'command', 'ruleId', 'uri', 'line']);
 const SAVE_VIEW_STATE_KEYS = new Set(['protocolVersion', 'command', 'expandedPanels', 'activeFilterType']);
 const SAFE_DASHBOARD_STATE_TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_DASHBOARD_FILTER_TYPE_RE = /^[a-zA-Z0-9_-](?:[a-zA-Z0-9 _-]{0,62}[a-zA-Z0-9_-])?$/;
 const MAX_DASHBOARD_STATE_PANELS = 20;
 
 /**
@@ -157,7 +158,7 @@ export function validateHealthDashboardMessage(
                 return undefined;
             }
             const activeFilterType = raw.activeFilterType.trim();
-            if (activeFilterType.length > 0 && !SAFE_DASHBOARD_STATE_TOKEN_RE.test(activeFilterType)) {
+            if (activeFilterType.length > 0 && !SAFE_DASHBOARD_FILTER_TYPE_RE.test(activeFilterType)) {
                 return undefined;
             }
             return protocolVersion

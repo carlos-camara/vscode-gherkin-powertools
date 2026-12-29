@@ -375,7 +375,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
             }
         );
         activeBootstrapRef = bootstrap;
-        const indexingFeedback = new IndexingFeedbackController(bootstrap);
+        const indexingFeedback = new IndexingFeedbackController(bootstrap, { workspaceGraph });
         if (!lifecycle.register(bootstrap, indexingFeedback)) {
             return;
         }
@@ -421,7 +421,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 return explainCompletionRanking(symbolCache, rankingService, completionContextCache);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.diagnoseWorkspace', () => {
-                return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap);
+                return showDiagnosticsReport(context, symbolCache, featureCache, configService, bootstrap, undefined, workspaceGraph);
             }),
             vscode.commands.registerCommand('gherkinPowerTools.showIndexingStatus', () => {
                 return indexingFeedback.showStatusQuickPick();

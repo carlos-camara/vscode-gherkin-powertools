@@ -22,6 +22,9 @@ import {
     formatPytestBddReadinessSummary,
     probePytestBddRuntimeReadiness
 } from './frameworks/pytestBddReadiness';
+import { detectPytestBddStatically } from './frameworks/pytestBddDetection';
+import type { WorkspaceGraphRebuildStatus } from './graph';
+import { ResourceIdentity } from './utils/resourceIdentity';
 import { logger } from './logger';
 import pkg from '../package.json';
 
@@ -48,6 +51,7 @@ interface DiagnosticReport {
     projectConfigHasError?: boolean;
     nativeBehaveConfigStatus?: string;
     pytestBddReadiness?: PytestBddReadinessReport;
+    workspaceGraphStatus?: WorkspaceGraphRebuildStatus;
     bootstrapCapabilities: CapabilityStatus[];
     warnings: string[];
     recommendations: string[];
@@ -84,7 +88,8 @@ export class DiagnosticEngine {
         symbolCache?: SymbolCache,
         _featureCache?: FeatureCache,
         configService?: ConfigurationService,
-        bootstrap?: DeferredBootstrap
+        bootstrap?: DeferredBootstrap,
+        workspaceGraph?: { getRebuildStatus(): WorkspaceGraphRebuildStatus }
     ): Promise<DiagnosticReport> {
         const ext = vscode.extensions.getExtension('carloscamara.vscode-gherkin-powertools');
         const extensionVersion = ext?.packageJSON?.version || (pkg as { version?: string }).version || 'unknown';
@@ -251,7 +256,54 @@ export class DiagnosticEngine {
             recommendations.push('Ensure your Gherkin feature files end with .feature extension.');
         }
 
-        if (stepFilesCount === 0 && workspaceFolderCount > 0) {
+        const effectiveFramework = (config as { framework?: string }).framework;
+        let pytestBddStaticallyDetected = effectiveFramework === 'pytest-bdd';
+        if (!pytestBddStaticallyDetected && (!effectiveFramework || effectiveFramework === 'auto') && mainFolder && mainFolder.scheme === 'file') {
+            try {
+                const candidateUris = await vscode.workspace.findFiles(
+                    new vscode.RelativePattern(mainFolder, '{pyproject.toml,pytest.ini,setup.cfg,tox.ini,requirements*.txt,**/*.py,**/*.feature}'),
+                    '{**/node_modules/**,**/.venv/**,**/venv/**,**/env/**,**/.git/**}',
+                    220
+                );
+                const relCandidates = candidateUris
+                    .map(u => path.relative(mainFolder.fsPath, u.fsPath).replace(/\\/g, '/'))
+                    .filter(rel => rel.length > 0 && !rel.startsWith('..'));
+                const staticDetection = await detectPytestBddStatically({
+                    workspaceRootCanonicalUri: ResourceIdentity.getCanonicalUriString(mainFolder),
+                    workspaceRootPath: mainFolder.fsPath,
+                    fileScheme: mainFolder.scheme,
+                    candidateRelativePaths: relCandidates
+                });
+                if (staticDetection?.detected) {
+                    pytestBddStaticallyDetected = true;
+                }
+            } catch {
+                // Static detection is best-effort for diagnostics
+            }
+        }
+
+        let nativeBehaveConfigStatus = 'None detected';
+        let hasNativeBehaveConfig = false;
+        if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
+            const nativeOutcome = await loadBehaveProjectConfigWithStatusAsync(workspaceFolders[0].uri.fsPath);
+            if (nativeOutcome.status === 'ok') {
+                hasNativeBehaveConfig = true;
+                const nativeCfg = nativeOutcome.config;
+                const baseName = path.basename(nativeCfg.sourceFile);
+                const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
+                nativeBehaveConfigStatus = `${baseName}${pathsSummary}`;
+            } else if (nativeOutcome.status === 'error') {
+                hasNativeBehaveConfig = true;
+                const baseName = path.basename(nativeOutcome.error.filePath);
+                nativeBehaveConfigStatus = `${baseName} (Unreadable: ${nativeOutcome.error.code})`;
+                warnings.push(`Native Behave config ${baseName} could not be read (${nativeOutcome.error.code}).`);
+                recommendations.push(`Check ${nativeOutcome.error.category === 'permission' ? 'file permissions' : 'filesystem availability'} for ${baseName}.`);
+            }
+        }
+
+        const suppressBehaveStepGlobWarning = effectiveFramework === 'pytest-bdd'
+            || (pytestBddStaticallyDetected && !hasNativeBehaveConfig);
+        if (stepFilesCount === 0 && workspaceFolderCount > 0 && !suppressBehaveStepGlobWarning) {
             warnings.push('No Python step definition files (.py) were discovered using current stepGlobs.');
             recommendations.push('Check if your step files live in custom directories and update "gherkinPowerTools.behave.stepGlobs".');
         }
@@ -296,25 +348,21 @@ export class DiagnosticEngine {
 
         const bootstrapCapabilities = bootstrap ? bootstrap.getDiagnostics() : [];
 
-        let nativeBehaveConfigStatus = 'None detected';
-        if (workspaceFolders.length > 0 && workspaceFolders[0].uri.scheme === 'file') {
-            const nativeOutcome = await loadBehaveProjectConfigWithStatusAsync(workspaceFolders[0].uri.fsPath);
-            if (nativeOutcome.status === 'ok') {
-                const nativeCfg = nativeOutcome.config;
-                const baseName = path.basename(nativeCfg.sourceFile);
-                const pathsSummary = nativeCfg.paths.length > 0 ? ` (paths: ${nativeCfg.paths.join(', ')})` : '';
-                nativeBehaveConfigStatus = `${baseName}${pathsSummary}`;
-            } else if (nativeOutcome.status === 'error') {
-                const baseName = path.basename(nativeOutcome.error.filePath);
-                nativeBehaveConfigStatus = `${baseName} (Unreadable: ${nativeOutcome.error.code})`;
-                warnings.push(`Native Behave config ${baseName} could not be read (${nativeOutcome.error.code}).`);
-                recommendations.push(`Check ${nativeOutcome.error.category === 'permission' ? 'file permissions' : 'filesystem availability'} for ${baseName}.`);
+        let workspaceGraphStatus: WorkspaceGraphRebuildStatus | undefined;
+        if (workspaceGraph) {
+            try {
+                workspaceGraphStatus = workspaceGraph.getRebuildStatus();
+                if (workspaceGraphStatus.isStale) {
+                    warnings.push(`Workspace graph is stale (preserving generation ${workspaceGraphStatus.currentVersion}): ${workspaceGraphStatus.lastError || 'most recent rebuild failed'}.`);
+                    recommendations.push('Open "Gherkin PowerTools: Show Indexing Status" to retry rebuilding the workspace graph or inspect Extension Output Logs.');
+                }
+            } catch {
+                workspaceGraphStatus = undefined;
             }
         }
 
         let pytestBddReadiness: PytestBddReadinessReport | undefined;
-        const effectiveFramework = (config as { framework?: string }).framework;
-        if (mainFolder && effectiveFramework === 'pytest-bdd') {
+        if (mainFolder && (effectiveFramework === 'pytest-bdd' || pytestBddStaticallyDetected)) {
             pytestBddReadiness = await probePytestBddRuntimeReadiness(mainFolder, {
                 workspaceFolder: workspaceFolders[0],
                 configService,
@@ -349,6 +397,7 @@ export class DiagnosticEngine {
             projectConfigHasError: projectConfigErrorCategory !== 'ok' && projectConfigErrorCategory !== 'not_found',
             nativeBehaveConfigStatus,
             ...(pytestBddReadiness ? { pytestBddReadiness } : {}),
+            ...(workspaceGraphStatus ? { workspaceGraphStatus } : {}),
             bootstrapCapabilities,
             warnings,
             recommendations,
@@ -375,6 +424,14 @@ export class DiagnosticEngine {
         lines.push(`Indexed Definitions     : ${report.indexedDefinitionsCount}`);
         if (report.unsupportedDefinitionsCount > 0) {
             lines.push(`Unsupported Matchers    : ${report.unsupportedDefinitionsCount} (${report.unsafeRegexDefinitionsCount} rejected for regex safety)`);
+        }
+        if (report.workspaceGraphStatus) {
+            const gState = report.workspaceGraphStatus.isRebuilding
+                ? 'Rebuilding'
+                : report.workspaceGraphStatus.isStale
+                    ? `Stale (preserving generation ${report.workspaceGraphStatus.currentVersion})`
+                    : `Healthy (generation ${report.workspaceGraphStatus.currentVersion})`;
+            lines.push(`Workspace Graph Status  : ${gState}`);
         }
         lines.push(`Configured stepGlobs    : ${JSON.stringify(report.stepGlobs)}`);
         lines.push(`Configured ignoreGlobs  : ${JSON.stringify(report.ignoreGlobs)}`);
@@ -458,10 +515,11 @@ export async function showDiagnosticsReport(
     featureCache?: FeatureCache,
     configService?: ConfigurationService,
     bootstrap?: DeferredBootstrap,
-    options?: ShowDiagnosticsReportOptions
+    options?: ShowDiagnosticsReportOptions,
+    workspaceGraph?: { getRebuildStatus(): WorkspaceGraphRebuildStatus }
 ): Promise<string> {
     const engine = new DiagnosticEngine();
-    const report = await engine.collectDiagnostics(symbolCache, featureCache, configService, bootstrap);
+    const report = await engine.collectDiagnostics(symbolCache, featureCache, configService, bootstrap, workspaceGraph);
     const rawMarkdown = engine.generateReportMarkdown(report);
     const sanitizedMarkdown = redactReportText(rawMarkdown);
 

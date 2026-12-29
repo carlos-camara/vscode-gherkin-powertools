@@ -496,7 +496,10 @@ export async function probePytestBddRuntimeReadiness(
 
     // 4. Resolve project-scoped config & selected Python interpreter
     const workspaceFolder = options.workspaceFolder ?? vscode.workspace.getWorkspaceFolder(targetUri);
-    const effectiveConfig = options.effectiveConfig ?? options.configService?.getEffectivePytestConfig(targetUri);
+    const effectiveConfig = options.effectiveConfig
+        ?? (typeof options.configService?.getEffectivePytestConfig === 'function'
+            ? options.configService.getEffectivePytestConfig(targetUri)
+            : undefined);
     if (!options.explicitInterpreter && effectiveConfig?.invalidPythonInterpreterReason) {
         return Object.freeze({
             framework: 'pytest-bdd',

@@ -422,7 +422,7 @@ export function getTimelineViewScript(): string {
                   const bgBadge = st.isBackground
                       ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
                       : '';
-                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '">' +
+                  return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '" data-step-key="' + escAttr(st.id) + '" aria-current="' + (isSel ? 'step' : 'false') + '" tabindex="' + (isSel ? '0' : '-1') + '">' +
                       '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '"><span class="waterfall-step-text">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + '</span>' + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
                       '<div class="waterfall-track">' +
                           (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)

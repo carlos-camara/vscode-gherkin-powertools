@@ -43,6 +43,12 @@ export interface PersistedInspectorUiPreferences {
     readonly outlineStatusFilter: InspectorUiState['outlineStatusFilter'];
     readonly regressionsOnly: boolean;
     readonly outputScope: InspectorUiState['outputScope'];
+    readonly collapsedSections: Readonly<{
+        map: boolean;
+        failed: boolean;
+        features: boolean;
+        perf: boolean;
+    }>;
 }
 
 /**
@@ -118,7 +124,13 @@ export function buildPersistedInspectorViewState(
             timelineSort: VALID_TIMELINE_SORTS.has(uiState.timelineSort) ? uiState.timelineSort : defaults.timelineSort,
             outlineStatusFilter: VALID_MAP_FILTERS.has(uiState.outlineStatusFilter) ? uiState.outlineStatusFilter : defaults.outlineStatusFilter,
             regressionsOnly: Boolean(uiState.regressionsOnly),
-            outputScope: VALID_OUTPUT_SCOPES.has(uiState.outputScope) ? uiState.outputScope : defaults.outputScope
+            outputScope: VALID_OUTPUT_SCOPES.has(uiState.outputScope) ? uiState.outputScope : defaults.outputScope,
+            collapsedSections: Object.freeze({
+                map: Boolean(uiState.collapsedSections?.map),
+                failed: Boolean(uiState.collapsedSections?.failed),
+                features: Boolean(uiState.collapsedSections?.features),
+                perf: Boolean(uiState.collapsedSections?.perf)
+            })
         })
     });
 }
@@ -160,6 +172,8 @@ export function parsePersistedInspectorViewState(
     const pickEnum = <T extends string>(candidate: unknown, allowed: ReadonlySet<T>, fallback: T): T =>
         typeof candidate === 'string' && allowed.has(candidate as T) ? (candidate as T) : fallback;
 
+    const rawCollapsed = isPlainObject(rawPrefs.collapsedSections) ? rawPrefs.collapsedSections : {};
+
     return Object.freeze({
         version: INSPECTOR_PERSISTED_STATE_VERSION,
         workspaceSignature: expectedWorkspaceSignature,
@@ -176,7 +190,13 @@ export function parsePersistedInspectorViewState(
             timelineSort: pickEnum(rawPrefs.timelineSort, VALID_TIMELINE_SORTS, defaults.timelineSort),
             outlineStatusFilter: pickEnum(rawPrefs.outlineStatusFilter, VALID_MAP_FILTERS, defaults.outlineStatusFilter),
             regressionsOnly: typeof rawPrefs.regressionsOnly === 'boolean' ? rawPrefs.regressionsOnly : defaults.regressionsOnly,
-            outputScope: pickEnum(rawPrefs.outputScope, VALID_OUTPUT_SCOPES, defaults.outputScope)
+            outputScope: pickEnum(rawPrefs.outputScope, VALID_OUTPUT_SCOPES, defaults.outputScope),
+            collapsedSections: Object.freeze({
+                map: typeof rawCollapsed.map === 'boolean' ? rawCollapsed.map : false,
+                failed: typeof rawCollapsed.failed === 'boolean' ? rawCollapsed.failed : false,
+                features: typeof rawCollapsed.features === 'boolean' ? rawCollapsed.features : false,
+                perf: typeof rawCollapsed.perf === 'boolean' ? rawCollapsed.perf : false
+            })
         })
     });
 }
@@ -262,6 +282,7 @@ export const HEALTH_DASHBOARD_PERSISTED_STATE_KEY = 'gherkinPowerTools.healthDas
 export const HEALTH_DASHBOARD_PERSISTED_STATE_VERSION = 1 as const;
 const MAX_DASHBOARD_EXPANDED_PANELS = 20;
 const SAFE_DASHBOARD_VIEW_TOKEN_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_DASHBOARD_FILTER_TYPE_RE = /^[a-zA-Z0-9_-](?:[a-zA-Z0-9 _-]{0,62}[a-zA-Z0-9_-])?$/;
 
 /**
  * Strictly allowlisted, privacy-safe Project Health Dashboard view state
@@ -302,7 +323,7 @@ function sanitizeDashboardFilterType(raw: unknown): string {
         return '';
     }
     const trimmed = raw.trim();
-    return trimmed.length > 0 && SAFE_DASHBOARD_VIEW_TOKEN_RE.test(trimmed) ? trimmed : '';
+    return trimmed.length > 0 && SAFE_DASHBOARD_FILTER_TYPE_RE.test(trimmed) ? trimmed : '';
 }
 
 export function buildPersistedHealthDashboardViewState(

@@ -737,6 +737,12 @@ export interface InspectorUiState {
     regressionsOnly: boolean;
     outputScope: 'run' | 'scenario';
     outputSearch: string;
+    collapsedSections?: {
+        map?: boolean;
+        failed?: boolean;
+        features?: boolean;
+        perf?: boolean;
+    };
 }
 
 export function createDefaultInspectorUiState(): InspectorUiState {
@@ -759,7 +765,13 @@ export function createDefaultInspectorUiState(): InspectorUiState {
         failureClusterId: 'all',
         regressionsOnly: false,
         outputScope: 'run',
-        outputSearch: ''
+        outputSearch: '',
+        collapsedSections: {
+            map: false,
+            failed: false,
+            features: false,
+            perf: false
+        }
     };
 }
 
