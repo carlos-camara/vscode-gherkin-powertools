@@ -561,6 +561,7 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
             };
         }
         const normalizer = new BehaveEventNormalizer(context.runId, context.workspaceFolder?.uri);
+        const MAX_CAPTURED_OUTPUT_CHARS = 32 * 1024;
         let capturedOutput = '';
         let executionEventsEmitted = 0;
 
@@ -570,7 +571,12 @@ export class BehaveExecutionAdapter implements ExecutionAdapter {
                 context.targetLine,
                 context.configService,
                 (text) => {
-                    capturedOutput += text;
+                    if (text) {
+                        capturedOutput += text;
+                        if (capturedOutput.length > MAX_CAPTURED_OUTPUT_CHARS) {
+                            capturedOutput = capturedOutput.slice(-MAX_CAPTURED_OUTPUT_CHARS);
+                        }
+                    }
                     context.onOutput(text);
                 },
                 context.token,

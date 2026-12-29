@@ -127,6 +127,7 @@ export class GherkinTestController {
     private eventBusDisposable?: vscode.Disposable;
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private fileParseGeneration = new Map<string, number>();
+    private nextFileParseGeneration = 1;
     private testItemFrameworkMetaById = new Map<string, TestItemFrameworkMetadata>();
     private pytestBddCollectionReportsByRoot = new Map<string, PytestBddCollectionReport>();
     private stalePytestBddRoots = new Set<string>();
@@ -284,8 +285,11 @@ export class GherkinTestController {
                 void this.discoverAllFilesInWorkspace();
             } else if (e.type === 'pytestBddScopeInvalidated') {
                 const invalidatedRoot = canonicalizeResourceUri(e.projectRootCanonicalUri);
+                const hadCachedCollection = this.pytestBddCollectionReportsByRoot.has(invalidatedRoot);
                 this.stalePytestBddRoots.add(invalidatedRoot);
                 this.pytestBddCollectionReportsByRoot.delete(invalidatedRoot);
+
+                let hasPytestItemsUnderRoot = hadCachedCollection;
                 const toRefresh: vscode.TestItem[] = [];
                 this.controller.items.forEach(item => {
                     if (
@@ -293,10 +297,28 @@ export class GherkinTestController {
                         ResourceIdentity.isUriUnderRoot(item.uri, e.projectRootCanonicalUri)
                     ) {
                         toRefresh.push(item);
+                        if (!hasPytestItemsUnderRoot) {
+                            const meta = this.testItemFrameworkMetaById.get(item.id);
+                            if (meta && meta.frameworkId !== 'behave') {
+                                hasPytestItemsUnderRoot = true;
+                            }
+                        }
                     }
                 });
-                for (const item of toRefresh) {
-                    void this.parseTestsInFileContents(item);
+                const isStructuralPytestChange =
+                    e.reason === 'config_changed' ||
+                    e.reason === 'conftest_created' ||
+                    e.reason === 'conftest_changed' ||
+                    e.reason === 'conftest_deleted' ||
+                    e.reason === 'conftest_renamed';
+                const explicitlyConfiguredPytest = Boolean(
+                    e.folder &&
+                    this.configService.getEffectivePytestConfig(e.folder.uri).configuredFramework === 'pytest-bdd'
+                );
+                if (hasPytestItemsUnderRoot || isStructuralPytestChange || explicitlyConfiguredPytest) {
+                    for (const item of toRefresh) {
+                        void this.parseTestsInFileContents(item);
+                    }
                 }
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
@@ -332,7 +354,7 @@ export class GherkinTestController {
         }
     }
     private bumpFileParseGeneration(canonicalId: string): number {
-        const next = (this.fileParseGeneration.get(canonicalId) ?? 0) + 1;
+        const next = this.nextFileParseGeneration++;
         this.fileParseGeneration.set(canonicalId, next);
         return next;
     }
@@ -346,7 +368,7 @@ export class GherkinTestController {
             return;
         }
         const canonicalId = getCanonicalId(uri);
-        this.bumpFileParseGeneration(canonicalId);
+        this.fileParseGeneration.delete(canonicalId);
         const timer = this.debounceTimers.get(canonicalId);
         if (timer) {
             clearTimeout(timer);
@@ -384,10 +406,10 @@ export class GherkinTestController {
                 }
             }
         }
-        this.bumpFileParseGeneration(canonicalRoot);
+        this.fileParseGeneration.delete(canonicalRoot);
         for (const key of Array.from(this.fileParseGeneration.keys())) {
             if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
-                this.bumpFileParseGeneration(key);
+                this.fileParseGeneration.delete(key);
             }
         }
         const idsToDelete: string[] = [];
@@ -397,7 +419,7 @@ export class GherkinTestController {
             }
         });
         for (const id of idsToDelete) {
-            this.bumpFileParseGeneration(id);
+            this.fileParseGeneration.delete(id);
             this.controller.items.delete(id);
             this.clearExampleMetadataForFile(id);
             this.clearFrameworkMetadataForFile(id);
@@ -564,7 +586,18 @@ export class GherkinTestController {
         const zeroLine = Math.max(0, oneBasedLine - 1);
         const canonical = getCanonicalId(uri);
 
-        if (!this.stepDurationsByUri.has(canonical)) {
+        const MAX_STEP_DURATION_URIS = 200;
+        const existingMap = this.stepDurationsByUri.get(canonical);
+        if (existingMap) {
+            // Refresh LRU order
+            this.stepDurationsByUri.delete(canonical);
+            this.stepDurationsByUri.set(canonical, existingMap);
+        } else {
+            while (this.stepDurationsByUri.size >= MAX_STEP_DURATION_URIS) {
+                const oldestKey = this.stepDurationsByUri.keys().next().value;
+                if (oldestKey === undefined) { break; }
+                this.stepDurationsByUri.delete(oldestKey);
+            }
             this.stepDurationsByUri.set(canonical, new Map());
         }
 
@@ -2700,12 +2733,14 @@ export class GherkinTestController {
                         timestamp: Date.now()
                     });
 
-                    for (const desc of enqueuedDescriptors) {
-                        store.applyEvent({
-                            type: 'scenario_enqueued',
-                            runId,
-                            scenario: desc
-                        });
+                    if (enqueuedDescriptors.length > 0) {
+                        store.applyEventBatch(
+                            enqueuedDescriptors.map(desc => ({
+                                type: 'scenario_enqueued' as const,
+                                runId,
+                                scenario: desc
+                            }))
+                        );
                     }
 
                     const autoOpen = vscode.workspace

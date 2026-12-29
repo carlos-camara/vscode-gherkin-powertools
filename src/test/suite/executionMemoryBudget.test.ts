@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
+import { PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
 import { computeExecutionCounts } from '../../executionInspector/models';
 import { buildInspectorSnapshot } from '../../executionInspector/webview/viewModels';
 import { getExecutionInspectorHtml } from '../../executionInspector/webview/htmlTemplate';
@@ -444,6 +445,102 @@ suite('Global Execution Memory Budget Test Suite', () => {
             assert.strictEqual(store.getAllRuns().length, beforeCount);
             assert.strictEqual(store.getRun('hist-1'), undefined);
         } finally {
+            store.dispose();
+        }
+    });
+
+    test('Late diagnostic errors are redacted, bounded under maxErrorTextChars, and normalizer retention accounts for finalizedOutcomes', () => {
+        const store = new ExecutionResultStore({
+            maxCompletedRuns: 5,
+            maxErrorTextChars: 512,
+            maxTotalRetainedBytes: 16_000,
+            maxTotalRetainedRecords: 200
+        });
+        const normalizer = new PytestBddEventNormalizer({ runId: 'norm-ret-1' });
+        try {
+            startRun(store, 'late-cap-1', 'Late Cap Run', 1000);
+            addScenario(store, 'late-cap-1', 'late-cap-1#sc:1', 'Scenario 1', 1010);
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'late-cap-1',
+                scenarioId: 'late-cap-1#sc:1',
+                status: 'cancelled',
+                endTime: 1020
+            });
+            store.applyEvent({ type: 'run_cancelled', runId: 'late-cap-1', timestamp: 1030 });
+
+            // Send huge late error with secret sentinel after terminal run
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'late-cap-1',
+                scenarioId: 'late-cap-1#sc:1',
+                status: 'errored',
+                endTime: 1040,
+                error: {
+                    message: 'Authorization: Bearer SuperSecretLateToken999 ' + 'X'.repeat(50_000),
+                    stackTrace: 'T'.repeat(50_000)
+                }
+            });
+
+            const run = store.getRun('late-cap-1')!;
+            assert.ok(run.lateDiagnostics && run.lateDiagnostics.length === 1);
+            const lateErr = run.lateDiagnostics[0].error!;
+            assert.ok(lateErr, 'Expected late diagnostic error to be retained');
+            assert.strictEqual(lateErr.truncated, true, 'Oversized late diagnostic error must be visibly truncated');
+            assert.ok(lateErr.message.length <= 600, `Late error message exceeded cap: ${lateErr.message.length}`);
+            assert.strictEqual(lateErr.message.includes('SuperSecretLateToken999'), false, 'Late error must be redacted');
+            const budget = store.getMemoryBudgetSnapshot();
+            assert.ok(budget.retainedBytes <= budget.maxTotalRetainedBytes, `Retained bytes (${budget.retainedBytes}) must stay within budget (${budget.maxTotalRetainedBytes})`);
+
+            // PytestBddEventNormalizer.getRetentionMetrics must account for finalizedOutcomes error payload bytes
+            const hugeFailStack = 'Traceback line\n'.repeat(400);
+            normalizer.feedChunk(
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 1,
+                    ts: 1,
+                    event: 'session_start',
+                    data: {}
+                }) + '\n' +
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 2,
+                    ts: 2,
+                    event: 'phase_report',
+                    data: {
+                        nodeid: 'tests/test_big.py::test_fail',
+                        when: 'call',
+                        outcome: 'failed',
+                        durationSec: 0.01,
+                        isBdd: true,
+                        error: {
+                            message: 'AssertionError: failed',
+                            traceback: hugeFailStack
+                        }
+                    }
+                }) + '\n' +
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 3,
+                    ts: 3,
+                    event: 'phase_report',
+                    data: {
+                        nodeid: 'tests/test_big.py::test_fail',
+                        when: 'teardown',
+                        outcome: 'passed',
+                        durationSec: 0.001,
+                        isBdd: true
+                    }
+                }) + '\n'
+            );
+            const metrics = normalizer.getRetentionMetrics();
+            assert.strictEqual(metrics.finalizedTrackers, 1);
+            assert.ok(
+                metrics.estimatedActiveBytes > hugeFailStack.length,
+                `Expected finalizedOutcomes bytes to be reflected in estimatedActiveBytes, got ${metrics.estimatedActiveBytes}`
+            );
+        } finally {
+            normalizer.dispose();
             store.dispose();
         }
     });

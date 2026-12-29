@@ -656,7 +656,14 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 if (q) {
                     const rowVals = Array.isArray(row.values) ? row.values.join(' ') : '';
-                    const hay = (block.groupName + ' ' + row.status + ' ' + (row.line ? 'L' + row.line : '') + ' ' + rowVals).toLowerCase();
+                    const hay = (
+                        block.groupName + ' ' +
+                        row.status + ' ' +
+                        (row.line ? 'L' + row.line : '') + ' ' +
+                        rowVals + ' ' +
+                        (row.customParameterId || '') + ' ' +
+                        (row.bindingName || '')
+                    ).toLowerCase();
                     if (!hay.includes(q)) { continue; }
                 }
                 entries.push({

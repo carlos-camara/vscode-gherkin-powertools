@@ -76,6 +76,7 @@ export interface FileLifecycleDependencies {
         removeWorkspaceFolder(folderUri: vscode.Uri): void;
     };
     readonly pytestBddDiscovery?: {
+        cancelPendingUnderRoot?(rootUri: vscode.Uri): void;
         handleFilesRenamed(files: ReadonlyArray<{ readonly oldUri: vscode.Uri; readonly newUri: vscode.Uri }>): Promise<unknown>;
         handleFilesDeleted(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
         handleFilesCreated(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
@@ -130,6 +131,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of [...oldRoots, ...newRoots]) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
                 this.deps.completionContextCache.removeWorkspaceFolder(uri);
             }
@@ -191,6 +193,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of batch) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
                 this.deps.completionContextCache.removeWorkspaceFolder(uri);
                 this.deps.linter.clearUnderRoot(uri);
@@ -233,6 +236,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             for (const uri of batch) {
                 this.deps.discoveryService.cancelPendingUnderRoot(uri);
                 this.deps.featureDiscoveryService.cancelPendingUnderRoot(uri);
+                this.deps.pytestBddDiscovery?.cancelPendingUnderRoot?.(uri);
                 this.deps.astRepository.invalidateUnderRoot(uri);
             }
 

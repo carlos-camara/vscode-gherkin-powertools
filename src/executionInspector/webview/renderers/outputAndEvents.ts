@@ -85,7 +85,7 @@ export function getOutputAndEventsScript(): string {
                 '<div style="display:flex;align-items:center;gap:6px;">' +
                     matchInfo +
                     '<input class="search-input" style="min-width:140px;max-width:210px;padding:3px 8px;" type="search" placeholder="Filter output..." value="' + esc(ui.outputSearch) + '" data-action="output-search" aria-label="Filter execution output"/>' +
-                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-text="' + esc(rawText) + '">Copy</button>' +
+                    '<button class="btn compact" type="button" data-action="copy-text" data-label="Execution output" data-copy-source="execution-output">Copy</button>' +
                     '<button class="btn compact" type="button" data-action="open-native-output" title="Open native VS Code Test Results output panel">VS Code Output</button>' +
                     '<button class="btn compact" type="button" data-action="toggle-output">Close</button>' +
                 '</div>' +
@@ -353,10 +353,6 @@ export function getOutputAndEventsScript(): string {
             if (wasAtBottom) {
                 pre.scrollTop = pre.scrollHeight;
             }
-            const copyBtn = outputSlot.querySelector('[data-action="copy-text"][data-label="Execution output"]');
-            if (copyBtn) {
-                copyBtn.setAttribute('data-text', ui.outputScope === 'scenario' ? (selectedScenario.output || '') : (run.output || ''));
-            }
             lastOutputHtml = null;
             return;
         }
@@ -618,7 +614,7 @@ export function getOutputAndEventsScript(): string {
                 ui.timelineSearch = '';
                 ui.timelineStatusFilter = 'all';
                 ui.timelineSort = 'order';
-                render();
+                render({ onlySlot: 'main' });
                 break;
             }
             case 'select-tab': {
@@ -1109,7 +1105,15 @@ export function getOutputAndEventsScript(): string {
                 break;
             }
             case 'copy-text': {
-                const text = target.getAttribute('data-text') || '';
+                let text = target.getAttribute('data-text') || '';
+                if (target.getAttribute('data-copy-source') === 'execution-output' && run) {
+                    const selectedScenario = ui.outputScope === 'scenario'
+                        ? getSelectedScenario(run, snapshot.selection.tab === 'failures')
+                        : null;
+                    text = (ui.outputScope === 'scenario' && selectedScenario)
+                        ? (selectedScenario.output || '')
+                        : (run.output || '');
+                }
                 const label = target.getAttribute('data-label') || 'Text';
                 flashCopiedButton(target);
                 postToHost({ type: 'copyText', text, label });
@@ -1457,9 +1461,15 @@ export function getOutputAndEventsScript(): string {
                         ? Math.min(failedList.length - 1, curIdx + 1)
                         : Math.max(0, curIdx - 1);
                     if (nextIdx !== curIdx) {
-                        snapshot.selection.scenarioId = failedList[nextIdx].id;
-                        postToHost({ type: 'selectScenario', scenarioId: failedList[nextIdx].id, tab: 'failures' });
-                        render();
+                        const nextId = failedList[nextIdx].id;
+                        snapshot.selection.scenarioId = nextId;
+                        postToHost({ type: 'selectScenario', scenarioId: nextId, tab: 'failures' });
+                        render({ onlySlot: 'main' });
+                        const appEl = document.getElementById('app');
+                        const nextEl = findElementByRowKey(appEl, nextId);
+                        if (nextEl && typeof nextEl.focus === 'function') {
+                            nextEl.focus({ preventScroll: false });
+                        }
                     }
                     return;
                 }

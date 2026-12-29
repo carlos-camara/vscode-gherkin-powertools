@@ -1771,10 +1771,31 @@ export class ExecutionResultStore implements vscode.Disposable {
         if (run.lateDiagnostics.length >= MAX_LATE_DIAGNOSTICS_PER_RUN) {
             return;
         }
-        run.lateDiagnostics.push(diagnostic);
+        const rawBoundedError = diagnostic.error
+            ? this.boundExecutionError(sanitizeExecutionError(diagnostic.error))
+            : undefined;
+        const boundedError = rawBoundedError
+            ? {
+                ...rawBoundedError,
+                message: redactCommandLogText(rawBoundedError.message),
+                ...(rawBoundedError.stackTrace !== undefined
+                    ? { stackTrace: redactCommandLogText(rawBoundedError.stackTrace) }
+                    : {})
+            }
+            : undefined;
+        const boundedReason = diagnostic.reason.length > 512
+            ? `${diagnostic.reason.slice(0, 512)}…`
+            : diagnostic.reason;
+        const safeDiagnostic: LateExecutionDiagnostic = {
+            ...diagnostic,
+            reason: boundedReason,
+            ...(boundedError ? { error: boundedError } : { error: undefined })
+        };
+        run.lateDiagnostics.push(safeDiagnostic);
         this.approxRetainedRecords += 1;
         this.approxLateDiagnosticRecords += 1;
-        this.approxRetainedBytes += 128 + diagnostic.reason.length * 2 + this.estimateErrorBytes(diagnostic.error);
+        this.approxRetainedBytes += 128 + safeDiagnostic.reason.length * 2 + this.estimateErrorBytes(safeDiagnostic.error);
+        this.enforceGlobalMemoryBudget(run.id);
     }
 
     private getOrCreateScenario(

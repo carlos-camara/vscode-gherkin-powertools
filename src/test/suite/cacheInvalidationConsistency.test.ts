@@ -6,6 +6,10 @@ import * as vscode from 'vscode';
 import { SymbolCache, FeatureCache } from '../../cache';
 import { astRepository } from '../../ast';
 import { EnvironmentIndexService } from '../../environmentIndex';
+import { PytestBddDiscoveryService } from '../../frameworks/pytestBddDiscovery';
+import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
+import { ResourceIdentity } from '../../utils/resourceIdentity';
+import { clearCaseSensitivityCache, probeFilesystemCaseSensitivity } from '../../utils/uriCanonicalizer';
 import { FeatureDiscoveryService } from '../../featureDiscovery';
 import { BehaveFileDiscoveryService } from '../../discovery';
 import { GherkinLinter } from '../../linter';
@@ -497,6 +501,74 @@ suite('Cache Invalidation & Index Consistency Test Suite', function () {
             linter.dispose();
             symCache.dispose();
             featCache.dispose();
+        }
+    });
+
+    test('pytest-bdd watcher ignores passive .py edits in uninitialized Behave workspaces, invalidateAll rejects in-flight cold builds, and case-sensitivity probes cache paths', async () => {
+        const bus = new WorkspaceEventBus();
+        const behaveRoot = path.join(tmpDir, 'behave-only-root');
+        fs.mkdirSync(path.join(behaveRoot, 'features', 'steps'), { recursive: true });
+        const stepFile = path.join(behaveRoot, 'features', 'steps', 'auth_steps.py');
+        fs.writeFileSync(stepFile, 'from behave import given\n@given("ok")\ndef step_ok(context):\n    pass\n', 'utf8');
+
+        const behaveFolder: vscode.WorkspaceFolder = {
+            uri: vscode.Uri.file(behaveRoot),
+            name: 'behave-only-root',
+            index: 0
+        };
+        const pytestDiscovery = new PytestBddDiscoveryService();
+        pytestDiscovery.eventBus = bus;
+        let invalidatedEvents = 0;
+        const sub = bus.onEventType('pytestBddScopeInvalidated', () => {
+            invalidatedEvents++;
+        });
+
+        const pytestEditor = new PytestBddEditorIntelligenceService(undefined, pytestDiscovery, bus);
+        try {
+            // Passive watcher edit to a Behave step file in an uninitialized workspace must NOT create state or emit pytestBddScopeInvalidated
+            const ev = await pytestDiscovery.handleFileUpsert(
+                vscode.Uri.file(stepFile),
+                'change',
+                [behaveFolder],
+                { fromWatcher: true }
+            );
+            assert.strictEqual(ev, undefined, 'Passive watcher .py edit in uninitialized Behave workspace must be ignored');
+            assert.strictEqual(invalidatedEvents, 0, 'Must not emit pytestBddScopeInvalidated for Behave-only .py edit');
+            assert.strictEqual(pytestDiscovery.getResourceCounts().projects, 0, 'Must not accumulate project state for Behave-only root');
+
+            // cancelPendingUnderRoot must cancel queued watcher debounce timers cleanly
+            const queuedTimer = setTimeout(() => {}, 400);
+            (pytestDiscovery as any).pendingEvents.set(ResourceIdentity.getCanonicalUriString(vscode.Uri.file(stepFile)), {
+                uri: vscode.Uri.file(stepFile),
+                folder: behaveFolder,
+                type: 'change',
+                timer: queuedTimer
+            });
+            assert.strictEqual(pytestDiscovery.getResourceCounts().pendingTimers, 1);
+            pytestDiscovery.cancelPendingUnderRoot(behaveFolder.uri);
+            assert.strictEqual(pytestDiscovery.getResourceCounts().pendingTimers, 0);
+
+            // invalidateAll() must bump generation for in-flight cold builds so stale builds never commit
+            const rootCanon = ResourceIdentity.getCanonicalUriString(behaveFolder.uri);
+            (pytestEditor as any).inFlightByRoot.set(rootCanon, Promise.resolve(undefined));
+            assert.strictEqual((pytestEditor as any).generationByRoot.get(rootCanon), undefined);
+            pytestEditor.invalidateAll();
+            assert.strictEqual(
+                (pytestEditor as any).generationByRoot.get(rootCanon),
+                1,
+                'invalidateAll must bump generationByRoot for keys in inFlightByRoot'
+            );
+
+            // probeFilesystemCaseSensitivity caches repeated path queries cleanly
+            clearCaseSensitivityCache();
+            const firstProbe = probeFilesystemCaseSensitivity(stepFile);
+            const secondProbe = probeFilesystemCaseSensitivity(stepFile);
+            assert.strictEqual(secondProbe, firstProbe, 'Repeated case-sensitivity probe must return identical cached result');
+        } finally {
+            sub.dispose();
+            pytestEditor.dispose();
+            pytestDiscovery.dispose();
+            bus.dispose();
         }
     });
 });
