@@ -581,7 +581,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
         if (!entry) {
             entry = {
                 featureId: sc.featureId || key,
-                featureName: sc.featureName || 'Feature',
+                featureName: redactCommandLogText(sc.featureName || 'Feature'),
                 featureUri: sc.featureUri,
                 total: 0,
                 executed: 0,

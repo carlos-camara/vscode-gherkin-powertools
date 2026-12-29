@@ -24,6 +24,17 @@ import {
     getExecutableLeafScenarios,
     sanitizeDurationMs
 } from './statistics';
+import {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+} from '../../utils/secretRedaction';
+
+export {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+};
 
 /**
  * Shortens absolute or nested file paths inside an error line to their basename
@@ -201,18 +212,6 @@ export function redactSensitiveFailureText(text: string): string {
     }
     return result;
 }
-
-import {
-    extractSensitiveExampleValues,
-    isSensitiveExampleColumn,
-    redactSensitiveExampleValuesInText
-} from '../../utils/secretRedaction';
-
-export {
-    extractSensitiveExampleValues,
-    isSensitiveExampleColumn,
-    redactSensitiveExampleValuesInText
-};
 
 /**
  * Redacts an individual `Examples:` cell value based on both its column header
