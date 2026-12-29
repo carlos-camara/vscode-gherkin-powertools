@@ -338,7 +338,7 @@ export class SymbolCache {
                     for (const uriString of this.cache.keys()) {
                         const uri = vscode.Uri.parse(uriString);
                         const folder = vscode.workspace.getWorkspaceFolder(uri);
-                        if (folder && folder.uri.toString() === e.folder.uri.toString()) {
+                        if (folder && ResourceIdentity.areEqual(folder.uri, e.folder.uri)) {
                             urisToRemove.push(uri);
                         }
                     }
@@ -349,7 +349,7 @@ export class SymbolCache {
                     discoveryService.getStepFiles().then(files => {
                         const folderFiles = files.filter(f => {
                             const folder = vscode.workspace.getWorkspaceFolder(f);
-                            return folder && folder.uri.toString() === e.folder!.uri.toString();
+                            return Boolean(folder && ResourceIdentity.areEqual(folder.uri, e.folder!.uri));
                         });
                         Promise.all(folderFiles.map(f => this.updateFile(f))).catch(() => {
                             // ignore errors
@@ -1122,7 +1122,7 @@ export class FeatureCache {
                     for (const uriString of this.fileTagCounts.keys()) {
                         const uri = vscode.Uri.parse(uriString);
                         const folder = vscode.workspace.getWorkspaceFolder(uri);
-                        if (folder && folder.uri.toString() === e.folder.uri.toString()) {
+                        if (folder && ResourceIdentity.areEqual(folder.uri, e.folder.uri)) {
                             urisToRemove.push(uri);
                         }
                     }
@@ -1133,7 +1133,7 @@ export class FeatureCache {
                     featureDiscoveryService.getFeatureFiles().then(files => {
                         const folderFiles = files.filter(f => {
                             const folder = vscode.workspace.getWorkspaceFolder(f);
-                            return folder && folder.uri.toString() === e.folder!.uri.toString();
+                            return Boolean(folder && ResourceIdentity.areEqual(folder.uri, e.folder!.uri));
                         });
                         Promise.all(folderFiles.map(f => this.updateFile(f))).catch(() => {
                             // ignore errors

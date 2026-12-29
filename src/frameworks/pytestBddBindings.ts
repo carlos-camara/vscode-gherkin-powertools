@@ -3,7 +3,8 @@ import { TextSpan } from '../tokenizer';
 import { unescapePythonStringLiteral } from '../stepMatcher';
 import {
     CanonicalUriOptions,
-    canonicalizeResourceUri
+    canonicalizeResourceUri,
+    isResourceUriCaseSensitive
 } from '../utils/uriCanonicalizer';
 import {
     ExampleRowIdentity,
@@ -1166,7 +1167,8 @@ function resolveFeatureTargetPath(
     configBaseDir: string | undefined,
     moduleRelativePath: string,
     knownFeaturePaths: ReadonlySet<string>,
-    knownFeatureDirs: ReadonlySet<string>
+    knownFeatureDirs: ReadonlySet<string>,
+    toLookupKey: (p: string) => string = p => p
 ): ResolvedTargetPath {
     const rawPosix = rawFeaturePath.replace(/\\/g, '/').trim();
     const moduleDir = path.posix.dirname(normalizeProjectRelativePath(moduleRelativePath));
@@ -1202,10 +1204,10 @@ function resolveFeatureTargetPath(
         const primary = preferModuleFirst ? fromModule : fromRoot;
         const secondary = preferModuleFirst ? fromRoot : fromModule;
 
-        if (!primary.escaped && (knownFeaturePaths.has(primary.path) || knownFeatureDirs.has(primary.path))) {
+        if (!primary.escaped && (knownFeaturePaths.has(toLookupKey(primary.path)) || knownFeatureDirs.has(toLookupKey(primary.path)))) {
             return { ok: true, normalizedRelativePath: primary.path, baseDirSource: 'call_argument' };
         }
-        if (!secondary.escaped && (knownFeaturePaths.has(secondary.path) || knownFeatureDirs.has(secondary.path))) {
+        if (!secondary.escaped && (knownFeaturePaths.has(toLookupKey(secondary.path)) || knownFeatureDirs.has(toLookupKey(secondary.path)))) {
             return { ok: true, normalizedRelativePath: secondary.path, baseDirSource: 'call_argument' };
         }
         if (primary.escaped) {
@@ -1327,11 +1329,17 @@ export function buildPytestBddBindingGraph(input: PytestBddBindingGraphInput): P
         .filter(f => Boolean(f.canonicalUri && f.relativePath))
         .sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
+    const caseSensitive = isResourceUriCaseSensitive(projectRootCanonicalUri, uriOptions);
+    const toLookupKey = (p: string): string => (caseSensitive ? p : p.toLowerCase());
+
     const featureByRelativePath = new Map<string, NormalizedFeatureRecord>();
     const knownFeaturePaths = new Set<string>();
     for (const f of normalizedFeatures) {
-        featureByRelativePath.set(f.relativePath, f);
-        knownFeaturePaths.add(f.relativePath);
+        const lookupKey = toLookupKey(f.relativePath);
+        if (!featureByRelativePath.has(lookupKey)) {
+            featureByRelativePath.set(lookupKey, f);
+        }
+        knownFeaturePaths.add(lookupKey);
     }
     const knownFeatureDirs = buildKnownDirectorySet(Array.from(knownFeaturePaths));
 
@@ -1412,7 +1420,8 @@ export function buildPytestBddBindingGraph(input: PytestBddBindingGraphInput): P
                 configuredFeaturesBaseDir,
                 mod.relativePath,
                 knownFeaturePaths,
-                knownFeatureDirs
+                knownFeatureDirs,
+                toLookupKey
             );
 
             if (!resolvedPath.ok || resolvedPath.normalizedRelativePath === undefined) {
@@ -1430,7 +1439,7 @@ export function buildPytestBddBindingGraph(input: PytestBddBindingGraphInput): P
                 continue;
             }
 
-            const targetFeature = featureByRelativePath.get(resolvedPath.normalizedRelativePath);
+            const targetFeature = featureByRelativePath.get(toLookupKey(resolvedPath.normalizedRelativePath));
             if (!targetFeature) {
                 diagnostics.push(
                     Object.freeze({
@@ -1620,7 +1629,8 @@ export function buildPytestBddBindingGraph(input: PytestBddBindingGraphInput): P
                     configuredFeaturesBaseDir,
                     mod.relativePath,
                     knownFeaturePaths,
-                    knownFeatureDirs
+                    knownFeatureDirs,
+                    toLookupKey
                 );
 
                 if (!resolvedPath.ok || resolvedPath.normalizedRelativePath === undefined) {
@@ -1639,16 +1649,16 @@ export function buildPytestBddBindingGraph(input: PytestBddBindingGraphInput): P
                 }
 
                 const normalizedTarget = resolvedPath.normalizedRelativePath;
-                const exactFeature = featureByRelativePath.get(normalizedTarget);
+                const exactFeature = featureByRelativePath.get(toLookupKey(normalizedTarget));
                 let matchedFeatures: NormalizedFeatureRecord[];
                 let resolvedFromDirectory = false;
 
                 if (exactFeature) {
                     matchedFeatures = [exactFeature];
                 } else {
-                    const dirPrefix = normalizedTarget ? `${normalizedTarget}/` : '';
+                    const dirPrefix = normalizedTarget ? `${toLookupKey(normalizedTarget)}/` : '';
                     matchedFeatures = normalizedFeatures.filter(f =>
-                        dirPrefix ? f.relativePath.startsWith(dirPrefix) : true
+                        dirPrefix ? toLookupKey(f.relativePath).startsWith(dirPrefix) : true
                     );
                     resolvedFromDirectory = matchedFeatures.length > 0;
                 }

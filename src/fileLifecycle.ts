@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { logger } from './logger';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 
 const MAX_DIRECTORY_SCAN_FILES = 5000;
 const MAX_DIRECTORY_SCAN_DEPTH = 32;
@@ -80,6 +81,9 @@ export interface FileLifecycleDependencies {
         handleFilesCreated(files: ReadonlyArray<vscode.Uri>): Promise<unknown>;
         removeWorkspaceFolder(folderUri: vscode.Uri): void;
     };
+    readonly pytestBddEditor?: {
+        removeWorkspaceFolder(folderUri: vscode.Uri): void;
+    };
     readonly eventBus: WorkspaceEventBus;
 }
 
@@ -94,23 +98,6 @@ function isEnvironmentFileName(uri: vscode.Uri): boolean {
     const lastSlash = pathPart.lastIndexOf('/');
     const baseName = lastSlash >= 0 ? pathPart.slice(lastSlash + 1) : pathPart;
     return baseName === 'environment.py';
-}
-
-function resolveWorkspaceRootForUri(uri: vscode.Uri): vscode.Uri | undefined {
-    const direct = vscode.workspace.getWorkspaceFolder(uri);
-    if (direct) {
-        return direct.uri;
-    }
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0) {
-        return undefined;
-    }
-    for (const folder of folders) {
-        if (ResourceIdentity.isUriUnderRoot(uri, folder.uri)) {
-            return folder.uri;
-        }
-    }
-    return undefined;
 }
 
 /**
@@ -326,6 +313,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                 this.deps.antiPatternDiagnostics.clearUnderRoot(folderUri);
                 this.deps.executionStore?.removeWorkspaceFolder(folderUri);
                 this.deps.pytestBddDiscovery?.removeWorkspaceFolder(folderUri);
+                this.deps.pytestBddEditor?.removeWorkspaceFolder(folderUri);
             }
 
             await this.deps.workspaceGraph.removeSubtrees(batch, { stepDefinitionsChanged: stepsRemoved });

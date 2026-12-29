@@ -682,7 +682,11 @@ export class ExecutionInspectorController implements vscode.Disposable {
     }
 
     private handleSelectionOrVisibilityChange(): void {
-        if (this.disposed || !this.panel || this.suppressSelectionPush) {
+        if (this.disposed || this.suppressSelectionPush) {
+            return;
+        }
+        this.uiState.selectedStepId = this.store.getSelection().stepId;
+        if (!this.panel) {
             return;
         }
         this.retryScheduled = false;
@@ -884,6 +888,8 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        const activePanel = this.panel;
+        const isStillActive = (): boolean => !this.disposed && (!activePanel || this.panel === activePanel);
         const msg = validateInspectorMessage(raw);
         if (!msg) {
             return;
@@ -939,6 +945,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     const selectedRun = this.store.getSelectedRun();
                     const scenario = selectedRun?.scenarios.find(s => s.id === validScenarioId);
                     if (!scenario) {
+                        this.pushSelectionOrFullUpdate();
                         return; // Reject stale scenarioId without corrupting selection
                     }
                     if (validStepId !== undefined && !scenario.steps.some(st => st.id === validStepId)) {
@@ -953,6 +960,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     }
                 }
                 this.store.selectTab(msg.tab, validScenarioId, validStepId);
+                this.uiState.selectedStepId = this.store.getSelection().stepId;
                 this.persistCurrentViewState();
                 return;
             }
@@ -960,10 +968,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
             case 'selectScenario': {
                 const selectedRun = this.store.getSelectedRun();
                 if (!selectedRun) {
+                    this.pushSelectionOrFullUpdate();
                     return; // Reject stale scenario selection when no active/selected run exists
                 }
                 const scenario = selectedRun.scenarios.find(s => s.id === msg.scenarioId);
                 if (!scenario) {
+                    this.pushSelectionOrFullUpdate();
                     return; // Reject stale/unknown scenarioId without mutating tab or selection
                 }
                 const validStepId = msg.stepId !== undefined && scenario.steps.some(st => st.id === msg.stepId)
@@ -1003,10 +1013,12 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
             case 'openExecutionSettings': {
                 const selectedRun = this.store.getSelectedRun();
-                const isPytestRun = selectedRun?.framework?.toLowerCase().includes('pytest');
-                const query = isPytestRun
+                const fw = (selectedRun?.framework || '').toLowerCase();
+                const query = fw.includes('pytest')
                     ? '@ext:carloscamara.vscode-gherkin-powertools pytest.'
-                    : '@ext:carloscamara.vscode-gherkin-powertools behave.execution';
+                    : (!fw || fw.includes('behave')
+                        ? '@ext:carloscamara.vscode-gherkin-powertools behave.execution'
+                        : '@ext:carloscamara.vscode-gherkin-powertools');
                 await vscode.commands.executeCommand(
                     ALLOWED_INSPECTOR_HOST_COMMANDS.openExecutionSettings,
                     query
@@ -1048,7 +1060,7 @@ export class ExecutionInspectorController implements vscode.Disposable {
                     vscode.window.showInformationMessage('Source navigation is not supported for this framework.');
                     return;
                 }
-                await this.openSourceUri(msg.uri, msg.line);
+                await this.openSourceUri(msg.uri, msg.line, activePanel);
                 return;
             }
 
@@ -1065,16 +1077,22 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 }
                 const isTerminal = isTerminalRunStatus(run.status);
                 const staleOrDeleted = isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario);
+                if (!isStillActive()) {
+                    return;
+                }
                 let loc = step.implementationLocation;
                 if (!loc && !step.isHook && !staleOrDeleted) {
-                    loc = await this.resolveStepImplementation(step, scenario, isTerminal);
+                    loc = await this.resolveStepImplementation(step, scenario, isTerminal, run.framework);
+                    if (!isStillActive()) {
+                        return;
+                    }
                     if (loc) {
                         this.store.setStepImplementationLocation(run.id, scenario.id, step.id, loc);
                         this.pushUpdateImmediate();
                     }
                 }
                 if (loc) {
-                    await this.openSourceUri(loc.uri, loc.line);
+                    await this.openSourceUri(loc.uri, loc.line, activePanel);
                 } else if (staleOrDeleted) {
                     vscode.window.showInformationMessage('Source feature file changed or was deleted after this run; step implementation cannot be reconstructed from edited files.');
                 } else {
@@ -1094,7 +1112,13 @@ export class ExecutionInspectorController implements vscode.Disposable {
                 if (isTerminal && await this.isScenarioSourceStaleOrDeleted(run, scenario)) {
                     return; // Never reconstruct historical step locations from modified/deleted feature files
                 }
-                const resolved = await this.resolveStepImplementation(step, scenario, isTerminal);
+                if (!isStillActive()) {
+                    return;
+                }
+                const resolved = await this.resolveStepImplementation(step, scenario, isTerminal, run.framework);
+                if (!isStillActive()) {
+                    return;
+                }
                 if (resolved) {
                     this.store.setStepImplementationLocation(run.id, scenario.id, step.id, resolved);
                     this.pushUpdateImmediate();
@@ -1278,9 +1302,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
         return !probe.exists || probe.isStale;
     }
 
-    private async openSourceUri(rawUri: string, line?: number): Promise<void> {
+    private async openSourceUri(rawUri: string, line?: number, activePanel?: vscode.WebviewPanel): Promise<void> {
+        const isStillActive = (): boolean => !this.disposed && (!activePanel || this.panel === activePanel);
         const uri = isAllowedOpenFileUri(rawUri);
-        if (!uri) {
+        if (!uri || !isStillActive()) {
             return;
         }
 
@@ -1297,6 +1322,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
             ? selectedRun.sourceSnapshots[normalizeCanonicalComparisonUri(uri.toString())]
             : undefined;
         const probe = await probeNavigationTarget(uri, recordedSnapshot);
+        if (!isStillActive()) {
+            return;
+        }
         if (!probe.exists) {
             this.pushUpdateImmediate();
             const missingDetail = uri.scheme === 'file' && probe.errorKind === 'missing'
@@ -1313,6 +1341,9 @@ export class ExecutionInspectorController implements vscode.Disposable {
 
         try {
             const doc = await vscode.workspace.openTextDocument(uri);
+            if (!isStillActive()) {
+                return;
+            }
             const targetColumn = this.panel?.viewColumn === vscode.ViewColumn.One
                 ? vscode.ViewColumn.Beside
                 : vscode.ViewColumn.One;
@@ -1351,8 +1382,14 @@ export class ExecutionInspectorController implements vscode.Disposable {
     private async resolveStepImplementation(
         step: StepExecution,
         scenario: ScenarioExecution,
-        isTerminalRun: boolean = false
+        isTerminalRun: boolean = false,
+        runFramework?: string
     ): Promise<SourceLocationRef | undefined> {
+        const normalizedFramework = (runFramework || '').trim().toLowerCase();
+        // SymbolCache only indexes Behave step definitions; never cross-resolve non-Behave runs against it
+        if (normalizedFramework.length > 0 && !normalizedFramework.includes('behave')) {
+            return undefined;
+        }
         try {
             const semanticType = this.inferSemanticType(step.keyword);
             const matches = await this.symbolCache.getStepDefinitions(step.text, semanticType);

@@ -622,13 +622,34 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         });
     }
 
+    private clearFeatureAstCacheUnderRoot(uri: vscode.Uri): void {
+        const canonical = ResourceIdentity.getCanonicalUriString(uri);
+        this.featureAstCache.delete(canonical);
+        for (const key of Array.from(this.featureAstCache.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonical)) {
+                this.featureAstCache.delete(key);
+            }
+        }
+    }
+
     private invalidateRootsMatchingUri(uri: vscode.Uri): void {
-        const targetFs = path.resolve(uri.fsPath).toLowerCase();
+        const canonical = ResourceIdentity.getCanonicalUriString(uri);
         let invalidatedAny = false;
         for (const [rootCanonical, snap] of Array.from(this.snapshotsByRoot.entries())) {
-            const snapRootFs = path.resolve(snap.projectRootUri.fsPath).toLowerCase();
-            if (targetFs === snapRootFs || targetFs.startsWith(snapRootFs + path.sep)) {
+            if (
+                ResourceIdentity.isUriUnderRoot(uri, snap.projectRootUri) ||
+                ResourceIdentity.isUriUnderRoot(snap.projectRootUri, uri)
+            ) {
                 this.invalidateProject(rootCanonical);
+                invalidatedAny = true;
+            }
+        }
+        for (const inFlightRoot of Array.from(this.inFlightByRoot.keys())) {
+            if (
+                ResourceIdentity.isUriUnderRoot(canonical, inFlightRoot) ||
+                ResourceIdentity.isUriUnderRoot(inFlightRoot, canonical)
+            ) {
+                this.invalidateProject(inFlightRoot);
                 invalidatedAny = true;
             }
         }
@@ -639,6 +660,22 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 if (this.snapshotsByRoot.has(rootCanonical) || this.inFlightByRoot.has(rootCanonical)) {
                     this.invalidateProject(rootCanonical);
                 }
+            }
+        }
+    }
+
+    /**
+     * Evicts all cached snapshots, in-flight builds, generation counters, and
+     * feature AST entries belonging to a removed workspace folder (including
+     * any nested project roots discovered underneath it).
+     */
+    public removeWorkspaceFolder(folderUri: vscode.Uri): void {
+        const canonicalFolder = ResourceIdentity.getCanonicalUriString(folderUri);
+        this.clearFeatureAstCacheUnderRoot(folderUri);
+        this.invalidateRootsMatchingUri(folderUri);
+        for (const rootKey of Array.from(this.generationByRoot.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(rootKey, canonicalFolder)) {
+                this.generationByRoot.delete(rootKey);
             }
         }
     }
@@ -678,13 +715,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 }
             } else if (e.type === 'filesDeleted') {
                 for (const fileUri of e.files) {
-                    const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
-                    this.featureAstCache.delete(canonical);
+                    this.clearFeatureAstCacheUnderRoot(fileUri);
                     this.invalidateRootsMatchingUri(fileUri);
                 }
             } else if (e.type === 'filesRenamed') {
                 for (const pair of e.files) {
-                    this.featureAstCache.delete(ResourceIdentity.getCanonicalUriString(pair.oldUri));
+                    this.clearFeatureAstCacheUnderRoot(pair.oldUri);
                     this.invalidateRootsMatchingUri(pair.oldUri);
                     this.invalidateRootsMatchingUri(pair.newUri);
                 }
@@ -693,12 +729,11 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             } else if (e.type === 'textDocumentChanged') {
                 const doc = e.event.document;
                 const uri = doc.uri;
-                const isFeature = uri.fsPath.toLowerCase().endsWith('.feature');
+                const isFeature = (uri.path || uri.fsPath || '').toLowerCase().endsWith('.feature');
                 const isPy = isPythonResourceUri(uri);
                 if (!isPy && !isFeature) {
                     return;
                 }
-                const targetFs = path.resolve(uri.fsPath).toLowerCase();
                 if (isFeature) {
                     const canonical = ResourceIdentity.getCanonicalUriString(uri);
                     const newText = doc.getText();
@@ -707,8 +742,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     let matchedAnySnapshot = false;
 
                     for (const [rootCanonical, snap] of Array.from(this.snapshotsByRoot.entries())) {
-                        const snapRootFs = path.resolve(snap.projectRootUri.fsPath).toLowerCase();
-                        if (targetFs !== snapRootFs && !targetFs.startsWith(snapRootFs + path.sep)) {
+                        if (!ResourceIdentity.isUriUnderRoot(uri, snap.projectRootUri)) {
                             continue;
                         }
                         matchedAnySnapshot = true;
@@ -767,6 +801,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         this.eventBusDisposable = undefined;
         this.snapshotsByRoot.clear();
         this.inFlightByRoot.clear();
+        this.generationByRoot.clear();
         this.featureAstCache.clear();
     }
 
@@ -954,8 +989,27 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         token?: vscode.CancellationToken
     ): Promise<PytestBddProjectIntelligenceSnapshot | undefined> {
         this.fullBuildCount++;
-        const rootFsPath = rootUri.fsPath;
+        const isLocalFileRoot = rootUri.scheme === 'file';
+        const rootFsPath = isLocalFileRoot ? rootUri.fsPath : '';
         const openDocs = buildOpenDocumentLookup();
+        const resolveChildUri = (rel: string): vscode.Uri =>
+            isLocalFileRoot
+                ? vscode.Uri.file(path.join(rootFsPath, rel))
+                : vscode.Uri.joinPath(rootUri, ...rel.split('/').filter(Boolean));
+        const extractRelativePosix = (uri: vscode.Uri): string | undefined => {
+            if (isLocalFileRoot && uri.scheme === 'file') {
+                return normalizePosixRel(rootFsPath, uri.fsPath);
+            }
+            if (!ResourceIdentity.isUriUnderRoot(uri, rootUri)) {
+                return undefined;
+            }
+            const rootPath = rootUri.path.endsWith('/') ? rootUri.path : `${rootUri.path}/`;
+            if (!uri.path.startsWith(rootPath)) {
+                return undefined;
+            }
+            const rel = uri.path.slice(rootPath.length).replace(/^\/+/, '');
+            return rel.length > 0 ? rel : undefined;
+        };
 
         let candidateRelPaths: string[] = [];
         const scopeSnap = this.discoveryService?.getProjectSnapshot(rootUri);
@@ -967,14 +1021,23 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 ...scopeSnap.configFiles
             ];
             for (const u of allUris) {
-                const rel = normalizePosixRel(rootFsPath, u.fsPath);
+                const rel = extractRelativePosix(u);
                 if (rel) {
                     candidateRelPaths.push(rel);
                 }
             }
             candidateRelPaths = Array.from(new Set(candidateRelPaths)).sort();
-        } else {
+        } else if (isLocalFileRoot) {
             candidateRelPaths = await scanProjectFilesAsync(rootFsPath);
+        } else {
+            // Non-file (remote/virtual) workspaces: inspect open documents under root without probing local fs
+            for (const doc of vscode.workspace.textDocuments) {
+                const rel = extractRelativePosix(doc.uri);
+                if (rel) {
+                    candidateRelPaths.push(rel);
+                }
+            }
+            candidateRelPaths = Array.from(new Set(candidateRelPaths)).sort();
         }
 
         if (token?.isCancellationRequested) {
@@ -987,13 +1050,18 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             if (readMemo.has(rel)) {
                 return readMemo.get(rel);
             }
-            const fullPath = path.join(rootFsPath, rel);
-            const canonical = ResourceIdentity.getCanonicalUriString(vscode.Uri.file(fullPath));
+            const childUri = resolveChildUri(rel);
+            const canonical = ResourceIdentity.getCanonicalUriString(childUri);
             const openBuf = openDocs.get(canonical);
             if (openBuf !== undefined) {
                 readMemo.set(rel, openBuf);
                 return openBuf;
             }
+            if (!isLocalFileRoot) {
+                readMemo.set(rel, undefined);
+                return undefined;
+            }
+            const fullPath = path.join(rootFsPath, rel);
             const res = await readTextFileAsync(fullPath);
             const value = res.ok ? res.value : undefined;
             readMemo.set(rel, value);
@@ -1099,7 +1167,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 if (text === undefined) {
                     continue;
                 }
-                const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
+                const fileUri = resolveChildUri(rel);
                 const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
                 const cachedAst = this.featureAstCache.get(canonical);
                 let parsedDoc: GherkinDocument | undefined;
@@ -1152,7 +1220,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     behaveReasons.push(`Found static 'behave' import in '${rel}'.`);
                 }
 
-                const fileUri = vscode.Uri.file(path.join(rootFsPath, rel));
+                const fileUri = resolveChildUri(rel);
                 const canonical = ResourceIdentity.getCanonicalUriString(fileUri);
                 moduleUriByCanonicalUri.set(canonical, fileUri);
                 moduleUriByCanonicalUri.set(canonicalizeResourceUri(canonical), fileUri);

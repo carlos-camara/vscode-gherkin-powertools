@@ -133,6 +133,7 @@ export class GherkinTestController {
     private activeStepDecoration: vscode.TextEditorDecorationType;
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
+    private readonly windowDisposables: vscode.Disposable[] = [];
     private stepDurationsByUri = new Map<string, Map<number, vscode.DecorationOptions>>();
     private activeStepByUri = new Map<string, Map<string, number>>();
     private exampleMetaById = new Map<string, {
@@ -177,7 +178,6 @@ export class GherkinTestController {
             border: '1px solid',
             borderColor: new vscode.ThemeColor('editor.wordHighlightBorder')
         });
-        context.subscriptions.push(this.activeStepDecoration);
 
         this.focusDecoration = vscode.window.createTextEditorDecorationType({
             backgroundColor: new vscode.ThemeColor('editor.wordHighlightBackground'),
@@ -186,7 +186,6 @@ export class GherkinTestController {
             borderStyle: 'solid',
             borderColor: new vscode.ThemeColor('list.highlightForeground')
         });
-        context.subscriptions.push(this.focusDecoration);
 
         this.stepDurationDecoration = vscode.window.createTextEditorDecorationType({
             after: {
@@ -194,10 +193,12 @@ export class GherkinTestController {
                 fontStyle: 'italic'
             }
         });
-        context.subscriptions.push(this.stepDurationDecoration);
 
-        context.subscriptions.push(
+        this.windowDisposables.push(
             vscode.window.onDidChangeActiveTextEditor(editor => {
+                if (this.disposed) {
+                    return;
+                }
                 if (editor && editor.document.languageId === 'feature') {
                     this.applyStepDurationDecorations(editor.document.uri);
                     this.applyActiveStepDecoration(editor);
@@ -206,8 +207,11 @@ export class GherkinTestController {
         );
 
         if (typeof vscode.window.onDidChangeVisibleTextEditors === 'function') {
-            context.subscriptions.push(
+            this.windowDisposables.push(
                 vscode.window.onDidChangeVisibleTextEditors(editors => {
+                    if (this.disposed) {
+                        return;
+                    }
                     for (const editor of editors) {
                         if (editor.document.languageId === 'feature') {
                             this.applyStepDurationDecorations(editor.document.uri);
@@ -218,8 +222,11 @@ export class GherkinTestController {
             );
         }
 
-        context.subscriptions.push(
+        this.windowDisposables.push(
             vscode.window.onDidChangeTextEditorSelection(e => {
+                if (this.disposed) {
+                    return;
+                }
                 this.updateFocusDecoration(e.textEditor);
             })
         );
@@ -527,6 +534,14 @@ export class GherkinTestController {
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this.eventBus = undefined;
+        for (const sub of this.windowDisposables) {
+            try {
+                sub.dispose();
+            } catch {
+                // Ignore best-effort listener disposal errors
+            }
+        }
+        this.windowDisposables.length = 0;
         this.controller.dispose();
         for (const timer of this.debounceTimers.values()) { clearTimeout(timer); }
         this.debounceTimers.clear();

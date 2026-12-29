@@ -677,4 +677,52 @@ scenarios("fake_bulk.feature")
         const unboundOwnership = resolveFeatureFrameworkOwnership(fUnbound, [project]);
         assert.strictEqual(unboundOwnership.status, 'unknown');
     });
+
+    test('resolves mixed-case feature paths on Windows case-insensitive roots while preserving case sensitivity on Linux roots', async () => {
+        const winRoot = 'file:///c:/repo';
+        const winFeature = `${winRoot}/Features/Login.feature`;
+        const winGraph = buildPytestBddBindingGraph({
+            projectRootUri: winRoot,
+            uriOptions: { platform: 'win32' },
+            features: [
+                {
+                    uri: winFeature,
+                    relativePath: 'Features/Login.feature',
+                    scenarios: await parseFeatureForFixture(winFeature, 'Feature: Login\n  Scenario: Sign in\n    Given ok\n')
+                }
+            ],
+            modules: [
+                {
+                    uri: `${winRoot}/tests/test_login.py`,
+                    relativePath: 'tests/test_login.py',
+                    source: 'from pytest_bdd import scenario\n@scenario("../features/login.feature", "Sign in")\ndef test_sign_in():\n    pass\n'
+                }
+            ]
+        });
+        assert.strictEqual(winGraph.bindings.length, 1, 'Windows case-insensitive root must resolve mixed-case @scenario relative path');
+        assert.strictEqual(winGraph.diagnostics.filter(d => d.code === 'missing_feature').length, 0);
+
+        const linuxRoot = 'file:///repo';
+        const linuxFeature = `${linuxRoot}/Features/Login.feature`;
+        const linuxGraph = buildPytestBddBindingGraph({
+            projectRootUri: linuxRoot,
+            uriOptions: { platform: 'linux' },
+            features: [
+                {
+                    uri: linuxFeature,
+                    relativePath: 'Features/Login.feature',
+                    scenarios: await parseFeatureForFixture(linuxFeature, 'Feature: Login\n  Scenario: Sign in\n    Given ok\n')
+                }
+            ],
+            modules: [
+                {
+                    uri: `${linuxRoot}/tests/test_login.py`,
+                    relativePath: 'tests/test_login.py',
+                    source: 'from pytest_bdd import scenario\n@scenario("../features/login.feature", "Sign in")\ndef test_sign_in():\n    pass\n'
+                }
+            ]
+        });
+        assert.strictEqual(linuxGraph.bindings.length, 0, 'Linux case-sensitive root must not collapse distinct-case feature paths');
+        assert.strictEqual(linuxGraph.diagnostics.filter(d => d.code === 'missing_feature').length, 1);
+    });
 });

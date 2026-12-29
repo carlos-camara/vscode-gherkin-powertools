@@ -6,6 +6,7 @@ import { WorkspaceEventBus } from '../eventBus';
 import { PROJECT_CONFIG_FILENAMES } from '../projectConfigResolution';
 import { formatVsCodeGlobPattern, matchesAnyGlob } from '../utils/globMatcher';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { isResourceUriCaseSensitive } from '../utils/uriCanonicalizer';
 import { resolveWorkspaceRootForUri } from '../utils/workspaceScope';
 
 /**
@@ -1342,9 +1343,9 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
         } catch {
             return [];
         }
-        visitedRealDirs.add(
-            process.platform === 'win32' ? realRootPath.toLowerCase() : realRootPath
-        );
+        const caseSensitive = isResourceUriCaseSensitive(rootUri.toString());
+        const toVisitKey = (realPath: string): string => (caseSensitive ? realPath : realPath.toLowerCase());
+        visitedRealDirs.add(toVisitKey(realRootPath));
 
         const walk = async (dirPath: string, depth: number): Promise<void> => {
             if (token.isCancellationRequested || depth > MAX_DIR_WALK_DEPTH || seenFiles >= MAX_DIR_WALK_FILES) {
@@ -1384,10 +1385,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                         continue;
                     }
                     if (targetStat.isDirectory()) {
-                        const visitKey =
-                            process.platform === 'win32'
-                                ? containment.realPath.toLowerCase()
-                                : containment.realPath;
+                        const visitKey = toVisitKey(containment.realPath);
                         if (visitedRealDirs.has(visitKey)) {
                             continue; // Symlink cycle protection
                         }
@@ -1404,8 +1402,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                     } catch {
                         continue;
                     }
-                    const visitKey =
-                        process.platform === 'win32' ? realSubDir.toLowerCase() : realSubDir;
+                    const visitKey = toVisitKey(realSubDir);
                     if (visitedRealDirs.has(visitKey)) {
                         continue;
                     }
@@ -1552,5 +1549,3 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
         return frozen;
     }
 }
-
-export const pytestBddDiscoveryService = new PytestBddDiscoveryService();

@@ -683,13 +683,13 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             return { state: 'missing', value: '' };
         }
         const row = entry.row;
+        const rowCols = Array.isArray(row.columns) && row.columns.length > 0 ? row.columns : null;
+        const blockCols = Array.isArray(entry.block && entry.block.columns) ? entry.block.columns : [];
         let colIdx = -1;
-        if (blockColIdxMap && blockColIdxMap.has(entry.block)) {
+        if (blockColIdxMap && blockColIdxMap.has(entry.block) && (!rowCols || rowCols.length === blockCols.length)) {
             colIdx = blockColIdxMap.get(entry.block);
         } else {
-            const cols = Array.isArray(row.columns) && row.columns.length > 0
-                ? row.columns
-                : (Array.isArray(entry.block && entry.block.columns) ? entry.block.columns : []);
+            const cols = rowCols || blockCols;
             for (let i = 0; i < cols.length; i++) {
                 if (typeof cols[i] === 'string' && cols[i].trim() === paramName) {
                     colIdx = i;
@@ -850,9 +850,9 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
             else if (isFail(st)) { bucket.failedTotal++; }
             else if (st === 'skipped') { bucket.skipped++; }
             else if (st === 'not_executed') { bucket.notExecuted++; }
-            else if (st === 'unknown') { bucket.unknown++; }
             else if (st === 'cancelled') { bucket.cancelled++; }
-            else { bucket.other++; }
+            else if (st === 'pending' || st === 'running') { bucket.other++; }
+            else { bucket.unknown++; }
         }
 
         const buckets = Array.from(bucketMap.values())
@@ -1099,10 +1099,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         let outlineMedianDurMs = null;
         if (allOutlineDurs.length >= 3) {
             allOutlineDurs.sort((a, b) => a - b);
-            const mid = Math.floor(allOutlineDurs.length / 2);
-            outlineMedianDurMs = allOutlineDurs.length % 2 === 1
-                ? allOutlineDurs[mid]
-                : (allOutlineDurs[mid - 1] + allOutlineDurs[mid]) / 2;
+            const p50Idx = Math.max(0, Math.min(allOutlineDurs.length - 1, Math.ceil(0.5 * allOutlineDurs.length) - 1));
+            outlineMedianDurMs = allOutlineDurs[p50Idx];
             const maxOutlineDur = allOutlineDurs[allOutlineDurs.length - 1];
             const candidateThreshold = Math.max(20, outlineMedianDurMs * 2);
             if (maxOutlineDur >= candidateThreshold) {

@@ -29,6 +29,12 @@ import {
 import { disposeDiagnosticsChannel } from '../../diagnostics';
 import { disposeCompletionDiagnosticsChannel } from '../../completionDiagnostics';
 import { deactivate } from '../../extension';
+import { PytestBddDiscoveryService } from '../../frameworks/pytestBddDiscovery';
+import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
+import { ImpactCodeLensProvider } from '../../impactCodeLens';
+import { GherkinTestController } from '../../testController';
+import { astRepository } from '../../ast';
+import { ResourceIdentity } from '../../utils/resourceIdentity';
 
 suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', () => {
     teardown(() => {
@@ -270,5 +276,92 @@ suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', ()
         assert.strictEqual(hasOverlappingExecution(featureUri, 4, wsFolder), false);
 
         store.dispose();
+    });
+
+    test('pytest-bdd services, ImpactCodeLensProvider, GherkinTestController, and AstRepository clean up listeners and nested caches without leaks', async () => {
+        const eventBus = new WorkspaceEventBus();
+        const configDiags = vscode.languages.createDiagnosticCollection('test-disposal-pytest');
+        const configService = new ConfigurationService(configDiags, { load: async () => null });
+        const symbolCache = new SymbolCache();
+        const graph = new WorkspaceGraph(symbolCache);
+        const pytestDiscovery = new PytestBddDiscoveryService();
+        pytestDiscovery.configService = configService;
+        pytestDiscovery.eventBus = eventBus;
+        const pytestEditor = new PytestBddEditorIntelligenceService(configService, pytestDiscovery, eventBus);
+        const impactLens = new ImpactCodeLensProvider(graph);
+
+        // Seed nested project snapshot, featureAstCache, and generationByRoot under a parent workspace root
+        const parentRoot = vscode.Uri.file('/ws/parent-mono');
+        const nestedRoot = vscode.Uri.file('/ws/parent-mono/services/billing');
+        const nestedFeature = vscode.Uri.file('/ws/parent-mono/services/billing/features/pay.feature');
+        const siblingRoot = vscode.Uri.file('/ws/sibling-keep');
+        const siblingFeature = vscode.Uri.file('/ws/sibling-keep/features/keep.feature');
+        const nestedRootCanon = ResourceIdentity.getCanonicalUriString(nestedRoot);
+        const siblingRootCanon = ResourceIdentity.getCanonicalUriString(siblingRoot);
+        const nestedFeatureCanon = ResourceIdentity.getCanonicalUriString(nestedFeature);
+        const siblingFeatureCanon = ResourceIdentity.getCanonicalUriString(siblingFeature);
+
+        (pytestEditor as any).snapshotsByRoot.set(nestedRootCanon, { projectRootUri: nestedRoot });
+        (pytestEditor as any).snapshotsByRoot.set(siblingRootCanon, { projectRootUri: siblingRoot });
+        (pytestEditor as any).generationByRoot.set(nestedRootCanon, 1);
+        (pytestEditor as any).generationByRoot.set(siblingRootCanon, 1);
+        (pytestEditor as any).featureAstCache.set(nestedFeatureCanon, { text: '', document: undefined, scenarios: [] });
+        (pytestEditor as any).featureAstCache.set(siblingFeatureCanon, { text: '', document: undefined, scenarios: [] });
+
+        // Removing parent workspace folder must evict nested project snapshot, generation, and feature AST subtree without touching sibling root
+        pytestEditor.removeWorkspaceFolder(parentRoot);
+        assert.strictEqual((pytestEditor as any).snapshotsByRoot.has(nestedRootCanon), false, 'Nested project snapshot must be evicted when parent folder is removed');
+        assert.strictEqual((pytestEditor as any).generationByRoot.has(nestedRootCanon), false, 'Nested generation counter must be evicted on parent folder removal');
+        assert.strictEqual((pytestEditor as any).featureAstCache.has(nestedFeatureCanon), false, 'Nested feature AST cache entry must be evicted on parent folder removal');
+        assert.strictEqual((pytestEditor as any).snapshotsByRoot.has(siblingRootCanon), true, 'Sibling workspace snapshot must remain intact');
+        assert.strictEqual((pytestEditor as any).featureAstCache.has(siblingFeatureCanon), true, 'Sibling feature AST entry must remain intact');
+
+        // GherkinTestController must own its window/decoration disposables instead of pushing directly into context.subscriptions
+        const fakeSubscriptions: vscode.Disposable[] = [];
+        const fakeContext = {
+            subscriptions: fakeSubscriptions,
+            extensionPath: ''
+        } as unknown as vscode.ExtensionContext;
+        const testCtrl = new GherkinTestController(
+            fakeContext,
+            configService,
+            `gherkin-disposal-audit-${Date.now()}`
+        );
+        assert.strictEqual(fakeSubscriptions.length, 0, 'GherkinTestController constructor must not bypass lifecycle by pushing directly to context.subscriptions');
+        assert.ok((testCtrl as any).windowDisposables.length >= 2, 'GherkinTestController must track its own window listener disposables');
+        assert.doesNotThrow(() => {
+            testCtrl.dispose();
+            testCtrl.dispose();
+        });
+        assert.strictEqual((testCtrl as any).windowDisposables.length, 0, 'GherkinTestController.dispose() must clear all owned window listeners');
+
+        // AstRepository must prune uriGenerations on invalidateUnderRoot and clear
+        const astUri = vscode.Uri.file('/ws/ast-prune/sample.feature');
+        await astRepository.getAST({
+            uri: astUri,
+            version: 1,
+            getText: () => 'Feature: Prune\n  Scenario: S\n    Given ok\n'
+        });
+        const astCanon = ResourceIdentity.getCanonicalUriString(astUri);
+        assert.strictEqual((astRepository as any).uriGenerations.has(astCanon), true);
+        astRepository.invalidateUnderRoot(vscode.Uri.file('/ws/ast-prune'));
+        assert.strictEqual((astRepository as any).uriGenerations.has(astCanon), false, 'invalidateUnderRoot must prune uriGenerations');
+
+        // Idempotent disposal of pytest-bdd services and ImpactCodeLensProvider
+        assert.doesNotThrow(() => {
+            impactLens.dispose();
+            impactLens.dispose();
+            impactLens.refresh();
+            pytestEditor.dispose();
+            pytestEditor.dispose();
+            pytestDiscovery.dispose();
+            pytestDiscovery.dispose();
+            graph.dispose();
+            symbolCache.dispose();
+            configDiags.dispose();
+            eventBus.dispose();
+        });
+        assert.strictEqual((pytestEditor as any).generationByRoot.size, 0, 'PytestBddEditorIntelligenceService.dispose() must clear generationByRoot');
+        assert.strictEqual(eventBus.listenerCount, 0);
     });
 });

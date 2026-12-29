@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { ResourceIdentity } from '../utils/resourceIdentity';
-import { redactCommandLogText } from '../pythonRuntime';
+import { redactCommandLogText } from '../utils/secretRedaction';
 import {
     HistoricalExecutionIdentitySnapshot,
     freezeHistoricalIdentitySnapshot

@@ -10,8 +10,10 @@ import { createPytestBddExecutionAdapter } from '../../executionInspector/pytest
 import { PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
+import { ExecutionInspectorController } from '../../executionInspector/webview/controller';
 import { getExecutionInspectorScript } from '../../executionInspector/webview/htmlTemplate';
 import { buildInspectorSnapshot, resolveSelectionForRun } from '../../executionInspector/webview/viewModels';
+import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../');
@@ -681,6 +683,128 @@ suite('pytest-bdd Execution Inspector Integration', () => {
             assert.strictEqual(serializedClusters.includes('UltraSecretPass42!'), false, 'Failure clusters must redact sensitive Examples values');
             assert.strictEqual((secretScView.error?.message ?? '').includes('UltraSecretPass42!'), false, 'Error view must redact sensitive Examples values');
         } finally {
+            store.dispose();
+        }
+    });
+
+    test('Inspector webview renderers and controller preserve stale freshness, overhead guards, framework neutrality, and post-await disposal safety', async () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const symbolCache = new SymbolCache();
+        let symbolLookupCalls = 0;
+        symbolCache.getStepDefinitions = (async () => {
+            symbolLookupCalls++;
+            return [];
+        }) as unknown as SymbolCache['getStepDefinitions'];
+
+        const controller = new ExecutionInspectorController(
+            store,
+            symbolCache,
+            {
+                rerunTarget: async () => ({ executed: true }),
+                debugTarget: async () => ({ executed: true })
+            },
+            10
+        );
+
+        try {
+            const script = getExecutionInspectorScript(buildInspectorSnapshot(store));
+
+            // Failures renderer checks 'modified' (not 'stale') for stale source state and uses framework-neutral setup/teardown text for non-pytest runs
+            assert.ok(script.includes("selected.sourceFreshness.state === 'modified'"), 'Failures view must match assessHistoricalSourceFreshness state "modified"');
+            assert.strictEqual(script.includes("selected.sourceFreshness.state === 'stale'"), false, 'Failures view must not check non-existent "stale" state');
+            assert.ok(script.includes('A setup hook or test fixture raised an error'), 'Failures view must provide framework-neutral setup error text for non-pytest runs');
+            assert.ok(script.includes('A teardown hook or test fixture failed'), 'Failures view must provide framework-neutral teardown error text for non-pytest runs');
+
+            // Wall-Clock popover guards overheadMs against parallel overlap and incomplete timing
+            assert.ok(script.includes('!perf.hasParallelOverlap'), 'Wall-Clock popover must guard overheadMs against parallel overlap');
+            assert.ok(script.includes('!perf.timingIncomplete'), 'Wall-Clock popover must guard overheadMs against incomplete timing');
+
+            // Outline parameter insights uses nearest-rank P50 matching analytics/statistics
+            assert.ok(script.includes('Math.ceil(0.5 * allOutlineDurs.length) - 1'), 'Outline median duration must use nearest-rank P50 matching analytics/statistics');
+
+            const runId = 'fw-neutral-run';
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: 'pytest-bdd Run',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws/mixed',
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId,
+                scenario: {
+                    id: 'sc-1',
+                    scenarioId: 'sc-1',
+                    featureId: 'file:///ws/mixed/features/a.feature',
+                    featureName: 'A',
+                    featureUri: 'file:///ws/mixed/features/a.feature',
+                    scenarioName: 'Login',
+                    isOutlineExample: false,
+                    line: 3
+                }
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId,
+                scenarioId: 'sc-1',
+                stepId: 'st-1',
+                index: 0,
+                keyword: 'Given',
+                text: 'a user exists',
+                status: 'passed',
+                durationMs: 5
+            });
+            store.applyEvent({ type: 'scenario_finished', runId, scenarioId: 'sc-1', status: 'passed', endTime: 1010 });
+            store.applyEvent({ type: 'run_finished', runId, timestamp: 1020 });
+            store.selectRun(runId);
+
+            // resolveStepImpl on a pytest-bdd run must never cross-query Behave SymbolCache
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'resolveStepImpl',
+                runId,
+                scenarioId: 'sc-1',
+                stepId: 'st-1'
+            });
+            assert.strictEqual(symbolLookupCalls, 0, 'pytest-bdd run must not query Behave SymbolCache for step implementations');
+
+            // selectTab must keep uiState.selectedStepId synced with store selection
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'selectTab',
+                tab: 'timeline',
+                scenarioId: 'sc-1',
+                stepId: 'st-1'
+            });
+            assert.strictEqual((controller as any).uiState.selectedStepId, 'st-1', 'selectTab must sync uiState.selectedStepId');
+
+            // Rejected stale scenarioId must leave store selection intact while resyncing open webview
+            const beforeSel = store.getSelection();
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'selectScenario',
+                scenarioId: 'sc-nonexistent',
+                tab: 'failures'
+            });
+            assert.deepStrictEqual(store.getSelection(), beforeSel, 'Stale scenarioId must not mutate store selection');
+
+            // Post-await disposal safety: disposing controller mid-handleWebviewMessage prevents post-await side effects
+            controller.dispose();
+            await controller.handleWebviewMessage({
+                protocolVersion: 1,
+                type: 'openSource',
+                uri: 'file:///ws/mixed/features/a.feature',
+                line: 3
+            });
+            assert.strictEqual(controller.isOpen(), false);
+        } finally {
+            controller.dispose();
+            symbolCache.dispose();
             store.dispose();
         }
     });

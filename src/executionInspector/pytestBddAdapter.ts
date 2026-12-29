@@ -343,6 +343,123 @@ export function buildPytestExecutionArgv(options: {
     return { ok: true, args: Object.freeze(args) };
 }
 
+function createPytestNodeIdResolver(context: ExecutionRunContext) {
+    return (nodeid: string) => {
+        const exact = context.resolveNodeId?.(nodeid);
+        if (!exact) {
+            return undefined;
+        }
+        return {
+            scenarioId: exact.id,
+            testItemId: exact.testItemId,
+            featureId: exact.featureId,
+            featureName: exact.featureName,
+            featureUri: exact.featureUri,
+            ruleName: exact.ruleName,
+            outlineScenarioId: exact.scenarioId,
+            scenarioName: exact.scenarioName,
+            line: exact.line,
+            isOutlineExample: exact.isOutlineExample,
+            exampleId: exact.exampleId,
+            exampleGroup: exact.exampleGroup,
+            exampleGroupIndex: exact.exampleGroupIndex,
+            exampleGroupLine: exact.exampleGroupLine,
+            exampleRowIndex: exact.exampleRowIndex,
+            exampleLabel: exact.exampleLabel,
+            exampleRowValues: exact.exampleRowValues,
+            exampleColumns: exact.exampleColumns,
+            exampleValues: exact.exampleValues,
+            tags: exact.tags,
+            runtimeNodeId: exact.runtimeNodeId ?? nodeid,
+            customParameterId: exact.customParameterId,
+            bindingName: exact.bindingName
+        };
+    };
+}
+
+/**
+ * Creates a serialized, byte-bounded NDJSON file channel reader shared between
+ * `runTarget` and `debugTarget` so final drains always await in-flight ticks
+ * and oversized untrusted streams truncate cleanly instead of exhausting memory.
+ */
+function createBoundedNdjsonChannelReader(options: {
+    readonly filePath: string;
+    readonly normalizer: PytestBddEventNormalizer;
+    readonly forwardEvents: (events: readonly NormalizedExecutionEvent[]) => void;
+    readonly overflowLabel: string;
+    readonly onDiagnostic?: ExecutionRunContext['onDiagnostic'];
+}): {
+    readonly drain: (isFinalDrain?: boolean) => Promise<void>;
+    readonly waitForPending: () => Promise<void>;
+} {
+    let readOffset = 0;
+    let channelOverflowed = false;
+    let drainQueue: Promise<void> = Promise.resolve();
+
+    const drain = (isFinalDrain: boolean = false): Promise<void> => {
+        drainQueue = drainQueue.then(async () => {
+            if (channelOverflowed) {
+                return;
+            }
+            try {
+                const stat = await fs.promises.lstat(options.filePath).catch(() => undefined);
+                if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
+                    return;
+                }
+                const fh = await fs.promises.open(options.filePath, 'r');
+                try {
+                    let bytesReadThisCall = 0;
+                    while (readOffset < stat.size) {
+                        const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
+                        if (remainingBudget <= 0) {
+                            channelOverflowed = true;
+                            options.onDiagnostic?.({
+                                kind: 'truncated_stream',
+                                message: `${options.overflowLabel} exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
+                                priority: 'stream'
+                            });
+                            break;
+                        }
+                        if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
+                            break;
+                        }
+                        const tickCap = isFinalDrain
+                            ? MAX_CHANNEL_READ_CHUNK_BYTES
+                            : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
+                        const bytesToRead = Math.min(
+                            stat.size - readOffset,
+                            tickCap,
+                            remainingBudget
+                        );
+                        if (bytesToRead <= 0) {
+                            break;
+                        }
+                        const buf = Buffer.alloc(bytesToRead);
+                        const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
+                        if (bytesRead <= 0) {
+                            break;
+                        }
+                        readOffset += bytesRead;
+                        bytesReadThisCall += bytesRead;
+                        const chunk = buf.subarray(0, bytesRead).toString('utf8');
+                        options.forwardEvents(options.normalizer.feedChunk(chunk));
+                    }
+                } finally {
+                    await fh.close();
+                }
+            } catch {
+                // Ignore transient read errors while channel file is being created/flushed
+            }
+        }, () => undefined);
+        return drainQueue;
+    };
+
+    return {
+        drain,
+        waitForPending: () => drainQueue.catch(() => undefined)
+    };
+}
+
 export class PytestBddExecutionAdapter implements ExecutionAdapter {
     public readonly id = PYTEST_BDD_FRAMEWORK_ID;
     public readonly frameworkKey = PYTEST_BDD_FRAMEWORK_ID;
@@ -643,37 +760,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             runId: context.runId,
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
             ...(this.options.spawnFn ? {} : { expectedChannelNonce: channelNonce }),
-            resolveNodeId: nodeid => {
-                const exact = context.resolveNodeId?.(nodeid);
-                if (!exact) {
-                    return undefined;
-                }
-                return {
-                    scenarioId: exact.id,
-                    testItemId: exact.testItemId,
-                    featureId: exact.featureId,
-                    featureName: exact.featureName,
-                    featureUri: exact.featureUri,
-                    ruleName: exact.ruleName,
-                    outlineScenarioId: exact.scenarioId,
-                    scenarioName: exact.scenarioName,
-                    line: exact.line,
-                    isOutlineExample: exact.isOutlineExample,
-                    exampleId: exact.exampleId,
-                    exampleGroup: exact.exampleGroup,
-                    exampleGroupIndex: exact.exampleGroupIndex,
-                    exampleGroupLine: exact.exampleGroupLine,
-                    exampleRowIndex: exact.exampleRowIndex,
-                    exampleLabel: exact.exampleLabel,
-                    exampleRowValues: exact.exampleRowValues,
-                    exampleColumns: exact.exampleColumns,
-                    exampleValues: exact.exampleValues,
-                    tags: exact.tags,
-                    runtimeNodeId: exact.runtimeNodeId ?? nodeid,
-                    customParameterId: exact.customParameterId,
-                    bindingName: exact.bindingName
-                };
-            }
+            resolveNodeId: createPytestNodeIdResolver(context)
         });
 
         let emittedMeaningfulEvents = 0;
@@ -723,66 +810,13 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         // Incremental serialized, bounded reader for dedicated NDJSON channel so final drain
         // always waits for any in-flight poll tick and untrusted oversized output cannot OOM.
-        let readOffset = 0;
-        let channelOverflowed = false;
-        let drainQueue: Promise<void> = Promise.resolve();
-        const drainEventsChannel = (isFinalDrain: boolean = false): Promise<void> => {
-            drainQueue = drainQueue.then(async () => {
-                if (channelOverflowed) {
-                    return;
-                }
-                try {
-                    const stat = await fs.promises.lstat(runTempEvents.filePath).catch(() => undefined);
-                    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
-                        return;
-                    }
-                    const fh = await fs.promises.open(runTempEvents.filePath, 'r');
-                    try {
-                        let bytesReadThisCall = 0;
-                        while (readOffset < stat.size) {
-                            const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
-                            if (remainingBudget <= 0) {
-                                channelOverflowed = true;
-                                context.onDiagnostic?.({
-                                    kind: 'truncated_stream',
-                                    message: `pytest-bdd event channel exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
-                                    priority: 'stream'
-                                });
-                                break;
-                            }
-                            if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
-                                break;
-                            }
-                            const tickCap = isFinalDrain
-                                ? MAX_CHANNEL_READ_CHUNK_BYTES
-                                : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
-                            const bytesToRead = Math.min(
-                                stat.size - readOffset,
-                                tickCap,
-                                remainingBudget
-                            );
-                            if (bytesToRead <= 0) {
-                                break;
-                            }
-                            const buf = Buffer.alloc(bytesToRead);
-                            const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
-                            if (bytesRead <= 0) {
-                                break;
-                            }
-                            readOffset += bytesRead;
-                            bytesReadThisCall += bytesRead;
-                            const chunk = buf.subarray(0, bytesRead).toString('utf8');
-                            forwardEvents(normalizer.feedChunk(chunk));
-                        }
-                    } finally {
-                        await fh.close();
-                    }
-                } catch {
-                    // Ignore transient read errors while channel file is being created/flushed
-                }
-            }, () => undefined);
-            return drainQueue;
-        };
+        const { drain: drainEventsChannel } = createBoundedNdjsonChannelReader({
+            filePath: runTempEvents.filePath,
+            normalizer,
+            forwardEvents,
+            overflowLabel: 'pytest-bdd event channel',
+            onDiagnostic: context.onDiagnostic
+        });
 
         const pollTimer = setInterval(() => {
             flushOutputBatch();
@@ -1368,37 +1402,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             runId: context.runId,
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
             ...(this.options.debugHarness ? {} : { expectedChannelNonce: debugChannelNonce }),
-            resolveNodeId: nodeid => {
-                const exact = context.resolveNodeId?.(nodeid);
-                if (!exact) {
-                    return undefined;
-                }
-                return {
-                    scenarioId: exact.id,
-                    testItemId: exact.testItemId,
-                    featureId: exact.featureId,
-                    featureName: exact.featureName,
-                    featureUri: exact.featureUri,
-                    ruleName: exact.ruleName,
-                    outlineScenarioId: exact.scenarioId,
-                    scenarioName: exact.scenarioName,
-                    line: exact.line,
-                    isOutlineExample: exact.isOutlineExample,
-                    exampleId: exact.exampleId,
-                    exampleGroup: exact.exampleGroup,
-                    exampleGroupIndex: exact.exampleGroupIndex,
-                    exampleGroupLine: exact.exampleGroupLine,
-                    exampleRowIndex: exact.exampleRowIndex,
-                    exampleLabel: exact.exampleLabel,
-                    exampleRowValues: exact.exampleRowValues,
-                    exampleColumns: exact.exampleColumns,
-                    exampleValues: exact.exampleValues,
-                    tags: exact.tags,
-                    runtimeNodeId: exact.runtimeNodeId ?? nodeid,
-                    customParameterId: exact.customParameterId,
-                    bindingName: exact.bindingName
-                };
-            }
+            resolveNodeId: createPytestNodeIdResolver(context)
         });
 
         let emittedMeaningfulEvents = 0;
@@ -1421,66 +1425,16 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             context.onActiveOverheadBytes?.(normalizer.getRetentionMetrics().estimatedActiveBytes);
         };
 
-        let readOffset = 0;
-        let debugChannelOverflowed = false;
-        let drainQueue: Promise<void> = Promise.resolve();
-        const drainEventsChannel = (isFinalDrain: boolean = false): Promise<void> => {
-            drainQueue = drainQueue.then(async () => {
-                if (debugChannelOverflowed) {
-                    return;
-                }
-                try {
-                    const stat = await fs.promises.lstat(activeTempEvents.filePath).catch(() => undefined);
-                    if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
-                        return;
-                    }
-                    const fh = await fs.promises.open(activeTempEvents.filePath, 'r');
-                    try {
-                        let bytesReadThisCall = 0;
-                        while (readOffset < stat.size) {
-                            const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
-                            if (remainingBudget <= 0) {
-                                debugChannelOverflowed = true;
-                                context.onDiagnostic?.({
-                                    kind: 'truncated_stream',
-                                    message: `pytest-bdd debug event channel exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
-                                    priority: 'stream'
-                                });
-                                break;
-                            }
-                            if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
-                                break;
-                            }
-                            const tickCap = isFinalDrain
-                                ? MAX_CHANNEL_READ_CHUNK_BYTES
-                                : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
-                            const bytesToRead = Math.min(
-                                stat.size - readOffset,
-                                tickCap,
-                                remainingBudget
-                            );
-                            if (bytesToRead <= 0) {
-                                break;
-                            }
-                            const buf = Buffer.alloc(bytesToRead);
-                            const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
-                            if (bytesRead <= 0) {
-                                break;
-                            }
-                            readOffset += bytesRead;
-                            bytesReadThisCall += bytesRead;
-                            const chunk = buf.subarray(0, bytesRead).toString('utf8');
-                            forwardEvents(normalizer.feedChunk(chunk));
-                        }
-                    } finally {
-                        await fh.close();
-                    }
-                } catch {
-                    // Ignore transient read errors while debugpy starts pytest
-                }
-            }, () => undefined);
-            return drainQueue;
-        };
+        const {
+            drain: drainEventsChannel,
+            waitForPending: waitForPendingDebugDrain
+        } = createBoundedNdjsonChannelReader({
+            filePath: activeTempEvents.filePath,
+            normalizer,
+            forwardEvents,
+            overflowLabel: 'pytest-bdd debug event channel',
+            onDiagnostic: context.onDiagnostic
+        });
 
         const harness: PytestDebugSessionHarness = this.options.debugHarness ?? {
             startDebugging: (folder, cfg) => vscode.debug.startDebugging(folder, cfg),
@@ -1611,7 +1565,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                         }
                     } else {
                         // Await any in-flight poll tick before disposing normalizer or deleting temp channel
-                        await drainQueue.catch(() => undefined);
+                        await waitForPendingDebugDrain();
                     }
 
                     normalizer.dispose();
