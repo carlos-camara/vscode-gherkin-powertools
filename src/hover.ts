@@ -119,7 +119,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                     return undefined;
                 }
                 if (typeof this.featureCache.hasStaleOrPartialFilesForTag === 'function') {
-                    hasStaleOrPartial = await this.featureCache.hasStaleOrPartialFilesForTag(tagName);
+                    hasStaleOrPartial = await this.featureCache.hasStaleOrPartialFilesForTag(tagName, document.uri);
                 }
             } catch {
                 hasStaleOrPartial = true;

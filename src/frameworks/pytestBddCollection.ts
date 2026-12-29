@@ -22,7 +22,7 @@ import {
     validateWorkspaceScopedFilePath
 } from '../pythonRuntime';
 import { stripAnsi } from '../executionInspector/core';
-import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
+import { isVirtualWorkspaceUri, resolvePathUnderWorkspaceUri } from '../utils/remoteEnvironment';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import { requireWorkspaceTrust } from '../utils/workspaceTrust';
 import { evaluatePytestExecutionMode } from './pytestExecutionModeGuard';
@@ -408,9 +408,18 @@ export function buildPytestCollectionArgv(options: {
     return { ok: true, args: Object.freeze(args) };
 }
 
-function toCanonicalFileUri(fsPath: string | undefined | null): string | undefined {
+function toCanonicalFileUri(
+    fsPath: string | undefined | null,
+    projectRootCanonicalUri?: string
+): string | undefined {
     if (!fsPath || !fsPath.trim()) {
         return undefined;
+    }
+    if (projectRootCanonicalUri && !projectRootCanonicalUri.toLowerCase().startsWith('file:')) {
+        const resolved = resolvePathUnderWorkspaceUri(fsPath, projectRootCanonicalUri);
+        if (resolved) {
+            return canonicalizeResourceUri(resolved);
+        }
     }
     return canonicalizeResourceUri(vscode.Uri.file(path.resolve(fsPath)).toString());
 }
@@ -466,7 +475,7 @@ export function normalizePytestBddCollectionPayload(
 
     // Pre-scan distinct scenario lines per (featureCanonicalUri, scenarioName) for stable ordinals
     for (const item of rawItems) {
-        const featCanonical = toCanonicalFileUri(item.featurePath);
+        const featCanonical = toCanonicalFileUri(item.featurePath, projectRootCanonicalUri);
         const scName = typeof item.scenarioName === 'string' ? item.scenarioName.trim() : '';
         const scLine = typeof item.scenarioLine === 'number' && item.scenarioLine > 0 ? item.scenarioLine : -1;
         if (featCanonical && scName && scLine > 0) {
@@ -491,7 +500,7 @@ export function normalizePytestBddCollectionPayload(
         const modulePath = typeof rawItem.modulePath === 'string' && rawItem.modulePath.trim()
             ? rawItem.modulePath
             : undefined;
-        const moduleCanonicalUri = toCanonicalFileUri(modulePath);
+        const moduleCanonicalUri = toCanonicalFileUri(modulePath, projectRootCanonicalUri);
         const moduleRelPath = typeof rawItem.moduleRelPath === 'string' ? rawItem.moduleRelPath : undefined;
         const functionName = typeof rawItem.functionName === 'string' && rawItem.functionName.trim()
             ? rawItem.functionName.trim()
@@ -504,7 +513,7 @@ export function normalizePytestBddCollectionPayload(
         const featurePath = typeof rawItem.featurePath === 'string' && rawItem.featurePath.trim()
             ? rawItem.featurePath
             : undefined;
-        const featureCanonicalUri = toCanonicalFileUri(featurePath);
+        const featureCanonicalUri = toCanonicalFileUri(featurePath, projectRootCanonicalUri);
         const featureRelPath = typeof rawItem.featureRelPath === 'string' ? rawItem.featureRelPath : undefined;
         const featureName = typeof rawItem.featureName === 'string' ? rawItem.featureName : undefined;
         const scenarioName = typeof rawItem.scenarioName === 'string' && rawItem.scenarioName.trim()

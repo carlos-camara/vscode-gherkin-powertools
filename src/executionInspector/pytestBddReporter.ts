@@ -137,6 +137,8 @@ export interface PytestBddResolvedScenarioTarget {
 
 export interface PytestBddNormalizerOptions {
     readonly runId: string;
+    /** Optional workspace root URI (e.g. `vscode-remote://ssh-remote+host/srv/app`) to preserve remote scheme/authority when normalizing runner paths. */
+    readonly workspaceRootUri?: string;
     /**
      * Resolves an exact pytest `nodeid` to a known scenario target (e.g., via
      * `CollectionIdentityMap`). Never guesses from display names.
@@ -456,7 +458,32 @@ function validateSafeEventNodeId(raw: unknown): string | undefined {
     return trimmed;
 }
 
-function toSafeSourceUri(rawPathOrUri: string | undefined): string | undefined {
+function resolveRemotePosixSourceUri(rawPath: string, workspaceRootUri: string): string | undefined {
+    try {
+        const parsedRoot = new URL(workspaceRootUri);
+        const lowerScheme = parsedRoot.protocol.toLowerCase();
+        if (lowerScheme === 'file:' || !ALLOWED_SOURCE_URI_SCHEMES.has(lowerScheme)) {
+            return undefined;
+        }
+        const normalizedInput = rawPath.replace(/\\/g, '/');
+        const decodedRootPath = decodeURIComponent(parsedRoot.pathname || '/');
+        const resolvedPosix = normalizedInput.startsWith('/')
+            ? path.posix.normalize(normalizedInput)
+            : path.posix.resolve(decodedRootPath, normalizedInput);
+        if (PATH_TRAVERSAL_RE.test(resolvedPosix)) {
+            return undefined;
+        }
+        const encodedPath = resolvedPosix
+            .split('/')
+            .map(seg => encodeURIComponent(seg))
+            .join('/');
+        return `${parsedRoot.protocol}//${parsedRoot.host}${encodedPath}`;
+    } catch {
+        return undefined;
+    }
+}
+
+function toSafeSourceUri(rawPathOrUri: string | undefined, workspaceRootUri?: string): string | undefined {
     if (!rawPathOrUri || typeof rawPathOrUri !== 'string') {
         return undefined;
     }
@@ -485,6 +512,12 @@ function toSafeSourceUri(rawPathOrUri: string | undefined): string | undefined {
             return undefined;
         }
         return trimmed;
+    }
+    if (workspaceRootUri) {
+        const remoteUri = resolveRemotePosixSourceUri(trimmed, workspaceRootUri);
+        if (remoteUri) {
+            return remoteUri;
+        }
     }
     if (trimmed.startsWith('/')) {
         try {
@@ -522,6 +555,7 @@ interface NodeCaseTracker {
  */
 export class PytestBddEventNormalizer {
     private readonly runId: string;
+    private readonly workspaceRootUri?: string;
     private readonly resolveNodeId?: (nodeid: string) => PytestBddResolvedScenarioTarget | undefined;
     private readonly includeOrdinaryPytestItems: boolean;
     private readonly expectedCaseCount: number;
@@ -552,6 +586,7 @@ export class PytestBddEventNormalizer {
 
     constructor(options: PytestBddNormalizerOptions) {
         this.runId = options.runId;
+        this.workspaceRootUri = options.workspaceRootUri;
         this.resolveNodeId = options.resolveNodeId;
         this.includeOrdinaryPytestItems = Boolean(options.includeOrdinaryPytestItems);
         this.expectedCaseCount = options.expectedCaseCount ?? 0;
@@ -805,7 +840,7 @@ export class PytestBddEventNormalizer {
             );
             const keyword = typeof data.keyword === 'string' ? sanitizeUntrustedTextField(data.keyword, 64) || undefined : undefined;
             const stepLine = typeof data.stepLine === 'number' && data.stepLine > 0 ? Math.floor(data.stepLine) : undefined;
-            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
+            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath, this.workspaceRootUri);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
                     ? { uri: locUri, line: stepLine }
@@ -849,7 +884,7 @@ export class PytestBddEventNormalizer {
             const timingSource: TimingProvenance =
                 durationMs !== undefined ? 'framework' : 'unavailable';
 
-            const implUri = typeof data.implFile === 'string' ? toSafeSourceUri(data.implFile) : undefined;
+            const implUri = typeof data.implFile === 'string' ? toSafeSourceUri(data.implFile, this.workspaceRootUri) : undefined;
             const implLocation: SourceLocationRef | undefined =
                 implUri && typeof data.implLine === 'number' && Number.isFinite(data.implLine) && data.implLine > 0
                     ? {
@@ -859,7 +894,7 @@ export class PytestBddEventNormalizer {
                       }
                     : undefined;
             const safeImplName = typeof data.implName === 'string' ? sanitizeUntrustedTextField(data.implName, 200) || undefined : undefined;
-            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath);
+            const locUri = tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath, this.workspaceRootUri);
             const location: SourceLocationRef | undefined =
                 locUri && stepLine !== undefined
                     ? { uri: locUri, line: stepLine }
@@ -1155,8 +1190,8 @@ export class PytestBddEventNormalizer {
                 ...(tracker.resolved?.featureName ?? tracker.featureName
                     ? { featureName: tracker.resolved?.featureName ?? tracker.featureName }
                     : {}),
-                ...(tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath)
-                    ? { featureUri: tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath) }
+                ...(tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath, this.workspaceRootUri)
+                    ? { featureUri: tracker.resolved?.featureUri ?? toSafeSourceUri(tracker.featurePath, this.workspaceRootUri) }
                     : {}),
                 ...(tracker.resolved?.ruleName ? { ruleName: tracker.resolved.ruleName } : {}),
                 ...(tracker.resolved?.outlineScenarioId ? { outlineScenarioId: tracker.resolved.outlineScenarioId } : {}),

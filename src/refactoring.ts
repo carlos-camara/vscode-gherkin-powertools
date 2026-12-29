@@ -680,7 +680,7 @@ export class StepRefactoringService {
         const oldPattern = unescapePythonStringLiteral(rawOldPattern, isRawOldPattern);
         const matcherType = (defDetails?.matcherType ?? targetDefNode.matcherType ?? 'parse') as StepMatcherType;
         const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
-            ? this.symbolCache.getCustomTypes()
+            ? this.symbolCache.getCustomTypes(document.uri)
             : undefined;
 
         for (const usage of usages) {

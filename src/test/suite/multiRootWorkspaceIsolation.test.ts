@@ -510,4 +510,97 @@ suite('Multi-Root Workspace Isolation Test Suite', () => {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
+
+    test('FeatureCache tag staleness, SymbolCache custom-type scope transitions, and WorkspaceGraph duplicate implementations stay strictly isolated per root', async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-multiroot-leak-'));
+        const dirA = path.join(tmpRoot, 'root-a');
+        const dirB = path.join(tmpRoot, 'root-b');
+        fs.mkdirSync(path.join(dirA, 'features', 'steps'), { recursive: true });
+        fs.mkdirSync(path.join(dirB, 'features', 'steps'), { recursive: true });
+
+        const featA = vscode.Uri.file(path.join(dirA, 'features', 'a.feature'));
+        const featB = vscode.Uri.file(path.join(dirB, 'features', 'b.feature'));
+        const stepA = vscode.Uri.file(path.join(dirA, 'features', 'steps', 'steps.py'));
+        const stepB = vscode.Uri.file(path.join(dirB, 'features', 'steps', 'steps.py'));
+
+        fs.writeFileSync(featA.fsPath, '@smoke\nFeature: A\n  Scenario: S1\n    Given common step\n', 'utf8');
+        fs.writeFileSync(featB.fsPath, '@smoke\nFeature: B\n  Scenario: S2\n    Given common step\n', 'utf8');
+        fs.writeFileSync(
+            stepA.fsPath,
+            'from behave import given, register_type\ndef parse_id(t): return t\nparse_id.pattern = r"A-\\d+"\nregister_type(ItemId=parse_id)\n@given("common step")\ndef step_a(context): pass\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            stepB.fsPath,
+            '@given("common step")\ndef step_b(context): pass\n',
+            'utf8'
+        );
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirA), name: 'root-a', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirB), name: 'root-b', index: 1 };
+        const origFolders = vscode.workspace.workspaceFolders;
+        const origGetFolder = vscode.workspace.getWorkspaceFolder;
+
+        try {
+            // 1. Start single-root, index stepA custom type, then transition to multi-root and call refreshWorkspaceScopes()
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: [folderA], configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                ResourceIdentity.isUriUnderRoot(u, folderA.uri) ? folderA : undefined;
+
+            const symbolCache = new SymbolCache();
+            symbolCache.state = 'ready';
+            await symbolCache.updateFile(stepA);
+            assert.ok(symbolCache.getCustomTypes(featA).has('ItemId'));
+
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: [folderA, folderB], configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                ResourceIdentity.isUriUnderRoot(u, folderA.uri)
+                    ? folderA
+                    : ResourceIdentity.isUriUnderRoot(u, folderB.uri)
+                      ? folderB
+                      : undefined;
+
+            symbolCache.refreshWorkspaceScopes();
+            await symbolCache.updateFile(stepB);
+            assert.strictEqual(symbolCache.getCustomTypes(featA).has('ItemId'), true, 'Root A must keep its custom type');
+            assert.strictEqual(symbolCache.getCustomTypes(featB).has('ItemId'), false, 'Root B must not inherit Root A custom type after multi-root transition');
+
+            // 2. FeatureCache.hasStaleOrPartialFilesForTag(tag, scopeUri) isolates stale files by root
+            const featureCache = new FeatureCache();
+            (featureCache as any).state = 'ready';
+            (featureCache as any).initPromise = Promise.resolve();
+            (featureCache as any).fileTagCounts.set(ResourceIdentity.getCanonicalUriString(featA), {
+                status: 'fresh',
+                counts: new Map([['@smoke', 1]])
+            });
+            (featureCache as any).fileTagCounts.set(ResourceIdentity.getCanonicalUriString(featB), {
+                status: 'stale',
+                counts: new Map([['@smoke', 1]])
+            });
+            assert.strictEqual(
+                await featureCache.hasStaleOrPartialFilesForTag('@smoke', featA),
+                false,
+                'Stale @smoke file in Root B must not warn Root A'
+            );
+            assert.strictEqual(
+                await featureCache.hasStaleOrPartialFilesForTag('@smoke', featB),
+                true,
+                'Stale @smoke file in Root B must still warn Root B'
+            );
+
+            // 3. WorkspaceGraphGeneration.getDuplicateImplementations isolates identical step patterns across distinct roots
+            const graph = new WorkspaceGraph(symbolCache);
+            await (graph as any).indexPythonFile(stepA);
+            await (graph as any).indexPythonFile(stepB);
+            assert.deepStrictEqual(
+                graph.currentGeneration.getDuplicateImplementations(),
+                [],
+                'Identical step patterns in different workspace roots must not be flagged as duplicate implementations'
+            );
+        } finally {
+            Object.defineProperty(vscode.workspace, 'workspaceFolders', { value: origFolders, configurable: true });
+            (vscode.workspace as any).getWorkspaceFolder = origGetFolder;
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
 });

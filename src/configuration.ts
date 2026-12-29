@@ -318,10 +318,16 @@ export function redactConfigErrorText(text: string): string {
     }
     return text
         .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '<redacted-private-key>')
+        .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1<redacted>:<redacted>@')
         .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 <redacted>')
         .replace(/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{8,}\b/g, '<redacted-key>')
+        .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '<redacted-key>')
         .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b/g, '<redacted-token>')
         .replace(/\bgithub_pat_[A-Za-z0-9_]{12,}\b/g, '<redacted-token>')
+        .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '<redacted-key>')
+        .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '<redacted-token>')
+        .replace(/\bnpm_[A-Za-z0-9]{16,}\b/g, '<redacted-token>')
+        .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '<redacted-token>')
         .replace(
             /("(?:[^"]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)[^"]*)"\s*:\s*)"[^"]*"/gi,
             '$1"<redacted>"'
@@ -329,7 +335,8 @@ export function redactConfigErrorText(text: string): string {
         .replace(
             /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
             '$1<redacted>'
-        );
+        )
+        .replace(/(?:[A-Za-z]:)?(?:\\Users\\|\/Users\/|\/home\/)[^\\/\s'",;:}\]]+/g, '<home>');
 }
 
 /**
@@ -402,38 +409,59 @@ export function findConfigKeyRange(
     const lines = fileContent.split(/\r?\n/);
     const segments = dottedPath.split('.').filter(s => s.length > 0 && s !== 'root');
 
-    const findQuotedKeyInRange = (keyName: string, startLine: number, endLine: number): { line: number; col: number; endCol: number } | undefined => {
+    const findQuotedKeyInRange = (
+        keyName: string,
+        startLine: number,
+        startCol: number,
+        endLine: number,
+        endCol: number
+    ): { line: number; col: number; endCol: number } | undefined => {
         const token = `"${keyName}"`;
         for (let i = startLine; i <= endLine && i < lines.length; i++) {
-            const idx = lines[i].indexOf(token);
-            if (idx >= 0) {
-                const after = lines[i].slice(idx + token.length);
+            const lineStr = lines[i];
+            const fromCol = i === startLine ? Math.max(0, startCol) : 0;
+            const toCol = i === endLine ? Math.min(lineStr.length, endCol) : lineStr.length;
+            let searchFrom = fromCol;
+            while (searchFrom < toCol) {
+                const idx = lineStr.indexOf(token, searchFrom);
+                if (idx < 0 || idx >= toCol) {
+                    break;
+                }
+                const after = lineStr.slice(idx + token.length);
                 if (/^\s*:/.test(after)) {
                     return { line: i, col: idx, endCol: idx + token.length };
                 }
+                searchFrom = idx + token.length;
             }
         }
         return undefined;
     };
 
-    let searchStart = 0;
-    let searchEnd = Math.max(0, lines.length - 1);
+    let searchStartLine = 0;
+    let searchStartCol = 0;
+    let searchEndLine = Math.max(0, lines.length - 1);
+    let searchEndCol = (lines[searchEndLine] ?? '').length;
 
     // Narrow down through parent object sections (`linter` -> `enabled`, `behave` -> `execution` -> `executable`)
     for (let s = 0; s < segments.length - 1; s++) {
-        const parentHit = findQuotedKeyInRange(segments[s], searchStart, searchEnd);
+        const parentHit = findQuotedKeyInRange(segments[s], searchStartLine, searchStartCol, searchEndLine, searchEndCol);
         if (!parentHit) {
             break;
         }
-        // Estimate enclosing block end via brace depth starting at parentHit.line
+        // Estimate enclosing block end via brace depth starting after parentHit.endCol
         let depth = 0;
         let sawOpenBrace = false;
-        let blockEnd = searchEnd;
-        for (let i = parentHit.line; i <= searchEnd && i < lines.length; i++) {
+        let blockStartLine = parentHit.line;
+        let blockStartCol = parentHit.endCol;
+        let blockEndLine = searchEndLine;
+        let blockEndCol = searchEndCol;
+        for (let i = parentHit.line; i <= searchEndLine && i < lines.length; i++) {
             const lineText = lines[i];
+            const cStart = i === parentHit.line ? parentHit.endCol : 0;
+            const cEnd = i === searchEndLine ? Math.min(lineText.length, searchEndCol) : lineText.length;
             let inString = false;
             let escaped = false;
-            for (let c = 0; c < lineText.length; c++) {
+            for (let c = cStart; c < cEnd; c++) {
                 const ch = lineText[c];
                 if (escaped) {
                     escaped = false;
@@ -451,12 +479,17 @@ export function findConfigKeyRange(
                     continue;
                 }
                 if (ch === '{') {
+                    if (!sawOpenBrace) {
+                        blockStartLine = i;
+                        blockStartCol = c + 1;
+                    }
                     depth++;
                     sawOpenBrace = true;
                 } else if (ch === '}') {
                     depth--;
                     if (sawOpenBrace && depth <= 0) {
-                        blockEnd = i;
+                        blockEndLine = i;
+                        blockEndCol = c;
                         break;
                     }
                 }
@@ -465,17 +498,20 @@ export function findConfigKeyRange(
                 break;
             }
         }
-        searchStart = parentHit.line;
-        searchEnd = blockEnd;
+        searchStartLine = blockStartLine;
+        searchStartCol = blockStartCol;
+        searchEndLine = blockEndLine;
+        searchEndCol = blockEndCol;
     }
 
     const leafKey = segments.length > 0 ? segments[segments.length - 1] : fallbackKey;
     if (leafKey) {
-        const scopedHit = findQuotedKeyInRange(leafKey, searchStart, searchEnd);
+        const scopedHit = findQuotedKeyInRange(leafKey, searchStartLine, searchStartCol, searchEndLine, searchEndCol);
         if (scopedHit) {
             return new vscode.Range(scopedHit.line, scopedHit.col, scopedHit.line, scopedHit.endCol);
         }
-        const globalHit = findQuotedKeyInRange(leafKey, 0, Math.max(0, lines.length - 1));
+        const lastLine = Math.max(0, lines.length - 1);
+        const globalHit = findQuotedKeyInRange(leafKey, 0, 0, lastLine, (lines[lastLine] ?? '').length);
         if (globalHit) {
             return new vscode.Range(globalHit.line, globalHit.col, globalHit.line, globalHit.endCol);
         }
@@ -496,8 +532,11 @@ function buildConfigError(params: {
     const safeKey = redactConfigErrorText(params.key);
     const safePath = redactConfigErrorText(params.path);
     const prefix = params.resource ? `[${params.resource}] ` : '';
-    const baseMessage = params.customMessage
-        ? redactConfigErrorText(params.customMessage)
+    const safeCustom = params.customMessage ? redactConfigErrorText(params.customMessage) : undefined;
+    const baseMessage = safeCustom
+        ? params.receivedType && !/\breceived\b/i.test(safeCustom)
+            ? `${safeCustom.replace(/\.$/, '')} (received ${params.receivedType}).`
+            : safeCustom
         : params.receivedType
             ? `Invalid "${safePath}": expected ${params.expected} (received ${params.receivedType}).`
             : `Invalid "${safePath}": expected ${params.expected}.`;
@@ -1253,10 +1292,21 @@ export class ConfigurationService {
     private applyLastValidSnapshotOrFallback(
         folderKey: string,
         uri: vscode.Uri | undefined,
-        fallbackVsCodeConfig: Configuration
+        fallbackVsCodeConfig: Configuration,
+        activeProjectConfigUri?: vscode.Uri
     ): { config: Configuration; usingLastValidSnapshot: boolean; lastValidUri?: vscode.Uri } {
         const snapshot = this.lastValidProjectConfigs.get(folderKey);
         if (!snapshot) {
+            return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
+        }
+        if (
+            snapshot.uri &&
+            activeProjectConfigUri &&
+            !ResourceIdentity.areEqual(snapshot.uri, activeProjectConfigUri)
+        ) {
+            // The previously active higher-precedence alias was deleted or replaced by a different
+            // config file; do not retain overrides from the superseded/deleted file.
+            this.lastValidProjectConfigs.delete(folderKey);
             return { config: fallbackVsCodeConfig, usingLastValidSnapshot: false };
         }
         const baseWithProfile = this.getVsCodeSettings(uri, snapshot.profile);
@@ -1290,7 +1340,13 @@ export class ConfigurationService {
     public getEffectivePytestConfig(uri: vscode.Uri | undefined): EffectivePytestProjectConfig {
         const workspaceFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
         const config = this.getConfiguration(uri);
-        const rootPath = workspaceFolder?.uri.scheme === 'file' ? workspaceFolder.uri.fsPath : undefined;
+        const rootPath =
+            workspaceFolder &&
+            (workspaceFolder.uri.scheme === 'file' || workspaceFolder.uri.scheme === 'vscode-remote')
+                ? workspaceFolder.uri.scheme === 'file'
+                    ? workspaceFolder.uri.fsPath
+                    : workspaceFolder.uri.path
+                : undefined;
         return resolveEffectivePytestProjectConfig(config, rootPath, {
             executionOverridesAllowed: isWorkspaceTrusted()
         });
@@ -1375,7 +1431,11 @@ export class ConfigurationService {
         if (projectConfig) {
             fileContent = projectConfig.content;
             parsedProjectConfig = projectConfig.parsed;
-            if (parsedProjectConfig && typeof parsedProjectConfig.profile === 'string') {
+            if (
+                parsedProjectConfig &&
+                typeof parsedProjectConfig.profile === 'string' &&
+                Object.prototype.hasOwnProperty.call(PROFILES, parsedProjectConfig.profile)
+            ) {
                 projectProfile = parsedProjectConfig.profile;
             }
         }
@@ -1416,7 +1476,7 @@ export class ConfigurationService {
             const code = projectConfig.readErrorCode || (category === 'permission' ? 'EACCES' : 'EIO');
             const detail = redactConfigErrorText(projectConfig.readError || code);
             const isRemote = Boolean(projectConfig.isRemoteError || (projectConfig.uri && projectConfig.uri.scheme !== 'file'));
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             const fallbackSuffix = resolved.usingLastValidSnapshot
                 ? 'keeping the last valid project configuration active.'
                 : 'falling back to VS Code settings and defaults.';
@@ -1459,7 +1519,7 @@ export class ConfigurationService {
 
         if (isInvalidJson) {
             this.lastNotifiedAccessError.delete(folderKey);
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             const safeParseError = projectConfig.parseError ? redactConfigErrorText(projectConfig.parseError) : undefined;
             const baseDetail = safeParseError
                 ? `[${resourceLabel}] Invalid JSON syntax: ${safeParseError}`
@@ -1497,10 +1557,10 @@ export class ConfigurationService {
 
         if (parsedProjectConfig === null && trimmedContent === '') {
             this.lastNotifiedAccessError.delete(folderKey);
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, vsCodeConfig, projectConfig.uri);
             if (resolved.usingLastValidSnapshot) {
                 // Empty/0-byte file after a previously valid snapshot indicates a partial/truncated save
-                const detail = `Project configuration "${activeLabel}" is temporarily empty (partial save); keeping last valid project configuration active until valid JSON is saved.`;
+                const detail = `[${resourceLabel}] Project configuration "${activeLabel}" is temporarily empty (partial save); keeping last valid project configuration active until valid JSON is saved.`;
                 if (projectConfig.uri) {
                     const diag = new vscode.Diagnostic(
                         new vscode.Range(0, 0, 0, 100),
@@ -1519,6 +1579,7 @@ export class ConfigurationService {
                     category: 'invalid_json',
                     uri: projectConfig.uri,
                     fileName: activeLabel,
+                    resource: resourceLabel,
                     message: detail,
                     usingLastValidSnapshot: true,
                     ...(resolved.lastValidUri ? { lastValidUri: resolved.lastValidUri } : {}),
@@ -1549,7 +1610,7 @@ export class ConfigurationService {
         this.lastNotifiedAccessError.delete(folderKey);
 
         if (errors.length > 0) {
-            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config);
+            const resolved = this.applyLastValidSnapshotOrFallback(folderKey, uri, config, projectConfig.uri);
             if (projectConfig.uri) {
                 const diagnostics = errors.map(err => {
                     const range = findConfigKeyRange(fileContent, err.path, err.key);

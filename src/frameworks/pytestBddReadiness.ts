@@ -401,6 +401,9 @@ function resolveProbeCwd(
         }
         return { cwd: check.resolvedCwd };
     }
+    if (workspaceFolder?.uri.scheme === 'vscode-remote') {
+        return { cwd: workspaceFolder.uri.path || workspaceFolder.uri.fsPath };
+    }
     if (targetUri.scheme === 'file') {
         const targetPath = targetUri.fsPath;
         try {
@@ -411,6 +414,9 @@ function resolveProbeCwd(
             // Fall through to parent directory
         }
         return { cwd: path.dirname(targetPath) };
+    }
+    if (targetUri.scheme === 'vscode-remote') {
+        return { cwd: path.posix.dirname(targetUri.path || '/') };
     }
     return { cwd: process.cwd() };
 }
@@ -450,7 +456,12 @@ export async function probePytestBddRuntimeReadiness(
     }
 
     // 2. Virtual workspace host gate (no local/remote OS process host)
-    if (isVirtualWorkspaceUri(targetUri)) {
+    const virtualHostUri = isVirtualWorkspaceUri(targetUri)
+        ? targetUri
+        : options.workspaceFolder && isVirtualWorkspaceUri(options.workspaceFolder.uri)
+          ? options.workspaceFolder.uri
+          : undefined;
+    if (virtualHostUri) {
         return Object.freeze({
             framework: 'pytest-bdd',
             status: 'unavailable_host',
@@ -461,7 +472,7 @@ export async function probePytestBddRuntimeReadiness(
             detectedVersions: Object.freeze({}),
             installedPlugins: Object.freeze([]),
             missingTools: Object.freeze([]),
-            message: `Runtime readiness probing is unavailable in virtual workspace scheme "${targetUri.scheme}".`,
+            message: `Runtime readiness probing is unavailable in virtual workspace scheme "${virtualHostUri.scheme}".`,
             guidance: 'Open this workspace locally or in WSL, Remote-SSH, Dev Containers, or GitHub Codespaces to probe a Python interpreter.'
         });
     }

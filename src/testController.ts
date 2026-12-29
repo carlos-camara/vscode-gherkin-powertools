@@ -332,6 +332,7 @@ export class GherkinTestController {
                         lowerPath.endsWith('.py') ||
                         lowerPath.endsWith('/pyproject.toml') ||
                         lowerPath.endsWith('/pytest.ini') ||
+                        lowerPath.endsWith('/.pytest.ini') ||
                         lowerPath.endsWith('/setup.cfg') ||
                         lowerPath.endsWith('/tox.ini');
                     if (!isPyOrConfig) {

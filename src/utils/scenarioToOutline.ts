@@ -465,7 +465,7 @@ function inferParameterNamesForStep(
     }
 
     const customTypes = typeof symbolCache.getCustomTypes === 'function'
-        ? symbolCache.getCustomTypes()
+        ? symbolCache.getCustomTypes(documentUri)
         : undefined;
     const spans = computeStepParameterSpans(step.stepText, defs[0], customTypes);
     if (spans.length === 0) {

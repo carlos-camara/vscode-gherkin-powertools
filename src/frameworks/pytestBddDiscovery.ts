@@ -109,6 +109,7 @@ const PYTHON_TOOLING_IGNORE_GLOBS: readonly string[] = [
 const PYTEST_CONFIG_BASENAMES = new Set<string>([
     'pyproject.toml',
     'pytest.ini',
+    '.pytest.ini',
     'setup.cfg',
     'tox.ini',
     ...PROJECT_CONFIG_FILENAMES
@@ -1196,6 +1197,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
             '**/*.py',
             'pyproject.toml',
             'pytest.ini',
+            '.pytest.ini',
             'setup.cfg',
             'tox.ini'
         ]);
@@ -1361,6 +1363,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                 '**/*.py',
                 'pyproject.toml',
                 'pytest.ini',
+                '.pytest.ini',
                 'setup.cfg',
                 'tox.ini',
                 ...PROJECT_CONFIG_FILENAMES
@@ -1493,7 +1496,52 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
         owningRoot: vscode.Uri | undefined,
         folders?: readonly vscode.WorkspaceFolder[]
     ): Promise<vscode.Uri[]> {
-        if (!owningRoot || uri.scheme !== 'file') {
+        if (!owningRoot) {
+            return [uri];
+        }
+        if (uri.scheme !== 'file') {
+            try {
+                const stat = await vscode.workspace.fs.stat(uri);
+                if ((stat.type & vscode.FileType.Directory) !== 0) {
+                    const ignoreGlobs = this.getIgnoreGlobs(owningRoot);
+                    const collected: vscode.Uri[] = [];
+                    const walkRemote = async (dirUri: vscode.Uri, depth: number): Promise<void> => {
+                        if (depth > MAX_DIR_WALK_DEPTH || collected.length >= MAX_DIR_WALK_FILES) {
+                            return;
+                        }
+                        let entries: [string, vscode.FileType][];
+                        try {
+                            entries = await vscode.workspace.fs.readDirectory(dirUri);
+                        } catch {
+                            return;
+                        }
+                        entries.sort((a, b) => a[0].localeCompare(b[0]));
+                        for (const [name, ftype] of entries) {
+                            if (collected.length >= MAX_DIR_WALK_FILES) {
+                                return;
+                            }
+                            if ((ftype & vscode.FileType.SymbolicLink) !== 0) {
+                                continue;
+                            }
+                            const childUri = vscode.Uri.joinPath(dirUri, name);
+                            if (matchesAnyGlob(childUri, ignoreGlobs, { rootUri: owningRoot })) {
+                                continue;
+                            }
+                            if ((ftype & vscode.FileType.Directory) !== 0) {
+                                await walkRemote(childUri, depth + 1);
+                            } else if ((ftype & vscode.FileType.File) !== 0) {
+                                if (this.isOwnedByProjectRoot(childUri, owningRoot, folders)) {
+                                    collected.push(childUri);
+                                }
+                            }
+                        }
+                    };
+                    await walkRemote(uri, 0);
+                    return collected;
+                }
+            } catch {
+                // Fall through and return the URI as-is
+            }
             return [uri];
         }
         try {

@@ -299,4 +299,28 @@ suite('Configuration Validation Messages & Safe Navigation Test Suite', () => {
         assert.match(String(showWarnStub.firstCall.args[0]), /\[secure-app\/\.gherkin-powertoolsrc\.json\]/);
         assert.strictEqual(showDocStub.callCount, 1, 'Selecting Open Config should navigate to the config file safely');
     });
+
+    test('redactConfigErrorText redacts credentialed URLs, token prefixes, and local home paths; findConfigKeyRange handles minified JSON', () => {
+        const raw =
+            'EACCES: open C:\\Users\\alice\\repo\\.gherkin-powertoolsrc.json https://dev:superpass@git.example.com ' +
+            'AKIAIOSFODNN7EXAMPLE glpat-AbCdEfGhIjKlMnOpQrSt npm_1234567890abcdef1234 sk-secretkey1234567890 /home/bob/proj';
+        const redacted = redactConfigErrorText(raw);
+        assert.strictEqual(redacted.includes('alice'), false, 'Windows user home must be redacted');
+        assert.strictEqual(redacted.includes('bob'), false, 'POSIX user home must be redacted');
+        assert.strictEqual(redacted.includes('superpass'), false, 'URL credentials must be redacted');
+        assert.strictEqual(redacted.includes('AKIAIOSFODNN7EXAMPLE'), false, 'AWS key must be redacted');
+        assert.strictEqual(redacted.includes('glpat-'), false, 'GitLab token must be redacted');
+        assert.strictEqual(redacted.includes('npm_123456'), false, 'npm token must be redacted');
+        assert.strictEqual(redacted.includes('sk-secretkey'), false, 'sk- key must be redacted');
+
+        const minified = '{"formatter":{"enabled":true},"linter":{"enabled":"bad"}}';
+        const linterEnabledRange = findConfigKeyRange(minified, 'linter.enabled');
+        const expectedCol = minified.indexOf('"enabled"', minified.indexOf('"linter"'));
+        assert.strictEqual(linterEnabledRange.start.line, 0);
+        assert.strictEqual(
+            linterEnabledRange.start.character,
+            expectedCol,
+            'findConfigKeyRange must target linter.enabled rather than formatter.enabled on single-line JSON'
+        );
+    });
 });

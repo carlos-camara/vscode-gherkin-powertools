@@ -130,6 +130,7 @@ const IGNORED_SCAN_DIRS = new Set([
 const NESTED_PROJECT_FILE_MARKERS = [
     'pyproject.toml',
     'pytest.ini',
+    '.pytest.ini',
     'setup.cfg',
     'tox.ini',
     'behave.ini',
@@ -162,6 +163,7 @@ async function hasNestedProjectMarkerAsync(dirFsPath: string): Promise<boolean> 
 const PYTEST_CONFIG_FILENAMES = new Set([
     'pyproject.toml',
     'pytest.ini',
+    '.pytest.ini',
     'setup.cfg',
     'tox.ini'
 ]);
@@ -1183,14 +1185,49 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 : (this.configService?.getConfiguration(rootUri)?.behave?.ignoreGlobs ?? []);
             candidateRelPaths = await scanProjectFilesAsync(rootFsPath, rootUri, ignoreGlobs);
         } else {
-            // Non-file (remote/virtual) workspaces: inspect open documents under root without probing local fs
+            // Non-file (remote/virtual) workspaces: discover via vscode.workspace.findFiles + open documents without probing local fs
+            const ignoreGlobs = this.discoveryService
+                ? this.discoveryService.getIgnoreGlobs(rootUri)
+                : (this.configService?.getConfiguration(rootUri)?.behave?.ignoreGlobs ?? []);
+            const excludeGlob = ignoreGlobs.length > 0 ? `{${ignoreGlobs.join(',')}}` : undefined;
+            const patterns = [
+                '**/*.feature',
+                '**/*.py',
+                'pyproject.toml',
+                'pytest.ini',
+                '.pytest.ini',
+                'setup.cfg',
+                'tox.ini',
+                'requirements*.txt'
+            ];
+            for (const pattern of patterns) {
+                if (token?.isCancellationRequested || candidateRelPaths.length >= MAX_SCAN_FILES) {
+                    break;
+                }
+                try {
+                    const found = await vscode.workspace.findFiles(
+                        new vscode.RelativePattern(rootUri, pattern),
+                        excludeGlob,
+                        MAX_SCAN_FILES,
+                        token
+                    );
+                    for (const u of found) {
+                        const rel = extractRelativePosix(u);
+                        if (rel) {
+                            candidateRelPaths.push(rel);
+                        }
+                    }
+                } catch {
+                    // Ignore findFiles errors on minimal/unimplemented virtual hosts and fall back to open docs
+                }
+            }
             for (const doc of vscode.workspace.textDocuments) {
                 const rel = extractRelativePosix(doc.uri);
                 if (rel) {
                     candidateRelPaths.push(rel);
                 }
             }
-            candidateRelPaths = Array.from(new Set(candidateRelPaths)).sort();
+            candidateRelPaths = Array.from(new Set(candidateRelPaths)).sort().slice(0, MAX_SCAN_FILES);
         }
 
         if (token?.isCancellationRequested) {
@@ -1198,46 +1235,82 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
 
         // Memoize file reads within a single snapshot build so detection + indexing never double-read disk
-        const readMemo = new Map<string, string | undefined>();
-        const readRelText = async (rel: string): Promise<string | undefined> => {
-            if (readMemo.has(rel)) {
-                return readMemo.get(rel);
+        type StaticReadOutcome =
+            | { readonly ok: true; readonly content: string }
+            | { readonly ok: false; readonly kind: 'missing' | 'permission_denied' | 'error'; readonly error?: string };
+        const readMemo = new Map<string, StaticReadOutcome>();
+        const readRelOutcome = async (rel: string): Promise<StaticReadOutcome> => {
+            const cached = readMemo.get(rel);
+            if (cached) {
+                return cached;
             }
             const childUri = resolveChildUri(rel);
             const canonical = ResourceIdentity.getCanonicalUriString(childUri);
             const openBuf = openDocs.get(canonical);
             if (openBuf !== undefined) {
-                readMemo.set(rel, openBuf);
-                return openBuf;
+                const ok: StaticReadOutcome = { ok: true, content: openBuf };
+                readMemo.set(rel, ok);
+                return ok;
             }
             if (!isLocalFileRoot) {
-                readMemo.set(rel, undefined);
-                return undefined;
+                try {
+                    const rawBytes = await vscode.workspace.fs.readFile(childUri);
+                    if (rawBytes.byteLength > 1_000_000) {
+                        const errOut: StaticReadOutcome = {
+                            ok: false,
+                            kind: 'error',
+                            error: `File "${rel}" exceeds maximum static read size.`
+                        };
+                        readMemo.set(rel, errOut);
+                        return errOut;
+                    }
+                    const ok: StaticReadOutcome = {
+                        ok: true,
+                        content: Buffer.from(rawBytes).toString('utf8')
+                    };
+                    readMemo.set(rel, ok);
+                    return ok;
+                } catch (err: unknown) {
+                    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+                    const msg = err instanceof Error ? err.message : String(err ?? '');
+                    const out: StaticReadOutcome =
+                        code === 'FileNotFound' || code === 'ENOENT' || /FileNotFound|ENOENT/i.test(msg)
+                            ? { ok: false, kind: 'missing' }
+                            : code === 'NoPermissions' || code === 'EACCES' || code === 'EPERM' || /NoPermissions|EACCES|EPERM/i.test(msg)
+                              ? { ok: false, kind: 'permission_denied', error: msg || code }
+                              : { ok: false, kind: 'error', error: msg || code || 'Read error' };
+                    readMemo.set(rel, out);
+                    return out;
+                }
             }
             const fullPath = path.join(rootFsPath, rel);
             const res = await readTextFileAsync(fullPath);
-            const value = res.ok ? res.value : undefined;
-            readMemo.set(rel, value);
-            return value;
+            const outcome: StaticReadOutcome = res.ok
+                ? { ok: true, content: res.value }
+                : res.kind === 'permission_denied'
+                  ? { ok: false, kind: 'permission_denied', error: res.message }
+                  : res.kind === 'missing'
+                    ? { ok: false, kind: 'missing' }
+                    : { ok: false, kind: 'error', error: res.message };
+            readMemo.set(rel, outcome);
+            return outcome;
+        };
+        const readRelText = async (rel: string): Promise<string | undefined> => {
+            const res = await readRelOutcome(rel);
+            return res.ok ? res.content : undefined;
         };
 
         // 1. Static pytest-bdd detection (zero execution)
         const pytestReport = await detectPytestBddStatically(
             {
                 workspaceRootCanonicalUri: rootCanonical,
-                workspaceRootPath: rootFsPath,
+                workspaceRootPath: isLocalFileRoot ? rootFsPath : rootUri.path,
                 fileScheme: rootUri.scheme,
                 candidateRelativePaths: candidateRelPaths,
                 explicitFrameworkOverride: explicitFramework === 'pytest-bdd' ? 'pytest-bdd' : undefined
             },
             {
-                readFile: async rel => {
-                    const text = await readRelText(rel);
-                    if (text !== undefined) {
-                        return { ok: true, content: text };
-                    }
-                    return { ok: false, kind: 'missing' };
-                }
+                readFile: rel => readRelOutcome(rel)
             }
         );
 

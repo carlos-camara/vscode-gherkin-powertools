@@ -758,6 +758,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         const normalizer = new PytestBddEventNormalizer({
             runId: context.runId,
+            workspaceRootUri: context.workspaceFolder?.uri.toString(),
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
             ...(this.options.spawnFn ? {} : { expectedChannelNonce: channelNonce }),
             resolveNodeId: createPytestNodeIdResolver(context)
@@ -1400,6 +1401,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
 
         const normalizer = new PytestBddEventNormalizer({
             runId: context.runId,
+            workspaceRootUri: context.workspaceFolder?.uri.toString(),
             expectedCaseCount: context.targetNodeIds?.length ?? 0,
             ...(this.options.debugHarness ? {} : { expectedChannelNonce: debugChannelNonce }),
             resolveNodeId: createPytestNodeIdResolver(context)

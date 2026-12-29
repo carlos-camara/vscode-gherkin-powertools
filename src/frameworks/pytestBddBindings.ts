@@ -261,6 +261,7 @@ const PYTEST_BDD_FRAMEWORK_ID = 'pytest-bdd';
 
 const CONFIG_FILE_PRECEDENCE: readonly string[] = [
     'pytest.ini',
+    '.pytest.ini',
     'pyproject.toml',
     'tox.ini',
     'setup.cfg'

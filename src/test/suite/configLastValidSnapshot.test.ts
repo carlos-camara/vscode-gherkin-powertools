@@ -337,4 +337,77 @@ suite('Preserve Last Valid Project Configuration Test Suite', () => {
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
+
+    test('Deleting higher-precedence alias drops its snapshot when lower-precedence alias is broken, invalid profile never shadows VS Code profile, and empty partial save includes resource label', async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-snap-edge-'));
+        const folder: vscode.WorkspaceFolder = { uri: vscode.Uri.file(tmpRoot), name: 'edge-app', index: 0 };
+        const primaryPath = path.join(tmpRoot, '.gherkin-powertoolsrc.json');
+        const aliasPath = path.join(tmpRoot, '.gherkin-powertoolsrc');
+
+        const origGetWorkspaceFolder = vscode.workspace.getWorkspaceFolder;
+        const origGetConfig = vscode.workspace.getConfiguration;
+        const { collection, entries } = createRecordingDiagnosticCollection();
+
+        try {
+            (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) =>
+                ResourceIdentity.isUriUnderRoot(u, folder.uri) ? folder : undefined;
+            (vscode.workspace as any).getConfiguration = () => ({
+                get: (key: string, defaultValue?: unknown) => (key === 'profile' ? 'strict' : defaultValue),
+                inspect: () => undefined
+            });
+
+            const configService = new ConfigurationService(collection, {
+                load: async wf => (wf ? resolveVsCodeProjectConfig(wf.uri) : null)
+            });
+
+            // 1. Invalid `profile` on first load must NOT shadow VS Code's valid `strict` profile
+            fs.writeFileSync(primaryPath, JSON.stringify({ profile: 'nonexistent-profile' }), 'utf8');
+            await configService.loadConfiguration(folder.uri);
+            const firstCfg = configService.getConfiguration(folder.uri);
+            assert.strictEqual(
+                firstCfg.rules['undefined-step'],
+                'error',
+                'Invalid project profile must not shadow valid VS Code strict profile'
+            );
+
+            // 2. Save valid primary config, then trigger 0-byte partial save -> includes [resource] label and preserves snapshot
+            fs.writeFileSync(primaryPath, JSON.stringify({ indentation: { steps: 6 } }), 'utf8');
+            await configService.loadConfiguration(folder.uri);
+            assert.strictEqual(configService.getConfiguration(folder.uri).indentation.steps, 6);
+
+            fs.writeFileSync(primaryPath, '', 'utf8');
+            await configService.loadConfiguration(folder.uri);
+            const emptyStatus = configService.getLoadStatus(folder.uri);
+            assert.strictEqual(emptyStatus?.usingLastValidSnapshot, true);
+            assert.strictEqual(emptyStatus?.resource, 'edge-app/.gherkin-powertoolsrc.json');
+            assert.ok(emptyStatus?.message?.includes('[edge-app/.gherkin-powertoolsrc.json]'));
+            assert.strictEqual(configService.getConfiguration(folder.uri).indentation.steps, 6);
+
+            // 3. Restore valid primary config, add broken lower-precedence alias, then delete primary -> must NOT retain deleted file snapshot
+            fs.writeFileSync(primaryPath, JSON.stringify({ indentation: { steps: 6 } }), 'utf8');
+            fs.writeFileSync(aliasPath, '{ broken json', 'utf8');
+            await configService.loadConfiguration(folder.uri);
+            assert.strictEqual(configService.getConfiguration(folder.uri).indentation.steps, 6);
+
+            fs.unlinkSync(primaryPath);
+            await configService.loadConfiguration(folder.uri);
+            const afterDeleteStatus = configService.getLoadStatus(folder.uri);
+            assert.strictEqual(afterDeleteStatus?.category, 'invalid_json');
+            assert.strictEqual(afterDeleteStatus?.fileName, '.gherkin-powertoolsrc');
+            assert.strictEqual(
+                afterDeleteStatus?.usingLastValidSnapshot,
+                false,
+                'Deleting higher-precedence alias must clear its snapshot instead of keeping deleted overrides'
+            );
+            assert.strictEqual(
+                configService.getConfiguration(folder.uri).indentation.steps,
+                DEFAULT_CONFIG.indentation.steps
+            );
+            assert.ok(entries.size > 0);
+        } finally {
+            (vscode.workspace as any).getWorkspaceFolder = origGetWorkspaceFolder;
+            (vscode.workspace as any).getConfiguration = origGetConfig;
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
 });
