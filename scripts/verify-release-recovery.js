@@ -101,6 +101,9 @@ function auditRecoveryRunbook(docContent) {
  */
 function evaluateBadCandidateStopPublish(artifactDir, options = {}) {
     const workflowPath = options.workflowPath || DEFAULT_WORKFLOW_PATH;
+    const requiredJobs = Array.isArray(options.requiredJobs) && options.requiredJobs.length > 0
+        ? options.requiredJobs
+        : ['build-and-validate'];
     const jobResults = options.jobResults || { 'build-and-validate': 'success' };
 
     const gateEval = evaluateReleaseQualityGate({
@@ -110,7 +113,9 @@ function evaluateBadCandidateStopPublish(artifactDir, options = {}) {
         expectedVersion: options.expectedVersion,
         expectedCommit: options.expectedCommit,
         requireSmokeReport: true,
-        requiredJobs: ['build-and-validate'],
+        requireMatrixReports: Boolean(options.requireMatrixReports),
+        matrixReportDir: options.matrixReportDir,
+        requiredJobs,
         jobResults
     });
 
@@ -492,6 +497,221 @@ function executeIsolatedRollbackDrill(brokenVsixPath, rollbackVsixPath, options 
     };
 }
 
+/**
+ * Executes a non-publishing isolated VS Code profile upgrade-and-rollback drill:
+ * 1. Seeds user `settings.json` with Behave + pytest-bdd + formatting settings.
+ * 2. Installs the verified previous stable VSIX (e.g. `1.8.9`) cleanly.
+ * 3. Upgrades in-place to the exact candidate VSIX (e.g. `1.9.0`), verifying the
+ *    active version, unpacked manifest version, and preserved user settings.
+ * 4. Rolls back in-place to the previous stable VSIX (`--force`), confirming the
+ *    downgraded active version and preserved user settings.
+ * 5. Removes all temporary profile directories in `finally`.
+ */
+function executeIsolatedUpgradeAndRollbackDrill(previousVsixPath, candidateVsixPath, options = {}) {
+    const repoRoot = options.repoRoot || REPO_ROOT;
+
+    const candidateCheck = verifyRollbackArtifact(candidateVsixPath, {
+        expectedVersion: options.expectedCandidateVersion,
+        expectedSha256: options.expectedCandidateSha256
+    });
+    if (!candidateCheck.passed) {
+        return {
+            passed: false,
+            violations: candidateCheck.violations,
+            previousInstalledVersion: null,
+            upgradedVersion: null,
+            rolledBackVersion: null,
+            settingsPreservedAfterUpgrade: false,
+            settingsPreservedAfterRollback: false
+        };
+    }
+
+    const previousCheck = verifyRollbackArtifact(previousVsixPath, {
+        expectedVersion: options.expectedPreviousVersion,
+        expectedSha256: options.expectedPreviousSha256,
+        brokenVersion: candidateCheck.artifact.version
+    });
+    if (!previousCheck.passed) {
+        return {
+            passed: false,
+            violations: previousCheck.violations,
+            previousInstalledVersion: null,
+            upgradedVersion: null,
+            rolledBackVersion: null,
+            settingsPreservedAfterUpgrade: false,
+            settingsPreservedAfterRollback: false
+        };
+    }
+
+    const codeCli = findLocalVsCodeCli(repoRoot);
+    if (!codeCli) {
+        return {
+            passed: false,
+            violations: [
+                {
+                    code: 'VSCODE_CLI_UNAVAILABLE',
+                    message: 'VS Code CLI not found under .vscode-test/ or PATH for isolated upgrade/rollback drill.'
+                }
+            ],
+            previousInstalledVersion: null,
+            upgradedVersion: null,
+            rolledBackVersion: null,
+            settingsPreservedAfterUpgrade: false,
+            settingsPreservedAfterRollback: false
+        };
+    }
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-upgrade-rollback-drill-'));
+    const userDataDir = path.join(tempRoot, 'User Data');
+    const extensionsDir = path.join(tempRoot, 'Extensions');
+    const userSettingsDir = path.join(userDataDir, 'User');
+    const settingsPath = path.join(userSettingsDir, 'settings.json');
+    const seedSettingsObj = options.seedSettings || {
+        'gherkinPowerTools.profile': 'team',
+        'gherkinPowerTools.indentation.steps': 2,
+        'gherkinPowerTools.behave.stepGlobs': ['features/steps/**/*.py'],
+        'gherkinPowerTools.framework': 'auto',
+        'gherkinPowerTools.pytest.additionalArguments': ['-v']
+    };
+    const initialSettings = JSON.stringify(seedSettingsObj, null, 2);
+
+    const violations = [];
+    let previousInstalledVersion = null;
+    let upgradedVersion = null;
+    let rolledBackVersion = null;
+    let settingsPreservedAfterUpgrade = false;
+    let settingsPreservedAfterRollback = false;
+
+    const extIdLower = candidateCheck.artifact.extensionId.toLowerCase();
+
+    try {
+        fs.mkdirSync(userSettingsDir, { recursive: true });
+        fs.writeFileSync(settingsPath, initialSettings, 'utf8');
+
+        const spawnOpts = {
+            cwd: tempRoot,
+            encoding: 'utf8',
+            shell: false,
+            env: codeCli.env,
+            timeout: 60000
+        };
+
+        const runInstall = (vsixPath, stageCode, stageLabel) => {
+            const res = cp.spawnSync(
+                codeCli.executable,
+                [
+                    ...codeCli.baseArgs,
+                    '--user-data-dir', userDataDir,
+                    '--extensions-dir', extensionsDir,
+                    '--install-extension', vsixPath,
+                    '--force'
+                ],
+                spawnOpts
+            );
+            if (res.status !== 0) {
+                violations.push({
+                    code: stageCode,
+                    message: `${stageLabel} install exited ${res.status}: ${(res.stderr || res.stdout || '').trim()}`
+                });
+                return false;
+            }
+            return true;
+        };
+
+        const readActiveVersion = () => {
+            const listRes = cp.spawnSync(
+                codeCli.executable,
+                [
+                    ...codeCli.baseArgs,
+                    '--user-data-dir', userDataDir,
+                    '--extensions-dir', extensionsDir,
+                    '--list-extensions',
+                    '--show-versions'
+                ],
+                spawnOpts
+            );
+            if (listRes.status !== 0) {
+                return null;
+            }
+            const lines = String(listRes.stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            const match = lines.find((l) => l.toLowerCase().startsWith(`${extIdLower}@`));
+            return match ? match.split('@')[1] : null;
+        };
+
+        // Stage 1: Install previous stable version (e.g. 1.8.9)
+        if (!runInstall(previousVsixPath, 'PREVIOUS_INSTALL_FAILED', 'Previous stable VSIX')) {
+            return {
+                passed: false,
+                violations,
+                previousInstalledVersion,
+                upgradedVersion,
+                rolledBackVersion,
+                settingsPreservedAfterUpgrade,
+                settingsPreservedAfterRollback
+            };
+        }
+        previousInstalledVersion = readActiveVersion();
+        if (previousInstalledVersion !== previousCheck.artifact.version) {
+            violations.push({
+                code: 'PREVIOUS_VERSION_NOT_ACTIVE',
+                message: `Expected previous version '${previousCheck.artifact.version}' active, got '${previousInstalledVersion}'.`
+            });
+        }
+
+        // Stage 2: Upgrade in-place to candidate version (e.g. 1.9.0)
+        if (runInstall(candidateVsixPath, 'UPGRADE_INSTALL_FAILED', 'Candidate VSIX upgrade')) {
+            upgradedVersion = readActiveVersion();
+            if (upgradedVersion !== candidateCheck.artifact.version) {
+                violations.push({
+                    code: 'UPGRADE_VERSION_NOT_ACTIVE',
+                    message: `Expected upgraded version '${candidateCheck.artifact.version}' active, got '${upgradedVersion}'.`
+                });
+            }
+            settingsPreservedAfterUpgrade =
+                fs.existsSync(settingsPath) && fs.readFileSync(settingsPath, 'utf8') === initialSettings;
+            if (!settingsPreservedAfterUpgrade) {
+                violations.push({
+                    code: 'SETTINGS_LOST_ON_UPGRADE',
+                    message: 'User settings.json was modified or lost during upgrade to candidate VSIX.'
+                });
+            }
+        }
+
+        // Stage 3: Roll back in-place to previous stable version (e.g. 1.8.9)
+        if (runInstall(previousVsixPath, 'ROLLBACK_INSTALL_FAILED', 'Rollback VSIX')) {
+            rolledBackVersion = readActiveVersion();
+            if (rolledBackVersion !== previousCheck.artifact.version) {
+                violations.push({
+                    code: 'ROLLBACK_VERSION_NOT_ACTIVE',
+                    message: `Expected rolled-back version '${previousCheck.artifact.version}' active, got '${rolledBackVersion}'.`
+                });
+            }
+            settingsPreservedAfterRollback =
+                fs.existsSync(settingsPath) && fs.readFileSync(settingsPath, 'utf8') === initialSettings;
+            if (!settingsPreservedAfterRollback) {
+                violations.push({
+                    code: 'SETTINGS_NOT_PRESERVED',
+                    message: 'User settings.json was modified or lost during rollback to previous VSIX.'
+                });
+            }
+        }
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+
+    return {
+        passed: violations.length === 0,
+        violations,
+        previousInstalledVersion,
+        upgradedVersion,
+        rolledBackVersion,
+        settingsPreservedAfterUpgrade,
+        settingsPreservedAfterRollback,
+        previousArtifact: previousCheck.artifact,
+        candidateArtifact: candidateCheck.artifact
+    };
+}
+
 function parseCliArgs(argv) {
     const args = {
         mode: 'policy',
@@ -644,5 +864,6 @@ module.exports = {
     verifyGitTagFallback,
     planCorrectiveRelease,
     executeIsolatedRollbackDrill,
+    executeIsolatedUpgradeAndRollbackDrill,
     parseCliArgs
 };
