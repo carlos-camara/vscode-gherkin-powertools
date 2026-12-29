@@ -141,7 +141,7 @@ export class MetricsHistory {
             return 'default';
         }
         const folders = vscode.workspace.workspaceFolders;
-        if (folders && folders.length > 0) {
+        if (folders && folders.length > 0 && folders[0].uri.scheme === 'file') {
             return readGitBranchFromRoot(folders[0].uri.fsPath);
         }
         return 'default';

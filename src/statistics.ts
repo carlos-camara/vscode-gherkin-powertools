@@ -418,13 +418,12 @@ export async function showProjectHealthDashboard(
             const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
             const workspaceFolders = vscode.workspace.workspaceFolders;
             const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
-            const workspaceRoot = workspaceUri ? workspaceUri.fsPath : undefined;
 
             const engine = new AntiPatternEngine();
             const ruleConfig = resolveDashboardRules(configService, workspaceUri);
             const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
 
-            const suppressionEngine = new SuppressionEngine(workspaceRoot, { deferLoad: true });
+            const suppressionEngine = new SuppressionEngine(workspaceUri, { deferLoad: true });
             await suppressionEngine.loadAsync();
             const suppressedCount = suppressionEngine.getSuppressedCount();
 
@@ -445,7 +444,7 @@ export async function showProjectHealthDashboard(
             });
 
             const history = new MetricsHistory(context);
-            const snapshots = await history.addSnapshotAsync(metrics);
+            const snapshots = await history.addSnapshotAsync(metrics, workspaceUri);
             const suppressionsUri = workspaceUri
                 ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
                 : undefined;

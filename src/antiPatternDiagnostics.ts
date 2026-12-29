@@ -384,7 +384,8 @@ export class AntiPatternDiagnosticsManager {
                     }
                 }
             } else if (pattern.affectedFiles && pattern.affectedFiles.length > 0) {
-                const dynamicEngines = new Map<string, SuppressionEngine>();
+                // Reuse preloaded async suppression engines for all affected file URIs
+                const dynamicEngines = preloadedEngines;
                 // Fallback to affected files (highlighting the top of the file)
                 for (const fileUri of pattern.affectedFiles) {
                     if (!diagnosticsMap.has(fileUri)) {
@@ -439,8 +440,13 @@ export class AntiPatternDiagnosticsManager {
             }
         }
 
-        const root = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-        if (!root || !workspaceFolder) return this.suppressionEngine; // Fallback
+        if (!workspaceFolder || workspaceFolder.uri.scheme !== 'file') {
+            return new SuppressionEngine(undefined, { deferLoad: true });
+        }
+        const root = workspaceFolder.uri.fsPath;
+        if (!root) {
+            return new SuppressionEngine(undefined, { deferLoad: true });
+        }
         const engineKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
         if (!dynamicEngines.has(engineKey)) {
             dynamicEngines.set(engineKey, new SuppressionEngine(root));

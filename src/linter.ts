@@ -1835,6 +1835,11 @@ export class GherkinLinter {
                 diagnosticRegistry.delete(key);
             }
         }
+        for (const key of Array.from(this.suppressionEnginesByRoot.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(key, canonicalRoot)) {
+                this.suppressionEnginesByRoot.delete(key);
+            }
+        }
         const urisToDelete: vscode.Uri[] = [];
         if (typeof this.diagnosticCollection.forEach === 'function') {
             try {

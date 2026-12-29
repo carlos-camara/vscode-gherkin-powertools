@@ -520,8 +520,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 }
                 const uri = vscode.Uri.parse(uriString);
                 const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-                const workspaceRoot = workspaceFolder ? workspaceFolder.uri.fsPath : undefined;
-                if (!workspaceRoot) {
+                if (!workspaceFolder) {
                     vscode.window.showErrorMessage("Cannot suppress finding outside of a workspace.");
                     return;
                 }
@@ -538,12 +537,13 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                     return; // User cancelled
                 }
 
-                const engine = new SuppressionEngine(workspaceRoot);
+                const engine = new SuppressionEngine(workspaceFolder.uri, { deferLoad: true });
 
                 try {
-                    engine.addSuppression({
+                    await engine.loadAsync();
+                    await engine.addSuppressionAsync({
                         ruleId,
-                        uri: uri.fsPath, // engine.addSuppression resolves relative
+                        uri: uri.toString(),
                         scopeType,
                         scopeValue,
                         reason,
@@ -738,14 +738,21 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                 }
                 if (e.added.length > 0) {
                     clearBehaveProjectConfigCache();
+                    symbolCache.refreshWorkspaceScopes();
                     for (const added of e.added) {
                         void configService.loadConfiguration(added.uri).catch(err => {
                             logger.error(`Error loading configuration for added folder: ${err}`);
                         });
                     }
+                    discoveryService.invalidateScanCache();
+                    featureDiscoveryService.invalidateScanCache();
                     discoveryService.setupWatchers();
                     featureDiscoveryService.setupWatchers();
                     pytestBddDiscovery.setupWatchers();
+                    for (const added of e.added) {
+                        eventBus.publish({ type: 'stepDiscoveryConfigChanged', folder: added });
+                        eventBus.publish({ type: 'featureDiscoveryConfigChanged', folder: added });
+                    }
                 }
             }),
             vscode.window.onDidChangeActiveTextEditor(editor => {

@@ -263,6 +263,7 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                         p.endsWith('.py') ||
                         p.endsWith('/pyproject.toml') ||
                         p.endsWith('/pytest.ini') ||
+                        p.endsWith('/.pytest.ini') ||
                         p.endsWith('/setup.cfg') ||
                         p.endsWith('/tox.ini')
                     );

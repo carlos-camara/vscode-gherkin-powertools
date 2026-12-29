@@ -259,7 +259,7 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
             if (stepTextStartCol === -1) continue;
 
             const customTypes = typeof this.symbolCache.getCustomTypes === 'function'
-                ? this.symbolCache.getCustomTypes()
+                ? this.symbolCache.getCustomTypes(document.uri)
                 : undefined;
             const computed = computeStepInlayHints(lineText, lineNum, stepTextStartCol, stepText, defs[0], customTypes);
             for (const c of computed) {

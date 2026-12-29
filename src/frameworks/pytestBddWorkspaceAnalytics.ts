@@ -1215,6 +1215,7 @@ const STATIC_IGNORED_DIRS = new Set([
 const STATIC_PROJECT_MARKERS = [
     'pyproject.toml',
     'pytest.ini',
+    '.pytest.ini',
     'setup.cfg',
     'tox.ini',
     'behave.ini',
@@ -1222,7 +1223,7 @@ const STATIC_PROJECT_MARKERS = [
     'behave.toml'
 ] as const;
 
-const STATIC_PYTEST_CONFIGS = new Set(['pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini']);
+const STATIC_PYTEST_CONFIGS = new Set(['pyproject.toml', 'pytest.ini', '.pytest.ini', 'setup.cfg', 'tox.ini']);
 const STATIC_BEHAVE_CONFIGS = new Set(['behave.ini', '.behaverc', 'behave.toml']);
 
 async function pathReadableAsync(fsPath: string): Promise<boolean> {
@@ -1410,8 +1411,23 @@ export function createStaticPytestBddRoutingProvider(options: {
                     }
                     const content = await fs.promises.readFile(candidate, 'utf8');
                     return { ok: true as const, content };
-                } catch {
-                    return { ok: false as const, kind: 'missing' as const };
+                } catch (err: unknown) {
+                    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+                    if (code === 'EACCES' || code === 'EPERM') {
+                        return {
+                            ok: false as const,
+                            kind: 'permission_denied' as const,
+                            error: err instanceof Error ? err.message : code
+                        };
+                    }
+                    if (code === 'ENOENT' || code === 'ENOTDIR') {
+                        return { ok: false as const, kind: 'missing' as const };
+                    }
+                    return {
+                        ok: false as const,
+                        kind: 'error' as const,
+                        error: err instanceof Error ? err.message : String(err ?? 'Read error')
+                    };
                 }
             };
 

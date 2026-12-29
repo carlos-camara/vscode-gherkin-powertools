@@ -164,6 +164,17 @@ export class SymbolCache {
         return this.customTypes;
     }
 
+    /**
+     * Re-buckets cached `register_type()` custom types whenever workspace folders
+     * are added or removed (for example transitioning from single-root to multi-root).
+     */
+    public refreshWorkspaceScopes(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.rebuildCustomTypes();
+    }
+
     private rebuildCustomTypes(): boolean {
         const merged = new Map<string, CustomTypeDefinition>();
         const byScope = new Map<string, Map<string, CustomTypeDefinition>>();
@@ -1618,9 +1629,13 @@ export class FeatureCache {
         return this.fileTagCounts.get(this.getCanonicalUri(uri));
     }
 
-    public async hasStaleOrPartialFilesForTag(tag: string): Promise<boolean> {
+    public async hasStaleOrPartialFilesForTag(tag: string, scopeUri?: vscode.Uri): Promise<boolean> {
         await this.ensureInitialized();
-        for (const state of this.fileTagCounts.values()) {
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        for (const [uriStr, state] of this.fileTagCounts.entries()) {
+            if (isAllowed && !isAllowed(vscode.Uri.parse(uriStr))) {
+                continue;
+            }
             if ((state.status === 'stale' || state.status === 'partial') && state.counts.has(tag)) {
                 return true;
             }

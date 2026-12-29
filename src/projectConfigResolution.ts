@@ -263,7 +263,7 @@ export async function resolveProjectConfigInRoot(
                     ...(parseError ? { errorCategory: 'invalid_json' as const, parseError } : {})
                 };
             }
-        } else {
+        } else if (outcome.kind === 'ok') {
             shadowedUris.push(candidateUri);
         }
     }

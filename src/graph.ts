@@ -8,6 +8,7 @@ import {
 } from './cache';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { resolveLineTokenRange } from './utils/sourceNavigation';
+import { createWorkspaceScopePredicate, resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { logger } from './logger';
 import { DialectService } from './dialect';
 import type { Tag, Step } from '@cucumber/messages';
@@ -142,10 +143,17 @@ export class WorkspaceGraphGeneration {
         return defs;
     }
 
-    public getImpactedScenarios(tagId: string): ScenarioNode[] {
+    public getImpactedScenarios(tagId: string, scopeUri?: vscode.Uri): ScenarioNode[] {
         const tagNode = this.nodes.get(tagId.startsWith('Tag:') ? tagId : `Tag:${tagId}`) as TagNode | undefined;
         if (!tagNode) return [];
-        return tagNode.targets.map(id => this.nodes.get(id) as ScenarioNode).filter(n => !!n);
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        return tagNode.targets
+            .map(id => this.nodes.get(id) as ScenarioNode)
+            .filter((n): n is ScenarioNode => {
+                if (!n) return false;
+                if (!isAllowed) return true;
+                return isAllowed(vscode.Uri.parse(n.uri));
+            });
     }
 
     /**
@@ -203,14 +211,22 @@ export class WorkspaceGraphGeneration {
         return effective;
     }
 
-    public getDuplicateImplementations(): StepDefNode[][] {
+    public getDuplicateImplementations(scopeUri?: vscode.Uri): StepDefNode[][] {
         const duplicates: StepDefNode[][] = [];
         const patternMap = new Map<string, StepDefNode[]>();
+        const isAllowed = createWorkspaceScopePredicate(scopeUri);
+        const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
 
         for (const node of this.nodes.values()) {
             if (node.type === 'StepDefinition') {
                 const def = node as StepDefNode;
-                const key = `${def.matcherType}:${def.pattern}`;
+                const defUri = vscode.Uri.parse(def.uri);
+                if (isAllowed && !isAllowed(defUri)) {
+                    continue;
+                }
+                const root = multiRoot ? resolveWorkspaceRootForUri(defUri) : undefined;
+                const scopePrefix = root ? `${ResourceIdentity.getCanonicalUriString(root)}|` : '';
+                const key = `${scopePrefix}${def.matcherType}:${def.pattern}`;
                 if (!patternMap.has(key)) patternMap.set(key, []);
                 patternMap.get(key)!.push(def);
             }

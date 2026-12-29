@@ -45,7 +45,9 @@ export class ImpactCodeLensProvider implements vscode.CodeLensProvider, vscode.D
         document: vscode.TextDocument,
         token: vscode.CancellationToken
     ): vscode.CodeLens[] {
-        const enabled = vscode.workspace.getConfiguration('gherkinPowerTools').get<boolean>('impactAnalysis.enabled', true);
+        const enabled = vscode.workspace
+            .getConfiguration('gherkinPowerTools', document.uri)
+            .get<boolean>('impactAnalysis.enabled', true);
         if (enabled === false) {
             return [];
         }

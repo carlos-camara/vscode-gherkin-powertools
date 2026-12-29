@@ -690,8 +690,15 @@ function readBoundedConfigFileSync(filePath: string, cwdBoundary?: string): { re
             };
         }
         return { ok: true, content: fs.readFileSync(filePath, 'utf8') };
-    } catch {
-        return { ok: false };
+    } catch (err: unknown) {
+        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return { ok: false };
+        }
+        return {
+            ok: false,
+            warning: `Unable to read pytest config file ${path.basename(filePath)} (${code || 'IO_ERROR'}). Check file permissions.`
+        };
     }
 }
 

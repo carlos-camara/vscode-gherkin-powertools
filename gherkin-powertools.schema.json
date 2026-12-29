@@ -237,6 +237,7 @@
         }
       },
       "properties": {
+        "syntax-error": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "missing-colon": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "invalid-keyword": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "scenario-with-examples": { "$ref": "#/properties/rules/definitions/ruleConfig" },
@@ -249,12 +250,10 @@
         "ambiguous-step-definition": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "oversized-scenario": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "oversized-feature": { "$ref": "#/properties/rules/definitions/ruleConfig" },
-        "oversized-feature": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "duplicated-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "unused-steps": { "$ref": "#/properties/rules/definitions/ruleConfig" },
         "excessive-tags": { "$ref": "#/properties/rules/definitions/ruleConfig" },
-        "inconsistent-formatting": { "$ref": "#/properties/rules/definitions/ruleConfig" },
-        "poor-maintainability": { "$ref": "#/properties/rules/definitions/ruleConfig" }
+        "inconsistent-formatting": { "$ref": "#/properties/rules/definitions/ruleConfig" }
       }
     }
   }

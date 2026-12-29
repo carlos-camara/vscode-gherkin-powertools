@@ -13,7 +13,7 @@ import {
 } from './configuration';
 import { DeferredBootstrap, CapabilityStatus } from './bootstrap';
 import { loadBehaveProjectConfigWithStatusAsync } from './behaveConfig';
-import { resolveVsCodeProjectConfig } from './projectConfigResolution';
+import { PRIMARY_PROJECT_CONFIG_FILENAME, resolveVsCodeProjectConfig } from './projectConfigResolution';
 import { getUriBaseName } from './utils/sourceNavigation';
 import { getRemoteEnvironmentLabel, isCrossPlatformPathMismatch, isVirtualWorkspaceUri } from './utils/remoteEnvironment';
 import { redactCommandLogText, redactExecutionArgs } from './execution';
@@ -179,7 +179,7 @@ export class DiagnosticEngine {
 
         // Project config file status (all canonical filenames across local & remote workspaces)
         let projectConfigStatus = 'Not present';
-        let activeProjectConfigName = '.gherkin-powertoolsrc.json';
+        let activeProjectConfigName: string = PRIMARY_PROJECT_CONFIG_FILENAME;
         let activeProjectConfigUri: vscode.Uri | undefined;
         let projectConfigErrorCategory: 'ok' | 'not_found' | 'permission' | 'io_error' | 'invalid_json' | 'schema_error' = 'not_found';
         let projectConfigSchemaErrors: string[] = [];
@@ -196,7 +196,7 @@ export class DiagnosticEngine {
                 if (resolvedProjectConfig.shadowedUris && resolvedProjectConfig.shadowedUris.length > 0) {
                     shadowedConfigNames = resolvedProjectConfig.shadowedUris.map(u => getUriBaseName(u));
                 }
-                const aliasSuffix = activeProjectConfigName !== '.gherkin-powertoolsrc.json'
+                const aliasSuffix = activeProjectConfigName !== PRIMARY_PROJECT_CONFIG_FILENAME
                     ? ` [${activeProjectConfigName}]`
                     : '';
                 const shadowedSuffix = shadowedConfigNames.length > 0
@@ -490,7 +490,11 @@ export async function showDiagnosticsReport(
             await writeClipboard(sanitizedMarkdown);
             void vscode.window.showInformationMessage('Sanitized report copied to clipboard.');
         } else if (selection === 'Open Config' && report.projectConfigUri) {
-            await openConfigurationSafely(report.projectConfigUri);
+            if (configService && typeof configService.openProjectConfig === 'function') {
+                await configService.openProjectConfig(report.projectConfigUri);
+            } else {
+                await openConfigurationSafely(report.projectConfigUri);
+            }
         }
     }).catch(err => {
         logger.warn(`Failed to complete diagnostics report action: ${err instanceof Error ? err.message : String(err)}`);
