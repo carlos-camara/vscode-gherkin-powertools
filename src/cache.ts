@@ -1140,9 +1140,7 @@ export class FeatureCache {
                         });
                     });
                 } else {
-                    this.fileTagCounts.clear();
-                    this.globalTagCount.clear();
-                    this.state = 'uninitialized';
+                    this.clear();
                     this.ensureInitialized();
                 }
             }

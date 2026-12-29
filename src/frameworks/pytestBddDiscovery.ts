@@ -233,6 +233,8 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
     private _eventBus?: WorkspaceEventBus;
     private eventBusDisposable?: vscode.Disposable;
     private readonly projects = new Map<string, ProjectScopeState>();
+    private readonly rootMutationGeneration = new Map<string, number>();
+    private nextMutationGen = 1;
     private readonly folderWatchers = new Map<string, vscode.FileSystemWatcher[]>();
     private readonly folderWatcherSubs = new Map<string, vscode.Disposable[]>();
     private readonly pendingEvents = new Map<
@@ -587,10 +589,32 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
      * Incrementally handles file creation or modification without rescanning
      * the whole workspace, invalidating only affected bindings or fixture subtrees.
      */
+    private bumpRootMutationGeneration(rootCanonical: string): number {
+        const next = this.nextMutationGen++;
+        this.rootMutationGeneration.set(rootCanonical, next);
+        return next;
+    }
+
+    /**
+     * Cancels any debounced watcher events pending under `rootUri` so explicit
+     * file lifecycle operations (rename/delete/create) cannot be raced by stale
+     * watcher timers.
+     */
+    public cancelPendingUnderRoot(rootUri: vscode.Uri): void {
+        const rootCanonical = ResourceIdentity.getCanonicalUriString(rootUri);
+        for (const [key, pending] of Array.from(this.pendingEvents.entries())) {
+            if (ResourceIdentity.isUriUnderRoot(key, rootCanonical)) {
+                clearTimeout(pending.timer);
+                this.pendingEvents.delete(key);
+            }
+        }
+    }
+
     public async handleFileUpsert(
         uri: vscode.Uri,
         changeType: 'create' | 'change',
-        folders?: readonly vscode.WorkspaceFolder[]
+        folders?: readonly vscode.WorkspaceFolder[],
+        options?: { readonly fromWatcher?: boolean }
     ): Promise<PytestBddScopeInvalidationEvent | undefined> {
         if (this.disposed) {
             return undefined;
@@ -600,15 +624,31 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
         if (!owningRoot) {
             return undefined;
         }
+        const rootCanonical = ResourceIdentity.getCanonicalUriString(owningRoot);
         const folder = effectiveFolders?.find(f => ResourceIdentity.areEqual(f.uri, owningRoot));
-        const state = this.projects.get(ResourceIdentity.getCanonicalUriString(owningRoot));
+        const state = this.projects.get(rootCanonical);
         const kind = this.classifyFile(uri, owningRoot, effectiveFolders);
         if (!kind) {
             return undefined;
         }
 
+        // In uninitialized workspaces (e.g. pure Behave projects), ignore passive watcher
+        // edits to generic `.py` or `.feature` files unless pytest-bdd is explicitly configured
+        // or the project was already indexed / received a pytest config or conftest file.
+        if (options?.fromWatcher && !state && kind !== 'config' && kind !== 'conftest') {
+            const configuredFramework = this.configService?.getEffectivePytestConfig(owningRoot).configuredFramework;
+            if (configuredFramework !== 'pytest-bdd') {
+                return undefined;
+            }
+        }
+
+        const startMutationGen = this.rootMutationGeneration.get(rootCanonical) ?? 0;
         const containment = await checkSymlinkContainment(uri, owningRoot, effectiveFolders);
-        if (!containment.allowed) {
+        if (
+            !containment.allowed ||
+            this.disposed ||
+            (this.rootMutationGeneration.get(rootCanonical) ?? 0) !== startMutationGen
+        ) {
             return undefined;
         }
 
@@ -707,6 +747,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                 continue;
             }
             const rootCanonical = ResourceIdentity.getCanonicalUriString(owningRoot);
+            this.bumpRootMutationGeneration(rootCanonical);
             const state = this.projects.get(rootCanonical);
             const folder = effectiveFolders?.find(f => ResourceIdentity.areEqual(f.uri, owningRoot)) ?? state?.folder;
             const deletedCanonical = ResourceIdentity.getCanonicalUriString(deletedUri);
@@ -880,8 +921,14 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                     if (!kind) {
                         continue;
                     }
+                    const renameGen = this.rootMutationGeneration.get(rootCanonical) ?? 0;
                     const containment = await checkSymlinkContainment(destUri, oldRoot, effectiveFolders);
-                    if (!containment.allowed) {
+                    if (
+                        !containment.allowed ||
+                        this.disposed ||
+                        this.projects.get(rootCanonical) !== state ||
+                        (this.rootMutationGeneration.get(rootCanonical) ?? 0) !== renameGen
+                    ) {
                         continue;
                     }
                     const destCanonical = ResourceIdentity.getCanonicalUriString(destUri);
@@ -1058,6 +1105,8 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
      */
     public removeWorkspaceFolder(folderUri: vscode.Uri): void {
         const rootCanonical = ResourceIdentity.getCanonicalUriString(folderUri);
+        this.bumpRootMutationGeneration(rootCanonical);
+        this.cancelPendingUnderRoot(folderUri);
         const state = this.projects.get(rootCanonical);
         if (state) {
             state.generation++;
@@ -1135,6 +1184,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
             state.activeScanCts = undefined;
         }
         this.projects.clear();
+        this.rootMutationGeneration.clear();
         this.disposeWatchers();
         this.invalidationEmitter.dispose();
     }
@@ -1178,11 +1228,28 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
                 if (this.disposed) {
                     return;
                 }
-                if (type === 'delete') {
-                    void this.handleFilesDeleted([uri]);
-                } else {
-                    void this.handleFileUpsert(uri, type);
-                }
+                void (async () => {
+                    if (uri.scheme === 'file') {
+                        try {
+                            await vscode.workspace.fs.stat(uri);
+                            if (this.disposed) {
+                                return;
+                            }
+                            await this.handleFileUpsert(uri, type === 'create' ? 'create' : 'change', undefined, { fromWatcher: true });
+                        } catch {
+                            if (this.disposed) {
+                                return;
+                            }
+                            await this.handleFilesDeleted([uri]);
+                        }
+                        return;
+                    }
+                    if (type === 'delete') {
+                        await this.handleFilesDeleted([uri]);
+                    } else {
+                        await this.handleFileUpsert(uri, type, undefined, { fromWatcher: true });
+                    }
+                })();
             }, 120);
             this.pendingEvents.set(key, { uri, folder, type, timer });
         };

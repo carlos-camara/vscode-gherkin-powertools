@@ -580,6 +580,15 @@ export class PytestBddEventNormalizer {
             }
         }
         estimatedActiveBytes += this.ordinaryNodeIds.size * 96 + this.deselectedBddNodeIds.size * 96;
+        estimatedActiveBytes += this.parser.getDiagnostics().length * 160;
+        for (const outcome of this.finalizedOutcomes.values()) {
+            estimatedActiveBytes += 192;
+            if (outcome.error) {
+                estimatedActiveBytes +=
+                    (outcome.error.message?.length ?? 0) * 2 +
+                    (outcome.error.stackTrace?.length ?? 0) * 2;
+            }
+        }
         return Object.freeze({
             activeTrackers,
             finalizedTrackers,

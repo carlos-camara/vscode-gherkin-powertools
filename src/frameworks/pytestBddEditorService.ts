@@ -193,19 +193,44 @@ interface CachedFeatureAstEntry {
  * triggers binding graph refresh.
  */
 function extractFeatureStructuralSignature(text: string): string {
-    const headers: string[] = [];
+    const dialect = dialectService.detectDialect(text);
+    const blockKeywords = new Set<string>();
+    for (const group of [
+        dialect.feature,
+        dialect.rule,
+        dialect.background,
+        dialect.scenario,
+        dialect.scenarioOutline,
+        dialect.examples
+    ]) {
+        if (!Array.isArray(group)) {
+            continue;
+        }
+        for (const kw of group) {
+            const norm = String(kw || '').trim().toLowerCase();
+            if (norm) {
+                blockKeywords.add(norm);
+            }
+        }
+    }
+
+    const headers: string[] = [`lang:${dialect.name || ''}`];
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
         const trimmed = lines[i].trim();
         if (!trimmed || trimmed.startsWith('#')) {
             continue;
         }
-        if (
-            trimmed.startsWith('@') ||
-            /^(?:Feature|Rule|Background|Scenario|Scenario Outline|Scenario Template|Example|Examples|Scenarios)\s*:/i.test(trimmed) ||
-            /^(?:Característica|Regla|Antecedentes|Escenario|Esquema del escenario|Ejemplos|Fonctionnalité|Règle|Contexte|Scénario|Plan du scénario|Exemples|Funktionalität|Grundlage|Szenario|Szenariogrundriss|Beispiele)\s*:/i.test(trimmed)
-        ) {
+        if (trimmed.startsWith('@') || trimmed.startsWith('|')) {
             headers.push(`${i}:${trimmed}`);
+            continue;
+        }
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx > 0) {
+            const prefix = trimmed.slice(0, colonIdx).trim().toLowerCase();
+            if (blockKeywords.has(prefix)) {
+                headers.push(`${i}:${trimmed}`);
+            }
         }
     }
     return headers.join('\n');
@@ -788,7 +813,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
     public invalidateAll(): void {
         this.invalidationCount++;
-        for (const root of Array.from(this.snapshotsByRoot.keys())) {
+        const allRoots = new Set<string>([
+            ...this.snapshotsByRoot.keys(),
+            ...this.inFlightByRoot.keys(),
+            ...this.generationByRoot.keys()
+        ]);
+        for (const root of allRoots) {
             this.generationByRoot.set(root, (this.generationByRoot.get(root) ?? 0) + 1);
         }
         this.snapshotsByRoot.clear();
@@ -941,22 +971,30 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
     public async getOrBuildSnapshot(
         rootUri: vscode.Uri,
         explicitFramework: 'auto' | 'behave' | 'pytest-bdd' = 'auto',
-        token?: vscode.CancellationToken
+        token?: vscode.CancellationToken,
+        maxRetries: number = 1
     ): Promise<PytestBddProjectIntelligenceSnapshot | undefined> {
         if (this.disposed || token?.isCancellationRequested) {
             return undefined;
         }
 
         const rootCanonical = ResourceIdentity.getCanonicalUriString(rootUri);
+        const currentGenBefore = this.generationByRoot.get(rootCanonical) ?? 0;
         const cached = this.snapshotsByRoot.get(rootCanonical);
-        if (cached && cached.explicitFramework === explicitFramework) {
+        if (cached && cached.explicitFramework === explicitFramework && cached.generation === currentGenBefore) {
             return cached;
         }
 
         const inFlight = this.inFlightByRoot.get(rootCanonical);
         if (inFlight) {
             const res = await inFlight;
-            if (res && res.explicitFramework === explicitFramework) {
+            if (
+                res &&
+                !this.disposed &&
+                !token?.isCancellationRequested &&
+                res.explicitFramework === explicitFramework &&
+                res.generation === (this.generationByRoot.get(rootCanonical) ?? 0)
+            ) {
                 return res;
             }
         }
@@ -966,14 +1004,17 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         this.inFlightByRoot.set(rootCanonical, buildPromise);
         try {
             const snapshot = await buildPromise;
-            if (
-                snapshot &&
-                !this.disposed &&
-                (this.generationByRoot.get(rootCanonical) ?? 0) === expectedGen
-            ) {
-                this.snapshotsByRoot.set(rootCanonical, snapshot);
+            if (this.disposed || token?.isCancellationRequested) {
+                return undefined;
             }
-            return snapshot;
+            if (snapshot && (this.generationByRoot.get(rootCanonical) ?? 0) === expectedGen) {
+                this.snapshotsByRoot.set(rootCanonical, snapshot);
+                return snapshot;
+            }
+            if (maxRetries > 0 && !this.disposed && !token?.isCancellationRequested) {
+                return this.getOrBuildSnapshot(rootUri, explicitFramework, token, maxRetries - 1);
+            }
+            return undefined;
         } finally {
             if (this.inFlightByRoot.get(rootCanonical) === buildPromise) {
                 this.inFlightByRoot.delete(rootCanonical);
@@ -2732,17 +2773,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return undefined;
         }
 
-        let targetSource = this.getModuleSourceForCanonical(options.targetModuleCanonicalUri);
-        if (targetSource === undefined) {
-            try {
-                if (targetUri.scheme === 'file' && fs.existsSync(targetUri.fsPath)) {
-                    targetSource = fs.readFileSync(targetUri.fsPath, 'utf8');
-                }
-            } catch {
-                // Fall back to empty source if unreadable
-            }
-        }
-        targetSource = targetSource ?? '';
+        // Prefer live open buffers and async-populated snapshot sources so
+        // provideCodeActions never blocks the Extension Host with sync disk I/O.
+        const targetSource = this.getModuleSourceForCanonical(options.targetModuleCanonicalUri) ?? '';
 
         const normalizedTarget = canonicalizeResourceUri(options.targetModuleCanonicalUri);
         let existingScope: PytestBddModuleVisibilityScope | undefined;

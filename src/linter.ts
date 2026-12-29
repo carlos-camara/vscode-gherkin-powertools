@@ -789,7 +789,10 @@ export class GherkinLinter {
             return;
         }
 
-        const suppressionEngine = this.getSuppressionEngineForUri(document.uri);
+        const suppressionEngine = await this.getSuppressionEngineForUriAsync(document.uri);
+        if (isStale()) {
+            return;
+        }
         let finalDiagnostics: vscode.Diagnostic[] = [];
 
         for (const d of diagnostics) {
@@ -1850,7 +1853,7 @@ export class GherkinLinter {
         this.diagnosticCollection.delete(rootUri);
     }
 
-    private getSuppressionEngineForUri(uri: vscode.Uri): SuppressionEngine | undefined {
+    private async getSuppressionEngineForUriAsync(uri: vscode.Uri): Promise<SuppressionEngine | undefined> {
         const rootUri = resolveWorkspaceRootForUri(uri);
         if (!rootUri || rootUri.scheme !== 'file') {
             return undefined;
@@ -1858,8 +1861,9 @@ export class GherkinLinter {
         const key = ResourceIdentity.getCanonicalUriString(rootUri);
         let engine = this.suppressionEnginesByRoot.get(key);
         if (!engine) {
-            engine = new SuppressionEngine(rootUri.fsPath);
+            engine = new SuppressionEngine(rootUri.fsPath, { deferLoad: true });
             this.suppressionEnginesByRoot.set(key, engine);
+            await engine.loadAsync();
         }
         return engine;
     }

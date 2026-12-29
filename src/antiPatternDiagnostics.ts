@@ -142,7 +142,6 @@ export class AntiPatternDiagnosticsManager {
         }
 
         if (immediate) {
-            this.suppressionEngine.reload();
             void this.runAnalysis();
         } else {
             // Debounce the analysis by 500ms to avoid locking up on every keystroke/save

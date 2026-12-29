@@ -249,6 +249,12 @@ class AstRepository {
                 const [uriStr, entry] = entries[i];
                 this.cache.delete(uriStr);
                 this.currentCacheBytes -= entry.sizeBytes;
+                for (const [canonicalKey, mappedKeys] of Array.from(this.canonicalToKeys.entries())) {
+                    if (mappedKeys.delete(uriStr) && mappedKeys.size === 0) {
+                        this.canonicalToKeys.delete(canonicalKey);
+                        this.uriGenerations.delete(canonicalKey);
+                    }
+                }
                 metricsLogger.recordCacheEviction();
                 i++;
             }
