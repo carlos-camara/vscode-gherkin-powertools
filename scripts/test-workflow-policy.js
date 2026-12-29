@@ -19,10 +19,13 @@ const UNTRUSTED_EXPR_PATTERNS = [
   /\$\{\{\s*github\.event\.pull_request\.(title|body|head\.label|head\.ref)\b/i,
   /\$\{\{\s*github\.event\.comment\.body\b/i,
   /\$\{\{\s*github\.event\.review\.body\b/i,
+  /\$\{\{\s*github\.event\.discussion\.(title|body)\b/i,
+  /\$\{\{\s*github\.event\.release\.body\b/i,
+  /\$\{\{\s*github\.event\.commits\b/i,
   /\$\{\{\s*github\.event\.head_commit\.message\b/i,
   /\$\{\{\s*github\.head_ref\b/i,
   /\$\{\{\s*github\.event\.workflow_run\.head_branch\b/i,
-  /\$\{\{\s*github\.event\.inputs\./i,
+  /\$\{\{\s*(?:github\.event\.)?inputs\./i,
 ];
 
 function normalizePath(p) {

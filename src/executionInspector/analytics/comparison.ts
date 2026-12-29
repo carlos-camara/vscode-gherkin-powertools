@@ -18,6 +18,7 @@ import {
     computeExecutionCounts,
     getExecutableLeafScenarios
 } from './statistics';
+import { redactCommandLogText } from '../../utils/secretRedaction';
 
 function formatComparisonScenarioLabel(sc: ScenarioExecution): string {
     const base = sc.featureName ? `${sc.featureName} > ${sc.scenarioName}` : sc.scenarioName;
@@ -157,7 +158,7 @@ function buildIncompatibleComparisonDelta(
     return {
         previousRunId: previous.id,
         previousSequenceNumber: previous.sequenceNumber,
-        previousRunName: previous.name,
+        previousRunName: redactCommandLogText(previous.name),
         comparability: 'non_comparable',
         comparabilityReasons: [reason],
         isCrossFramework: reason === 'different_framework',
@@ -249,7 +250,7 @@ export function getComparableRuns(
         results.push({
             id: candidate.id,
             sequenceNumber: candidate.sequenceNumber,
-            name: candidate.name
+            name: redactCommandLogText(candidate.name)
         });
     }
     return results;
@@ -628,7 +629,7 @@ export function computeRunComparisonDelta(
     return {
         previousRunId: previous.id,
         previousSequenceNumber: previous.sequenceNumber,
-        previousRunName: previous.name,
+        previousRunName: redactCommandLogText(previous.name),
         comparability,
         comparabilityReasons,
         ...(isCrossFramework

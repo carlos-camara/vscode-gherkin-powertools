@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { readZipEntries } = require('./verify-reproducible-build');
 
 const CONFIG = {
@@ -81,8 +81,10 @@ const CONFIG = {
     ],
     secretContentPatterns: [
         { name: 'Private Key Block', pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
-        { name: 'GitHub Personal Access Token', pattern: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
-        { name: 'AWS Access Key ID', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
+        { name: 'GitHub Personal Access Token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+        { name: 'GitLab Personal Access Token', pattern: /\bglpat-[A-Za-z0-9_-]{16,}\b/ },
+        { name: 'npm Access Token', pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
+        { name: 'AWS Access Key ID', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
         { name: 'Slack API Token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
         { name: 'Live API Secret Key', pattern: /\bsk-live-[A-Za-z0-9_-]{16,}\b/ },
         { name: 'Embedded Database Credentials', pattern: /\b(?:postgres|postgresql|mysql|mongodb|redis):\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i }
@@ -520,7 +522,7 @@ function auditExtractedDirectory(extractedDir, options = {}) {
     const noticesPath = findExistingCaseInsensitive(extractedDir, 'extension/THIRD_PARTY_NOTICES.txt');
     if (noticesPath) {
         const noticesText = fs.readFileSync(noticesPath, 'utf8');
-        for (const requiredNotice of ['@cucumber/gherkin', 'fast-glob', 'Chart.js']) {
+        for (const requiredNotice of ['@cucumber/gherkin', '@cucumber/messages', 'fast-glob', 'Chart.js']) {
             if (!noticesText.includes(requiredNotice)) {
                 addViolation('Incomplete Third-Party Notices', 'extension/THIRD_PARTY_NOTICES.txt', `Missing third-party license notice for bundled component "${requiredNotice}"`);
             }
@@ -614,13 +616,32 @@ if (require.main === module) {
 
     try {
         if (!vsixFile) {
+            const rootPkgPath = path.resolve(process.cwd(), 'package.json');
+            const expectedVersion = fs.existsSync(rootPkgPath)
+                ? JSON.parse(fs.readFileSync(rootPkgPath, 'utf8')).version
+                : null;
             const vsixFiles = fs.readdirSync(process.cwd()).filter(f => f.endsWith('.vsix'));
-            if (vsixFiles.length > 0) {
-                vsixFile = path.resolve(process.cwd(), vsixFiles[0]);
+            const matchingVersionVsix = expectedVersion
+                ? vsixFiles.find(f => f.includes(`-${expectedVersion}.vsix`))
+                : undefined;
+            if (matchingVersionVsix) {
+                vsixFile = path.resolve(process.cwd(), matchingVersionVsix);
             } else {
-                console.log('📦 No VSIX file provided. Packaging a temporary VSIX for verification...');
+                console.log('📦 No matching VSIX file provided. Packaging a temporary VSIX for verification...');
                 vsixFile = path.resolve(process.cwd(), 'temp-verification-package.vsix');
-                execSync(`npx vsce package --out "${vsixFile}"`, { stdio: 'inherit' });
+                const localVsce = path.resolve(process.cwd(), 'node_modules', '@vscode', 'vsce', 'vsce');
+                if (fs.existsSync(localVsce)) {
+                    execFileSync(process.execPath, [localVsce, 'package', '--no-dependencies', '--out', vsixFile], {
+                        stdio: 'inherit',
+                        shell: false
+                    });
+                } else {
+                    const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+                    execFileSync(npxBin, ['vsce', 'package', '--no-dependencies', '--out', vsixFile], {
+                        stdio: 'inherit',
+                        shell: false
+                    });
+                }
                 createdTempPackage = true;
             }
         } else {

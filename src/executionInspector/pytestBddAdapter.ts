@@ -22,6 +22,7 @@ import {
     validateWorkspaceScopedFilePath
 } from '../pythonRuntime';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { createLineStreamSecretRedactor } from '../utils/secretRedaction';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import { isWorkspaceTrusted } from '../utils/workspaceTrust';
 import {
@@ -780,8 +781,11 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             context.onOutput(chunk);
             reportActiveOverhead();
         };
-        const enqueueOutputLine = (rawLine: string) => {
-            const safeLine = redactCommandLogText(rawLine).replace(/(?<!\r)\n/g, '\r\n');
+        const stdoutLineRedactor = createLineStreamSecretRedactor();
+        const stderrLineRedactor = createLineStreamSecretRedactor();
+        const enqueueOutputLine = (rawLine: string, stream: 'stdout' | 'stderr') => {
+            const redactor = stream === 'stdout' ? stdoutLineRedactor : stderrLineRedactor;
+            const safeLine = redactor.redactLine(rawLine).replace(/(?<!\r)\n/g, '\r\n');
             if (!safeLine) {
                 return;
             }
@@ -846,13 +850,13 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 ownsReservation: false,
                 timeoutMs: this.options.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
                 onStdoutLine: line => {
-                    enqueueOutputLine(line);
+                    enqueueOutputLine(line, 'stdout');
                 },
                 onStderrLine: line => {
                     if (stderrBuf.length < 8000) {
                         stderrBuf += line;
                     }
-                    enqueueOutputLine(line);
+                    enqueueOutputLine(line, 'stderr');
                 },
                 onDiagnostic: diag => {
                     lastProcessDiagnostic = diag;

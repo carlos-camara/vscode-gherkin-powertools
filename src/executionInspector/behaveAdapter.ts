@@ -4,6 +4,7 @@ import { ConfigurationService } from '../configuration';
 import { resolvePathUnderWorkspaceUri } from '../utils/remoteEnvironment';
 import { getUriBaseName } from '../utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted } from '../utils/workspaceTrust';
+import { redactCommandLogText } from '../utils/secretRedaction';
 import {
     classifyRunnerOutputFailure,
     runBehaveForTestRun
@@ -507,12 +508,17 @@ export class BehaveEventNormalizer {
             }
         }
 
+        const safeMessage = redactCommandLogText(message || 'Execution failed');
+        const safeStack = stackTrace ? redactCommandLogText(stackTrace) : undefined;
+        const safeExpected = diff?.expected !== undefined ? redactCommandLogText(diff.expected) : undefined;
+        const safeActual = diff?.actual !== undefined ? redactCommandLogText(diff.actual) : undefined;
+
         return {
-            message: message || 'Execution failed',
+            message: safeMessage,
             exceptionType,
-            stackTrace,
-            expected: diff?.expected,
-            actual: diff?.actual,
+            stackTrace: safeStack,
+            expected: safeExpected,
+            actual: safeActual,
             location,
             isHookOrProcessError
         };

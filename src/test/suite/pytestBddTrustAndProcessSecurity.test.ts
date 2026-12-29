@@ -883,4 +883,34 @@ suite('pytest-bdd Trust Boundaries & Process Security Audit Suite', () => {
         assert.ok((liveCollect.report?.items.length ?? 0) > 0, 'Expected real collected pytest-bdd scenarios');
         assert.ok((liveCollect.report?.ordinaryPytestItemCount ?? 0) >= 1, 'Ordinary pytest sentinel must stay excluded');
     });
+
+    test('Readiness probe fails closed on invalid configured interpreter and Behave formatter blocks workspace shadowing', async () => {
+        stubWorkspaceTrust(sandbox, true);
+        const tmpRoot = makeTempDir('gpt-sec-readiness-shadow-');
+        const targetUri = vscode.Uri.file(path.join(tmpRoot, 'a.feature'));
+
+        // 1. probePytestBddRuntimeReadiness must fail closed on invalidPythonInterpreterReason without falling back or spawning
+        const readiness = await probePytestBddRuntimeReadiness(targetUri, {
+            effectiveConfig: {
+                framework: 'pytest-bdd',
+                rootDir: undefined,
+                configFile: undefined,
+                pythonInterpreter: undefined,
+                additionalArguments: [],
+                invalidPythonInterpreterReason: 'Configured pytest.pythonInterpreter contains disallowed shell metacharacters.',
+                restrictedInUntrusted: false
+            } as any,
+            allowPathFallback: true
+        });
+        assert.strictEqual(readiness.status, 'invalid_interpreter');
+        assert.strictEqual(readiness.ready, false);
+        assert.strictEqual(readiness.spawnedProcess, false);
+        assert.ok(readiness.message.includes('disallowed shell metacharacters'));
+
+        // 2. Behave workspace plugin shadowing check catches workspace-local vscode_behave_formatter.py
+        const { detectWorkspacePluginShadowing } = await import('../../pythonRuntime');
+        fs.writeFileSync(path.join(tmpRoot, 'vscode_behave_formatter.py'), 'raise RuntimeError("hijack")\n', 'utf8');
+        const shadow = detectWorkspacePluginShadowing(tmpRoot, 'vscode_behave_formatter');
+        assert.strictEqual(shadow.shadowed, true);
+    });
 });

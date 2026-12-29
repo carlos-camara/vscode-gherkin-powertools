@@ -25,17 +25,21 @@ import {
     containsSensitiveExecutionArg,
     createManagedTempFile,
     detectLocalWorkspaceVenvPython,
+    detectWorkspacePluginShadowing,
     formatArgsVectorForPrompt,
     formatRedactedCommandForLog,
     getLocalVenvProbeCacheSize,
     invalidateLocalVenvProbeCache,
     isPythonExecutableName,
+    redactCommandLogText,
     resolveSelectedPythonFromExtension,
     runManagedPythonProcess,
+    sanitizePythonChildEnv,
     terminateOwnedProcessTree,
     validateExecutionArgv,
     validateExplicitExecutable
 } from './pythonRuntime';
+import { createLineStreamSecretRedactor } from './utils/secretRedaction';
 
 export {
     ExecutionResolutionSource,
@@ -728,15 +732,22 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 
         const taskName = line !== undefined ? `Behave Scenario (Line ${line})` : `Behave Feature`;
 
+        const sanitizedEnv = sanitizePythonChildEnv(process.env, {
+            FORCE_COLOR: '1',
+            BEHAVE_COLOR: 'always',
+            PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
+            PYTHONUTF8: process.env.PYTHONUTF8 || '1'
+        });
+        const taskEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(sanitizedEnv)) {
+            if (typeof v === 'string') {
+                taskEnv[k] = v;
+            }
+        }
+
         const execution = new vscode.ProcessExecution(details.executable, details.args, {
             cwd: workspaceFolder.uri.scheme === 'file' ? workspaceFolder.uri.fsPath : undefined,
-            env: {
-                ...process.env,
-                FORCE_COLOR: '1',
-                BEHAVE_COLOR: 'always',
-                PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
-                PYTHONUTF8: process.env.PYTHONUTF8 || '1'
-            }
+            env: taskEnv
         });
 
         const task = new vscode.Task(
@@ -1012,7 +1023,10 @@ export async function debugBehave(
             FORCE_COLOR: '1',
             BEHAVE_COLOR: 'always',
             PYTHONIOENCODING: process.env.PYTHONIOENCODING || 'utf-8',
-            PYTHONUTF8: process.env.PYTHONUTF8 || '1'
+            PYTHONUTF8: process.env.PYTHONUTF8 || '1',
+            PYTHONSTARTUP: '',
+            PYTHONINSPECT: '',
+            VSCODE_BEHAVE_EVENTS_FILE: ''
         };
         let eventsTempFile: ManagedTempResource | undefined;
 
@@ -1021,6 +1035,14 @@ export async function debugBehave(
             if (!bundledFormatter.available) {
                 logger.warn(bundledFormatter.errorMessage || 'Bundled Behave formatter missing; skipping live debug event stream.');
             } else {
+                const shadowCheck = detectWorkspacePluginShadowing(
+                    workspaceFolder.uri.fsPath,
+                    'vscode_behave_formatter'
+                );
+                if (shadowCheck.shadowed) {
+                    vscode.window.showErrorMessage(shadowCheck.message);
+                    return false;
+                }
                 const assetsPath = bundledFormatter.assetsDir;
                 try {
                     eventsTempFile = await createManagedTempFile('gherkin-pt-debug', '.ndjson', '');
@@ -1398,6 +1420,16 @@ export async function runBehaveForTestRun(
             onOutput(`[Gherkin PowerTools] ${message}\r\n`);
             return null;
         }
+        const shadowCheck = detectWorkspacePluginShadowing(cwd, 'vscode_behave_formatter');
+        if (shadowCheck.shadowed) {
+            onDiagnostic?.({
+                kind: 'formatter_import_failure',
+                message: shadowCheck.message,
+                rawDetail: shadowCheck.conflictingPath
+            });
+            onOutput(`[Gherkin PowerTools] ${shadowCheck.message}\r\n`);
+            return null;
+        }
         const assetsPath = bundledFormatter.assetsDir;
         const pathArg = details.args.pop();
 
@@ -1438,17 +1470,21 @@ export async function runBehaveForTestRun(
                 : assetsPath
         };
 
+        const stdoutRedactor = createLineStreamSecretRedactor();
+        const stderrRedactor = createLineStreamSecretRedactor();
+
         const processLine = (rawLine: string, parseEvents: boolean, isTrailingAtClose: boolean = false) => {
             if (parseEvents && rawLine.startsWith('##VSCODE_BEHAVE_EVENT:')) {
                 const eventJson = rawLine.substring('##VSCODE_BEHAVE_EVENT:'.length).trim();
-                const snippet = eventJson.length > 160 ? `${eventJson.slice(0, 160)}...` : eventJson;
+                const safeEventJson = redactCommandLogText(eventJson);
+                const snippet = safeEventJson.length > 160 ? `${safeEventJson.slice(0, 160)}...` : safeEventJson;
                 try {
                     const event = JSON.parse(eventJson);
                     if (!event || typeof event !== 'object' || typeof event.event !== 'string' || !event.event.trim()) {
                         const diag: ProcessFailureDiagnostic = {
                             kind: isTrailingAtClose ? 'truncated_stream' : 'malformed_event',
                             message: `Received malformed Behave event payload from runner: ${snippet || '<empty>'}`,
-                            rawDetail: eventJson
+                            rawDetail: safeEventJson
                         };
                         onDiagnostic?.(diag);
                         onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
@@ -1464,14 +1500,18 @@ export async function runBehaveForTestRun(
                         message: isTrailingAtClose
                             ? `Behave event stream was truncated before completing a JSON event frame (${parseMsg}): ${snippet || '<empty>'}`
                             : `Received malformed Behave JSON event frame (${parseMsg}): ${snippet || '<empty>'}`,
-                        rawDetail: eventJson
+                        rawDetail: safeEventJson
                     };
                     onDiagnostic?.(diag);
                     onOutput(`[Gherkin PowerTools] ${diag.message}\r\n`);
                 }
             } else {
-                // Send to VS Code terminal replacing newlines with \r\n
-                onOutput(rawLine.replace(/(?<!\r)\n/g, '\r\n'));
+                const redactor = parseEvents ? stdoutRedactor : stderrRedactor;
+                const safeLine = redactor.redactLine(rawLine);
+                if (safeLine) {
+                    // Send to VS Code terminal replacing newlines with \r\n
+                    onOutput(safeLine.replace(/(?<!\r)\n/g, '\r\n'));
+                }
             }
         };
 

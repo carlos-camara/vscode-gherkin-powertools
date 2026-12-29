@@ -361,7 +361,16 @@ program.command('format')
                         unformattedCount++;
                     } else {
                         const newText = edits[0].newText;
-                        writeFileAtomically(uri.fsPath, newText);
+                        let preservedMode = 0o644;
+                        try {
+                            const existingStat = fs.lstatSync(uri.fsPath);
+                            if (typeof existingStat.mode === 'number' && (existingStat.mode & 0o777) !== 0) {
+                                preservedMode = existingStat.mode & 0o777;
+                            }
+                        } catch {
+                            preservedMode = 0o644;
+                        }
+                        writeFileAtomically(uri.fsPath, newText, fs, preservedMode);
                         console.log(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
                     }
                 }

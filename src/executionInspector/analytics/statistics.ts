@@ -22,6 +22,11 @@ import {
     normalizeComparisonResource,
     normalizeStatus
 } from '../core';
+import {
+    extractSensitiveExampleValues,
+    redactCommandLogText,
+    redactSensitiveExampleValuesInText
+} from '../../utils/secretRedaction';
 
 /**
  * Maps any raw or normalized status into the canonical execution status taxonomy
@@ -376,17 +381,29 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
     let timingIncomplete = false;
 
     for (const scenario of leaves) {
+        const scSensitive = extractSensitiveExampleValues(scenario.exampleColumns, scenario.exampleValues);
+        const safeScenarioName = redactSensitiveExampleValuesInText(
+            redactCommandLogText(scenario.scenarioName),
+            scSensitive
+        );
+        const safeFeatureName = redactSensitiveExampleValuesInText(
+            redactCommandLogText(scenario.featureName),
+            scSensitive
+        );
+        const safeExampleLabel = scenario.exampleLabel
+            ? redactSensitiveExampleValuesInText(redactCommandLogText(scenario.exampleLabel), scSensitive)
+            : scenario.exampleLabel;
         const validScDur = scenario.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(scenario.durationMs);
         if (validScDur !== undefined) {
             totalScenarioDurationMs += validScDur;
             scenarioProvenances.push(scenario.timingSource ?? 'observed');
             measuredScenarioList.push({
                 scenarioId: scenario.id,
-                scenarioName: scenario.scenarioName,
-                featureName: scenario.featureName,
+                scenarioName: safeScenarioName,
+                featureName: safeFeatureName,
                 featureUri: scenario.featureUri,
                 line: scenario.line,
-                exampleLabel: scenario.exampleLabel,
+                exampleLabel: safeExampleLabel,
                 status: scenario.status,
                 durationMs: validScDur
             });
@@ -436,12 +453,13 @@ export function computePerformanceSummary(run: ExecutionRun, topN: number = 6): 
             const validStDur = step.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(step.durationMs);
             if (validStDur !== undefined) {
                 stepProvenances.push(step.timingSource ?? 'framework');
+                const rawStepText = step.keyword ? `${step.keyword.trim()} ${step.text ?? ''}`.trim() : (step.text ?? '');
                 measuredStepList.push({
                     scenarioId: scenario.id,
-                    scenarioName: scenario.scenarioName,
-                    featureName: scenario.featureName,
+                    scenarioName: safeScenarioName,
+                    featureName: safeFeatureName,
                     stepId: step.id,
-                    stepText: step.keyword ? `${step.keyword.trim()} ${step.text ?? ''}`.trim() : (step.text ?? ''),
+                    stepText: redactSensitiveExampleValuesInText(redactCommandLogText(rawStepText), scSensitive),
                     status: step.status,
                     durationMs: validStDur,
                     location: step.location ? { ...step.location } : undefined,
@@ -563,7 +581,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
         if (!entry) {
             entry = {
                 featureId: sc.featureId || key,
-                featureName: sc.featureName || 'Feature',
+                featureName: redactCommandLogText(sc.featureName || 'Feature'),
                 featureUri: sc.featureUri,
                 total: 0,
                 executed: 0,
@@ -782,6 +800,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
     const runWallClockMs = sanitizeDurationMs(run.durationMs);
 
     for (const sc of getExecutableLeafScenarios(run)) {
+        const scSensitive = extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues);
         const scHasInterval =
             typeof sc.startTime === 'number' &&
             typeof sc.endTime === 'number' &&
@@ -813,7 +832,11 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
                 continue;
             }
 
-            const identity = resolveStepImplementationIdentity(st);
+            const safeStText =
+                typeof st.text === 'string'
+                    ? redactSensitiveExampleValuesInText(redactCommandLogText(st.text), scSensitive)
+                    : st.text;
+            const identity = resolveStepImplementationIdentity({ ...st, text: safeStText });
             if (!identity.stepText) {
                 continue;
             }

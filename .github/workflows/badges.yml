@@ -35,7 +35,7 @@ jobs:
           package-manager-cache: false
 
       - name: 📈 Fetch Combined Marketplace & Open VSX Stats
-        run: node scripts/update-download-badge.js --out /tmp/downloads.json
+        run: node scripts/update-download-badge.js --out "${RUNNER_TEMP}/downloads.json"
 
       - name: 🚀 Publish Badge JSON to Orphan badges Branch
         env:
@@ -65,7 +65,7 @@ jobs:
             git -C "$WORK_DIR" checkout -q --orphan badges
           fi
 
-          cp /tmp/downloads.json "$WORK_DIR/downloads.json"
+          cp "${RUNNER_TEMP}/downloads.json" "$WORK_DIR/downloads.json"
           git -C "$WORK_DIR" add downloads.json
 
           if git -C "$WORK_DIR" diff --cached --quiet; then

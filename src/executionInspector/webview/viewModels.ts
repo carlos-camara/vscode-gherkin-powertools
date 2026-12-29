@@ -109,6 +109,8 @@ function enrichErrorForView(
         ...err,
         message: cleanErrorMessageForDisplay(applyRedaction(cleanMsg)),
         stackTrace: cleanStack ? applyRedaction(cleanStack) : undefined,
+        expected: err.expected !== undefined ? applyRedaction(err.expected) : undefined,
+        actual: err.actual !== undefined ? applyRedaction(err.actual) : undefined,
         exceptionType: inferredExceptionType,
         location: inferredLocation,
         stackLinks
@@ -240,11 +242,11 @@ export function buildInspectorSnapshot(
         return {
             id: run.id,
             sequenceNumber: run.sequenceNumber,
-            name: run.name,
+            name: redactCommandLogText(run.name),
             framework: run.framework,
             mode: run.mode,
             workspaceId: run.workspaceId,
-            workspaceName: run.workspaceName,
+            workspaceName: run.workspaceName ? redactCommandLogText(run.workspaceName) : run.workspaceName,
             status: run.status,
             isActive,
             isHistorical: !isActive && run.id !== latestId,
@@ -355,11 +357,11 @@ export function buildInspectorSnapshot(
         selectedRunDetail = {
             id: selectedRun.id,
             sequenceNumber: selectedRun.sequenceNumber,
-            name: selectedRun.name,
+            name: redactCommandLogText(selectedRun.name),
             framework: selectedRun.framework,
             mode: selectedRun.mode,
             workspaceId: selectedRun.workspaceId,
-            workspaceName: selectedRun.workspaceName,
+            workspaceName: selectedRun.workspaceName ? redactCommandLogText(selectedRun.workspaceName) : selectedRun.workspaceName,
             status: selectedRun.status,
             isActive,
             isHistorical: !isActive && selectedRun.id !== latestId,
@@ -367,7 +369,14 @@ export function buildInspectorSnapshot(
             hasDeletedSources,
             capabilities: { ...selectedRun.capabilities },
             availability: analytics.availability,
-            fingerprint: selectedRun.fingerprint,
+            fingerprint: selectedRun.fingerprint
+                ? {
+                      ...selectedRun.fingerprint,
+                      project: selectedRun.fingerprint.project
+                          ? redactCommandLogText(selectedRun.fingerprint.project)
+                          : selectedRun.fingerprint.project
+                  }
+                : selectedRun.fingerprint,
             startTime: selectedRun.startTime,
             endTime: selectedRun.endTime,
             durationMs: analytics.durationMs,
@@ -400,6 +409,12 @@ export function buildInspectorSnapshot(
                     : undefined;
                 return {
                     ...sc,
+                    workspaceName: sc.workspaceName ? redactCommandLogText(sc.workspaceName) : sc.workspaceName,
+                    featureName: redactSensitiveExampleValuesInText(redactCommandLogText(sc.featureName), scSensitiveValues),
+                    scenarioName: redactSensitiveExampleValuesInText(redactCommandLogText(sc.scenarioName), scSensitiveValues),
+                    runtimeNodeId: sc.runtimeNodeId
+                        ? redactSensitiveExampleValuesInText(redactCommandLogText(sc.runtimeNodeId), scSensitiveValues)
+                        : sc.runtimeNodeId,
                     exampleValues: redactedExampleValues,
                     exampleRowValues: redactedExampleRowValues,
                     exampleLabel: redactedExampleLabel,
@@ -413,6 +428,7 @@ export function buildInspectorSnapshot(
                     sourceFreshness,
                     steps: sc.steps.map(st => ({
                         ...st,
+                        text: redactSensitiveExampleValuesInText(redactCommandLogText(st.text), scSensitiveValues),
                         output: st.output ? stripAnsi(redactSensitiveExampleValuesInText(redactCommandLogText(st.output), scSensitiveValues)) : undefined,
                         error: enrichErrorForView(st.error, workspaceRoot, scSensitiveValues)
                     })),

@@ -196,7 +196,7 @@ suite('pytest-bdd Dependencies, License Policy, VSIX Allowlist & Installed Bridg
             );
             write('extension/readme.md', '# Readme\n');
             write('extension/LICENSE', 'MIT License\nPermission is hereby granted, free of charge...');
-            write('extension/THIRD_PARTY_NOTICES.txt', '@cucumber/gherkin\nfast-glob\nChart.js\n');
+            write('extension/THIRD_PARTY_NOTICES.txt', '@cucumber/gherkin\n@cucumber/messages\nfast-glob\nChart.js\n');
             write('extension/language-configuration.json', '{}');
             write('extension/syntaxes/gherkin.tmLanguage.json', '{}');
             write('extension/gherkin-powertools.schema.json', '{}');

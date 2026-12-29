@@ -95,7 +95,7 @@ export class CurrentExecutionTreeProvider implements vscode.TreeDataProvider<Exe
                         tooltip: 'This workspace is untrusted. Trust the workspace to run or debug Gherkin tests.',
                         iconPath: new vscode.ThemeIcon('shield', new vscode.ThemeColor('editorWarning.foreground')),
                         command: {
-                            command: 'workbench.action.manageTrust',
+                            command: 'workbench.trust.manage',
                             title: 'Manage Workspace Trust'
                         },
                         contextValue: 'restrictedWorkspaceNotice'
