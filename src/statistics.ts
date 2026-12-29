@@ -131,6 +131,7 @@ export function isAllowedDashboardSourceUri(
             return true;
         }
     }
+    if (matchesAny(metrics.frameworkSummary?.uncertainties?.map(u => u.uri))) return true;
     return false;
 }
 
@@ -456,7 +457,7 @@ export async function showProjectHealthDashboard(
             return;
         }
 
-        const version = context.extension?.packageJSON?.version || '1.8.9';
+        const version = context.extension?.packageJSON?.version || '1.9.0';
         const chartJsSrc = await resolveBundledChartJsUri(context.extensionUri, panel.webview);
         const cspSource = panel.webview.cspSource || '';
         const workspaceSignature = getCurrentWorkspaceStateSignature();

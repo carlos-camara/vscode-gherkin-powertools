@@ -334,4 +334,20 @@ export class ExecutionAdapterRegistry {
         }
         return result;
     }
+
+    /**
+     * Idempotently disposes any registered or fallback adapters that expose a `dispose()` method.
+     */
+    public dispose(): void {
+        for (const adapter of this.getAll()) {
+            const disposable = adapter as ExecutionAdapter & { dispose?: () => void };
+            if (typeof disposable.dispose === 'function') {
+                try {
+                    disposable.dispose();
+                } catch {
+                    // Ignore best-effort adapter cleanup errors during shutdown
+                }
+            }
+        }
+    }
 }

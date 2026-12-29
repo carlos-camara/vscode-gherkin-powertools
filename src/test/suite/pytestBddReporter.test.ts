@@ -13,6 +13,8 @@ import {
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
 const ASSETS_DIR = path.join(REPO_ROOT, 'assets');
 const PYTEST_BDD_FIXTURE_ROOT = path.join(
@@ -23,42 +25,6 @@ const PYTEST_BDD_FIXTURE_ROOT = path.join(
     'python-bdd',
     'pytest_bdd_project'
 );
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-    readonly hasPytestBdd: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            [
-                '-c',
-                'import importlib.util, json; print(json.dumps({"pytest": importlib.util.find_spec("pytest") is not None, "pytest_bdd": importlib.util.find_spec("pytest_bdd") is not None}))'
-            ],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim()) {
-            try {
-                const parsed = JSON.parse(res.stdout.trim()) as { pytest?: boolean; pytest_bdd?: boolean };
-                return {
-                    pythonExe: candidate,
-                    hasPytest: Boolean(parsed.pytest),
-                    hasPytestBdd: Boolean(parsed.pytest_bdd)
-                };
-            } catch {
-                // Continue probing
-            }
-        }
-    }
-    return { hasPytest: false, hasPytestBdd: false };
-}
 
 suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
     const tempDirs: string[] = [];
@@ -306,7 +272,7 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
 
     test('real pytest execution streams structured events on dedicated channel immune to stdout noise and leaks zero secrets/fixture values', function () {
         this.timeout(25000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddReporter' })) {
             return;
         }
 

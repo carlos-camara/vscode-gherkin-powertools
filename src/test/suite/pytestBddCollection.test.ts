@@ -13,6 +13,8 @@ import {
     resolveBundledPytestCollectorPath
 } from '../../frameworks/pytestBddCollection';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
 const PYTEST_BDD_FIXTURE_ROOT = path.join(
     REPO_ROOT,
@@ -22,42 +24,6 @@ const PYTEST_BDD_FIXTURE_ROOT = path.join(
     'python-bdd',
     'pytest_bdd_project'
 );
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-    readonly hasPytestBdd: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            [
-                '-c',
-                'import importlib.util, json; print(json.dumps({"pytest": importlib.util.find_spec("pytest") is not None, "pytest_bdd": importlib.util.find_spec("pytest_bdd") is not None}))'
-            ],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim()) {
-            try {
-                const parsed = JSON.parse(res.stdout.trim()) as { pytest?: boolean; pytest_bdd?: boolean };
-                return {
-                    pythonExe: candidate,
-                    hasPytest: Boolean(parsed.pytest),
-                    hasPytestBdd: Boolean(parsed.pytest_bdd)
-                };
-            } catch {
-                // Continue probing
-            }
-        }
-    }
-    return { hasPytest: false, hasPytestBdd: false };
-}
 
 suite('Trusted pytest-bdd Collection Bridge', () => {
     const tempDirs: string[] = [];
@@ -304,7 +270,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
 
     test('real pytest collection separates ordinary tests from BDD items, preserves custom IDs, and handles deselection', async function () {
         this.timeout(25000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddCollection' })) {
             // Pure fallback check when pytest is absent from host environment
             const badSchema = normalizePytestBddCollectionPayload(
                 { schemaVersion: 99, bddItems: [] },
@@ -514,7 +480,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
         assert.strictEqual(missingInterp.status, 'startup_error');
         assert.strictEqual(missingInterp.spawnedProcess, false);
 
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddCollection' })) {
             return;
         }
 
@@ -590,7 +556,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
             isWorkspaceTrustedOverride: true
         });
 
-        if (!localProbe.pythonExe || !localProbe.hasPytest || !localProbe.hasPytestBdd) {
+        if (!ensureLocalPytestAvailable(localProbe, { requirePytestBdd: true, context: 'pytestBddCollection fixture' })) {
             // Even without pytest-bdd installed, collecting against pytest_bdd_project must
             // fail cleanly with structured collection errors (never hang or list ordinary sentinel as BDD)
             if (localProbe.pythonExe && localProbe.hasPytest) {

@@ -461,13 +461,29 @@ function createBoundedNdjsonChannelReader(options: {
     };
 }
 
-export class PytestBddExecutionAdapter implements ExecutionAdapter {
+export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Disposable {
     public readonly id = PYTEST_BDD_FRAMEWORK_ID;
     public readonly frameworkKey = PYTEST_BDD_FRAMEWORK_ID;
     public readonly displayName = PYTEST_BDD_DISPLAY_NAME;
     public readonly errorCodeFenceLanguage = 'python';
+    private readonly pendingLateCleanups = new Set<() => void>();
 
     constructor(private readonly options: PytestBddExecutionAdapterOptions = {}) {}
+
+    public getPendingCleanupCount(): number {
+        return this.pendingLateCleanups.size;
+    }
+
+    public dispose(): void {
+        for (const cleanup of Array.from(this.pendingLateCleanups)) {
+            try {
+                cleanup();
+            } catch {
+                // Ignore cleanup errors during disposal
+            }
+        }
+        this.pendingLateCleanups.clear();
+    }
 
     public get capabilities(): ExecutionCapabilities {
         const prereq = checkPythonDebugPrerequisites(this.options);
@@ -1487,18 +1503,30 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     // fired, keep a short late-start listener so the just-started session is stopped cleanly.
                     if (wasCancelled && !activeSession && !abortedBeforeStart) {
                         let lateStartTimer: ReturnType<typeof setTimeout> | undefined;
+                        let lateStartDisposed = false;
                         const lateStartSub = harness.onDidStartDebugSession(session => {
                             if (matchesSession(session)) {
-                                if (lateStartTimer) {
-                                    clearTimeout(lateStartTimer);
-                                }
-                                lateStartSub.dispose();
+                                cleanupLateStart();
                                 void harness.stopDebugging(session);
                             }
                         });
-                        lateStartTimer = setTimeout(() => {
+                        const cleanupLateStart = () => {
+                            if (lateStartDisposed) {
+                                return;
+                            }
+                            lateStartDisposed = true;
+                            if (lateStartTimer) {
+                                clearTimeout(lateStartTimer);
+                                lateStartTimer = undefined;
+                            }
                             lateStartSub.dispose();
-                        }, 5000);
+                            this.pendingLateCleanups.delete(cleanupLateStart);
+                        };
+                        this.pendingLateCleanups.add(cleanupLateStart);
+                        lateStartTimer = setTimeout(cleanupLateStart, 5000);
+                        if (typeof lateStartTimer.unref === 'function') {
+                            lateStartTimer.unref();
+                        }
                     }
 
                     let resolvedExitCode: number | null = abortedBeforeStart || wasCancelled ? null : 0;

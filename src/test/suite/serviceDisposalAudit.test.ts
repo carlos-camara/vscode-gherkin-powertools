@@ -31,6 +31,8 @@ import { disposeCompletionDiagnosticsChannel } from '../../completionDiagnostics
 import { deactivate } from '../../extension';
 import { PytestBddDiscoveryService } from '../../frameworks/pytestBddDiscovery';
 import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
+import { PytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import { ExecutionAdapterRegistry } from '../../executionInspector/adapter';
 import { ImpactCodeLensProvider } from '../../impactCodeLens';
 import { GherkinTestController } from '../../testController';
 import { astRepository } from '../../ast';
@@ -347,6 +349,53 @@ suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', ()
         astRepository.invalidateUnderRoot(vscode.Uri.file('/ws/ast-prune'));
         assert.strictEqual((astRepository as any).uriGenerations.has(astCanon), false, 'invalidateUnderRoot must prune uriGenerations');
 
+        // Exercise PytestBddDiscoveryService watchers, folder removal, and resource counters
+        const watcherDisposables = pytestDiscovery.setupWatchers();
+        assert.ok(Array.isArray(watcherDisposables), 'setupWatchers must return tracked disposables');
+        pytestDiscovery.removeWorkspaceFolder(parentRoot);
+
+        // Exercise PytestBddExecutionAdapter debug cancellation late-start timer tracking and disposal via registry
+        let lateSubDisposed = false;
+        const pytestAdapter = new PytestBddExecutionAdapter({
+            extensionPath: require('path').resolve(__dirname, '../../../'),
+            isWorkspaceTrustedOverride: true,
+            explicitInterpreter: process.execPath,
+            debugHarness: {
+                debuggerType: 'debugpy',
+                startDebugging: async () => true,
+                stopDebugging: async () => {},
+                onDidStartDebugSession: () => ({ dispose: () => { lateSubDisposed = true; } }),
+                onDidTerminateDebugSession: () => ({ dispose: () => {} })
+            }
+        });
+        const adapterRegistry = new ExecutionAdapterRegistry(pytestAdapter, [pytestAdapter]);
+        const dbgCts = new vscode.CancellationTokenSource();
+        const dbgTmpDir = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'gpt-disposal-dbg-'));
+        try {
+            const dbgFeature = vscode.Uri.file(require('path').join(dbgTmpDir, 'sample.feature'));
+            const dbgPromise = pytestAdapter.debugTarget({
+                runId: 'disposal-dbg-run',
+                targetUri: dbgFeature,
+                projectRootUri: vscode.Uri.file(dbgTmpDir),
+                configService,
+                token: dbgCts.token,
+                targetNodeIds: ['tests/test_sample.py::test_ok'],
+                resolveScenario: () => undefined,
+                onOutput: () => {},
+                onEvent: () => {}
+            });
+            await new Promise(resolve => setTimeout(resolve, 20));
+            dbgCts.cancel();
+            await dbgPromise;
+            assert.strictEqual(pytestAdapter.getPendingCleanupCount(), 1, 'Cancelled debug session should track pending late-start cleanup');
+            adapterRegistry.dispose();
+            assert.strictEqual(pytestAdapter.getPendingCleanupCount(), 0, 'Disposing adapter registry must clear pending late-start debug cleanups');
+            assert.strictEqual(lateSubDisposed, true, 'Disposing adapter must dispose tracked late-start debug listener');
+        } finally {
+            dbgCts.dispose();
+            require('fs').rmSync(dbgTmpDir, { recursive: true, force: true });
+        }
+
         // Idempotent disposal of pytest-bdd services and ImpactCodeLensProvider
         assert.doesNotThrow(() => {
             impactLens.dispose();
@@ -362,6 +411,13 @@ suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', ()
             eventBus.dispose();
         });
         assert.strictEqual((pytestEditor as any).generationByRoot.size, 0, 'PytestBddEditorIntelligenceService.dispose() must clear generationByRoot');
+        assert.strictEqual((pytestEditor as any).featureAstCache.size, 0, 'PytestBddEditorIntelligenceService.dispose() must clear featureAstCache');
+        assert.deepStrictEqual(pytestDiscovery.getResourceCounts(), {
+            projects: 0,
+            watchers: 0,
+            subscriptions: 0,
+            pendingTimers: 0
+        }, 'PytestBddDiscoveryService.dispose() must return all resource counters to 0');
         assert.strictEqual(eventBus.listenerCount, 0);
     });
 });

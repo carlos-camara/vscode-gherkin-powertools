@@ -19,30 +19,9 @@ import {
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim() === 'True') {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
 
 suite('pytest-bdd Execution Adapter & Lifecycle Isolation', () => {
     const tempDirs: string[] = [];
@@ -222,7 +201,7 @@ suite('pytest-bdd Execution Adapter & Lifecycle Isolation', () => {
 
     test('executes exact collected BDD nodeids (pass + fail), never runs ordinary sentinel, and never mutates user config', async function () {
         this.timeout(25000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddExecutionAdapter' })) {
             return;
         }
 
@@ -354,7 +333,7 @@ suite('pytest-bdd Execution Adapter & Lifecycle Isolation', () => {
 
     test('handles mid-run cancellation cleanly and stays isolated during concurrent Behave and pytest-bdd runs', async function () {
         this.timeout(25000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddExecutionAdapter' })) {
             return;
         }
 

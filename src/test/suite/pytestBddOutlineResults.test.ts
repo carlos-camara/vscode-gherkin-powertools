@@ -1,5 +1,4 @@
 import * as assert from 'assert';
-import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -24,30 +23,9 @@ import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEd
 import { GherkinTestController } from '../../testController';
 import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim() === 'True') {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
 
 function makeCollectedOutlineItem(
     overrides: Partial<PytestBddCollectedItem> & { nodeid: string }
@@ -116,7 +94,7 @@ suite('pytest-bdd Scenario Outline Results Integration', () => {
 
     test('real pytest multi-block Scenario Outline preserves blocks, duplicate rows, empty cells, redaction, custom IDs, exact navigation, and partial selection without double counting', async function () {
         this.timeout(30000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddOutlineResults' })) {
             return;
         }
 
@@ -352,7 +330,7 @@ suite('pytest-bdd Scenario Outline Results Integration', () => {
 
     test('multiple invocations per Examples row (parametrized fixture pass + fail and multiple bindings) never aggregate variants into a false pass or double count', async function () {
         this.timeout(30000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddOutlineResults' })) {
             return;
         }
 

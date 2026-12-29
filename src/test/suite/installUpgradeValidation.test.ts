@@ -72,8 +72,8 @@ function createSampleMetrics(health: number = 90): ProjectHealthMetrics {
     };
 }
 
-// Baseline v1.8.8 supported settings and commands that must remain intact across upgrade to 1.8.9
-const V188_SUPPORTED_SETTINGS = [
+// Baseline v1.8.9 supported settings and commands that must remain intact across upgrade to 1.9.0
+const V189_SUPPORTED_SETTINGS = [
     'gherkinPowerTools.profile',
     'gherkinPowerTools.formatter.enabled',
     'gherkinPowerTools.indentation.steps',
@@ -93,6 +93,7 @@ const V188_SUPPORTED_SETTINGS = [
     'gherkinPowerTools.behave.additionalArguments',
     'gherkinPowerTools.execution.showStepDurations',
     'gherkinPowerTools.execution.slowStepThresholdMs',
+    'gherkinPowerTools.execution.autoOpenInspector',
     'gherkinPowerTools.inlayHints.enabled',
     'gherkinPowerTools.analytics.historicalTrends.enabled',
     'gherkinPowerTools.analytics.historicalTrends.retentionSnapshots',
@@ -101,7 +102,7 @@ const V188_SUPPORTED_SETTINGS = [
     'gherkinPowerTools.rules'
 ] as const;
 
-const V188_SUPPORTED_COMMANDS = [
+const V189_SUPPORTED_COMMANDS = [
     'gherkinPowerTools.showImpactDetails',
     'gherkinPowerTools.fixAllAuto',
     'gherkinPowerTools.replayOnboarding',
@@ -120,12 +121,32 @@ const V188_SUPPORTED_COMMANDS = [
     'gherkinPowerTools.debugFeature',
     'gherkinPowerTools.debugScenario',
     'gherkinPowerTools.diagnoseWorkspace',
+    'gherkinPowerTools.showIndexingStatus',
     'gherkinPowerTools.testExplorerEditAndRun',
     'gherkinPowerTools.refactor.extractStep',
     'gherkinPowerTools.refactor.renameStep',
     'gherkinPowerTools.analytics.exportHistory',
     'gherkinPowerTools.analytics.clearHistory',
-    'gherkinPowerTools.diagnostics.explainCompletionRanking'
+    'gherkinPowerTools.diagnostics.explainCompletionRanking',
+    'gherkinPowerTools.execution.openInspector',
+    'gherkinPowerTools.execution.inspectLatest',
+    'gherkinPowerTools.execution.inspectTestItem',
+    'gherkinPowerTools.execution.showOverview',
+    'gherkinPowerTools.execution.showTimeline',
+    'gherkinPowerTools.execution.showFailures',
+    'gherkinPowerTools.execution.showOutput',
+    'gherkinPowerTools.execution.clearHistory',
+    'gherkinPowerTools.execution.refreshSidebar',
+    'gherkinPowerTools.execution.openSampleFeature'
+] as const;
+
+const V190_NEW_PYTEST_SETTINGS = [
+    'gherkinPowerTools.framework',
+    'gherkinPowerTools.featureRoots',
+    'gherkinPowerTools.pytest.rootDir',
+    'gherkinPowerTools.pytest.configFile',
+    'gherkinPowerTools.pytest.pythonInterpreter',
+    'gherkinPowerTools.pytest.additionalArguments'
 ] as const;
 
 suite('Installation, Upgrade (v1.8.9 -> v1.9.0) & Reinstall Compatibility Suite', () => {
@@ -184,21 +205,43 @@ suite('Installation, Upgrade (v1.8.9 -> v1.9.0) & Reinstall Compatibility Suite'
 
         assert.strictEqual(pkg.engines?.vscode, '^1.93.0', 'Minimum VS Code engine must remain ^1.93.0 across upgrade');
 
-        const declaredProps = Object.keys(pkg.contributes?.configuration?.properties || {});
-        for (const settingKey of V188_SUPPORTED_SETTINGS) {
+        const configProps = pkg.contributes?.configuration?.properties || {};
+        const declaredProps = Object.keys(configProps);
+        for (const settingKey of V189_SUPPORTED_SETTINGS) {
             assert.ok(
                 declaredProps.includes(settingKey),
-                `Supported v1.8.8 setting "${settingKey}" must not be removed in ${pkg.version}`
+                `Supported v1.8.9 setting "${settingKey}" must not be removed in ${pkg.version}`
+            );
+        }
+
+        // Verify 1.9.0 pytest-bdd settings exist with safe backwards-compatible defaults and trust restrictions
+        for (const settingKey of V190_NEW_PYTEST_SETTINGS) {
+            assert.ok(
+                declaredProps.includes(settingKey),
+                `New v1.9.0 setting "${settingKey}" must be declared in ${pkg.version}`
+            );
+        }
+        assert.strictEqual(configProps['gherkinPowerTools.framework']?.default, 'auto');
+        const restricted = new Set<string>(pkg.capabilities?.untrustedWorkspaces?.restrictedConfigurations || []);
+        for (const restrictedPytestKey of [
+            'gherkinPowerTools.pytest.rootDir',
+            'gherkinPowerTools.pytest.configFile',
+            'gherkinPowerTools.pytest.pythonInterpreter',
+            'gherkinPowerTools.pytest.additionalArguments'
+        ]) {
+            assert.ok(
+                restricted.has(restrictedPytestKey),
+                `Execution-sensitive setting "${restrictedPytestKey}" must be restricted in untrusted workspaces`
             );
         }
 
         const declaredCommands = new Set<string>(
             (pkg.contributes?.commands || []).map((c: { command: string }) => c.command)
         );
-        for (const cmdId of V188_SUPPORTED_COMMANDS) {
+        for (const cmdId of V189_SUPPORTED_COMMANDS) {
             assert.ok(
                 declaredCommands.has(cmdId),
-                `Supported v1.8.8 command "${cmdId}" must remain declared in ${pkg.version}`
+                `Supported v1.8.9 command "${cmdId}" must remain declared in ${pkg.version}`
             );
         }
 
@@ -208,16 +251,14 @@ suite('Installation, Upgrade (v1.8.9 -> v1.9.0) & Reinstall Compatibility Suite'
             await ext.activate();
         }
 
-        // Verify all baseline commands plus v1.8.9/v1.9.0 commands are registered live in the Extension Host
+        // Verify all v1.8.9 baseline commands are registered live in the Extension Host
         const registeredCommands = new Set(await vscode.commands.getCommands(true));
-        for (const cmdId of V188_SUPPORTED_COMMANDS) {
+        for (const cmdId of V189_SUPPORTED_COMMANDS) {
             assert.ok(
                 registeredCommands.has(cmdId),
-                `Expected v1.8.8 command "${cmdId}" to be registered after activation`
+                `Expected v1.8.9 command "${cmdId}" to be registered after activation`
             );
         }
-        assert.ok(registeredCommands.has('gherkinPowerTools.execution.openInspector'));
-        assert.ok(registeredCommands.has('gherkinPowerTools.showIndexingStatus'));
 
         // Clean install migration run on fresh empty globalState + clean settings produces zero errors or stray keys
         const cleanGlobalState = createInMemoryMemento();

@@ -89,14 +89,15 @@ jobs:
           node dist-cli/cli.js --version
           node dist-cli/cli.js analyze --format sarif --fail-on none | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); if (d.version !== '2.1.0') process.exit(1);"
 
-      - name: 📊 Report Coverage to PR
-        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+      - name: 📊 Enforce & Report Coverage
+        if: runner.os == 'Linux'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           IS_SAME_REPO_PR: >-
-            ${{ github.event.pull_request.head.repo.full_name ==
+            ${{ github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name ==
             github.repository }}
         run: ./.github/scripts/report-coverage.sh
 

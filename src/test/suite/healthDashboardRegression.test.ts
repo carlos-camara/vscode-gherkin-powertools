@@ -7,6 +7,7 @@ import {
     disposeProjectHealthDashboard,
     getDashboardHtml,
     handleHealthDashboardMessage,
+    isAllowedDashboardSourceUri,
     isProjectHealthDashboardOpen,
     showProjectHealthDashboard
 } from '../../statistics';
@@ -91,7 +92,7 @@ function createMockPanelHarness(): MockPanelHarness {
     };
 }
 
-function createMockContext(version: string = '1.8.9'): vscode.ExtensionContext {
+function createMockContext(version: string = '1.9.0'): vscode.ExtensionContext {
     const store: Record<string, unknown> = {};
     return {
         extensionUri: vscode.Uri.file(path.resolve(__dirname, '../../..')),
@@ -274,7 +275,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
         );
 
         const harness = createMockPanelHarness();
-        const context = createMockContext('1.8.9');
+        const context = createMockContext('1.9.0');
         const symbolCache = new SymbolCache();
         const generation = buildGraphGeneration({
             featureCount: 2,
@@ -429,7 +430,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
 
     test('Index refresh & stale concurrent refresh race: newer refresh wins and late slower refresh never overwrites HTML or errors', async () => {
         const harness = createMockPanelHarness();
-        const context = createMockContext('1.8.9');
+        const context = createMockContext('1.9.0');
         const symbolCache = new SymbolCache();
 
         const initialGen = buildGraphGeneration({
@@ -549,7 +550,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
             const html = harness.getLatestHtml();
 
             assert.ok(html.includes('Gherkin Health'));
-            assert.ok(html.includes('v1.8.9'));
+            assert.ok(html.includes('v1.9.0'));
             assert.ok(html.includes('No anti-patterns found'));
             assert.ok(html.includes('No scenarios found.'));
             assert.ok(html.includes('No features found.'));
@@ -616,7 +617,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
 
         const engine = new AntiPatternEngine();
         const recs = engine.generateAntiPatterns(largeGraph, metrics, {});
-        const html = getDashboardHtml(metrics, recs, '1.8.9', [], 0);
+        const html = getDashboardHtml(metrics, recs, '1.9.0', [], 0);
 
         // Verify DOM truncation bounds on large anti-pattern lists (MAX_FILES = 30)
         assert.ok(
@@ -637,7 +638,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
 
     test('Failure paths: error recovery, mid-refresh disposal, untrusted autoFix, and malformed messages leave no inconsistent state', async () => {
         const harness = createMockPanelHarness();
-        const context = createMockContext('1.8.9');
+        const context = createMockContext('1.9.0');
         const symbolCache = new SymbolCache();
 
         let shouldFail = true;
@@ -726,5 +727,109 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
         await pendingRefresh;
         assert.strictEqual(isProjectHealthDashboardOpen(), false);
         assert.strictEqual(harness.getMessageListenerCount(), 0);
+    });
+
+    test('Framework-aware Dashboard: allows frameworkSummary uncertainty URIs while blocking out-of-scope paths and keeping pytest-bdd runtime runs isolated', async () => {
+        const harness = createMockPanelHarness();
+        const context = createMockContext('1.9.0');
+        const symbolCache = new SymbolCache();
+        const generation = buildGraphGeneration({
+            featureCount: 1,
+            scenariosPerFeature: 1,
+            stepsPerScenario: 2
+        });
+        const fakeGraph = {
+            initialize: async () => {},
+            currentGeneration: generation
+        } as unknown as WorkspaceGraph;
+
+        vscode.window.createWebviewPanel = () => harness.panel;
+        vscode.window.withProgress = async (_opts: any, task: any) =>
+            task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+
+        const baseMetrics = await calculateHealthMetrics(fakeGraph, symbolCache);
+        const uncertaintyUri = vscode.Uri.file('/external-symlink/pytest_root/tests/test_dynamic.py');
+        const metricsWithUncertainty = {
+            ...baseMetrics,
+            frameworkSummary: {
+                frameworksDetected: ['behave', 'pytest-bdd'] as const,
+                featureCountsByFramework: {
+                    behave: 1,
+                    pytestBdd: 1,
+                    ambiguous: 0
+                },
+                staticCompleteness: 'partial' as const,
+                uncertainStepCount: 1,
+                unboundFeatureCount: 0,
+                dynamicBindingCount: 1,
+                uncertainties: [
+                    {
+                        kind: 'dynamic_binding',
+                        uri: uncertaintyUri.toString(),
+                        line: 12,
+                        message: 'Static analysis cannot resolve dynamic path expressions.'
+                    }
+                ]
+            }
+        };
+
+        assert.strictEqual(
+            isAllowedDashboardSourceUri(uncertaintyUri, metricsWithUncertainty, []),
+            true,
+            'Dashboard source URI allowlist must allow frameworkSummary uncertainty URIs'
+        );
+        assert.strictEqual(
+            isAllowedDashboardSourceUri(vscode.Uri.file('/etc/shadow'), metricsWithUncertainty, []),
+            false,
+            'Dashboard source URI allowlist must still reject unrelated host files'
+        );
+
+        const opened: string[] = [];
+        const navOk = await handleHealthDashboardMessage(
+            { command: 'openFile', uri: uncertaintyUri.toString(), line: 12 },
+            {
+                metrics: metricsWithUncertainty,
+                symbolCache,
+                workspaceFolders: [],
+                enforceSourceScope: true,
+                isPanelActive: () => true,
+                openFile: async (u) => { opened.push(u.toString()); }
+            }
+        );
+        assert.strictEqual(navOk, true);
+        assert.strictEqual(opened.length, 1);
+
+        // Active pytest-bdd execution in ExecutionResultStore must remain isolated from Dashboard refresh
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'pytest-dash-isolation',
+                name: 'pytest-bdd run',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'ws-pytest',
+                capabilities: {
+                    scenarioStatus: true,
+                    stepStatus: true,
+                    stepDurations: false,
+                    stepTimestamps: false,
+                    hookDurations: true,
+                    structuredAssertionDiff: true,
+                    executionLogs: true,
+                    stepOutput: false,
+                    sourceNavigation: true,
+                    debugging: true,
+                    outlineExampleGranularity: true
+                },
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            await showProjectHealthDashboard(context, fakeGraph, symbolCache);
+            assert.strictEqual(store.getRun('pytest-dash-isolation')?.status, 'running');
+            assert.strictEqual(harness.getLatestHtml().includes('pytest-dash-isolation'), false);
+        } finally {
+            store.dispose();
+        }
     });
 });

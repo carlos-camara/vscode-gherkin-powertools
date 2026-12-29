@@ -1,5 +1,4 @@
 import * as assert from 'assert';
-import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -16,30 +15,9 @@ import { buildInspectorSnapshot, resolveSelectionForRun } from '../../executionI
 import { SymbolCache } from '../../cache';
 import { isAllowedOpenFileUri } from '../../webview/security';
 
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
+
 const REPO_ROOT = path.resolve(__dirname, '../../../');
-
-interface LocalPytestProbe {
-    readonly pythonExe?: string;
-    readonly hasPytest: boolean;
-}
-
-function probeLocalPytest(): LocalPytestProbe {
-    for (const candidate of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
-        const res = cp.spawnSync(
-            candidate,
-            ['-c', 'import importlib.util; print(importlib.util.find_spec("pytest") is not None)'],
-            {
-                encoding: 'utf8',
-                shell: false,
-                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
-            }
-        );
-        if (res.status === 0 && res.stdout.trim() === 'True') {
-            return { pythonExe: candidate, hasPytest: true };
-        }
-    }
-    return { hasPytest: false };
-}
 
 suite('pytest-bdd Execution Inspector Integration', () => {
     const tempDirs: string[] = [];
@@ -81,7 +59,7 @@ suite('pytest-bdd Execution Inspector Integration', () => {
 
     test('real pytest execution projects framework, setup/teardown/body failures, xfail/xpass, source links, and distinct failure clusters into Execution Inspector', async function () {
         this.timeout(30000);
-        if (!localProbe.pythonExe || !localProbe.hasPytest) {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddExecutionInspector' })) {
             return;
         }
 

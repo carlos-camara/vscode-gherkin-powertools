@@ -44,7 +44,7 @@ class NodeConfigurationLoader implements ConfigurationLoader {
     }
 }
 
-const CLI_VERSION: string = (pkg as { version?: string }).version || '1.8.9';
+const CLI_VERSION: string = (pkg as { version?: string }).version || '1.9.0';
 
 const program = new Command();
 
