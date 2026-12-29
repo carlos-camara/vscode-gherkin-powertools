@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { tryReserveExecution } from '../execution';
 import {
     InvalidExecutionExecutableError,
+    ManagedTempResource,
     PYTEST_CHANNEL_NONCE_ENV,
     ProcessFailureDiagnostic,
     PythonInterpreterResolution,
@@ -528,7 +529,39 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
-        // 4. Resolve Python interpreter (never auto-installs)
+        // 4. Synchronously acquire a fallback execution reservation when called directly without
+        //    an orchestrator-managed reservation, then resolve Python interpreter (never auto-installs)
+        const ownedReservation = context.reservation
+            ? undefined
+            : tryReserveExecution(context.targetUri, context.targetLine, 'testrun', context.workspaceFolder);
+        if (!context.reservation && !ownedReservation) {
+            const msg = 'This test is already running.';
+            context.onDiagnostic?.({ kind: 'already_running', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+        const activeReservation = context.reservation ?? ownedReservation;
+
+        let tempEvents: ManagedTempResource | undefined;
+        try {
+        if (!this.options.explicitInterpreter && effectiveConfig?.invalidPythonInterpreterReason) {
+            const msg = effectiveConfig.invalidPythonInterpreterReason;
+            context.onDiagnostic?.({
+                kind: 'invalid_interpreter',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
         const explicitExe = this.options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
         let interpreter: PythonInterpreterResolution | undefined;
         try {
@@ -574,7 +607,8 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
         }
 
         // 5. Provision dedicated mode-0600 NDJSON channel and build python -m pytest invocation
-        const tempEvents = await createManagedTempFile('gpt-pytest-events-', '.ndjson');
+        tempEvents = await createManagedTempFile('gpt-pytest-events-', '.ndjson');
+        const runTempEvents = tempEvents;
         const channelNonce = crypto.randomBytes(12).toString('hex');
         const invocation = buildPythonModuleInvocation({
             interpreter,
@@ -682,11 +716,11 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     return;
                 }
                 try {
-                    const stat = await fs.promises.lstat(tempEvents.filePath).catch(() => undefined);
+                    const stat = await fs.promises.lstat(runTempEvents.filePath).catch(() => undefined);
                     if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
                         return;
                     }
-                    const fh = await fs.promises.open(tempEvents.filePath, 'r');
+                    const fh = await fs.promises.open(runTempEvents.filePath, 'r');
                     try {
                         let bytesReadThisCall = 0;
                         while (readOffset < stat.size) {
@@ -750,14 +784,14 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 env: {
                     PYTHONDONTWRITEBYTECODE: '1',
                     PYTHONPATH: pythonPath,
-                    [PYTEST_EVENTS_CHANNEL_ENV]: tempEvents.filePath,
+                    [PYTEST_EVENTS_CHANNEL_ENV]: runTempEvents.filePath,
                     [PYTEST_CHANNEL_NONCE_ENV]: channelNonce
                 },
                 envPolicy: { disableBreakpoint: true },
                 frameworkLabel: PYTEST_BDD_DISPLAY_NAME,
                 source: interpreter.source,
                 token: context.token,
-                reservation: context.reservation,
+                reservation: activeReservation,
                 ownsReservation: false,
                 timeoutMs: this.options.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS,
                 onStdoutLine: line => {
@@ -942,10 +976,18 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             }
 
             if (runOutcome.missingEvents && proc.exitCode === PYTEST_EXIT_CODE.OK) {
+                const msg =
+                    runOutcome.summaryMessage ||
+                    'pytest exited with code 0 without completing all expected scenario events.';
+                context.onDiagnostic?.({
+                    kind: 'missing_events',
+                    message: msg,
+                    priority: 'stream'
+                });
                 return {
                     exitCode: proc.exitCode,
                     executionEventsEmitted: emittedMeaningfulEvents,
-                    missingEventsMessage: runOutcome.summaryMessage
+                    missingEventsMessage: msg
                 };
             }
 
@@ -953,11 +995,14 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 proc.exitCode !== PYTEST_EXIT_CODE.OK &&
                 proc.exitCode !== PYTEST_EXIT_CODE.TESTS_FAILED
             ) {
+                const detailMessage = runOutcome.processError?.message
+                    ? `${runOutcome.summaryMessage}: ${runOutcome.processError.message}`
+                    : runOutcome.summaryMessage;
                 return {
                     exitCode: proc.exitCode,
                     executionEventsEmitted: emittedMeaningfulEvents,
                     classifiedFailureMessage:
-                        runOutcome.summaryMessage ||
+                        detailMessage ||
                         redactCommandLogText(stderrBuf.trim().slice(0, 600)) ||
                         `pytest exited abnormally with code ${proc.exitCode}.`
                 };
@@ -972,9 +1017,17 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             flushOutputBatch();
             normalizer.dispose();
             context.onActiveOverheadBytes?.(0);
-            await tempEvents.cleanup().catch(() => {
+            await runTempEvents.cleanup().catch(() => {
                 // Best-effort cleanup of temp events channel
             });
+        }
+        } finally {
+            ownedReservation?.release();
+            if (tempEvents) {
+                await tempEvents.cleanup().catch(() => {
+                    // Best-effort cleanup if setup failed before inner try
+                });
+            }
         }
     }
 
@@ -1144,6 +1197,42 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
+        // Synchronously reserve a distinct 'debug' execution slot BEFORE any async interpreter
+        // lookup or temp-file creation so concurrent debug requests cannot race past reservation.
+        const debugReservation = tryReserveExecution(
+            context.targetUri,
+            context.targetLine,
+            'debug',
+            context.workspaceFolder
+        );
+        if (!debugReservation) {
+            const msg = 'This test is already running or being debugged.';
+            context.onDiagnostic?.({ kind: 'already_running', message: msg, priority: 'startup' });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
+
+        let delegatedToPromise = false;
+        let tempEvents: ManagedTempResource | undefined;
+        try {
+        if (!this.options.explicitInterpreter && effectiveConfig?.invalidPythonInterpreterReason) {
+            const msg = effectiveConfig.invalidPythonInterpreterReason;
+            context.onDiagnostic?.({
+                kind: 'invalid_interpreter',
+                message: msg,
+                priority: 'startup'
+            });
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true,
+                classifiedFailureMessage: msg
+            };
+        }
         const explicitExe = this.options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
         let interpreter: PythonInterpreterResolution | undefined;
         try {
@@ -1180,16 +1269,11 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
-        // Synchronously reserve a distinct 'debug' execution slot before creating temp resources
-        const debugReservation = tryReserveExecution(
-            context.targetUri,
-            context.targetLine,
-            'debug',
-            context.workspaceFolder
-        );
-        if (!debugReservation) {
-            const msg = 'This test is already running or being debugged.';
-            context.onDiagnostic?.({ kind: 'already_running', message: msg, priority: 'startup' });
+        if (interpreter.prefixArgs.length > 0) {
+            const msg =
+                `Debugging pytest-bdd requires a direct Python interpreter executable path, but "${interpreter.executable} ${interpreter.prefixArgs.join(' ')}" is a wrapper command. ` +
+                'Configure "gherkinPowerTools.pytest.pythonInterpreter" to the virtual environment Python binary.';
+            context.onDiagnostic?.({ kind: 'invalid_interpreter', message: msg, priority: 'startup' });
             return {
                 exitCode: null,
                 executionEventsEmitted: 0,
@@ -1198,25 +1282,37 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             };
         }
 
-        const tempEvents = await createManagedTempFile('gpt-pytest-debug-events-', '.ndjson');
+        if (context.token.isCancellationRequested) {
+            return {
+                exitCode: null,
+                executionEventsEmitted: 0,
+                abortedBeforeStart: true
+            };
+        }
+
+        tempEvents = await createManagedTempFile('gpt-pytest-debug-events-', '.ndjson');
+        const activeTempEvents = tempEvents;
         const debugSessionId = crypto.randomBytes(6).toString('hex');
         const debugChannelNonce = crypto.randomBytes(12).toString('hex');
+        const debugTargetLabel =
+            context.targetLine !== undefined
+                ? `${path.basename(context.targetUri.path || context.targetUri.fsPath)}:${context.targetLine}`
+                : path.basename(context.targetUri.path || context.targetUri.fsPath) || undefined;
         const debugConfigRes = buildPytestDebugConfiguration({
             nodeIds: context.targetNodeIds ?? [],
             cwd: safeCwd,
             pythonExecutable: interpreter.executable,
             reporterAssetsDir,
-            eventsFilePath: tempEvents.filePath,
+            eventsFilePath: activeTempEvents.filePath,
             debugSessionId,
             channelNonce: debugChannelNonce,
             configFile: effectiveConfig?.resolvedConfigFile,
             additionalArguments: effectiveExtraArgs,
-            debuggerType: debugPrereq.debuggerType
+            debuggerType: debugPrereq.debuggerType,
+            targetLabel: debugTargetLabel
         });
 
         if (!debugConfigRes.ok) {
-            debugReservation.release();
-            await tempEvents.cleanup().catch(() => {});
             context.onDiagnostic?.({
                 kind: 'invalid_arguments',
                 message: debugConfigRes.error,
@@ -1318,11 +1414,11 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     return;
                 }
                 try {
-                    const stat = await fs.promises.lstat(tempEvents.filePath).catch(() => undefined);
+                    const stat = await fs.promises.lstat(activeTempEvents.filePath).catch(() => undefined);
                     if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
                         return;
                     }
-                    const fh = await fs.promises.open(tempEvents.filePath, 'r');
+                    const fh = await fs.promises.open(activeTempEvents.filePath, 'r');
                     try {
                         let bytesReadThisCall = 0;
                         while (readOffset < stat.size) {
@@ -1377,6 +1473,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             onDidTerminateDebugSession: listener => vscode.debug.onDidTerminateDebugSession(listener)
         };
 
+        delegatedToPromise = true;
         return await new Promise<ExecutionTargetResult>(async resolve => {
             let activeSession: vscode.DebugSession | undefined;
             let didStart = false;
@@ -1409,6 +1506,24 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                     startDisposable?.dispose();
                     terminateDisposable?.dispose();
                     cancelDisposable?.dispose();
+
+                    // If cancelled while startDebugging was still in-flight before onDidStartDebugSession
+                    // fired, keep a short late-start listener so the just-started session is stopped cleanly.
+                    if (wasCancelled && !activeSession && !abortedBeforeStart) {
+                        let lateStartTimer: ReturnType<typeof setTimeout> | undefined;
+                        const lateStartSub = harness.onDidStartDebugSession(session => {
+                            if (matchesSession(session)) {
+                                if (lateStartTimer) {
+                                    clearTimeout(lateStartTimer);
+                                }
+                                lateStartSub.dispose();
+                                void harness.stopDebugging(session);
+                            }
+                        });
+                        lateStartTimer = setTimeout(() => {
+                            lateStartSub.dispose();
+                        }, 5000);
+                    }
 
                     let resolvedExitCode: number | null = abortedBeforeStart || wasCancelled ? null : 0;
                     let resolvedFailureMessage = classifiedFailureMessage;
@@ -1461,13 +1576,32 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                             resolvedExitCode = finalized.summary.sessionExitStatus;
                             resolvedFailureMessage =
                                 resolvedFailureMessage || finalized.summary.runOutcome.summaryMessage;
+                        } else if (
+                            !abortedBeforeStart &&
+                            !wasCancelled &&
+                            finalized.summary.sessionExitStatus === undefined &&
+                            (finalized.summary.runOutcome.missingEvents || emittedMeaningfulEvents === 0)
+                        ) {
+                            resolvedExitCode = 1;
+                            resolvedFailureMessage =
+                                resolvedFailureMessage ||
+                                finalized.summary.runOutcome.summaryMessage ||
+                                'pytest-bdd debug session terminated before reporting execution completion.';
+                            context.onDiagnostic?.({
+                                kind: 'missing_events',
+                                message: resolvedFailureMessage,
+                                priority: 'stream'
+                            });
                         }
+                    } else {
+                        // Await any in-flight poll tick before disposing normalizer or deleting temp channel
+                        await drainQueue.catch(() => undefined);
                     }
 
                     normalizer.dispose();
                     context.onActiveOverheadBytes?.(0);
                     debugReservation.release();
-                    await tempEvents.cleanup().catch(() => {});
+                    await activeTempEvents.cleanup().catch(() => {});
 
                     if (!settled) {
                         settled = true;
@@ -1544,6 +1678,14 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
                 finalizeAndResolve(true, false);
             }, this.options.debugFallbackTimeoutMs ?? DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS);
         });
+        } finally {
+            if (!delegatedToPromise) {
+                debugReservation.release();
+                if (tempEvents) {
+                    await tempEvents.cleanup().catch(() => {});
+                }
+            }
+        }
     }
 }
 

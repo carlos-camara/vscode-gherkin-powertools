@@ -918,6 +918,16 @@ export async function collectPytestBddScenarios(
     }
 
     // 4. Resolve Python interpreter (never auto-installs)
+    if (!options.explicitInterpreter && effectiveConfig?.invalidPythonInterpreterReason) {
+        return {
+            framework: 'pytest-bdd',
+            status: 'startup_error',
+            ok: false,
+            reasonCode: 'invalid_interpreter',
+            spawnedProcess: false,
+            message: effectiveConfig.invalidPythonInterpreterReason
+        };
+    }
     const explicitInterpreter =
         options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
     const resolveTargetUri = effectiveUri ?? vscode.Uri.file(path.resolve(cwd));
@@ -955,42 +965,42 @@ export async function collectPytestBddScenarios(
 
     const tokenSource = options.token ? undefined : new vscode.CancellationTokenSource();
     const activeToken = options.token ?? tokenSource!.token;
-
-    if (activeToken.isCancellationRequested) {
-        tokenSource?.dispose();
-        return {
-            framework: 'pytest-bdd',
-            status: 'cancelled',
-            ok: false,
-            reasonCode: 'collection_cancelled',
-            spawnedProcess: false,
-            interpreterExecutable: interpreter.executable,
-            interpreterSource: interpreter.source,
-            message: 'pytest-bdd collection was cancelled before startup.'
-        };
-    }
-
-    // 5. Create mode-0600 temp report file and invoke pytest via managed runner
-    const tempReport = await createManagedTempFile('gpt-pytest-collect-', '.json');
-    const channelNonce = crypto.randomBytes(12).toString('hex');
-    const invocation = buildPythonModuleInvocation({
-        interpreter,
-        framework: 'pytest-bdd',
-        moduleName: 'pytest',
-        projectCwd: cwdCheck.resolvedCwd,
-        moduleArgs: argvResult.args
-    });
-
-    const existingPyPath = process.env.PYTHONPATH || '';
-    const pythonPath = existingPyPath
-        ? `${collectorAssetsDir}${path.delimiter}${existingPyPath}`
-        : collectorAssetsDir;
-
-    let stdoutBuf = '';
-    let stderrBuf = '';
-    let lastDiagnostic: ProcessFailureDiagnostic | undefined;
+    let tempReport: Awaited<ReturnType<typeof createManagedTempFile>> | undefined;
 
     try {
+        if (activeToken.isCancellationRequested) {
+            return {
+                framework: 'pytest-bdd',
+                status: 'cancelled',
+                ok: false,
+                reasonCode: 'collection_cancelled',
+                spawnedProcess: false,
+                interpreterExecutable: interpreter.executable,
+                interpreterSource: interpreter.source,
+                message: 'pytest-bdd collection was cancelled before startup.'
+            };
+        }
+
+        // 5. Create mode-0600 temp report file and invoke pytest via managed runner
+        tempReport = await createManagedTempFile('gpt-pytest-collect-', '.json');
+        const channelNonce = crypto.randomBytes(12).toString('hex');
+        const invocation = buildPythonModuleInvocation({
+            interpreter,
+            framework: 'pytest-bdd',
+            moduleName: 'pytest',
+            projectCwd: cwdCheck.resolvedCwd,
+            moduleArgs: argvResult.args
+        });
+
+        const existingPyPath = process.env.PYTHONPATH || '';
+        const pythonPath = existingPyPath
+            ? `${collectorAssetsDir}${path.delimiter}${existingPyPath}`
+            : collectorAssetsDir;
+
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        let lastDiagnostic: ProcessFailureDiagnostic | undefined;
+
         const proc = await runManagedPythonProcess({
             executable: invocation.executable,
             args: invocation.args,
@@ -1321,9 +1331,11 @@ export async function collectPytestBddScenarios(
             message: `Collected ${report.items.length} runnable pytest-bdd scenario item(s) (excluded ${report.ordinaryPytestItemCount} ordinary pytest test(s)).`
         };
     } finally {
-        await tempReport.cleanup().catch(() => {
-            // Best-effort cleanup of temp report
-        });
+        if (tempReport) {
+            await tempReport.cleanup().catch(() => {
+                // Best-effort cleanup of temp report
+            });
+        }
         tokenSource?.dispose();
     }
 }

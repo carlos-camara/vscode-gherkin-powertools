@@ -7,9 +7,12 @@ import { WorkspaceEventBus } from '../eventBus';
 import {
     runBehave,
     runBehaveWithPrompt,
+    promptExecutionArgs,
     debugBehave,
     isDeletedWorkspaceFeatureFile
 } from '../execution';
+import type { GherkinTestController } from '../testController';
+import type { PytestBddEditorIntelligenceService } from '../frameworks/pytestBddEditorService';
 import {
     createStepDefinition,
     batchCreateStepDefinitions,
@@ -109,6 +112,36 @@ interface CommandServices {
     refactoringService: StepRefactoringService;
     symbolCache: SymbolCache;
     eventBus: WorkspaceEventBus;
+    testController?: GherkinTestController;
+    pytestBddEditor?: PytestBddEditorIntelligenceService;
+}
+
+async function resolveCommandFrameworkForUri(
+    uri: vscode.Uri,
+    configService: ConfigurationService,
+    pytestBddEditor?: PytestBddEditorIntelligenceService
+): Promise<'behave' | 'pytest-bdd' | 'ambiguous'> {
+    const configured = configService.getConfiguration(uri).framework;
+    if (configured === 'pytest-bdd') {
+        return 'pytest-bdd';
+    }
+    if (configured === 'behave') {
+        return 'behave';
+    }
+    if (pytestBddEditor) {
+        try {
+            const routing = await pytestBddEditor.resolveRoutingForUri(uri);
+            if (routing.decision === 'pytest-bdd') {
+                return 'pytest-bdd';
+            }
+            if (routing.decision === 'ambiguous') {
+                return 'ambiguous';
+            }
+        } catch {
+            // Fall back safely to behave when static routing is unavailable
+        }
+    }
+    return 'behave';
 }
 
 /**
@@ -122,7 +155,7 @@ function checkWorkspaceTrust(action: WorkspaceTrustAction = 'execution'): boolea
  * Registers production user-facing commands that provide custom UX (QuickPicks, InputBoxes, etc).
  */
 export function registerProductionCommands(services: CommandServices): vscode.Disposable[] {
-    const { configService, refactoringService, symbolCache, eventBus } = services;
+    const { configService, refactoringService, symbolCache, eventBus, testController, pytestBddEditor } = services;
 
     return [
         // Register Impact Analysis details command
@@ -249,7 +282,7 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             }
         }),
 
-        // Behave execution commands
+        // Framework-aware execution commands (never silently fall back from pytest-bdd/ambiguous to Behave)
         vscode.commands.registerCommand('gherkinPowerTools.runFeature', async (uri?: vscode.Uri) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
@@ -259,6 +292,22 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             }
             if (await isDeletedWorkspaceFeatureFile(finalUri)) {
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
+                return;
+            }
+            const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+            if (fw !== 'behave') {
+                if (testController) {
+                    const res = await testController.rerunTarget(finalUri, undefined);
+                    if (!res.executed && res.reason) {
+                        vscode.window.showWarningMessage(res.reason);
+                    }
+                    return;
+                }
+                vscode.window.showWarningMessage(
+                    fw === 'ambiguous'
+                        ? 'Framework ownership is ambiguous for this feature. Set "gherkinPowerTools.framework" explicitly before running.'
+                        : 'pytest-bdd execution requires the Test Explorer controller. Run this feature from the Testing view.'
+                );
                 return;
             }
             return runBehave(finalUri, undefined, configService);
@@ -284,20 +333,56 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 vscode.window.showWarningMessage("Place the cursor inside a Scenario or Scenario Outline example row to run it.");
                 return;
             }
+            const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+            if (fw !== 'behave') {
+                if (testController) {
+                    const res = await testController.rerunTarget(finalUri, finalLine);
+                    if (!res.executed && res.reason) {
+                        vscode.window.showWarningMessage(res.reason);
+                    }
+                    return;
+                }
+                vscode.window.showWarningMessage(
+                    fw === 'ambiguous'
+                        ? 'Framework ownership is ambiguous for this feature. Set "gherkinPowerTools.framework" explicitly before running.'
+                        : 'pytest-bdd execution requires the Test Explorer controller. Run this scenario from the Testing view.'
+                );
+                return;
+            }
             return runBehave(finalUri, finalLine, configService);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.runFeatureWithArgs', (uri?: vscode.Uri) => {
+        vscode.commands.registerCommand('gherkinPowerTools.runFeatureWithArgs', async (uri?: vscode.Uri) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
-            if (finalUri) runBehaveWithPrompt(finalUri, undefined, configService);
+            if (!finalUri) return;
+            const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+            if (fw === 'pytest-bdd') {
+                await promptExecutionArgs(finalUri, configService, 'pytest-bdd');
+                return;
+            }
+            if (fw === 'ambiguous') {
+                vscode.window.showWarningMessage('Framework ownership is ambiguous for this workspace. Set "gherkinPowerTools.framework" explicitly before editing execution arguments.');
+                return;
+            }
+            await runBehaveWithPrompt(finalUri, undefined, configService);
         }),
 
-        vscode.commands.registerCommand('gherkinPowerTools.runScenarioWithArgs', (uri?: vscode.Uri, line?: number) => {
+        vscode.commands.registerCommand('gherkinPowerTools.runScenarioWithArgs', async (uri?: vscode.Uri, line?: number) => {
             if (!checkWorkspaceTrust()) return;
             const finalUri = uri || vscode.window.activeTextEditor?.document.uri;
             const finalLine = line !== undefined ? line : vscode.window.activeTextEditor?.selection.active.line;
-            if (finalUri) runBehaveWithPrompt(finalUri, finalLine, configService);
+            if (!finalUri) return;
+            const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+            if (fw === 'pytest-bdd') {
+                await promptExecutionArgs(finalUri, configService, 'pytest-bdd');
+                return;
+            }
+            if (fw === 'ambiguous') {
+                vscode.window.showWarningMessage('Framework ownership is ambiguous for this workspace. Set "gherkinPowerTools.framework" explicitly before editing execution arguments.');
+                return;
+            }
+            await runBehaveWithPrompt(finalUri, finalLine, configService);
         }),
 
         vscode.commands.registerCommand('gherkinPowerTools.debugScenario', async (uri?: vscode.Uri, line?: number, onEvent?: (event: any) => void, token?: vscode.CancellationToken, preSnapshottedAdditionalArgs?: readonly string[]) => {
@@ -320,6 +405,25 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 vscode.window.showWarningMessage("Place the cursor inside a Scenario or Scenario Outline example row to debug it.");
                 return false;
             }
+            // Internal BehaveExecutionAdapter.debugTarget calls pass onEvent directly
+            if (!onEvent) {
+                const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+                if (fw !== 'behave') {
+                    if (testController) {
+                        const res = await testController.debugTarget(finalUri, finalLine);
+                        if (!res.executed && res.reason) {
+                            vscode.window.showWarningMessage(res.reason);
+                        }
+                        return res.executed;
+                    }
+                    vscode.window.showWarningMessage(
+                        fw === 'ambiguous'
+                            ? 'Framework ownership is ambiguous for this feature. Set "gherkinPowerTools.framework" explicitly before debugging.'
+                            : 'pytest-bdd debugging requires the Test Explorer controller. Debug this scenario from the Testing view.'
+                    );
+                    return false;
+                }
+            }
             return debugBehave(finalUri, finalLine, configService, onEvent, token, preSnapshottedAdditionalArgs);
         }),
 
@@ -334,6 +438,24 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
                 vscode.window.showWarningMessage(`Source feature file no longer exists on disk: ${getUriBaseName(finalUri)}.`);
                 return false;
             }
+            if (!onEvent) {
+                const fw = await resolveCommandFrameworkForUri(finalUri, configService, pytestBddEditor);
+                if (fw !== 'behave') {
+                    if (testController) {
+                        const res = await testController.debugTarget(finalUri, undefined);
+                        if (!res.executed && res.reason) {
+                            vscode.window.showWarningMessage(res.reason);
+                        }
+                        return res.executed;
+                    }
+                    vscode.window.showWarningMessage(
+                        fw === 'ambiguous'
+                            ? 'Framework ownership is ambiguous for this feature. Set "gherkinPowerTools.framework" explicitly before debugging.'
+                            : 'pytest-bdd debugging requires the Test Explorer controller. Debug this feature from the Testing view.'
+                    );
+                    return false;
+                }
+            }
             return debugBehave(finalUri, undefined, configService, onEvent, token, preSnapshottedAdditionalArgs);
         }),
 
@@ -342,16 +464,24 @@ export function registerProductionCommands(services: CommandServices): vscode.Di
             if (!checkWorkspaceTrust()) return;
             const activeEditor = vscode.window.activeTextEditor;
             const uri = activeEditor?.document.uri;
-            if (uri && (activeEditor.document.languageId === 'feature' || isFeatureResourceUri(uri))) {
-                await runBehaveWithPrompt(uri, undefined, configService);
-            } else {
-                const folders = vscode.workspace.workspaceFolders;
-                if (folders && folders.length > 0) {
-                    await runBehaveWithPrompt(folders[0].uri, undefined, configService);
-                } else {
-                    vscode.window.showWarningMessage('Open a .feature file to edit arguments.');
-                }
+            const targetUri =
+                uri && (activeEditor.document.languageId === 'feature' || isFeatureResourceUri(uri))
+                    ? uri
+                    : vscode.workspace.workspaceFolders?.[0]?.uri;
+            if (!targetUri) {
+                vscode.window.showWarningMessage('Open a .feature file to edit arguments.');
+                return;
             }
+            const fw = await resolveCommandFrameworkForUri(targetUri, configService, pytestBddEditor);
+            if (fw === 'pytest-bdd') {
+                await promptExecutionArgs(targetUri, configService, 'pytest-bdd');
+                return;
+            }
+            if (fw === 'ambiguous') {
+                vscode.window.showWarningMessage('Framework ownership is ambiguous for this workspace. Set "gherkinPowerTools.framework" explicitly before editing execution arguments.');
+                return;
+            }
+            await runBehaveWithPrompt(targetUri, undefined, configService);
         }),
 
         // Refactoring commands

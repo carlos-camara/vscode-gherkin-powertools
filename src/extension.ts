@@ -377,7 +377,14 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
         // 6. Contextual Subscriptions for commands
         if (!lifecycle.register(
             ...registerWalkthroughCommands(formatter, configService),
-            ...registerProductionCommands({ configService, refactoringService, symbolCache, eventBus })
+            ...registerProductionCommands({
+                configService,
+                refactoringService,
+                symbolCache,
+                eventBus,
+                testController,
+                pytestBddEditor
+            })
         )) {
             return;
         }

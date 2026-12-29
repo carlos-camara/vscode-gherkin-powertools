@@ -298,10 +298,13 @@ export function classifySpawnError(
         : '';
 
     if (code === 'ENOENT' || /\bENOENT\b/i.test(rawMsg)) {
+        const settingHint = /pytest/i.test(frameworkLabel)
+            ? '"gherkinPowerTools.pytest.pythonInterpreter"'
+            : '"gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable"';
         return {
             kind: 'missing_executable',
             code: 'ENOENT',
-            message: `Executable "${safeExe}" was not found (ENOENT). Select a valid Python interpreter or configure "gherkinPowerTools.behave.execution" / "gherkinPowerTools.behave.localExecutable".${remoteHint}`,
+            message: `Executable "${safeExe}" was not found (ENOENT). Select a valid Python interpreter or configure ${settingHint}.${remoteHint}`,
             rawDetail: rawMsg
         };
     }
@@ -404,19 +407,27 @@ export async function validateExplicitExecutable(
     }
 
     if (UNSAFE_EXECUTABLE_METACHAR_RE.test(executable)) {
+        const argsSettingHint =
+            source === 'explicitInterpreter'
+                ? 'the framework additionalArguments / execution.arguments setting'
+                : '"gherkinPowerTools.behave.execution.arguments"';
         throw new InvalidExecutionExecutableError(
             source,
             executable,
-            `${label} contains disallowed shell metacharacters ("${redactCommandLogText(executable)}"). Configure a single executable binary or path and pass flags in "gherkinPowerTools.behave.execution.arguments".`
+            `${label} contains disallowed shell metacharacters ("${redactCommandLogText(executable)}"). Configure a single executable binary or path and pass flags in ${argsSettingHint}.`
         );
     }
 
     const explicitPath = isExplicitFilesystemPath(executable);
     if (!explicitPath && UNSAFE_BARE_COMMAND_RE.test(executable)) {
+        const argsSettingHint =
+            source === 'explicitInterpreter'
+                ? 'the framework additionalArguments / execution.arguments setting'
+                : '"gherkinPowerTools.behave.execution.arguments"';
         throw new InvalidExecutionExecutableError(
             source,
             executable,
-            `${label} must be a single executable name or path without spaces or quotes ("${redactCommandLogText(executable)}"). Pass flags and subcommands in "gherkinPowerTools.behave.execution.arguments".`
+            `${label} must be a single executable name or path without spaces or quotes ("${redactCommandLogText(executable)}"). Pass flags and subcommands in ${argsSettingHint}.`
         );
     }
 

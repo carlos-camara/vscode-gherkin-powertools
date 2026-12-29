@@ -613,4 +613,123 @@ suite('pytest-bdd Execution Adapter & Lifecycle Isolation', () => {
         assert.strictEqual(silentZeroRes.executionEventsEmitted, 0);
         assert.ok(silentZeroRes.missingEventsMessage, 'Zero-event exit 0 must surface missingEventsMessage');
     });
+
+    test('acquires synchronous fallback reservation on direct runTarget and rejects invalid configured pytest.pythonInterpreter loudly', async () => {
+        const root = makeTempDir('gpt-pytest-adapter-res-');
+        const featPath = path.join(root, 'features', 'res.feature');
+        fs.mkdirSync(path.dirname(featPath), { recursive: true });
+        fs.writeFileSync(featPath, 'Feature: Res\n  Scenario: S\n    Given a\n', 'utf8');
+
+        // 1. Direct runTarget without context.reservation blocks overlapping duplicate direct call
+        let releaseChild: (() => void) | undefined;
+        let spawnCount = 0;
+        const holdingSpawn = (() => {
+            spawnCount++;
+            const child = new EventEmitter() as any;
+            child.stdout = new EventEmitter();
+            child.stderr = new EventEmitter();
+            child.pid = 77000 + spawnCount;
+            child.killed = false;
+            child.kill = () => {
+                child.killed = true;
+                return true;
+            };
+            releaseChild = () => child.emit('close', 0, null);
+            return child;
+        }) as unknown as typeof cp.spawn;
+
+        const adapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: process.execPath,
+            isWorkspaceTrustedOverride: true,
+            spawnFn: holdingSpawn
+        });
+        const configService = createConfigService();
+        const cts = new vscode.CancellationTokenSource();
+        disposables.push(cts);
+
+        const firstPromise = adapter.runTarget({
+            runId: 'run-direct-1',
+            targetUri: vscode.Uri.file(featPath),
+            targetLine: 2,
+            projectRootUri: vscode.Uri.file(root),
+            targetNodeIds: ['tests/test_res.py::test_s'],
+            configService,
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onEvent: () => {},
+            onOutput: () => {}
+        });
+
+        const dupDiags: ExecutionDiagnostic[] = [];
+        const dupRes = await adapter.runTarget({
+            runId: 'run-direct-2',
+            targetUri: vscode.Uri.file(featPath),
+            targetLine: 2,
+            projectRootUri: vscode.Uri.file(root),
+            targetNodeIds: ['tests/test_res.py::test_s'],
+            configService,
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onEvent: () => {},
+            onOutput: () => {},
+            onDiagnostic: d => dupDiags.push(d)
+        });
+        assert.strictEqual(dupRes.abortedBeforeStart, true, 'Duplicate direct runTarget must abort before start');
+        assert.ok(dupDiags.some(d => d.kind === 'already_running'));
+
+        // Wait for the first run to reach process spawn (event-driven, then release)
+        while (!releaseChild) {
+            await new Promise<void>(r => setImmediate(r));
+        }
+        assert.strictEqual(spawnCount, 1, 'Duplicate direct runTarget must not spawn a second process');
+
+        releaseChild();
+        await firstPromise;
+
+        // 2. Invalid configured pytest.pythonInterpreter fails loudly instead of falling back
+        const invalidCfgService = {
+            getEffectivePytestConfig: () => ({
+                configuredFramework: 'pytest-bdd',
+                frameworkOverride: 'pytest-bdd',
+                featureRoots: [],
+                effectiveFeatureGlobs: ['**/*.feature'],
+                rootDir: '',
+                resolvedRootDir: root,
+                configFile: '',
+                resolvedConfigFile: undefined,
+                pythonInterpreter: undefined,
+                invalidPythonInterpreterReason: 'Configured "gherkinPowerTools.pytest.pythonInterpreter" contains disallowed shell metacharacters.',
+                additionalArguments: [],
+                executionOverridesAllowed: true
+            })
+        } as unknown as ConfigurationService;
+
+        let spawnedInvalid = false;
+        const invalidAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            isWorkspaceTrustedOverride: true,
+            spawnFn: (() => {
+                spawnedInvalid = true;
+                throw new Error('must not spawn');
+            }) as unknown as typeof cp.spawn
+        });
+        const invalidDiags: ExecutionDiagnostic[] = [];
+        const invalidRes = await invalidAdapter.runTarget({
+            runId: 'run-invalid-interp',
+            targetUri: vscode.Uri.file(featPath),
+            targetLine: 2,
+            projectRootUri: vscode.Uri.file(root),
+            targetNodeIds: ['tests/test_res.py::test_s'],
+            configService: invalidCfgService,
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onEvent: () => {},
+            onOutput: () => {},
+            onDiagnostic: d => invalidDiags.push(d)
+        });
+        assert.strictEqual(spawnedInvalid, false);
+        assert.strictEqual(invalidRes.abortedBeforeStart, true);
+        assert.ok(invalidDiags.some(d => d.kind === 'invalid_interpreter'));
+    });
 });

@@ -53,6 +53,7 @@ export interface EffectivePytestProjectConfig {
     readonly configFile: string;
     readonly resolvedConfigFile: string | undefined;
     readonly pythonInterpreter: string | undefined;
+    readonly invalidPythonInterpreterReason?: string;
     readonly additionalArguments: readonly string[];
     readonly executionOverridesAllowed: boolean;
 }
@@ -236,9 +237,18 @@ export function resolveEffectivePytestProjectConfig(
     const rawConfigFile = executionOverridesAllowed && isSafeRelativeWorkspacePath(config.pytest?.configFile, true)
         ? config.pytest.configFile.trim()
         : '';
-    const rawInterpreter = executionOverridesAllowed && isSafeConfiguredInterpreter(config.pytest?.pythonInterpreter)
-        ? config.pytest.pythonInterpreter.trim()
+    const trimmedConfiguredInterpreter =
+        typeof config.pytest?.pythonInterpreter === 'string'
+            ? config.pytest.pythonInterpreter.trim()
+            : '';
+    const isConfiguredInterpreterSafe = isSafeConfiguredInterpreter(config.pytest?.pythonInterpreter);
+    const rawInterpreter = executionOverridesAllowed && isConfiguredInterpreterSafe
+        ? trimmedConfiguredInterpreter
         : '';
+    const invalidPythonInterpreterReason =
+        executionOverridesAllowed && trimmedConfiguredInterpreter.length > 0 && !isConfiguredInterpreterSafe
+            ? 'Configured "gherkinPowerTools.pytest.pythonInterpreter" contains disallowed shell metacharacters or control characters. Point directly to a single Python executable binary.'
+            : undefined;
     const rawArgs = executionOverridesAllowed && isSafeArgumentsArray(config.pytest?.additionalArguments)
         ? config.pytest.additionalArguments.filter(arg => arg.trim().length > 0)
         : [];
@@ -261,6 +271,7 @@ export function resolveEffectivePytestProjectConfig(
         configFile: rawConfigFile,
         resolvedConfigFile,
         pythonInterpreter: rawInterpreter || undefined,
+        ...(invalidPythonInterpreterReason ? { invalidPythonInterpreterReason } : {}),
         additionalArguments: Object.freeze(rawArgs),
         executionOverridesAllowed
     });
@@ -1766,7 +1777,7 @@ export class ConfigurationService {
         }
 
         const pytestPythonInterpreter = getOverride<string>('pytest.pythonInterpreter', true);
-        if (pytestPythonInterpreter !== undefined && isSafeConfiguredInterpreter(pytestPythonInterpreter)) {
+        if (pytestPythonInterpreter !== undefined && typeof pytestPythonInterpreter === 'string') {
             config.pytest.pythonInterpreter = pytestPythonInterpreter.trim();
         }
 

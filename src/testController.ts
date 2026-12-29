@@ -1014,6 +1014,7 @@ export class GherkinTestController {
                     return;
                 }
                 const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
+                const pytestSessionArgs = snapshotExecutionAdditionalArgs(rootUri, this.configService, 'pytest-bdd', wsFolder);
                 const result = await this.pytestBddCollector({
                     trusted: true,
                     trigger: 'test_refresh',
@@ -1021,6 +1022,7 @@ export class GherkinTestController {
                     projectRootUri: rootUri,
                     projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
                     configService: this.configService,
+                    additionalArguments: pytestSessionArgs.length > 0 ? pytestSessionArgs : undefined,
                     explicitInterpreter: options.explicitInterpreter,
                     extensionPath: options.extensionPath ?? this.extensionPath,
                     token
@@ -1721,6 +1723,7 @@ export class GherkinTestController {
                 return { ok: false, reason: 'pytest-bdd recollection was cancelled.' };
             }
             const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
+            const pytestSessionArgs = snapshotExecutionAdditionalArgs(rootUri, this.configService, 'pytest-bdd', wsFolder);
             const result = await this.pytestBddCollector({
                 trusted: true,
                 trigger: 'user_action',
@@ -1728,6 +1731,7 @@ export class GherkinTestController {
                 projectRootUri: rootUri,
                 projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
                 configService: this.configService,
+                additionalArguments: pytestSessionArgs.length > 0 ? pytestSessionArgs : undefined,
                 extensionPath: this.extensionPath,
                 token
             });
@@ -3381,7 +3385,8 @@ export class GherkinTestController {
                                         });
                                     }
                                 } else {
-                                    finalizeNativeItem(crashedScenario, 'skipped');
+                                    const incompleteMsg = `${adapter.displayName} exited with code 0 before reporting completion for "${crashedScenario.label}".`;
+                                    finalizeNativeItem(crashedScenario, 'errored', new vscode.TestMessage(incompleteMsg));
                                     if (store && runId) {
                                         store.applyEvent({
                                             type: 'scenario_finished',
@@ -3391,9 +3396,7 @@ export class GherkinTestController {
                                             endTime: Date.now()
                                         });
                                     }
-                                    featureProcessErrors.push(
-                                        `${adapter.displayName} exited with code 0 before reporting completion for "${crashedScenario.label}".`
-                                    );
+                                    featureProcessErrors.push(incompleteMsg);
                                 }
                             }
 
@@ -3527,6 +3530,7 @@ export class GherkinTestController {
                                 const hasStreamOrStartupDiagnostic = itemDiagnostics.some(d =>
                                     d.priority === 'startup' ||
                                     d.priority === 'stream' ||
+                                    d.kind === 'missing_events' ||
                                     d.kind === 'truncated_stream' ||
                                     d.kind === 'malformed_event' ||
                                     d.kind === 'timeout' ||
