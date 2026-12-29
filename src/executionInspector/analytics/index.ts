@@ -117,7 +117,7 @@ export function computeExecutionAvailability(
                 seenStepIds.add(st.id);
             }
             totalSteps++;
-            const validDur = sanitizeDurationMs(st.durationMs);
+            const validDur = st.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(st.durationMs);
             if (validDur !== undefined) {
                 measuredSteps++;
             }

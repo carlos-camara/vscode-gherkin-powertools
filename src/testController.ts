@@ -2631,7 +2631,7 @@ export class GherkinTestController {
                         ? (launchAdditionalArgsByItem.get(batchItems[0]) ?? [])
                         : [];
                     const hasSelectionFilterArg = firstItemArgs.some(arg =>
-                        /^(-t|--tags|-n|--name|--include|--exclude|--stage)(=|$)/i.test(arg.trim())
+                        /^(-t|--tags|-n|--name|--include|--exclude|--stage|-m|-k|--deselect)(=|$)/i.test(arg.trim())
                     );
                     const isFullWorkspaceRun =
                         batches.length === 1 &&

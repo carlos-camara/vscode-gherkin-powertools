@@ -17,12 +17,14 @@ import {
     computeCumulativeStepCosts,
     computeExecutionCounts,
     computePytestOutcomeSummary,
+    computeRunAnalytics,
     computeRunComparisonDelta,
     escapeCsvField,
     formatExecutionReportCsv,
     formatExecutionReportJson,
     formatExecutionSummaryMarkdown,
     getComparableRuns,
+    getScenarioComparisonKey,
     neutralizeSpreadsheetFormula,
     resolveBaselineRun
 } from '../../executionInspector/models';
@@ -883,5 +885,116 @@ suite('Extended Comparisons, Step Costs & Sanitized Reports', () => {
         assert.strictEqual(jsonReport.pytestOutcomes.xfail, 1);
         assert.strictEqual(jsonReport.comparison.regressionCount, 1);
         assert.strictEqual(jsonReport.comparison.xfailCount, 1);
+    });
+
+    test('distinguishes multi-directory pytest-bdd bindings without collision, exposes environmentId, and ignores unavailable durations across analytics', () => {
+        // 1. Two bindings in different directories with identical basename::function produce distinct comparison keys
+        const keyApi = getScenarioComparisonKey(
+            {
+                id: 'f#scenario:4::node:tests/api/test_login.py::test_valid',
+                workspaceId: 'file:///ws',
+                framework: 'pytest-bdd',
+                scenarioId: 'f#scenario:4',
+                isOutlineExample: false,
+                timingComplete: true,
+                featureId: 'file:///ws/features/login.feature',
+                featureName: 'Login',
+                featureUri: 'file:///ws/features/login.feature',
+                scenarioName: 'Valid login',
+                line: 4,
+                status: 'passed',
+                steps: [],
+                output: '',
+                runtimeNodeId: 'tests/api/test_login.py::test_valid',
+                bindingName: 'test_login.py::test_valid'
+            },
+            { workspaceId: 'file:///ws', framework: 'pytest-bdd' }
+        );
+        const keyUi = getScenarioComparisonKey(
+            {
+                id: 'f#scenario:4::node:tests/ui/test_login.py::test_valid',
+                workspaceId: 'file:///ws',
+                framework: 'pytest-bdd',
+                scenarioId: 'f#scenario:4',
+                isOutlineExample: false,
+                timingComplete: true,
+                featureId: 'file:///ws/features/login.feature',
+                featureName: 'Login',
+                featureUri: 'file:///ws/features/login.feature',
+                scenarioName: 'Valid login',
+                line: 4,
+                status: 'failed',
+                steps: [],
+                output: '',
+                runtimeNodeId: 'tests/ui/test_login.py::test_valid',
+                bindingName: 'test_login.py::test_valid'
+            },
+            { workspaceId: 'file:///ws', framework: 'pytest-bdd' }
+        );
+        assert.notStrictEqual(keyApi, keyUi, 'Distinct directory bindings sharing a basename must not collide');
+
+        // 2. PytestBddExecutionAdapter.resolveEnvironmentId tracks interpreter/configFile changes
+        const adapterA = createPytestBddExecutionAdapter({ explicitInterpreter: '/venvs/py310/bin/python' });
+        const adapterB = createPytestBddExecutionAdapter({ explicitInterpreter: '/venvs/py313/bin/python' });
+        const envA = adapterA.resolveEnvironmentId(vscode.Uri.file('/ws/features/login.feature'), {} as any);
+        const envB = adapterB.resolveEnvironmentId(vscode.Uri.file('/ws/features/login.feature'), {} as any);
+        assert.ok(envA && envB && envA !== envB, 'Different pytest interpreters must produce distinct environmentIds');
+
+        // 3. Unavailable timingSource durations are discarded across feature breakdown, tag breakdown, and availability
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'run-unavail-dur',
+                name: 'Unavailable Timing',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws',
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: 1000
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'run-unavail-dur',
+                scenarioId: 'sc-u',
+                featureName: 'F',
+                featureUri: 'file:///ws/f.feature',
+                scenarioName: 'S',
+                tags: ['@smoke'],
+                line: 2,
+                timestamp: 1010
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId: 'run-unavail-dur',
+                scenarioId: 'sc-u',
+                stepId: 'st-u',
+                keyword: 'Given',
+                text: 'step',
+                status: 'passed',
+                durationMs: 99,
+                timingSource: 'unavailable',
+                endTime: 1020
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'run-unavail-dur',
+                scenarioId: 'sc-u',
+                status: 'passed',
+                durationMs: 99,
+                timingSource: 'unavailable',
+                endTime: 1030
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'run-unavail-dur', timestamp: 1040 });
+
+            const run = store.getRun('run-unavail-dur')!;
+            const analytics = computeRunAnalytics(run, { allRuns: [run] });
+            assert.strictEqual(analytics.featureBreakdown[0].totalDurationMs, undefined);
+            assert.strictEqual(analytics.tagBreakdown[0].totalDurationMs, undefined);
+            assert.strictEqual(analytics.availability.stepDurations, 'unavailable');
+        } finally {
+            store.dispose();
+        }
     });
 });

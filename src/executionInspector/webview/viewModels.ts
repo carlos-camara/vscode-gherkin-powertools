@@ -41,7 +41,11 @@ import {
     InspectorStackLink
 } from './types';
 
-function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: string | vscode.Uri): InspectorErrorView | undefined {
+function enrichErrorForView(
+    err: ExecutionError | undefined,
+    workspaceRoot?: string | vscode.Uri,
+    sensitiveExampleValues?: readonly string[]
+): InspectorErrorView | undefined {
     if (!err) {
         return undefined;
     }
@@ -97,10 +101,14 @@ function enrichErrorForView(err: ExecutionError | undefined, workspaceRoot?: str
         ? { uri: stackLinks[0].uri, line: stackLinks[0].line, displayPath: stackLinks[0].displayPath }
         : undefined);
     const inferredExceptionType = err.exceptionType || extractExceptionType(cleanMsg) || (cleanStack ? extractExceptionType(cleanStack) : undefined);
+    const applyRedaction = (text: string): string =>
+        sensitiveExampleValues && sensitiveExampleValues.length > 0
+            ? redactSensitiveExampleValuesInText(redactCommandLogText(text), sensitiveExampleValues)
+            : redactCommandLogText(text);
     return {
         ...err,
-        message: cleanErrorMessageForDisplay(redactCommandLogText(cleanMsg)),
-        stackTrace: cleanStack ? redactCommandLogText(cleanStack) : undefined,
+        message: cleanErrorMessageForDisplay(applyRedaction(cleanMsg)),
+        stackTrace: cleanStack ? applyRedaction(cleanStack) : undefined,
         exceptionType: inferredExceptionType,
         location: inferredLocation,
         stackLinks
@@ -405,11 +413,11 @@ export function buildInspectorSnapshot(
                     sourceFreshness,
                     steps: sc.steps.map(st => ({
                         ...st,
-                        output: st.output ? stripAnsi(redactCommandLogText(st.output)) : undefined,
-                        error: enrichErrorForView(st.error, workspaceRoot)
+                        output: st.output ? stripAnsi(redactSensitiveExampleValuesInText(redactCommandLogText(st.output), scSensitiveValues)) : undefined,
+                        error: enrichErrorForView(st.error, workspaceRoot, scSensitiveValues)
                     })),
-                    error: enrichErrorForView(sc.error, workspaceRoot),
-                    output: stripAnsi(redactCommandLogText(sc.output))
+                    error: enrichErrorForView(sc.error, workspaceRoot, scSensitiveValues),
+                    output: stripAnsi(redactSensitiveExampleValuesInText(redactCommandLogText(sc.output), scSensitiveValues))
                 };
             }),
             output: stripAnsi(redactCommandLogText(selectedRun.output)),

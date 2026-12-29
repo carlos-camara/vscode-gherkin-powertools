@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import type { ConfigurationService } from '../configuration';
 import { tryReserveExecution } from '../execution';
 import {
     InvalidExecutionExecutableError,
@@ -364,6 +365,21 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
     public getDebugUnavailableReason(): string | undefined {
         const prereq = checkPythonDebugPrerequisites(this.options);
         return prereq.available ? undefined : prereq.reason;
+    }
+
+    public resolveEnvironmentId(
+        uri: vscode.Uri,
+        configService: ConfigurationService
+    ): string | undefined {
+        const effective =
+            typeof configService?.getEffectivePytestConfig === 'function'
+                ? configService.getEffectivePytestConfig(uri)
+                : undefined;
+        const interp = (this.options.explicitInterpreter || effective?.pythonInterpreter || '').trim();
+        const cfgFile = (effective?.configFile || '').trim();
+        const rootDir = (effective?.rootDir || '').trim();
+        const parts = [interp, cfgFile, rootDir].filter(Boolean);
+        return parts.length > 0 ? parts.join('|') : undefined;
     }
 
     public async runTarget(context: ExecutionRunContext): Promise<ExecutionTargetResult> {
