@@ -35,7 +35,7 @@ Click **▶** next to any item to run it:
 For **`pytest-bdd`** workspaces, click **Refresh** in the Testing sidebar inside a trusted workspace to run `python -m pytest --collect-only` first.
 Ordinary non-BDD pytest unit tests stay excluded from the Gherkin tree and never execute, and `pytest-bdd` runs require serial mode (active `pytest-xdist` / retry flags are explicitly guarded rather than silently altering project config).
 
-Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `○ skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
+Live output streams to the VS Code **Test Results** panel with **inline step duration badges** (`✓ 14ms`, `✓ 1.85s 🐢`, `✗ 310ms`, `– skipped`) and **inherited Test Explorer tag filtering** (`@gherkin-tests:@tag`). After completion, each item receives a **pass ✅** or **fail ❌** badge.
 
 ---
 
@@ -43,9 +43,9 @@ Live output streams to the VS Code **Test Results** panel with **inline step dur
 
 Click **🐞** next to any item to launch a full VS Code debug session:
 
-- Behave runs under **`debugpy`** — the official Python debug adapter
-- Set a breakpoint in any Python step definition file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
-- VS Code automatically switches to the **Debug Console** where Behave output streams in real-time
+- Both Behave and `pytest-bdd` run under **`debugpy`** — the official Python debug adapter
+- Set a breakpoint in any Python step definition or fixture file and execution pauses there while the active step stays highlighted live inside your `.feature` file (without stealing focus from Python)
+- VS Code automatically switches to the **Debug Console** where runner output streams in real-time
 - Inspect **variables**, **call stack**, and use the **Debug Console** to evaluate expressions
 - The spinner clears automatically when the session ends
 - **Test Results are not modified** — your previous ✅ / ❌ history is preserved intact after debugging
@@ -58,7 +58,7 @@ Click **🐞** next to any item to launch a full VS Code debug session:
 
 Click **✏️** to open the **Edit Args** dialog:
 
-- Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`)
+- Enter extra Behave arguments (e.g. `--tags=@wip`, `-D env=staging`) or `pytest-bdd` arguments (e.g. `-k smoke`, `-m "not slow"`)
 - Choose **Save to Workspace** to persist them in `settings.json`, or **Just for this session** to apply them to subsequent runs in the current VS Code session
 - Updated args are applied automatically to every subsequent `▶ Run` **and** `🐞 Debug` execution until changed or cleared
 

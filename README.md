@@ -135,16 +135,15 @@ Gherkin PowerTools separates **universal Gherkin editing/analysis** from **Pytho
 - **Gherkin Health Dashboard:** Interactive offline webview (vendored Chart.js, strict nonce CSP) to analyze oversized features, tag usage, and architectural anti-patterns with built-in DOM bounds for large workspaces.
 - **Standalone CLI (`@carlos-camara/gherkin-pt`):** Enforce formatting, run the Anti-pattern Engine with `.gherkin-powertoolsrc.json` and `.gherkin-pt-suppressions.json` parity, export **SARIF 2.1.0** for GitHub Code Scanning or **Markdown** for `$GITHUB_STEP_SUMMARY`, and gate CI builds with `--fail-on`.
 
-### Exclusive to Python Behave
+### Python Behave Support (Per-Project & Mixed Workspaces)
 - **Context-Aware IntelliSense & Parameter Inlay Hints:** Autocomplete powered by a transactional snapshot model, deterministic Step Definition Identity, recent-usage ranking, tag affinity, and clean ambiguity grouping.
   Includes `use_step_matcher("re" | "cfparse" | "parse")` & typed specifier precision, inline Python parameter inlay hints, and **AST-based Scenario Outline parameter completion & row hover previews**.
 - **`environment.py` Hooks & Fixtures Intelligence:** Type `@` on a tag line to autocomplete `@fixture.*` definitions, `before_tag`/`after_tag` hook tags, and workspace `@tags` with docstrings and scenario counts; hover over any `@tag` or `@fixture.*` to inspect matching hooks/fixtures, and press <kbd>F12</kbd> to jump directly to `environment.py`.
 - **Native `behave.ini` / `pyproject.toml` Auto-Discovery:** Automatically reads Behave's native configuration files (`behave.ini`, `.behaverc`, `setup.cfg`, `pyproject.toml`) to enrich step discovery with zero extra configuration.
-- **Find All References:** Natively find all usages of a step across `.feature` files and jump between a Gherkin step and its Python `@step` decorator (<kbd>Shift+F12</kbd> or Context Menu).
-- **Step Refactoring:** Safely extract steps or natively rename them across your entire workspace (<kbd>F2</kbd> or Context Menu), featuring progressive disclosure that triggers VS Code's Refactor Preview pane for high-impact renames.
-- **Test Explorer Integration:** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `○ skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
+- **Find All References & Step Refactoring (Behave & `pytest-bdd`):** Natively find all usages of a step across `.feature` files (<kbd>Shift+F12</kbd>) and safely extract or rename steps across your workspace (<kbd>F2</kbd>) with progressive Refactor Preview for multi-file changes.
+- **Test Explorer Integration (Behave & `pytest-bdd`):** Run and debug features with live step tracking in both Run and Debug (`debugpy`) modes, **inline step duration badges (`✓ 14ms`, `✓ 1.85s 🐢`, `– skipped`)**, **smart `Examples:` grouping**, **inherited native `TestTag` filtering** (`@gherkin-tests:@tag`), and pristine Markdown-formatted error traces.
   Features an automated **Focus Mode** that illuminates the active scenario in the editor and lets you re-run failed scenarios directly from their exception trace nodes.
-- **BDD Anti-pattern Detection Engine:** Instant technical debt diagnostics for unused, ambiguous, or duplicated step definitions. Features Object-based Configuration to dynamically scale heuristic severities (e.g. adjust max sizes per rule).
+- **BDD Anti-pattern Detection Engine (Behave & `pytest-bdd`):** Instant technical debt diagnostics for unused, ambiguous, or duplicated step definitions with object-based threshold configuration and explicit static-completeness reporting.
   [View the CLI Guide](https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html) • [Capability Contract](https://carlos-camara.github.io/vscode-gherkin-powertools/capability_contract.html).
   *(Note: In Remote Development environments like WSL or SSH, run the CLI from the VS Code Integrated Terminal, not your local OS terminal).*
 

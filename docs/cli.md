@@ -44,7 +44,7 @@ npx @carlos-camara/gherkin-pt --help
 
 ### 1. `analyze` (alias: `health`)
 
-Scans your workspace (`.feature` files and Python Behave steps) using the **BDD Anti-pattern Detection Engine**, automatically loading `.gherkin-powertoolsrc.json` and filtering findings suppressed in `.gherkin-pt-suppressions.json`.
+Scans your workspace (`.feature` files plus Python Behave and `pytest-bdd` step/fixture definitions via static zero-execution analysis) using the **BDD Anti-pattern Detection Engine**, automatically loading `.gherkin-powertoolsrc.json` and filtering findings suppressed in `.gherkin-pt-suppressions.json`.
 
 **Options:**
 

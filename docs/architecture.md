@@ -8,18 +8,21 @@ This document describes the high-level architecture of Gherkin PowerTools, focus
 flowchart TD
     Watchers["VS Code Watchers and Editor Events"] --> Bus["WorkspaceEventBus"]
     Bus --> AST["AstRepository (Weighted LRU Cache)"]
-    Bus --> SymCache["SymbolCache (Python Steps)"]
+    Bus --> SymCache["SymbolCache (Behave Steps)"]
+    Bus --> PytestDisc["PytestBddDiscovery & Editor Service"]
     Bus --> FeatCache["FeatureCache (Workspace Tags)"]
     Bus --> EnvIdx["EnvironmentIndexService (environment.py)"]
     AST --> Graph["WorkspaceGraph (Transactional Snapshot)"]
     SymCache --> Graph
     Graph --> Providers["VS Code Providers (Hover, F12, F2, Completion, InlayHints, CodeLens)"]
+    PytestDisc --> Providers
     AST --> EditorOps["Formatter, Linter, Outline and FoldingRangeProvider"]
     FeatCache --> Providers
     EnvIdx --> Providers
     Graph --> AntiPattern["AntiPatternEngine + Health Dashboard"]
+    PytestDisc --> AntiPattern
     AST --> TestCtrl["GherkinTestController (Run and Debug)"]
-    TestCtrl --> Adapter["BehaveEventNormalizer"]
+    TestCtrl --> Adapter["Behave & pytest-bdd Execution Adapters"]
     Adapter --> ExecStore["ExecutionResultStore (Shared In-Memory State)"]
     ExecStore --> ExecSidebar["Gherkin Execution Activity Bar Sidebar"]
     ExecStore --> ExecInspector["Execution Inspector Webview (Overview, Timeline, Failures)"]
@@ -466,6 +469,15 @@ To support seamless configuration across local VS Code, remote development envir
 3. **CLI Environment:** When running via the CLI (`src/cli/index.ts`), it is injected with `NodeConfigurationLoader`. This loader utilizes native `fs.promises` to read configuration files locally from disk.
 4. **Resiliency:** Both loaders safely catch missing files or syntax errors in `.gherkin-powertoolsrc.json` and return a fallback state. The service translates these fallback states into non-blocking diagnostics in the problems view instead of crashing the bootstrap sequence.
 
+## Multi-Framework Architecture (Behave & `pytest-bdd`)
+
+To support Python Behave and Python `pytest-bdd` side by side (including mixed multi-root workspaces) without cross-framework state leaks or Behave regressions, `src/frameworks/` isolates framework ownership, static intelligence, trusted collection, and shared identity contracts:
+
+- **Contracts, Registry & Ownership (`src/frameworks/contracts.ts`, `src/frameworks/registry.ts`, `src/frameworks/ownership.ts`, `src/frameworks/identities.ts`)**: Defines framework-independent detection, static analysis, collection, and execution capability contracts alongside deterministic per-project and per-feature ownership resolution (`resolved`, `ambiguous`, `unknown`, `error`), honoring explicit `gherkinPowerTools.framework` overrides before static evidence and separating feature/row identities from collection-local runtime `nodeid`s.
+- **Zero-Execution Static `pytest-bdd` Pipeline (`src/frameworks/pytestBddDetection.ts`, `src/frameworks/pytestBddDiscovery.ts`, `src/frameworks/pytestBddBindings.ts`, `src/frameworks/pytestBddStepExtractor.ts`, `src/frameworks/pytestBddStepMatcher.ts`, `src/frameworks/pytestBddVisibility.ts`, `src/frameworks/pytestBddFixtures.ts`)**: Detects `pytest-bdd` statically (safe in Restricted Mode), watches `.feature`, `conftest.py`, Python test/step modules, and pytest config files per root, resolves `@scenario(...)`/`scenarios(...)` bindings and `bdd_features_base_dir`, compiles bounded `literal`/`parsers.parse`/`parsers.cfparse`/`parsers.re` matchers, and models `conftest.py` fixture visibility, shadowing, and `target_fixture` producers without importing workspace Python.
+- **Editor, Refactoring & Workspace Analytics (`src/frameworks/pytestBddEditorService.ts`, `src/frameworks/pytestBddRefactoring.ts`, `src/frameworks/pytestBddWorkspaceAnalytics.ts`, `src/frameworks/testExplorerMetadata.ts`)**: Routes Hover, Go to Definition, References, Completion, Diagnostics, clean Python 3 step generation, scoped `F2` renames, Test Explorer metadata, Health Dashboard, Impact Analysis, and CLI/SARIF analysis strictly by resolved project ownership while surfacing explicit `Partial Static Analysis` uncertainty whenever dynamic bindings or custom parsers appear.
+- **Trusted Runtime, Collection & Serial Guards (`src/pythonRuntime.ts`, `src/projectConfigResolution.ts`, `src/utils/toolchainMatrix.ts`, `src/frameworks/pytestBddReadiness.ts`, `src/frameworks/pytestBddCollection.ts`, `src/frameworks/pytestBddSelection.ts`, `src/frameworks/pytestExecutionModeGuard.ts`)**: Shares 4-tier Python interpreter resolution, validated `python -m <module>` spawning (`shell: false`), mode-`0o600` temp IPC channels, pinned toolchain matrix evaluation, trusted `pytest --collect-only` collection (`assets/vscode_pytest_bdd_collector.py`), exact BDD `nodeid` selection (excluding ordinary pytest unit tests), and serial-execution guards rejecting `pytest-xdist` and retry/repeat flags.
+
 ## Gherkin Execution Inspector Architecture
 
 To deliver live execution observability without duplicating test discovery, test controllers, or runner processes, the **Gherkin Execution Inspector** (`src/executionInspector/`) consumes normalized events through framework-independent `ExecutionAdapter` contracts resolved by `GherkinTestController`.
@@ -473,9 +485,11 @@ To deliver live execution observability without duplicating test discovery, test
 ```mermaid
 flowchart TD
     TC["GherkinTestController\n(Single Native TestController)"] -->|"resolve(uri, root)"| REG["ExecutionAdapterRegistry\n(src/executionInspector/adapter.ts)"]
-    REG -->|"Default / Root Match"| BA["BehaveExecutionAdapter\n(src/executionInspector/behaveAdapter.ts)"]
-    REG -.->|"Mixed Root / Synthetic"| SA["Custom ExecutionAdapter\n(NormalizedExecutionEvent)"]
+    REG -->|"Behave Root / Fallback"| BA["BehaveExecutionAdapter\n(src/executionInspector/behaveAdapter.ts)"]
+    REG -->|"pytest-bdd Root"| PA["PytestBddExecutionAdapter\n(src/executionInspector/pytestBddAdapter.ts)"]
+    REG -.->|"Synthetic / Custom"| SA["Custom ExecutionAdapter\n(NormalizedExecutionEvent)"]
     BA -->|"NormalizedExecutionEvent"| TC
+    PA -->|"NormalizedExecutionEvent"| TC
     SA -.->|"NormalizedExecutionEvent"| TC
     TC -->|"NormalizedExecutionEvent"| ES["ExecutionResultStore\n(src/executionInspector/store.ts)"]
     ES -->|"Throttled updates"| SB["GherkinExecutionSidebar\n(3 Native TreeDataProviders)"]
@@ -485,9 +499,10 @@ flowchart TD
 ```
 
 ### Core Design Principles
-1. **Framework-Independent Execution Contracts (`src/executionInspector/adapter.ts`, `defaultAdapters.ts`, `models.ts`):** `GherkinTestController` has zero direct Behave imports and resolves an `ExecutionAdapter` per workspace root via `ExecutionAdapterRegistry`.
-   `BehaveExecutionAdapter` (`behaveAdapter.ts`) wraps the existing `runBehaveForTestRun` process runner, `BehaveEventNormalizer`, and Behave debug commands without introducing a second execution engine.
-   Adapters emit `NormalizedExecutionEvent`s and declare `ExecutionCapabilities`, enabling capability-gated debugging/outline-row actions and mixed multi-root execution partitioning while keeping UI and analytics completely free of Behave-specific assumptions.
+1. **Framework-Independent Execution Contracts (`src/executionInspector/adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`, `pytestBddAdapter.ts`, `pytestBddReporter.ts`, `pytestOutcomes.ts`, `models.ts`):** `GherkinTestController` resolves an `ExecutionAdapter` per workspace root and ownership decision via `ExecutionAdapterRegistry`.
+   `BehaveExecutionAdapter` (`src/executionInspector/behaveAdapter.ts`) wraps `runBehaveForTestRun`, `BehaveEventNormalizer`, and Behave debug commands (`assets/vscode_behave_formatter.py`).
+   `PytestBddExecutionAdapter` (`src/executionInspector/pytestBddAdapter.ts`) launches `python -m pytest` with strictly validated collected BDD `nodeid`s passed after `--`, streams bounded schema-`1` NDJSON events from `assets/vscode_pytest_bdd_reporter.py` through `PytestBddEventNormalizer` (`src/executionInspector/pytestBddReporter.ts`) and `src/executionInspector/pytestOutcomes.ts`, and supports `debugpy` debugging in an isolated debug lifecycle.
+   Adapters emit `NormalizedExecutionEvent`s and declare `ExecutionCapabilities`, enabling capability-gated debugging/outline-row actions and mixed multi-root execution partitioning while keeping UI and analytics free of single-framework assumptions.
 2. **Deterministic Lifecycle & Idempotent Finalization (`models.ts`, `store.ts`, `testController.ts`):** Explicit legal transition tables (`LEGAL_RUN_TRANSITIONS`, `LEGAL_SCENARIO_TRANSITIONS`, `LEGAL_STEP_TRANSITIONS`) keep every terminal outcome immutable.
    Late errors after cancellation or duplicate/out-of-order events never override the first authoritative status and are captured separately in bounded `lateDiagnostics`.
    Centralized finalization (`finalizeRun`, `finalizeScenarioChildren`, and idempotent native `TestRun` finalization) guarantees zero active child scenarios or steps after any terminal run while distinguishing `skipped`, `not_executed`, and `unknown`.
@@ -534,13 +549,13 @@ flowchart TD
    Enforces a nonce-locked `script-src` CSP (`buildInspectorCsp`), zero inline event handlers (`data-action` delegation checked by `scripts/lint-ts.js` across `src/executionInspector/webview/`), HTML escaping for untrusted output, allowlisted URI schemes (`isAllowedOpenFileUri`), Workspace Trust checks, and versioned typed messaging contracts (`WEBVIEW_PROTOCOL_VERSION = 1`).
    Shared runtime validation primitives (`src/webview/messagingPrimitives.ts`) and discriminated-union validators (`validateInspectorMessage`, `validateInspectorHostMessage`, `validateHealthDashboardMessage` in `src/webview/healthDashboardMessaging.ts`) guard every webview boundary.
    Both the Execution Inspector and Project Health Dashboard enforce command/type allowlists, exact allowed keys, payload byte caps, control-char-free bounded IDs, and disposed-panel guards.
-5. **Pure Execution Analytics Services (`src/executionInspector/core.ts`, `src/executionInspector/analytics/`):** Domain primitives (`core.ts`), canonical status vocabulary (`vocabulary.ts`), and deterministic analytics services (`analytics/{statistics,grouping,comparison,parameterInsights,index}.ts`) have zero VS Code dependencies and run directly in pure Node (`npm run test:analytics`).
-   `models.ts` acts as a thin backwards-compatible barrel re-exporting `./core` and `./analytics` with one canonical implementation (`computeRunAnalytics`, `computeRunDurationMs`, `resolveBaselineRun`, `getComparableRuns`, `findPreviousCompletedRun`, `formatExecutionSummaryMarkdown`).
-   `ExecutionResultStore`, `GherkinExecutionSidebar`, `buildInspectorSnapshot`, and `exportMarkdown` all share the exact same baseline resolution and pure calculations without mutating inputs.
+5. **Pure Execution Analytics Services (`src/executionInspector/core.ts`, `src/executionInspector/analytics/`):** Domain primitives (`core.ts`), canonical status vocabulary (`vocabulary.ts`), pytest outcome semantics (`pytestOutcomes.ts`), and deterministic analytics/export services (`analytics/{statistics,grouping,comparison,parameterInsights,reports,index}.ts`) have zero VS Code dependencies and run directly in pure Node (`npm run test:analytics`).
+   `models.ts` acts as a thin backwards-compatible barrel re-exporting `./core` and `./analytics` with one canonical implementation (`computeRunAnalytics`, `computeRunDurationMs`, `resolveBaselineRun`, `getComparableRuns`, `findPreviousCompletedRun`, `formatExecutionSummaryMarkdown`, `formatExecutionReportJson`, `formatExecutionReportCsv`).
+   `ExecutionResultStore`, `GherkinExecutionSidebar`, `buildInspectorSnapshot`, and report exports all share the exact same baseline resolution and pure calculations without mutating inputs.
 
 ## Subsystem Ownership, Identity & Disposal Reference
 
-The table below maps actual `v1.8.9` runtime ownership, identity rules, and teardown boundaries in code:
+The table below maps actual `v1.9.0` runtime ownership, identity rules, and teardown boundaries in code:
 
 | Subsystem / Module | Ownership | Identity & Isolation | Teardown / Disposal |
 | --- | --- | --- | --- |
@@ -548,24 +563,25 @@ The table below maps actual `v1.8.9` runtime ownership, identity rules, and tear
 | **Deferred Startup** (`src/bootstrap.ts`, `src/indexingFeedback.ts`) | `DeferredBootstrap` runs essential/optional/dependent startup with safe failed-only retry. | Capability IDs (`watchers`, `symbolCache`, `workspaceGraph`, `featureCache`, `impactCodeLens`). | Linked to `lifecycle.token`; `IndexingFeedbackController` clears timers and status bar. |
 | **Event Bus & Files** (`src/eventBus.ts`, `src/fileLifecycle.ts`) | `TypedWorkspaceEventBus` fans out events; `FileLifecycleCoordinator` handles root removal. | Canonical URI via `ResourceIdentity.getCanonicalUriString()` (`src/utils/resourceIdentity.ts`). | `ExtensionLifecycle` disposes Event Bus, watchers, and folder listeners. |
 | **Semantic Index & Graph** (`src/ast.ts`, `src/cache.ts`, `src/graph.ts`) | `AstRepository` (50 MB LRU), `SymbolCache`, `FeatureCache`, transactional `WorkspaceGraph`. | Canonical file URI + `StepDefinitionIdentity`; mutations via `graph.executeTransaction()`. | Cleared per removed workspace root and disposed on deactivation. |
-| **Execution & Adapters** (`src/testController.ts`, `src/execution.ts`, `src/executionInspector/adapter.ts`) | Single `GherkinTestController` resolves `ExecutionAdapter` via `ExecutionAdapterRegistry`. | `(workspaceRoot, canonicalUri, line)` slot lock, unique `runId`, volatile session args. | `GherkinTestController.dispose()` cancels runs; `disposeAllActiveExecutions()` cleans processes. |
-| **Store & Webviews** (`src/executionInspector/store.ts`, `sidebarProvider.ts`, `src/statistics.ts`) | `ExecutionResultStore` keeps active + 5 completed runs (8 MB / 20k records); lazy Inspector. | Multi-root `workspaceId` isolation, scoped state persistence, `protocolVersion = 1` validation. | `store.dispose()`, `ExecutionInspectorController.dispose()`, `disposeProjectHealthDashboard()`. |
+| **Multi-Framework & `pytest-bdd`** (`src/frameworks/ownership.ts`, `src/frameworks/pytestBddDiscovery.ts`, `src/frameworks/pytestBddEditorService.ts`) | `PytestBddDiscoveryService` and `PytestBddEditorIntelligenceService` own per-root static bindings, visibility, and fixture caches. | Deepest-root ownership key `(projectRoot, framework)` and `CollectionIdentityMap` without display-name guessing. | Cleared per removed root and disposed via `ExtensionLifecycle`. |
+| **Execution & Adapters** (`src/testController.ts`, `src/execution.ts`, `src/pythonRuntime.ts`, `src/executionInspector/adapter.ts`, `src/executionInspector/pytestBddAdapter.ts`) | Single `GherkinTestController` resolves Behave or `pytest-bdd` `ExecutionAdapter` via `ExecutionAdapterRegistry`. | `(workspaceRoot, canonicalUri, line)` slot lock, unique `runId`, `(root, framework)` session args, `0o600` temp IPC channels. | `GherkinTestController.dispose()` cancels runs and disposes registered adapters; `disposeAllActiveExecutions()` cleans processes. |
+| **Store & Webviews** (`src/executionInspector/store.ts`, `sidebarProvider.ts`, `src/statistics.ts`) | `ExecutionResultStore` keeps active + 5 completed runs (8 MB / 20k records including index/snapshot/active-event bytes); lazy Inspector. | Multi-root `workspaceId` isolation, scoped state persistence, `protocolVersion = 1` validation. | `store.dispose()`, `ExecutionInspectorController.dispose()`, `disposeProjectHealthDashboard()`. |
 
 ### End-to-End Event Flow & Teardown Boundary
 
 ```mermaid
 flowchart TB
     subgraph Editing["Static Editing & Indexing Pipeline"]
-        Files["Workspace .feature & .py Files"] --> Watchers["Discovery Watchers"]
+        Files["Workspace .feature & .py Files"] --> Watchers["Discovery Watchers (Behave & pytest-bdd)"]
         Watchers --> Bus["TypedWorkspaceEventBus"]
-        Bus --> Caches["AstRepository / SymbolCache / FeatureCache"]
-        Caches --> Graph["Transactional WorkspaceGraph"]
+        Bus --> Caches["AstRepository / SymbolCache / FeatureCache / PytestBddEditorService"]
+        Caches --> Graph["Transactional WorkspaceGraph + PytestBddWorkspaceAnalytics"]
         Graph --> Providers["Formatter, Linter, Hover, Def, Completion, CodeLens, Dashboard"]
     end
     subgraph Execution["Framework-Independent Execution Pipeline"]
         TestUI["Native Testing View / Editor Commands"] --> Controller["GherkinTestController"]
         Controller --> Registry["ExecutionAdapterRegistry"]
-        Registry --> Adapter["ExecutionAdapter (Behave or Custom)"]
+        Registry --> Adapter["ExecutionAdapter (Behave, pytest-bdd, or Custom)"]
         Adapter -->|"NormalizedExecutionEvent"| Store["ExecutionResultStore (Bounded In-Memory)"]
         Store --> Sidebar["GherkinExecutionSidebar (Lazy)"]
         Store --> Webview["ExecutionInspectorController (Lazy Webview)"]

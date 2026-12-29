@@ -166,6 +166,18 @@ suite('Execution Inspector Walkthrough Suite', () => {
         assert.ok(outline, 'Sample feature must include a Scenario Outline with Examples');
         assert.strictEqual(outline!.examples![0].tableBody.length, 3, 'Sample Scenario Outline should include 3 example rows');
         assert.ok(EXECUTION_INSPECTOR_SAMPLE_STEPS.includes('from behave import given, when, then'));
+        assert.ok(
+            EXECUTION_INSPECTOR_SAMPLE_STEPS.includes('@given(\'a "{tier}" customer with cart subtotal {subtotal:d} {currency}\')'),
+            'Sample steps should define the Scenario Outline Given step'
+        );
+        assert.ok(
+            EXECUTION_INSPECTOR_SAMPLE_STEPS.includes('@when("checkout pricing is evaluated")'),
+            'Sample steps should define the Scenario Outline When step'
+        );
+        assert.ok(
+            EXECUTION_INSPECTOR_SAMPLE_STEPS.includes('@then("the final total should be {expected:d} {currency}")'),
+            'Sample steps should define the Scenario Outline Then step'
+        );
 
         // Verify opening the sample feature never runs tests or forces the Execution Inspector panel open
         const fakeDoc = { languageId: 'feature', getText: () => EXECUTION_INSPECTOR_SAMPLE_FEATURE } as unknown as vscode.TextDocument;

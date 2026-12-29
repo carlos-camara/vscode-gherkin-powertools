@@ -59,7 +59,7 @@ suite('Marketplace Presentation Validation Suite', () => {
         assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes('behave') && pkg.keywords.includes('pytest-bdd'), 'Marketplace keywords should include behave and pytest-bdd');
         assert.ok(result.summary.referencedAssets.length >= 6, 'Expected at least 6 verified visual assets in README.md');
 
-        // Confirm hero visual uses refreshed v1.8.9 run-demo.gif rather than legacy debug-demo.gif
+        // Confirm hero visual uses refreshed candidate run-demo.gif rather than legacy debug-demo.gif
         const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
         assert.ok(readme.includes('assets/run-demo.gif'), 'README hero should showcase refreshed assets/run-demo.gif');
         assert.ok(!readme.includes('assets/debug-demo.gif'), 'README should not embed legacy assets/debug-demo.gif');

@@ -374,6 +374,48 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         assert.strictEqual(stop4.publishBlocked, true);
         assert.strictEqual(stop4.stopPublishRequired, true);
         assert.ok(stop4.violations.length > 0);
+
+        // 5. Matrix report enforcement: missing matrix reports block publish, while complete SHA-bound matrix attestations pass
+        const matrixDir = makeTempDir('gpt-matrix-reports-');
+        const stopMissingMatrix = recoveryModule.evaluateBadCandidateStopPublish(failedJobDir, {
+            expectedVersion: f2.version,
+            expectedCommit: f2.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'success' },
+            requireMatrixReports: true,
+            matrixReportsDir: matrixDir
+        });
+        assert.strictEqual(stopMissingMatrix.publishBlocked, true);
+        assert.ok(
+            stopMissingMatrix.violations.some((v: RecoveryViolation) => v.code === 'MISSING_MATRIX_REPORT'),
+            `Expected MISSING_MATRIX_REPORT, got: ${JSON.stringify(stopMissingMatrix.violations)}`
+        );
+
+        const releaseGateModule = require(path.join(REPO_ROOT, 'scripts', 'release-quality-gate.js'));
+        for (const leg of releaseGateModule.REQUIRED_PYTHON_BDD_MATRIX_LEGS) {
+            releaseGateModule.recordMatrixAttestation({
+                outPath: path.join(matrixDir, releaseGateModule.getMatrixReportFilename(leg.os, leg.tier)),
+                commit: f2.commit,
+                matrixOs: leg.os,
+                matrixTier: leg.tier,
+                pythonVersion: leg.python
+            });
+        }
+        const passWithMatrix = recoveryModule.evaluateBadCandidateStopPublish(failedJobDir, {
+            expectedVersion: f2.version,
+            expectedCommit: f2.commit,
+            requiredJobs: ['build-and-validate', 'python-bdd-matrix'],
+            jobResults: { 'build-and-validate': 'success', 'python-bdd-matrix': 'success' },
+            requireMatrixReports: true,
+            matrixReportsDir: matrixDir
+        });
+        assert.strictEqual(
+            passWithMatrix.publishBlocked,
+            false,
+            `Expected valid SHA-bound matrix reports to unblock publish, got violations: ${JSON.stringify(passWithMatrix.violations)}`
+        );
+        assert.strictEqual(passWithMatrix.gateReady, true);
+        assert.strictEqual(passWithMatrix.smokePassed, true);
     });
 
     test('Post-release regression: rejects non-older rollback targets and blocks tag reuse or non-forward corrective releases', () => {
@@ -473,8 +515,8 @@ suite('Release Rollback & Recovery Procedure Suite', function () {
         );
         const drillBlocked = recoveryModule.executeIsolatedRollbackDrill(null, validZip, {
             repoRoot: REPO_ROOT,
-            brokenVersion: '1.8.9',
-            expectedRollbackVersion: '1.8.8',
+            brokenVersion: '1.9.0',
+            expectedRollbackVersion: '1.8.9',
             expectedRollbackSha256: '0'.repeat(64)
         });
         assert.strictEqual(drillBlocked.passed, false);

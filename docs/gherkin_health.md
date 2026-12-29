@@ -42,7 +42,14 @@ Note that Ambiguous Steps, Undefined Steps, and Syntax Errors are handled instan
 
 To prevent Quick Fixes from applying edits to stale code (e.g. if you continue typing before clicking the lightbulb), Gherkin PowerTools strictly guards its diagnostics using an internal `diagnosticRegistry` and document version validation. This isolates machine-readable diagnostic data from human-readable error messages.
 
-**Important:** This dashboard provides *static source analysis* of your `.feature` and Python step files. For live runtime test execution results, pass rates, step timelines, and failure inspection, use the dedicated **Gherkin Execution Inspector** ([Run & Debug Guide](run_and_debug.md#gherkin-execution-inspector)).
+**Important:** This dashboard provides *static source analysis* of your `.feature` and Python step/fixture files. For live runtime test execution results, pass rates, step timelines, and failure inspection, use the dedicated **Gherkin Execution Inspector** ([Run & Debug Guide](run_and_debug.md#gherkin-execution-inspector)).
+
+### Multi-Framework Health & Partial Static Analysis (Behave & `pytest-bdd`)
+
+In workspaces using **`pytest-bdd`** or mixing **Behave** and **`pytest-bdd`** roots, the Health Dashboard, Impact Analysis, and standalone CLI (`gherkin-pt analyze`/`stats`) route each project folder by its resolved framework ownership (`src/frameworks/pytestBddWorkspaceAnalytics.ts`) without importing or executing workspace Python code:
+- **Zero False `undefined-steps` on `pytest-bdd`:** Bound `pytest-bdd` scenarios resolve steps strictly against visible test modules, local imports, and ancestor `conftest.py` scopes using `pytest-bdd` matcher semantics (`literal`, `parsers.parse`, `parsers.cfparse`, `parsers.re`).
+- **Explicit Static Completeness (`Partial Static Analysis`):** When a `pytest-bdd` project uses dynamic bindings, custom parsers, or external `pytest_plugins`, the dashboard surfaces an accessible `Partial Static Analysis` badge and an informational `static-analysis-completeness` note (SARIF `note` in the CLI) rather than overstating certainty or fabricating false errors.
+- **Scoped Fixture & Step Impact Analysis:** For `pytest-bdd` modules and `conftest.py` fixtures, Blast Radius tracing follows fixture dependency chains, `target_fixture` producers, `autouse=True` subtrees, and shadowing isolation within the owning project root.
 
 ---
 

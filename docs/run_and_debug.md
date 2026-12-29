@@ -187,17 +187,18 @@ Arguments containing secret-like values (such as `api_key=...`, `token=...`, or 
 
 Gherkin PowerTools declares `"extensionKind": ["workspace"]` so VS Code runs the extension inside your
 WSL distro, Remote-SSH server, Dev Container, or GitHub Codespace.
-Behave processes, Python interpreter lookup, and filesystem reads execute in the remote host context, and
-`vscode-remote://` URIs (including spaces and authority names) are preserved across execution events,
-stack-trace links, and Test Explorer navigation.
+Behave and `pytest-bdd` processes, Python interpreter lookup, and filesystem reads execute in the remote host
+context, and `vscode-remote://` URIs (including spaces and authority names) are preserved across execution
+events, stack-trace links, and Test Explorer navigation.
 
-- **Remote interpreter paths:** Always configure `gherkinPowerTools.behave.localExecutable` or
-  `python.defaultInterpreterPath` using paths valid inside the remote host (never a local Windows drive
-  path such as `C:\...` on a Linux remote host; the extension rejects cross-OS path mismatches with an
-  actionable error instead of silently falling back).
+- **Remote interpreter paths:** Always configure `gherkinPowerTools.behave.localExecutable`,
+  `gherkinPowerTools.pytest.pythonInterpreter`, or `python.defaultInterpreterPath` using paths valid inside
+  the remote host (never a local Windows drive path such as `C:\...` on a Linux remote host; the extension
+  rejects cross-OS path mismatches with an actionable error instead of silently falling back).
 - **Virtual workspaces (`vscode-vfs://`) & VS Code for the Web (`vscode.dev` / `github.dev`):**
-  Behave execution and debugging require a local or remote OS Extension Host and are blocked cleanly with
-  an explanatory message on virtual workspaces. See [Compatibility](compatibility.md) for the full matrix.
+  Behave and `pytest-bdd` collection, execution, and debugging require a local or remote OS Extension Host
+  and are blocked cleanly with an explanatory message on virtual workspaces. See
+  [Compatibility](compatibility.md) for the full matrix.
 
 ---
 
@@ -249,7 +250,9 @@ Gherkin Execution Inspector complements the native VS Code **Testing** view and 
 ```mermaid
 flowchart LR
     TE["Native VS Code Testing View\n(GherkinTestController)"] -->|"Behave Run / Debug"| AD["BehaveEventNormalizer\n(assets/vscode_behave_formatter.py)"]
+    TE -->|"pytest-bdd Run / Debug"| PAD["PytestBddEventNormalizer\n(assets/vscode_pytest_bdd_reporter.py)"]
     AD -->|"NormalizedExecutionEvent"| ST["ExecutionResultStore\n(Active + latest 5 runs)"]
+    PAD -->|"NormalizedExecutionEvent"| ST
     ST --> SB["Gherkin Execution Sidebar\n(3 Native TreeViews)"]
     ST --> WV["Gherkin Execution Inspector\n(Overview · Timeline · Failures)"]
     SC["SymbolCache"] -.->|"Fallback step lookup"| WV
@@ -334,7 +337,7 @@ Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `So
 
 ### Framework Compatibility, Privacy & Known Limitations
 
-- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—ready for future frameworks (such as `pytest-bdd`, `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
+- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—powering both built-in **Python Behave** and **`pytest-bdd`** adapters and ready for future frameworks (such as `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
 - **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables.
   Output buffers are size-bounded in memory and never persisted to disk.
   Exported Markdown summaries (**Copy Summary**) automatically redact known secret patterns (PEM keys, auth/cookie headers, JWTs, API tokens, credentialed URLs, and home paths) and escape Markdown/HTML characters; pattern-based redaction is best-effort, so review summaries before posting to public channels.

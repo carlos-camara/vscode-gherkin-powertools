@@ -72,7 +72,7 @@ function createSyntheticContributorAdapter(options: {
 }
 
 suite('Architecture & Contributor Documentation Alignment Suite', () => {
-    test('Normal success case: docs/architecture.md and CONTRIBUTING.md accurately reference real v1.8.9 modules, scripts, and contracts', () => {
+    test('Normal success case: docs/architecture.md and CONTRIBUTING.md accurately reference real v1.9.0 modules, scripts, and contracts', () => {
         const archDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'architecture.md'), 'utf8');
         const contribDoc = fs.readFileSync(path.join(REPO_ROOT, 'CONTRIBUTING.md'), 'utf8');
         const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
@@ -82,20 +82,27 @@ suite('Architecture & Contributor Documentation Alignment Suite', () => {
         const documentedNpmScripts = Array.from(
             new Set(Array.from(contribDoc.matchAll(/\bnpm run ([a-zA-Z0-9:_-]+)\b/g)).map((m) => m[1]))
         );
-        assert.ok(documentedNpmScripts.length >= 10, `Expected >=10 npm scripts documented in CONTRIBUTING.md, got ${documentedNpmScripts.length}`);
+        assert.ok(documentedNpmScripts.length >= 12, `Expected >=12 npm scripts documented in CONTRIBUTING.md, got ${documentedNpmScripts.length}`);
         const missingScripts = documentedNpmScripts.filter((name) => !Object.prototype.hasOwnProperty.call(scripts, name));
         assert.deepStrictEqual(missingScripts, [], `CONTRIBUTING.md references non-existent npm scripts: ${missingScripts.join(', ')}`);
+        assert.ok(documentedNpmScripts.includes('test:python-matrix'), 'CONTRIBUTING.md must document npm run test:python-matrix');
+        assert.ok(documentedNpmScripts.includes('test:stable'), 'CONTRIBUTING.md must document npm run test:stable');
 
         // 2. Every explicit `src/.../*.ts` file path mentioned in docs/architecture.md and CONTRIBUTING.md must exist
         const combinedDocs = `${archDoc}\n${contribDoc}`;
         const srcFileRefs = Array.from(
             new Set(Array.from(combinedDocs.matchAll(/`(src\/[a-zA-Z0-9_/-]+\.ts)`/g)).map((m) => m[1]))
         );
-        assert.ok(srcFileRefs.length >= 25, `Expected >=25 verified src/*.ts references, got ${srcFileRefs.length}`);
+        assert.ok(srcFileRefs.length >= 30, `Expected >=30 verified src/*.ts references, got ${srcFileRefs.length}`);
         const missingSrcFiles = srcFileRefs.filter((rel) => !fs.existsSync(path.join(REPO_ROOT, ...rel.split('/'))));
         assert.deepStrictEqual(missingSrcFiles, [], `Architecture/Contributor docs reference non-existent source files: ${missingSrcFiles.join(', ')}`);
 
-        // 3. Required architecture sections (ownership, event flow, identity, adapter boundary, testing, disposal) exist
+        // 3. Required architecture sections (ownership, multi-framework, event flow, identity, adapter boundary, testing, disposal) exist
+        assert.ok(archDoc.includes('## Multi-Framework Architecture (Behave & `pytest-bdd`)'));
+        assert.ok(archDoc.includes('src/frameworks/ownership.ts'));
+        assert.ok(archDoc.includes('src/executionInspector/pytestBddAdapter.ts'));
+        assert.ok(archDoc.includes('src/executionInspector/pytestBddReporter.ts'));
+        assert.ok(archDoc.includes('src/pythonRuntime.ts'));
         assert.ok(archDoc.includes('## Subsystem Ownership, Identity & Disposal Reference'));
         assert.ok(archDoc.includes('### End-to-End Event Flow & Teardown Boundary'));
         assert.ok(archDoc.includes('runDeferredOnboarding'));

@@ -25,20 +25,23 @@ Everything Gherkin PowerTools can do, from a single searchable menu.
 | **Run Scenario** | Execute the scenario at the current cursor position |
 | **Debug Feature** | Launch a `debugpy` debug session for the entire feature |
 | **Debug Scenario** | Launch a `debugpy` debug session for the scenario at the cursor |
-| **Edit Feature/Scenario...** | Prompt for extra Behave arguments before running or debugging |
+| **Edit Feature/Scenario...** | Prompt for extra Behave or `pytest-bdd` arguments before running or debugging |
+| **Open Execution Inspector** | Monitor live runs, step timelines, Scenario Outline results, and failures |
 
 ### 🛠️ Step Definitions
 
 | Action | What it does |
 |--------|-------------|
 | **Create Step Definition** | Generate a Python stub for the undefined step at the cursor |
+| **Create All Missing Step Definitions** | Generate Python stubs for all undefined steps in the active `.feature` file |
 
 ### 📊 Analysis
 
 | Action | What it does |
 |--------|-------------|
 | **Show Gherkin Health** | Open the interactive Gherkin Health & Anti-pattern dashboard |
-| **Diagnose Workspace** | Run a full diagnostic report: step cache status, glob coverage, parsing errors |
+| **Diagnose Workspace** | Run a full diagnostic report: step cache status, glob coverage, runtime readiness, and parsing errors |
+| **Show Indexing Status** | Inspect background readiness, degraded/stale services, or retry indexing |
 
 ---
 

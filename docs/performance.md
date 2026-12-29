@@ -6,13 +6,13 @@ Gherkin PowerTools is designed to remain lightweight and unobtrusive, even in ve
 
 The extension uses **lazy activation** (`onLanguage:feature`). It will not start, load dependencies, or consume memory until you open a Gherkin document.
 
-## Workspaces without Behave
+## Workspaces without Python BDD
 
-If you open a Gherkin document in a project that does not use Python Behave, Gherkin PowerTools gracefully functions as a pure formatter, TextMate/semantic highlighter, and structural linter. When no Python step files match `stepGlobs`, the symbol index stays empty with minimal background overhead and zero Python AST parsing.
+If you open a Gherkin document in a project that does not use Python Behave or `pytest-bdd`, Gherkin PowerTools gracefully functions as a pure formatter, TextMate/semantic highlighter, and structural linter. When no Python step files or `pytest-bdd` modules are detected, the symbol index stays empty with minimal background overhead and zero Python AST parsing.
 
 ## Large-Workspace Behavior
 
-When Behave is detected, the extension builds a robust index to provide navigation and IntelliSense.
+When Behave or `pytest-bdd` is detected, the extension builds a robust index to provide navigation and IntelliSense.
 
 - **Deferred Indexing**: Heavy workspace scanning is deferred asynchronously (default `2000ms` delay via `DeferredBootstrap`) on the Extension Host event loop so activation stays instant and editor features (like formatting and syntax highlighting) are immediately available.
 - **Fault-Isolated Capabilities**: Core systems (like Symbol Cache and Workspace Graph) boot up as isolated capabilities. If an optional cache takes too long or fails to read from the disk due to locking, it automatically retries with exponential backoff without halting the essential file-watching systems, ensuring immediate responsiveness.
@@ -174,6 +174,12 @@ Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: 
 - **5,000 cases:** discovery `<= 1,500 ms`, cold `<= 20,000 ms`, warm `<= 2,500 ms`, incremental `<= 1,000 ms`
 - **10,000 cases:** discovery `<= 3,000 ms`, cold `<= 40,000 ms`, warm `<= 5,000 ms`, incremental `<= 1,500 ms`
 - **Excluded folders:** `0` leaked excluded files, discovery `<= 1,500 ms`, cold `<= 3,000 ms`
+
+### Mixed Behave + `pytest-bdd` Workspace Indexing Benchmark (`npm run bench:mixed`)
+
+To guard mixed multi-root and `pytest-bdd` workspaces against quadratic invalidation or cross-root cache thrashing, `scripts/benchmark-mixed-workspace.js` (`npm run bench:mixed`, covered by `src/test/suite/mixedWorkspaceBenchmark.bench.test.ts`) measures cold/warm indexing, completion hot-path latency distributions (`min`/`p50`/`p95`/`max`), rapid step-edit bursts, nested `conftest.py` invalidation, and real committed fixtures:
+- `PytestBddEditorIntelligenceService` caches parsed feature ASTs (`featureAstCache`) and per-index module visibility scopes (`scopeCacheByIndex`), avoids redundant disk reads during active step-line typing, and prevents Behave file changes from evicting unrelated `pytest-bdd` project caches.
+- `WorkspaceGraph.runAtomicFullBuild()` reuses freshly indexed step resolutions and indexed `unsupportedDefinitions` from `SymbolCache`, avoiding `O(S × D)` rescans across mixed workspaces.
 
 ## Regular Expression Hardening & ReDoS Protection
 
