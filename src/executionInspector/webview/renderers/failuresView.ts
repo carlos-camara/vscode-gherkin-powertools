@@ -281,6 +281,7 @@ export function getFailuresViewScript(): string {
         const activeAnnLabel = outcomeAnnotationLabel(selected.outcomeAnnotation);
         const selectedCluster = clusters.find(cl => cl.scenarioIds && cl.scenarioIds.includes(selected.id)) || null;
         const isDeletedFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'deleted');
+        const isStaleFailSrc = Boolean(selected.sourceFreshness && selected.sourceFreshness.state === 'stale');
         const canRerun = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedFailSrc && selected.featureUri && (!selected.isOutlineExample || run.capabilities.outlineExampleGranularity));
         const canDebug = Boolean(canRerun && run.capabilities.debugging);
         const rerunHint = !snapshot.isWorkspaceTrusted
@@ -488,7 +489,7 @@ export function getFailuresViewScript(): string {
                     '<button class="btn compact primary" type="button" data-action="rerun-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(rerunHint) + '"' + (canRerun ? '' : ' disabled') + '>' + svgIcon('play', 11) + '<span>Rerun</span></button>' +
                     '<button class="btn compact" type="button" data-action="debug-scenario" data-run-id="' + esc(run.id) + '" data-scenario-id="' + esc(selected.id) + '" title="' + esc(debugHint) + '"' + (canDebug ? '' : ' disabled') + '>' + svgIcon('bug', 12) + '<span>Debug</span></button>' +
                     (isSafeSourceUri(selected.featureUri) && run.capabilities.sourceNavigation
-                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(gherkinLine, 1) + '" title="Open scenario in Gherkin feature">' + svgIcon('file', 12) + '<span>Gherkin</span></button>'
+                        ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(selected.featureUri) + '" data-line="' + safeLine(gherkinLine, 1) + '" title="' + escAttr(isDeletedFailSrc ? 'Source feature file was deleted after this run' : (isStaleFailSrc ? 'Source feature file was edited after this run; line may have moved' : 'Open scenario in Gherkin feature')) + '"' + (isDeletedFailSrc ? ' disabled' : '') + '>' + svgIcon('file', 12) + '<span>' + (isDeletedFailSrc ? 'Gherkin (Deleted)' : (isStaleFailSrc ? 'Gherkin (Stale)' : 'Gherkin')) + '</span></button>'
                         : '') +
                     (failedStep && failedStep.implementationLocation && isSafeSourceUri(failedStep.implementationLocation.uri) && run.capabilities.sourceNavigation
                         ? '<button class="btn compact" type="button" data-action="open-source" data-uri="' + escAttr(failedStep.implementationLocation.uri) + '" data-line="' + safeLine(failedStep.implementationLocation.line, 1) + '" title="Open step implementation code">' + svgIcon('code', 12) + '<span>Step Code</span></button>'

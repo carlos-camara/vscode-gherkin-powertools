@@ -106,8 +106,22 @@ export function getScenarioComparisonKey(
         : '';
 
     const parts: string[] = [project, framework, resource, rule, scenario, exampleKind, exampleGroup, exampleRow];
-    if (!ignoreFramework && (sc.bindingName || sc.customParameterId)) {
-        parts.push((sc.bindingName ?? '').trim(), (sc.customParameterId ?? '').trim());
+    if (!ignoreFramework && (sc.runtimeNodeId || sc.bindingName || sc.customParameterId)) {
+        // Prefer full POSIX-normalized module::function prefix from runtimeNodeId so
+        // identical filenames in different directories (e.g. tests/api/test_a.py::test_x vs
+        // tests/ui/test_a.py::test_x) never collide on basename-only bindingName.
+        let bindingIdentity = (sc.bindingName ?? '').trim();
+        if (sc.runtimeNodeId) {
+            const trimmedNodeId = sc.runtimeNodeId.trim();
+            const bracketIdx = trimmedNodeId.indexOf('[');
+            const baseNodeId = (bracketIdx >= 0 ? trimmedNodeId.slice(0, bracketIdx) : trimmedNodeId)
+                .replace(/\\/g, '/')
+                .replace(/^\.\//, '');
+            if (baseNodeId) {
+                bindingIdentity = baseNodeId;
+            }
+        }
+        parts.push(bindingIdentity, (sc.customParameterId ?? '').trim());
     }
 
     return JSON.stringify(parts);

@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ConfigurationService } from '../../configuration';
-import { computeExecutionCounts, computeFailureClusters } from '../../executionInspector/models';
+import { buildExecutionFingerprint, computeExecutionCounts, computeFailureClusters } from '../../executionInspector/models';
 import { createPytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
 import { PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
@@ -513,5 +513,175 @@ suite('pytest-bdd Execution Inspector Integration', () => {
         assert.ok(script.includes('Setup / Fixture Error'));
         assert.ok(script.includes('Strict XPASS'));
         assert.ok(script.includes('Timing unavailable'));
+    });
+
+    test('preserves pytest-bdd fingerprint version/filters, excludes hook steps from step costs, propagates timingComplete, and redacts sensitive Examples in UI failure clusters', () => {
+        const store = new ExecutionResultStore();
+        try {
+            const runId = 'pytest-ins-audit-fixes';
+            const fp = buildExecutionFingerprint({
+                framework: 'pytest-bdd',
+                mode: 'run',
+                project: 'shop',
+                selectionKind: 'partial',
+                selectedCount: 1,
+                additionalArgs: ['-m', 'smoke', '-k', 'checkout', '-x']
+            });
+            assert.ok(fp.selection.safeFilters.includes('-m=smoke'));
+            assert.ok(fp.selection.safeFilters.includes('-k=checkout'));
+            assert.ok(fp.selection.safeFilters.includes('-x'));
+            assert.strictEqual(fp.selection.omittedUnsafeArgs, false);
+
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: 'pytest-bdd Inspector Audit',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: 'file:///ws',
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                fingerprint: fp,
+                totalSelected: 2,
+                timestamp: 2000
+            });
+
+            const normalizer = new PytestBddEventNormalizer({ runId });
+            let seq = 0;
+            const feed = (obj: Record<string, unknown>) => {
+                for (const ev of normalizer.processEnvelope({ seq: ++seq, ...obj } as any)) {
+                    store.applyEvent(ev);
+                }
+            };
+
+            // 1. session_start version with spaces and '/' must survive SAFE_VERSION_PATTERN
+            feed({
+                schemaVersion: 1,
+                event: 'session_start',
+                ts: 2010,
+                data: { pytestVersion: '9.2.0', pytestBddVersion: '9.0.1' }
+            });
+
+            // 2. Setup hook failure must NOT pollute cumulativeStepCosts
+            feed({
+                schemaVersion: 1,
+                event: 'phase_report',
+                ts: 2020,
+                data: {
+                    nodeid: 'tests/test_hook.py::test_setup_err',
+                    when: 'setup',
+                    outcome: 'failed',
+                    durationSec: 0.05,
+                    isBdd: true,
+                    error: { message: 'RuntimeError: fixture boom', exceptionType: 'RuntimeError' }
+                }
+            });
+            feed({
+                schemaVersion: 1,
+                event: 'phase_report',
+                ts: 2030,
+                data: {
+                    nodeid: 'tests/test_hook.py::test_setup_err',
+                    when: 'teardown',
+                    outcome: 'passed',
+                    durationSec: 0.01,
+                    isBdd: true
+                }
+            });
+
+            // 3. Incomplete phase timing (setup missing durationSec, call has durationSec) propagates timingComplete=false
+            feed({
+                schemaVersion: 1,
+                event: 'phase_report',
+                ts: 2040,
+                data: {
+                    nodeid: 'tests/test_partial_timing.py::test_incomplete_phase',
+                    when: 'setup',
+                    outcome: 'passed',
+                    isBdd: true
+                }
+            });
+            feed({
+                schemaVersion: 1,
+                event: 'phase_report',
+                ts: 2050,
+                data: {
+                    nodeid: 'tests/test_partial_timing.py::test_incomplete_phase',
+                    when: 'call',
+                    outcome: 'passed',
+                    durationSec: 0.04,
+                    isBdd: true
+                }
+            });
+            feed({
+                schemaVersion: 1,
+                event: 'phase_report',
+                ts: 2060,
+                data: {
+                    nodeid: 'tests/test_partial_timing.py::test_incomplete_phase',
+                    when: 'teardown',
+                    outcome: 'passed',
+                    durationSec: 0.01,
+                    isBdd: true
+                }
+            });
+
+            // 4. Sensitive Examples column secret inside failure error must be redacted in UI clusters & error views
+            store.applyEvent({
+                type: 'scenario_enqueued',
+                runId,
+                scenario: {
+                    id: 'sc-secret-ex',
+                    scenarioId: 'sc-secret-ex',
+                    featureId: 'file:///ws/features/auth.feature',
+                    featureName: 'Auth',
+                    featureUri: 'file:///ws/features/auth.feature',
+                    scenarioName: 'Login',
+                    isOutlineExample: true,
+                    exampleColumns: ['user', 'password'],
+                    exampleValues: ['alice', 'UltraSecretPass42!'],
+                    exampleLabel: 'alice | UltraSecretPass42!',
+                    line: 10
+                }
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId,
+                scenarioId: 'sc-secret-ex',
+                status: 'failed',
+                endTime: 2070,
+                error: {
+                    message: 'AssertionError: login failed for UltraSecretPass42!',
+                    exceptionType: 'AssertionError'
+                }
+            });
+
+            store.applyEvent({ type: 'run_finished', runId, timestamp: 2100 });
+            store.selectRun(runId);
+
+            const run = store.getRun(runId)!;
+            assert.strictEqual(
+                run.fingerprint?.frameworkVersion,
+                'pytest-bdd 9.0.1 / pytest 9.2.0',
+                'pytest-bdd session_start version must populate run.fingerprint.frameworkVersion'
+            );
+
+            const partialSc = run.scenarios.find(s => s.id === 'tests/test_partial_timing.py::test_incomplete_phase')!;
+            assert.strictEqual(partialSc.timingComplete, false, 'Missing setup phase duration must propagate timingComplete=false');
+
+            const snap = buildInspectorSnapshot(store);
+            assert.ok(snap.selectedRun);
+            assert.strictEqual(
+                snap.selectedRun.cumulativeStepCosts.some(c => /Fixture (setup|teardown)/i.test(c.displayLabel)),
+                false,
+                'Synthetic fixture hook steps must be excluded from cumulativeStepCosts'
+            );
+
+            const serializedClusters = JSON.stringify(snap.selectedRun.failureClusters);
+            const secretScView = snap.selectedRun.scenarios.find(s => s.id === 'sc-secret-ex')!;
+            assert.strictEqual(serializedClusters.includes('UltraSecretPass42!'), false, 'Failure clusters must redact sensitive Examples values');
+            assert.strictEqual((secretScView.error?.message ?? '').includes('UltraSecretPass42!'), false, 'Error view must redact sensitive Examples values');
+        } finally {
+            store.dispose();
+        }
     });
 });

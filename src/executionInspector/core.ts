@@ -952,7 +952,9 @@ export interface ExecutionMetadataAvailability {
 const SAFE_BOOLEAN_SELECTION_FLAGS = new Set([
     '--no-skipped',
     '--stop',
-    '--wip'
+    '--wip',
+    '-x',
+    '--exitfirst'
 ]);
 
 const SENSITIVE_VALUE_FLAGS = new Set([
@@ -976,7 +978,7 @@ const SECRET_LIKE_TOKEN_PATTERN =
 const SAFE_TAG_EXPRESSION_PATTERN = /^[@A-Za-z0-9_.,~()\s-]{1,128}$/;
 const SAFE_STAGE_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_LANG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
-const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$/;
+const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+\-\s/]{0,63}$/;
 const SAFE_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:()-]{0,63}$/;
 
 /**
@@ -1009,7 +1011,7 @@ export function extractSafeSelectionFilters(
         if (!trimmed || SECRET_LIKE_TOKEN_PATTERN.test(trimmed)) {
             return false;
         }
-        if (flag === '--tags' || flag === '-t') {
+        if (flag === '--tags' || flag === '-t' || flag === '-m' || flag === '-k') {
             return isSafeTagValue(trimmed);
         }
         if (flag === '--stage') {
@@ -1049,7 +1051,7 @@ export function extractSafeSelectionFilters(
             const flagPart = raw.slice(0, eqIdx).trim().toLowerCase();
             const valPart = raw.slice(eqIdx + 1).trim();
             const canonicalFlag = flagPart === '-t' ? '--tags' : flagPart;
-            if ((canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') && isSafeFlagValue(canonicalFlag, valPart)) {
+            if ((canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang' || canonicalFlag === '-m' || canonicalFlag === '-k') && isSafeFlagValue(canonicalFlag, valPart)) {
                 safe.push(`${canonicalFlag}=${valPart}`);
             } else {
                 omittedUnsafeArgs = true;
@@ -1059,7 +1061,7 @@ export function extractSafeSelectionFilters(
 
         // Handle `--flag value` two-token forms for strictly allowlisted flags
         const canonicalFlag = lower === '-t' ? '--tags' : lower;
-        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') {
+        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang' || canonicalFlag === '-m' || canonicalFlag === '-k') {
             const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
             if (nextVal && !nextVal.startsWith('-') && isSafeFlagValue(canonicalFlag, nextVal)) {
                 safe.push(`${canonicalFlag}=${nextVal}`);

@@ -60,14 +60,15 @@ export function getOverviewViewScript(): string {
                     '<button class="btn compact" type="button" data-action="open-diagnostics">Diagnose Workspace</button>' +
                     '<button class="btn compact" type="button" data-action="open-testing-view">Open Testing View</button>' +
                 '</div></div>';
-        } else if (run.hasDeletedSources) {
-            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file deleted after run:</strong> historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
-        } else if (run.hasStaleSources) {
-            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file edited after run:</strong> historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
         } else if (!run.isActive && c.unreportedSelected > 0) {
             bannerHtml += '<div class="banner warning" role="status"><div><strong>Incomplete execution:</strong> ' + c.unreportedSelected + ' of ' + c.selected + ' selected test case' + (c.unreportedSelected === 1 ? ' was' : 's were') + ' never reported by the runner.</div></div>';
         } else if (run.availability && run.availability.allSourcesMissing && run.scenarios.length > 0) {
             bannerHtml += '<div class="banner warning" role="status"><div><strong>Source locations unavailable:</strong> this run did not report source file URIs; source navigation and rerun actions are disabled.</div></div>';
+        }
+        if (run.hasDeletedSources) {
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file deleted after run:</strong> historical results and row values are preserved unchanged; navigation is disabled for missing files.</div></div>';
+        } else if (run.hasStaleSources) {
+            bannerHtml += '<div class="banner warning" role="status"><div><strong>Source file edited after run:</strong> historical results and row values are preserved unchanged; source line navigation may be stale.</div></div>';
         }
 
         // In-session comparison pills + baseline picker
@@ -646,7 +647,7 @@ export function getOverviewViewScript(): string {
                     }
                     entry.total++;
                     if (sc.status === 'passed') { entry.passed++; }
-                    else if (sc.status === 'failed') { entry.failed++; entry.failedTotal++; }
+                    else if (sc.status === 'failed' || sc.status === 'undefined' || sc.status === 'ambiguous') { entry.failed++; entry.failedTotal++; }
                     else if (sc.status === 'errored') { entry.errored++; entry.failedTotal++; }
                     else if (sc.status === 'skipped') { entry.skipped++; }
                     else if (sc.status === 'not_executed') { entry.notExecuted++; }

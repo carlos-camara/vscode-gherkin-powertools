@@ -523,8 +523,18 @@ export function buildFailureSignature(scenario: ScenarioExecution): FailureFinge
     const exceptionType = err?.exceptionType || extractExceptionType(rawMsg) || extractExceptionType(rawStack);
     const sourceFrame = extractReliableErrorSource(err, failedStep);
 
-    const safeHeadline = redactSensitiveFailureText(rawHeadline);
-    const normalizedHeadline = normalizeVolatileFailureTokens(rawHeadline);
+    const sensitiveExampleValues = extractSensitiveExampleValues(
+        scenario.exampleColumns,
+        scenario.exampleValues
+    );
+    const safeHeadline = redactSensitiveExampleValuesInText(
+        redactSensitiveFailureText(rawHeadline),
+        sensitiveExampleValues
+    );
+    const normalizedHeadline = redactSensitiveExampleValuesInText(
+        normalizeVolatileFailureTokens(rawHeadline),
+        sensitiveExampleValues
+    );
 
     // Determine whether we have enough reliable signal to group similar failures safely
     const strippedDetail = exceptionType
@@ -795,7 +805,7 @@ function buildScenarioOutlineResultsFromRows(
                 rowIndex,
                 line: sc.line,
                 status: sc.status,
-                durationMs: sanitizeDurationMs(sc.durationMs),
+                durationMs: sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs),
                 columns: [...rawColumns],
                 values: [...rawValues],
                 exampleLabel: sc.exampleLabel

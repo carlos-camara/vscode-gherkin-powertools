@@ -621,7 +621,7 @@ export function computeFeatureBreakdown(run: ExecutionRun): FeatureBreakdownEntr
                 break;
         }
 
-        const validDur = sanitizeDurationMs(sc.durationMs);
+        const validDur = sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs);
         if (validDur !== undefined) {
             entry.measuredDurationSum += validDur;
             entry.hasDuration = true;
@@ -792,7 +792,7 @@ export function computeCumulativeStepCosts(run: ExecutionRun, topN: number = 6):
         const rawSteps = Array.isArray(sc.steps) ? sc.steps : [];
         const seenStepIds = new Set<string>();
         for (const st of rawSteps) {
-            if (!st) {
+            if (!st || st.isHook) {
                 continue;
             }
             if (st.id && seenStepIds.has(st.id)) {
@@ -982,7 +982,7 @@ export function computeTagBreakdown(run: ExecutionRun): TagBreakdownEntry[] {
                 .filter(Boolean)
         );
         const category = classifyExecutionStatus(sc.status);
-        const validDur = sanitizeDurationMs(sc.durationMs);
+        const validDur = sc.timingSource === 'unavailable' ? undefined : sanitizeDurationMs(sc.durationMs);
         for (const tag of uniqueTags) {
             let entry = map.get(tag);
             if (!entry) {

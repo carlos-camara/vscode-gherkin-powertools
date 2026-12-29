@@ -1208,7 +1208,9 @@ export class PytestBddEventNormalizer {
                 ? 'framework'
                 : outcome.timingSource === 'observed'
                   ? 'observed'
-                  : 'unavailable';
+                  : outcome.timingSource === 'mixed'
+                    ? 'estimated'
+                    : 'unavailable';
 
         const outcomeAnnotation: ExecutionOutcomeAnnotation | undefined =
             outcome.detail === 'xfail'
@@ -1269,6 +1271,7 @@ export class PytestBddEventNormalizer {
                 status: outcome.status,
                 ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
                 timingSource,
+                timingComplete: outcome.timingComplete,
                 endTime: ts,
                 ...(annotatedError ? { error: annotatedError } : {}),
                 ...(outcome.skipReason ? { skipReason: outcome.skipReason } : {}),

@@ -1040,8 +1040,11 @@ export function getOutputAndEventsScript(): string {
                 const stepId = target.getAttribute('data-step-id');
                 if (stepId) {
                     ui.selectedStepId = stepId;
-                    if (snapshot.selection.scenarioId) {
-                        postToHost({ type: 'selectScenario', scenarioId: snapshot.selection.scenarioId, tab: 'timeline', stepId });
+                    const activeSc = run ? getSelectedScenario(run, false) : null;
+                    const scId = snapshot.selection.scenarioId || (activeSc ? activeSc.id : undefined);
+                    if (scId) {
+                        snapshot.selection.scenarioId = scId;
+                        postToHost({ type: 'selectScenario', scenarioId: scId, tab: 'timeline', stepId });
                     }
                     render();
                 }
@@ -1462,7 +1465,10 @@ export function getOutputAndEventsScript(): string {
                         ? Math.min(sc.steps.length - 1, curIdx + 1)
                         : Math.max(0, curIdx - 1);
                     if (nextIdx !== curIdx) {
-                        ui.selectedStepId = sc.steps[nextIdx].id;
+                        const nextStepId = sc.steps[nextIdx].id;
+                        ui.selectedStepId = nextStepId;
+                        snapshot.selection.scenarioId = sc.id;
+                        postToHost({ type: 'selectScenario', scenarioId: sc.id, tab: 'timeline', stepId: nextStepId });
                         render();
                     }
                     return;
