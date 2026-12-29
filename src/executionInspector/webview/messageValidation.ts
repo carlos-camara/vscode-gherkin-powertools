@@ -56,7 +56,7 @@ export const ALLOWED_INSPECTOR_HOST_COMMANDS: Readonly<Record<
     openTestingView: 'workbench.view.testing.focus',
     openExecutionSidebar: 'workbench.view.extension.gherkinExecution',
     openNativeOutput: 'testing.showMostRecentOutput',
-    openManageTrust: 'workbench.action.manageTrust',
+    openManageTrust: 'workbench.trust.manage',
     openDiagnostics: 'gherkinPowerTools.diagnoseWorkspace',
     openExecutionSettings: 'workbench.action.openSettings'
 });

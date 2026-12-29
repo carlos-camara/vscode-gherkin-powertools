@@ -17,6 +17,12 @@ import {
     formatDecoratorPreview
 } from './utils/providerStepResolution';
 import { PytestBddEditorIntelligenceService } from './frameworks/pytestBddEditorService';
+import {
+    buildSafeFencedCodeBlock,
+    buildSafeInlineCodeSpan,
+    createUntrustedMarkdownString,
+    escapeMarkdownText
+} from './webview/security';
 
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
@@ -128,8 +134,8 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 return undefined;
             }
             
-            const hoverContent = new vscode.MarkdownString();
-            hoverContent.appendMarkdown(`🏷️ **${tagName}**\n\nApplies to **${blastRadius}** scenarios across the workspace.`);
+            const hoverContent = createUntrustedMarkdownString();
+            hoverContent.appendMarkdown(`🏷️ **${buildSafeInlineCodeSpan(tagName)}**\n\nApplies to **${blastRadius}** scenarios across the workspace.`);
             
             if (hasStaleOrPartial) {
                 hoverContent.appendMarkdown(`\n\n> ⚠️ **Warning:** Some files containing this tag have unsaved syntax errors or are currently unreachable. The scenario count might be inaccurate.`);
@@ -159,9 +165,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                     for (const sym of sortedEnv) {
                         const link = SourceLocationPresenter.formatMarkdownLink(sym.uri, sym.line + 1);
                         const badge = sym.kind === 'fixture' ? '$(plug) `@fixture`' : '$(zap) hook';
-                        hoverContent.appendMarkdown(`- ${badge} **\`${sym.name}\`** — ${link}\n`);
+                        hoverContent.appendMarkdown(`- ${badge} **${buildSafeInlineCodeSpan(sym.name)}** — ${link}\n`);
                         if (sym.documentation) {
-                            hoverContent.appendMarkdown(`  > ${sym.documentation.split('\n')[0]}\n`);
+                            hoverContent.appendMarkdown(`\n${buildSafeFencedCodeBlock(sym.documentation.split('\n')[0], 'text')}\n`);
                         }
                     }
                 }
@@ -180,8 +186,8 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 }
                 const preview = buildScenarioOutlineRowPreview(docAST, position.line);
                 if (preview) {
-                    const md = new vscode.MarkdownString();
-                    md.appendMarkdown(`**${preview.title}**\n\n`);
+                    const md = createUntrustedMarkdownString();
+                    md.appendMarkdown(`**${escapeMarkdownText(preview.title)}**\n\n`);
                     md.appendCodeblock(preview.rendered, 'gherkin');
                     return new vscode.Hover(md, document.lineAt(position.line).range);
                 }
@@ -195,10 +201,9 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 return this.pytestBddEditor.provideHover(document, position, routing.snapshot, token);
             }
             if (routing.decision === 'ambiguous') {
-                const md = new vscode.MarkdownString();
-                md.supportThemeIcons = true;
+                const md = createUntrustedMarkdownString(true);
                 md.appendMarkdown(
-                    `$(info) **Ambiguous BDD Framework Ownership** (${routing.candidateFrameworkIds.join(' vs ')}): ${routing.remediation}`
+                    `$(info) **Ambiguous BDD Framework Ownership** (${escapeMarkdownText(routing.candidateFrameworkIds.join(' vs '))}): ${escapeMarkdownText(routing.remediation)}`
                 );
                 return new vscode.Hover(md, document.lineAt(position.line).range);
             }
@@ -236,19 +241,23 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
         }
 
         // Construct Hover Markdown
-        const hoverContent = new vscode.MarkdownString();
-        hoverContent.supportThemeIcons = true;
+        const hoverContent = createUntrustedMarkdownString(true);
 
         if (stepDefs.length === 0 && !hasOutlineSummary && unsupportedInScope.length > 0) {
             hoverContent.appendMarkdown(
-                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched \`${stepText}\`, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
+                `ℹ️ **Step Match Uncertain (Unsupported Matcher):** No statically evaluable definition matched ${buildSafeInlineCodeSpan(stepText)}, and **${unsupportedInScope.length}** definition(s) in scope cannot be statically evaluated:\n\n`
             );
             for (const uDef of unsupportedInScope.slice(0, 5)) {
                 const uLine = uDef.decoratorRange ? uDef.decoratorRange.start.line + 1 : 1;
                 const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
                 const diagnosis = describeUnsupportedMatcher(uDef);
+                const safeExplanation = diagnosis.explanation
+                    .replace(/\[/g, '\\[')
+                    .replace(/\]/g, '\\]')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;');
                 hoverContent.appendMarkdown(
-                    `- \`@${uDef.type}\` (**${diagnosis.shortLabel}**) — ${uLink}: ${diagnosis.explanation}\n`
+                    `- ${buildSafeInlineCodeSpan(`@${uDef.type}`)} (**${escapeMarkdownText(diagnosis.shortLabel)}**) — ${uLink}: ${safeExplanation}\n`
                 );
             }
             if (unsupportedInScope.length > 5) {
@@ -265,7 +274,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
             if (resolution.unresolvedRowCount > 0) {
                 const sample = resolution.rowOutcomes.find(o => o.status === 'unresolved');
-                const sampleHint = sample ? ` (e.g. "${sample.renderedText}")` : '';
+                const sampleHint = sample ? ` (e.g. "${escapeMarkdownText(sample.renderedText)}")` : '';
                 summaryParts.push(`⚠️ ${resolution.unresolvedRowCount} unresolved${sampleHint}`);
             }
             if (resolution.ambiguousRowCount > 0) {
@@ -307,12 +316,12 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             else if (stepDef.type === 'when') icon = 'symbol-method';
             else if (stepDef.type === 'then') icon = 'symbol-constant';
 
-            hoverContent.appendMarkdown(`$(${icon}) **${stepDef.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${displayLink}${spanNote} &nbsp;•&nbsp; $(gear) \`${stepDef.matcherType}\`\n\n`);
+            hoverContent.appendMarkdown(`$(${icon}) **${buildSafeInlineCodeSpan(stepDef.functionName || 'step_impl')}** &nbsp;•&nbsp; $(file) ${displayLink}${spanNote} &nbsp;•&nbsp; $(gear) ${buildSafeInlineCodeSpan(stepDef.matcherType)}\n\n`);
             
             if (!stepDef.evaluable) {
-                hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${stepDef.compilationError || 'Dynamic expression is not supported'}\n\n`);
+                hoverContent.appendMarkdown(`> ⚠️ **Unsupported Matcher:** ${escapeMarkdownText(stepDef.compilationError || 'Dynamic expression is not supported')}\n\n`);
             } else if (stepDef.opaqueCustomTypes && stepDef.opaqueCustomTypes.length > 0) {
-                const typeNames = stepDef.opaqueCustomTypes.map(t => `\`${t}\``).join(', ');
+                const typeNames = stepDef.opaqueCustomTypes.map(t => buildSafeInlineCodeSpan(t)).join(', ');
                 hoverContent.appendMarkdown(`> ℹ️ **Unverified Custom Type(s):** ${typeNames} has no static regex pattern and was matched permissively.\n\n`);
             }
             

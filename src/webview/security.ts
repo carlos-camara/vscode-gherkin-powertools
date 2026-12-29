@@ -251,6 +251,44 @@ export function escapeMarkdownText(raw: unknown): string {
 const SAFE_CODE_FENCE_LANG_RE = /^[A-Za-z0-9_-]{1,24}$/;
 
 /**
+ * Wraps untrusted text in a CommonMark inline code span using a backtick fence
+ * strictly longer than any backtick run inside the content (and space-padding
+ * leading/trailing backticks or spaces), preventing inline code-span breakout.
+ */
+export function buildSafeInlineCodeSpan(value: unknown): string {
+    const content = (value === null || value === undefined ? '' : String(value)).replace(/[\r\n]+/g, ' ');
+    const runs = content.match(/`+/g);
+    let maxRun = 0;
+    if (runs) {
+        for (const run of runs) {
+            if (run.length > maxRun) {
+                maxRun = run.length;
+            }
+        }
+    }
+    const fence = '`'.repeat(maxRun + 1);
+    const needsPad =
+        content.length === 0 ||
+        content.startsWith('`') ||
+        content.endsWith('`') ||
+        (content.startsWith(' ') && content.endsWith(' ') && content.trim().length > 0);
+    return needsPad ? `${fence} ${content} ${fence}` : `${fence}${content}${fence}`;
+}
+
+/**
+ * Creates a strictly untrusted `vscode.MarkdownString` (`supportHtml = false`, `isTrusted = false`).
+ */
+export function createUntrustedMarkdownString(supportThemeIcons = false): vscode.MarkdownString {
+    const md = new vscode.MarkdownString();
+    md.supportHtml = false;
+    md.isTrusted = false;
+    if (supportThemeIcons) {
+        md.supportThemeIcons = true;
+    }
+    return md;
+}
+
+/**
  * Wraps untrusted text in a CommonMark fenced code block using a backtick fence
  * strictly longer than any backtick run inside the content, preventing fence breakout.
  */

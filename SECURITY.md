@@ -30,7 +30,8 @@ To protect our users from supply-chain attacks, we have redesigned our release e
 - **Fork PR & Trigger Isolation**: PR workflows never use `pull_request_target` or custom publishing secrets, guard PR comment/check/label writes to same-repository pull requests, and require `pages.yml` `workflow_run` deployments to verify `conclusion == 'success'`, `head_branch == 'main'`, and repository identity.
 - **Decoupled Publishing & Cache Isolation**: Release builds (`release.yml`) disable mutable npm caches (`use-cache: 'false'`), run security and dependency gates before packaging, isolate VSIX creation (`contents: read`) from publication (`contents: write`), require `refs/heads/main` for live publishes, and create tags via the GitHub API using the verified provenance SHA.
 - **VSIX Cryptographic Verification**: Before any release is published, the pipeline cryptographically verifies the SHA-256 hash of the generated `.vsix` artifact against the source commit and checks that internal `extension/package.json` matches the exact source code version.
-- **VSIX Strict Asset Allowlist**: `npm run verify:vsix` (`scripts/verify-vsix.js`) enforces an explicit allowlist synced with `package.json` walkthrough assets, excludes `node_modules/`, hidden files, private fixtures, sourcemaps, and build artifacts, and permits only `assets/vscode_behave_formatter.py` and `assets/vendor/chart.umd.min.js`.
+- **VSIX Strict Asset Allowlist**: `npm run verify:vsix` (`scripts/verify-vsix.js`) enforces an explicit allowlist synced with `package.json` walkthrough assets, excludes `node_modules/`, hidden files, private fixtures, sourcemaps, and build artifacts, and permits only `assets/vscode_behave_formatter.py`, `assets/vscode_pytest_bdd_collector.py`, `assets/vscode_pytest_bdd_reporter.py`,
+  and `assets/vendor/chart.umd.min.js`.
 - **VSIX Secret & License Verification**: The verifier scans packaged text files for secret patterns without echoing raw values and checks that both `LICENSE` and `THIRD_PARTY_NOTICES.txt` are present and complete.
 
 ### Dependency Vulnerability & Vendored Asset Auditing
@@ -45,9 +46,11 @@ When executing Python Behave tests from the Test Explorer, Gherkin PowerTools mi
 Arguments are passed as discrete elements in an array, meaning no shell interpretation occurs. Git branch detection for historical metrics reads `.git/HEAD` directly from the filesystem without spawning shell subprocesses.
 
 ### Execution Data Privacy & Redaction Boundaries
-Execution logs, failure fingerprints, diagnostic reports, and Execution Inspector Markdown summaries (`Copy Summary`) apply automatic pattern-based redaction and escaping before sharing:
-- **Redacted Secret Patterns**: Multiline PEM private key blocks, credentialed URLs, `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, `Digest`, `Token`, `ApiKey`, or opaque values), `X-API-Key` / `X-Auth-Token` / `X-Access-Token` headers, `Cookie` / `Set-Cookie` headers, JWT tokens, well-known VCS/cloud/API token prefixes, secret key-value pairs, and local user home paths.
-- **Markdown & HTML Escaping**: Execution Inspector Markdown exports redact dynamic fields (`run.name`, workspace name, failure signatures, source frames, step text, and scenario names), escape Markdown/HTML metacharacters in prose, and use dynamic CommonMark backtick fences for inline code spans.
+Execution logs, failure fingerprints, diagnostic reports, Behave context snapshots, and Execution Inspector exports (`Copy Summary` Markdown, sanitized JSON, and sanitized CSV) apply automatic pattern-based and column-aware redaction and escaping before sharing:
+- **Redacted Secret Patterns**: Multiline and streamed PEM private key blocks, credentialed URLs, `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, `Digest`, `Token`, `ApiKey`, or opaque values), `X-API-Key` / `X-Auth-Token` / `X-Access-Token` headers, `Cookie` / `Set-Cookie` headers, JWT tokens, well-known VCS/cloud/API token prefixes,
+  secret key-value pairs (including connection strings and query parameters), sensitive `Examples:` table columns and Behave context keys, and local user home paths.
+- **Markdown & HTML Escaping**: Execution Inspector exports (Markdown, JSON, CSV) redact dynamic fields (`run.name`, workspace name, failure signatures, source frames, step text, runtime node IDs, and scenario names), omit raw stdout/stderr logs and launch arguments by default, escape Markdown/HTML metacharacters in prose,
+  and use dynamic CommonMark backtick fences for inline code spans.
 - **Best-Effort Pattern Limits**: Automated redaction is pattern-based and cannot reliably identify arbitrary custom domain secrets, unnamed opaque strings, or proprietary payloads.
   Raw in-memory execution outputs and stack traces stay local to the active VS Code session (bounded and never persisted to disk) so you can debug locally; always review exported summaries before posting to external channels.
 

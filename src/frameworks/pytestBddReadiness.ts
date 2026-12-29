@@ -497,6 +497,21 @@ export async function probePytestBddRuntimeReadiness(
     // 4. Resolve project-scoped config & selected Python interpreter
     const workspaceFolder = options.workspaceFolder ?? vscode.workspace.getWorkspaceFolder(targetUri);
     const effectiveConfig = options.effectiveConfig ?? options.configService?.getEffectivePytestConfig(targetUri);
+    if (!options.explicitInterpreter && effectiveConfig?.invalidPythonInterpreterReason) {
+        return Object.freeze({
+            framework: 'pytest-bdd',
+            status: 'invalid_interpreter',
+            ready: false,
+            reasonCode: 'invalid_interpreter',
+            spawnedProcess: false,
+            offline,
+            detectedVersions: Object.freeze({}),
+            installedPlugins: Object.freeze([]),
+            missingTools: Object.freeze(['python']),
+            message: redactCommandLogText(effectiveConfig.invalidPythonInterpreterReason),
+            guidance: `Select a valid Python 3.10–3.13 interpreter in VS Code or update "gherkinPowerTools.pytest.pythonInterpreter". ${buildPinnedMatrixHint(offline)}`
+        });
+    }
     const explicitExecutable = options.explicitInterpreter ?? effectiveConfig?.pythonInterpreter;
 
     let interpreter: PythonInterpreterResolution | undefined;

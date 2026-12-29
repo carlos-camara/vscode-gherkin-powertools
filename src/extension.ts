@@ -771,6 +771,7 @@ export async function activate(context: vscode.ExtensionContext, options: Activa
                             logger.error(`Error during post-trust legacy migration: ${err}`);
                         });
                         configService.invalidateCache();
+                        executionSidebar.refreshImmediate();
                         for (const doc of vscode.workspace.textDocuments) {
                             if (doc.languageId === 'feature' || doc.languageId === 'gherkin') {
                                 linter.immediateLint(doc);

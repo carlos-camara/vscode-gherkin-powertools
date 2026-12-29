@@ -93,12 +93,18 @@ export class SuppressionEngine {
     }
 
     private save() {
+        if (!isWorkspaceTrusted()) {
+            throw new WorkspaceTrustRequiredError('suppression');
+        }
         if (this.suppressionsFile) {
             fs.writeFileSync(this.suppressionsFile, JSON.stringify(this.suppressions, null, 2), 'utf8');
         }
     }
 
     public async saveAsync(): Promise<void> {
+        if (!isWorkspaceTrusted()) {
+            throw new WorkspaceTrustRequiredError('suppression');
+        }
         const payload = JSON.stringify(this.suppressions, null, 2);
         if (this.workspaceRootUri && this.workspaceRootUri.scheme !== 'file' && this.suppressionsFileUri) {
             await vscode.workspace.fs.writeFile(this.suppressionsFileUri, Buffer.from(payload, 'utf8'));

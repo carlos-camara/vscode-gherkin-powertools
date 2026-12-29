@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as url from 'url';
 import type { AntiPattern } from '../antiPatternEngine';
+import { redactCommandLogText } from '../utils/secretRedaction';
 
 export type CliFailLevel = 'error' | 'warning' | 'info' | 'hint' | 'none';
 export type CliOutputFormat = 'text' | 'json' | 'sarif' | 'markdown';
@@ -62,42 +63,28 @@ export function redactSensitiveCliText(value: string): string {
     if (!value) {
         return value;
     }
-    let result = value;
-
-    // PEM private key blocks
-    result = result.replace(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-        '[REDACTED_PRIVATE_KEY]'
-    );
-
-    // Credentialed URLs (e.g. https://user:pass@host)
-    result = result.replace(
-        /\b(https?|ftp|ssh|postgres|postgresql|mysql|mongodb|redis):\/\/([^/\s:@]+):([^/\s@]+)@/gi,
+    // Redact credentialed URLs (both user and pass) before shared redaction
+    let result = value.replace(
+        /\b([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^/\s:@]+:[^/\s@]+@/gi,
         '$1://[REDACTED]@'
     );
 
-    // Well-known secret token prefixes
-    result = result.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED]');
-    result = result.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]');
-    result = result.replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED]');
-    result = result.replace(/\bnpm_[A-Za-z0-9]{20,}\b/g, '[REDACTED]');
-    result = result.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]');
-    result = result.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]');
+    // Delegate secret/token/header/JWT/PEM/KV redaction to the shared redaction engine
+    result = redactCommandLogText(result)
+        .replace(/<redacted-private-key>/g, '[REDACTED_PRIVATE_KEY]')
+        .replace(/<redacted>/g, '[REDACTED]');
 
-    // Authorization header tokens
-    result = result.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, '$1 [REDACTED]');
-
-    // Key-value secret assignments (password=..., api_key: ..., token=...)
+    // Also redact explicit PAT keys (vsce_pat / ovsx_pat)
     result = result.replace(
-        /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|vsce[_-]?pat|ovsx[_-]?pat)\b(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)'"`]+)/gi,
-        '$1$2[REDACTED]'
+        /((?:^|[\s:'",;&?({\[])[A-Za-z0-9_.-]{0,32}(?:vsce[_-]?pat|ovsx[_-]?pat)["']?\s*[:=]\s*)('[^']*'|"[^"]*"|[^\s'";&)}\]]+)/gi,
+        '$1[REDACTED]'
     );
 
-    // Local user home paths (Windows and POSIX)
-    result = result.replace(/[A-Za-z]:\\Users\\[^\\\s"'<>|]+\\/gi, '[HOME]\\');
-    result = result.replace(/[A-Za-z]:\/Users\/[^/\s"'<>|]+\//gi, '[HOME]/');
-    result = result.replace(/\/Users\/[^/\s"'<>|]+\//g, '[HOME]/');
-    result = result.replace(/\/home\/[^/\s"'<>|]+\//g, '[HOME]/');
+    // Local user home paths (Windows and POSIX, with or without trailing separator)
+    result = result.replace(/[A-Za-z]:\\Users\\[^\\\s"'<>|;:]+(?=[\\\s"'<>|;:]|$)/gi, '[HOME]');
+    result = result.replace(/[A-Za-z]:\/Users\/[^/\s"'<>|;:]+(?=[/\s"'<>|;:]|$)/gi, '[HOME]');
+    result = result.replace(/\/Users\/[^/\s"'<>|;:]+(?=[/\s"'<>|;:]|$)/g, '[HOME]');
+    result = result.replace(/\/home\/[^/\s"'<>|;:]+(?=[/\s"'<>|;:]|$)/g, '[HOME]');
 
     return result;
 }
@@ -516,14 +503,15 @@ export function validateOutputFilePath(
 export function writeFileAtomically(
     targetPath: string,
     content: string,
-    fsImpl: CliFsLike = fs
+    fsImpl: CliFsLike = fs,
+    mode: number = 0o600
 ): void {
     const dir = path.dirname(targetPath);
     fsImpl.mkdirSync(dir, { recursive: true });
     const tempPath = path.join(dir, `.gherkin-pt-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
 
     try {
-        fsImpl.writeFileSync(tempPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        fsImpl.writeFileSync(tempPath, content, { encoding: 'utf8', flag: 'wx', mode });
         fsImpl.renameSync(tempPath, targetPath);
     } catch (err: unknown) {
         try {

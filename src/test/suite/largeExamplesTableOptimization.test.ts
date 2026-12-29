@@ -62,9 +62,9 @@ function buildLargeOutlineStore(rowCount: number, options?: { longCellChars?: nu
                 exampleGroupLine: blockIdx === 0 ? 8 : (12 + half),
                 exampleRowIndex: rowInBlock,
                 exampleLabel: `${tokenCell} | ${payloadCell.slice(0, 24)}`,
-                exampleColumns: ['token', 'payload'],
+                exampleColumns: ['record_id', 'payload'],
                 exampleValues: [tokenCell, payloadCell],
-                exampleRowValues: `token=${tokenCell} | payload=${payloadCell}`,
+                exampleRowValues: `record_id=${tokenCell} | payload=${payloadCell}`,
                 isOutlineExample: true,
                 line
             }

@@ -150,6 +150,10 @@ export function redactSensitiveFailureText(text: string): string {
             /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
             '<redacted-private-key>'
         );
+        result = result.replace(
+            /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g,
+            '<redacted-private-key>'
+        );
     }
     result = result
         // Local user home directories (Windows & POSIX)
@@ -157,7 +161,7 @@ export function redactSensitiveFailureText(text: string): string {
         .replace(/(?:\/Users\/|\/home\/)[^/\s"':;]+/gi, '<home>')
         // Embedded URL credentials (scheme://user:pass@host)
         .replace(
-            /\b(https?|wss?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
+            /\b([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^/\s:@]+:[^/\s@]+@/gi,
             '$1://<redacted>@'
         )
         // HTTP Authorization / Proxy-Authorization headers (colon or equals, optional JSON quotes)
@@ -183,14 +187,14 @@ export function redactSensitiveFailureText(text: string): string {
         .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<redacted-jwt>')
         // Common VCS / cloud / API secret token prefixes
         .replace(
-            /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g,
+            /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
             '<redacted-token>'
         );
     // Key-value secret assignments & API/auth headers (e.g. X-API-Key, db_password='...', password=...)
     // Guarded by separator check and bounded prefix length ({0,32}) to prevent quadratic backtracking on long payloads.
     if (result.includes(':') || result.includes('=')) {
         result = result.replace(
-            /(\b[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;}\])]+))/gi,
+            /((?:^|[\s:'",;&?({\[])[A-Za-z0-9_.-]{0,32}(?:x-api-key|x-auth-token|x-access-token|password|passwd|pwd|passphrase|secret|api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|vsce[_-]?pat|ovsx[_-]?pat|credential|token)["']?\s*[:=]\s*)(?:(['"])([^'"\r\n]*)\2|([^'"\s,;&}\])]+))/gi,
             (_m, prefix: string, quote: string | undefined) =>
                 quote ? `${prefix}${quote}<redacted>${quote}` : `${prefix}<redacted>`
         );
@@ -198,26 +202,17 @@ export function redactSensitiveFailureText(text: string): string {
     return result;
 }
 
-const SENSITIVE_EXAMPLE_COLUMN_RE =
-    /(?:password|passwd|passphrase|secret|api[\s_-]?key|access[\s_-]?key|auth[\s_-]?key|private[\s_-]?key|credential|authorization|cookie|bearer|jwt|vsce[\s_-]?pat|ovsx[\s_-]?pat|(?:^|[\s_.-])(?:pwd|pat)(?:$|[\s_.-])|(?:^|[\s_.-]|auth|access|refresh|session|csrf|xsrf|bearer|oauth|api|client|user|service|secret)[\s_-]?token(?:$|[\s_.-]))/i;
-const NON_SENSITIVE_TOKEN_METRIC_COLUMN_RE =
-    /(?:^(?:max|min|num|total|input|output|prompt|completion)[\s_-]?tokens?$|token[\s_-]?(?:count|limit|len|length|size|budget)$)/i;
+import {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+} from '../../utils/secretRedaction';
 
-/**
- * Returns `true` when a Gherkin `Examples:` header column name indicates a
- * credential, password, secret, or auth token so cell values can be redacted
- * even when the raw value itself has no recognizable token prefix.
- */
-export function isSensitiveExampleColumn(columnName: string | undefined): boolean {
-    if (!columnName) {
-        return false;
-    }
-    const normalized = columnName.trim();
-    if (!normalized || NON_SENSITIVE_TOKEN_METRIC_COLUMN_RE.test(normalized)) {
-        return false;
-    }
-    return SENSITIVE_EXAMPLE_COLUMN_RE.test(normalized);
-}
+export {
+    extractSensitiveExampleValues,
+    isSensitiveExampleColumn,
+    redactSensitiveExampleValuesInText
+};
 
 /**
  * Redacts an individual `Examples:` cell value based on both its column header
@@ -246,53 +241,6 @@ export function redactExampleRowValues(
         return [];
     }
     return values.map((val, idx) => redactExampleCellValue(columns?.[idx], String(val ?? '')));
-}
-
-/**
- * Collects unique non-empty cell values from sensitive `Examples:` columns
- * (such as `password`, `secret`, `token`, `api_key`), sorted longest-first
- * so compound secrets are redacted cleanly before shorter substrings.
- */
-export function extractSensitiveExampleValues(
-    columns: readonly string[] | undefined,
-    values: readonly string[] | undefined
-): string[] {
-    if (!Array.isArray(columns) || !Array.isArray(values)) {
-        return [];
-    }
-    const seen = new Set<string>();
-    const len = Math.min(columns.length, values.length);
-    for (let i = 0; i < len; i++) {
-        if (!isSensitiveExampleColumn(columns[i])) {
-            continue;
-        }
-        const rawVal = String(values[i] ?? '').trim();
-        if (rawVal) {
-            seen.add(rawVal);
-        }
-    }
-    return [...seen].sort((a, b) => b.length - a.length);
-}
-
-/**
- * Replaces any sensitive `Examples:` cell values embedded inside derived
- * identifiers or rendered step text (for example pytest-bdd `[user-pass]`
- * nodeids or substituted step lines) with `<redacted>`.
- */
-export function redactSensitiveExampleValuesInText(
-    text: string,
-    sensitiveValues: readonly string[]
-): string {
-    if (!text || sensitiveValues.length === 0) {
-        return text;
-    }
-    let result = text;
-    for (const secret of sensitiveValues) {
-        if (secret && result.includes(secret)) {
-            result = result.split(secret).join('<redacted>');
-        }
-    }
-    return result;
 }
 
 /**
@@ -556,9 +504,17 @@ export function buildFailureSignature(scenario: ScenarioExecution): FailureFinge
         : truncatedNorm;
 
     if (isAmbiguous) {
-        const scenarioLabel = scenario.exampleLabel
-            ? `${scenario.scenarioName} [${scenario.exampleLabel}]`
-            : scenario.scenarioName;
+        const scSensitive = extractSensitiveExampleValues(scenario.exampleColumns, scenario.exampleValues);
+        const safeScenarioName = redactSensitiveExampleValuesInText(
+            redactSensitiveFailureText(scenario.scenarioName),
+            scSensitive
+        );
+        const safeExLabel = scenario.exampleLabel
+            ? redactExampleLabel(scenario.exampleLabel, scenario.exampleColumns, scenario.exampleValues)
+            : undefined;
+        const scenarioLabel = safeExLabel
+            ? `${safeScenarioName} [${safeExLabel}]`
+            : safeScenarioName;
         signature = `${signature} — ${scenarioLabel}`.slice(0, 160);
     }
 
@@ -889,10 +845,18 @@ function buildScenarioOutlineResultsFromRows(
     const hasMultipleInvocationsPerRow = matchingRows.length > distinctSourceRowCount;
     const hasMultipleBindings = distinctBindings.size > 1;
 
+    const selectedSensitive = extractSensitiveExampleValues(selected.exampleColumns, selected.exampleValues);
+    const safeOutlineName = selected.scenarioName
+        ? redactSensitiveExampleValuesInText(redactSensitiveFailureText(selected.scenarioName), selectedSensitive)
+        : 'Unknown Scenario';
+    const safeFeatureName = selected.featureName
+        ? redactSensitiveExampleValuesInText(redactSensitiveFailureText(selected.featureName), selectedSensitive)
+        : 'Unknown Feature';
+
     return {
         outlineScenarioId: selected.scenarioId || selected.id,
-        outlineName: selected.scenarioName || 'Unknown Scenario',
-        featureName: selected.featureName || 'Unknown Feature',
+        outlineName: safeOutlineName,
+        featureName: safeFeatureName,
         featureUri: selected.featureUri,
         totalRows: matchingRows.length,
         ...(distinctSourceRowCount > 0 ? { distinctSourceRowCount } : {}),

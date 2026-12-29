@@ -1133,5 +1133,27 @@ suite('Unsafe HTML Rendering Prevention Test Suite', () => {
             assert.strictEqual(httpsResult, 'Docs', 'External https: URI must render as inert display label, not a source Markdown link');
             assert.ok(!httpsResult.includes(']('), 'External https: URI must not produce a Markdown link');
         });
+
+        test('buildSafeInlineCodeSpan and createUntrustedMarkdownString neutralize Markdown link and backtick injection', () => {
+            const { buildSafeInlineCodeSpan, createUntrustedMarkdownString } = require('../../webview/security');
+
+            const md = createUntrustedMarkdownString(true);
+            assert.strictEqual(md.isTrusted, false);
+            assert.strictEqual(md.supportHtml, false);
+            assert.strictEqual(md.supportThemeIcons, true);
+
+            // Backtick breakout attempt must be fenced by strictly longer backticks
+            const hostileId = 'foo` [Click](https://phish.example) ``bar';
+            const span = buildSafeInlineCodeSpan(hostileId);
+            assert.ok(span.startsWith('```') && span.endsWith('```'), `Expected triple-backtick fence, got: ${span}`);
+            assert.ok(span.includes(hostileId), 'Code span must preserve literal identifier content inside dynamic fence');
+
+            // Leading/trailing backtick gets space padding per CommonMark spec
+            const edgeSpan = buildSafeInlineCodeSpan('`leading`');
+            assert.strictEqual(edgeSpan, '`` `leading` ``');
+
+            // Underscores in identifiers remain untouched inside code spans
+            assert.strictEqual(buildSafeInlineCodeSpan('step_user_logs_in'), '`step_user_logs_in`');
+        });
     });
 });

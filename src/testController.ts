@@ -29,8 +29,10 @@ import {
     SourceLocationRef,
     extractPytestNodeIdDisplayMeta,
     isFailureStatus,
+    isSensitiveExampleColumn,
     stripAnsi
 } from './executionInspector/models';
+import { redactCommandLogText } from './utils/secretRedaction';
 import { captureExecutionFingerprint } from './executionInspector/fingerprint';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { getUriBaseName, isFeatureResourceUri } from './utils/sourceNavigation';
@@ -3345,7 +3347,10 @@ export class GherkinTestController {
                                         snapshotOutput += '\x1b[35mFINAL CONTEXT STATE (Context Snapshot)\x1b[0m\r\n';
                                         snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n';
                                         for (const key of keys) {
-                                            snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${snapshot[key]}\r\n`;
+                                            const safeVal = isSensitiveExampleColumn(key)
+                                                ? '<redacted>'
+                                                : redactCommandLogText(String(snapshot[key] ?? ''));
+                                            snapshotOutput += `\x1b[34m• context.${key}\x1b[0m = ${safeVal}\r\n`;
                                         }
                                         snapshotOutput += '\x1b[35m--------------------------------------------------\x1b[0m\r\n\r\n';
                                         run.appendOutput(snapshotOutput, undefined, snapshotTarget);

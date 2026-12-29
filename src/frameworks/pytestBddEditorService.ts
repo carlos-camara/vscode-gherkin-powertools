@@ -28,6 +28,11 @@ import {
 import { resolveWorkspaceRootForUri } from '../utils/workspaceScope';
 import { isWorkspaceTrusted, WorkspaceTrustRequiredError } from '../utils/workspaceTrust';
 import {
+    buildSafeInlineCodeSpan,
+    createUntrustedMarkdownString,
+    escapeMarkdownText
+} from '../webview/security';
+import {
     DetectionConfidence,
     FrameworkOperationResult,
     ProjectDetectionEvidence,
@@ -1922,12 +1927,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                                 : ' · unbound feature'
                             : '';
                         existing.item.detail = `⚠️ Ambiguous (${existing.defs.length} definitions) · (pytest-bdd · ${badge}) @${dec.type}${unboundSuffix}`;
-                        const ambMd = new vscode.MarkdownString();
+                        const ambMd = createUntrustedMarkdownString();
                         ambMd.appendMarkdown(
                             `> ⚠️ **Ambiguous pytest-bdd Step:** **${existing.defs.length}** definitions share this pattern at the same visibility tier.\n\n`
                         );
                         for (const d of existing.defs) {
-                            ambMd.appendMarkdown(`- \`${d.sourceRelativePath}:${d.compiled.decorator.decoratorRange.startLine + 1}\`\n`);
+                            ambMd.appendMarkdown(`- ${buildSafeInlineCodeSpan(`${d.sourceRelativePath}:${d.compiled.decorator.decoratorRange.startLine + 1}`)}\n`);
                             ambMd.appendCodeblock(formatPytestBddDecoratorPreview(d.compiled.decorator), 'python');
                         }
                         existing.item.documentation = ambMd;
@@ -1951,14 +1956,15 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 : '';
             item.detail = `(pytest-bdd · ${badge}) @${dec.type} — ${scopedDef.sourceRelativePath}${unboundSuffix}`;
 
-            const docMd = new vscode.MarkdownString();
+            const docMd = createUntrustedMarkdownString();
             docMd.appendCodeblock(formatPytestBddDecoratorPreview(dec), 'python');
             if (dec.documentation) {
-                docMd.appendMarkdown(`\n\n${dec.documentation}`);
+                docMd.appendMarkdown(`\n\n`);
+                docMd.appendCodeblock(dec.documentation, 'text');
             }
             if (dec.evaluationStatus === 'custom_parser' || dec.evaluationStatus === 'dynamic') {
                 docMd.appendMarkdown(
-                    `\n\n> ℹ️ This definition uses a **${badge}** parser/expression and cannot be statically verified.`
+                    `\n\n> ℹ️ This definition uses a **${escapeMarkdownText(badge)}** parser/expression and cannot be statically verified.`
                 );
             }
             item.documentation = docMd;
@@ -2005,10 +2011,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
         // Hover on Scenario / Scenario Outline header -> show pytest-bdd binding info
         if (lineCtx.isOnScenarioHeader) {
-            const md = new vscode.MarkdownString();
-            md.supportThemeIcons = true;
+            const md = createUntrustedMarkdownString(true);
             if (lineCtx.bindings.length > 0) {
-                md.appendMarkdown(`$(link) **pytest-bdd Bound Scenario** (\`${lineCtx.scenarioName}\`)\n\n`);
+                md.appendMarkdown(`$(link) **pytest-bdd Bound Scenario** (${buildSafeInlineCodeSpan(lineCtx.scenarioName)})\n\n`);
                 for (const b of lineCtx.bindings) {
                     const modUri =
                         snapshot.moduleUriByCanonicalUri.get(b.moduleCanonicalUri) ??
@@ -2016,17 +2021,17 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     const line1 = b.navigationRange.startLine + 1;
                     const link = SourceLocationPresenter.formatMarkdownLink(modUri, line1);
                     const label = b.functionName
-                        ? `\`@scenario\` **${b.functionName}**`
+                        ? `\`@scenario\` **${buildSafeInlineCodeSpan(b.functionName)}**`
                         : `\`scenarios()\` bulk binding`;
                     md.appendMarkdown(`- ${label} — ${link}\n`);
                 }
             } else if (lineCtx.bindingState === 'dynamic_possible') {
                 md.appendMarkdown(
-                    `$(info) **pytest-bdd Binding Uncertain:** Scenario \`${lineCtx.scenarioName}\` has no static \`@scenario\` / \`scenarios()\` binding, but dynamic binding declarations exist in this project (requires trusted pytest collection).`
+                    `$(info) **pytest-bdd Binding Uncertain:** Scenario ${buildSafeInlineCodeSpan(lineCtx.scenarioName)} has no static \`@scenario\` / \`scenarios()\` binding, but dynamic binding declarations exist in this project (requires trusted pytest collection).`
                 );
             } else {
                 md.appendMarkdown(
-                    `$(warning) **pytest-bdd Unbound Scenario:** \`${lineCtx.scenarioName}\` is not statically bound by any \`@scenario(...)\` decorator or \`scenarios(...)\` call in this project.`
+                    `$(warning) **pytest-bdd Unbound Scenario:** ${buildSafeInlineCodeSpan(lineCtx.scenarioName)} is not statically bound by any \`@scenario(...)\` decorator or \`scenarios(...)\` call in this project.`
                 );
             }
             return new vscode.Hover(md, document.lineAt(position.line).range);
@@ -2057,15 +2062,14 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
 
         if (lineCtx.scopes.length === 0) {
-            const md = new vscode.MarkdownString();
-            md.supportThemeIcons = true;
+            const md = createUntrustedMarkdownString(true);
             if (lineCtx.bindingState === 'dynamic_possible') {
                 md.appendMarkdown(
-                    `$(info) **pytest-bdd Step Uncertain (Dynamic Binding):** Feature \`${lineCtx.featureRelativePath}\` has no static binding, and dynamic \`@scenario\` / \`scenarios()\` declarations exist in this project.`
+                    `$(info) **pytest-bdd Step Uncertain (Dynamic Binding):** Feature ${buildSafeInlineCodeSpan(lineCtx.featureRelativePath)} has no static binding, and dynamic \`@scenario\` / \`scenarios()\` declarations exist in this project.`
                 );
             } else {
                 md.appendMarkdown(
-                    `$(info) **pytest-bdd Unbound Feature:** Feature \`${lineCtx.featureRelativePath}\` is not bound to any Python test module, so step visibility scope cannot be resolved statically.`
+                    `$(info) **pytest-bdd Unbound Feature:** Feature ${buildSafeInlineCodeSpan(lineCtx.featureRelativePath)} is not bound to any Python test module, so step visibility scope cannot be resolved statically.`
                 );
             }
             return new vscode.Hover(md, stepRange);
@@ -2092,14 +2096,13 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return undefined;
         }
 
-        const md = new vscode.MarkdownString();
-        md.supportThemeIcons = true;
+        const md = createUntrustedMarkdownString(true);
 
         if (isUncertain) {
             const reasons = Array.from(new Set(resolutions.flatMap(r => r.reasons)));
-            md.appendMarkdown(`$(info) **pytest-bdd Step Match Uncertain:** \`${stepText}\`\n\n`);
+            md.appendMarkdown(`$(info) **pytest-bdd Step Match Uncertain:** ${buildSafeInlineCodeSpan(stepText)}\n\n`);
             for (const reason of reasons.slice(0, 5)) {
-                md.appendMarkdown(`- ${reason}\n`);
+                md.appendMarkdown(`- ${escapeMarkdownText(reason)}\n`);
             }
             return new vscode.Hover(md, stepRange);
         }
@@ -2144,22 +2147,22 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                             : 'symbol-function';
 
             md.appendMarkdown(
-                `$(${icon}) **${dec.functionName || 'step_impl'}** &nbsp;•&nbsp; $(file) ${link} &nbsp;•&nbsp; $(gear) \`pytest-bdd · ${dec.parserKind}\` (${m.definition.origin})\n\n`
+                `$(${icon}) **${buildSafeInlineCodeSpan(dec.functionName || 'step_impl')}** &nbsp;•&nbsp; $(file) ${link} &nbsp;•&nbsp; $(gear) ${buildSafeInlineCodeSpan(`pytest-bdd · ${dec.parserKind}`)} (${escapeMarkdownText(m.definition.origin)})\n\n`
             );
             md.appendCodeblock(formatPytestBddDecoratorPreview(dec), 'python');
 
             if (dec.targetFixture) {
-                md.appendMarkdown(`\n$(plug) **Provides fixture:** \`${dec.targetFixture}\`\n`);
+                md.appendMarkdown(`\n$(plug) **Provides fixture:** ${buildSafeInlineCodeSpan(dec.targetFixture)}\n`);
             }
             if (m.hasOpaqueExtraTypes) {
                 md.appendMarkdown(
-                    `\n> ℹ️ **Unverified \`extra_types\`:** \`${m.definition.compiled.opaqueExtraTypes.join('`, `')}\` matched permissively.\n`
+                    `\n> ℹ️ **Unverified \`extra_types\`:** ${m.definition.compiled.opaqueExtraTypes.map(t => buildSafeInlineCodeSpan(t)).join(', ')} matched permissively.\n`
                 );
             }
             const invalidConvs = m.converterChecks.filter(c => c.status === 'invalid_value');
             if (invalidConvs.length > 0) {
                 for (const ic of invalidConvs) {
-                    md.appendMarkdown(`\n> ⚠️ **Converter mismatch:** ${ic.message}\n`);
+                    md.appendMarkdown(`\n> ⚠️ **Converter mismatch:** ${escapeMarkdownText(ic.message)}\n`);
                 }
             }
             if (dec.documentation) {
@@ -2172,7 +2175,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             md.appendMarkdown(`\n\n---\n\n_Shadows ${shadowedMatches.length} ancestor definition(s):_ `);
             md.appendMarkdown(
                 shadowedMatches
-                    .map(s => `\`${s.definition.sourceRelativePath}:${s.definition.compiled.decorator.decoratorRange.startLine + 1}\``)
+                    .map(s => buildSafeInlineCodeSpan(`${s.definition.sourceRelativePath}:${s.definition.compiled.decorator.decoratorRange.startLine + 1}`))
                     .join(', ')
             );
         }
@@ -2267,25 +2270,24 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         classification: PytestBddParameterClassification,
         snapshot: PytestBddProjectIntelligenceSnapshot
     ): vscode.MarkdownString {
-        const md = new vscode.MarkdownString();
-        md.supportThemeIcons = true;
+        const md = createUntrustedMarkdownString(true);
 
         if (classification.role === 'parser_argument') {
-            const kinds = classification.parserKinds.map(k => `\`pytest-bdd · ${k}\``).join(', ');
-            md.appendMarkdown(`$(symbol-parameter) **Parser Argument** \`${classification.paramName}\` &nbsp;•&nbsp; ${kinds}\n\n`);
+            const kinds = classification.parserKinds.map(k => buildSafeInlineCodeSpan(`pytest-bdd · ${k}`)).join(', ');
+            md.appendMarkdown(`$(symbol-parameter) **Parser Argument** ${buildSafeInlineCodeSpan(classification.paramName)} &nbsp;•&nbsp; ${kinds}\n\n`);
             if (classification.converter) {
                 md.appendMarkdown(
-                    `$(symbol-operator) **Converter:** \`${classification.converter.expression || classification.converter.kind}\` (${classification.converter.kind})\n\n`
+                    `$(symbol-operator) **Converter:** ${buildSafeInlineCodeSpan(classification.converter.expression || classification.converter.kind)} (${escapeMarkdownText(classification.converter.kind)})\n\n`
                 );
             }
             if (classification.stepPatterns.length > 0) {
-                md.appendMarkdown(`Extracted from step pattern: \`${classification.stepPatterns[0]}\``);
+                md.appendMarkdown(`Extracted from step pattern: ${buildSafeInlineCodeSpan(classification.stepPatterns[0])}`);
             }
             return md;
         }
 
         if (classification.role === 'gherkin_special') {
-            md.appendMarkdown(`$(table) **Gherkin Special Fixture** \`${classification.paramName}\`\n\n${classification.description}`);
+            md.appendMarkdown(`$(table) **Gherkin Special Fixture** ${buildSafeInlineCodeSpan(classification.paramName)}\n\n${escapeMarkdownText(classification.description)}`);
             return md;
         }
 
@@ -2300,7 +2302,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             } else if (p.origin === 'builtin') {
                 badges.push('`built-in`');
             } else {
-                badges.push(`scope: \`${meta?.scope ?? p.scope ?? 'function'}\``);
+                badges.push(`scope: ${buildSafeInlineCodeSpan(meta?.scope ?? p.scope ?? 'function')}`);
                 if (meta?.autouse || p.autouse) {
                     badges.push('`autouse`');
                 }
@@ -2311,7 +2313,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     badges.push('`parametrized`');
                 }
                 if (meta?.aliasName) {
-                    badges.push(`alias for \`${meta.functionName}\``);
+                    badges.push(`alias for ${buildSafeInlineCodeSpan(meta.functionName)}`);
                 }
             }
 
@@ -2330,28 +2332,28 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             }
 
             md.appendMarkdown(
-                `$(plug) **pytest Fixture** \`${p.name}\`${locationPart} &nbsp;•&nbsp; ${badges.join(' · ')}\n\n`
+                `$(plug) **pytest Fixture** ${buildSafeInlineCodeSpan(p.name)}${locationPart} &nbsp;•&nbsp; ${badges.join(' · ')}\n\n`
             );
 
             if (tf) {
                 md.appendMarkdown(
-                    `Produced by \`@${tf.stepType}\` step \`${tf.stepPattern}\` (\`${tf.functionName || 'step_impl'}\`).\n\n`
+                    `Produced by ${buildSafeInlineCodeSpan(`@${tf.stepType}`)} step ${buildSafeInlineCodeSpan(tf.stepPattern)} (${buildSafeInlineCodeSpan(tf.functionName || 'step_impl')}).\n\n`
                 );
             }
             if (classification.dependencies.length > 0) {
                 md.appendMarkdown(
-                    `**Depends on:** ${classification.dependencies.map(d => `\`${d}\``).join(', ')}\n\n`
+                    `**Depends on:** ${classification.dependencies.map(d => buildSafeInlineCodeSpan(d)).join(', ')}\n\n`
                 );
             }
             if (classification.scopeMismatchWarning) {
-                md.appendMarkdown(`> ⚠️ ${classification.scopeMismatchWarning}\n\n`);
+                md.appendMarkdown(`> ⚠️ ${escapeMarkdownText(classification.scopeMismatchWarning)}\n\n`);
             }
             if (classification.shadowedDefinitions.length > 0) {
                 const shadowedText = classification.shadowedDefinitions
                     .map(s =>
                         s.sourceRelativePath
-                            ? `\`${s.sourceRelativePath}:${(s.functionRange?.startLine ?? 0) + 1}\``
-                            : `\`${s.origin}\``
+                            ? buildSafeInlineCodeSpan(`${s.sourceRelativePath}:${(s.functionRange?.startLine ?? 0) + 1}`)
+                            : buildSafeInlineCodeSpan(s.origin)
                     )
                     .join(', ');
                 md.appendMarkdown(`_Shadows:_ ${shadowedText}\n\n`);
@@ -2363,16 +2365,16 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
 
         if (classification.status === 'unknown_plugin_fixture') {
-            md.appendMarkdown(`$(info) **Uncertain Plugin Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+            md.appendMarkdown(`$(info) **Uncertain Plugin Fixture** ${buildSafeInlineCodeSpan(classification.paramName)}\n\n${escapeMarkdownText(classification.reason)}`);
             return md;
         }
 
         if (classification.status === 'uncertain') {
-            md.appendMarkdown(`$(info) **Uncertain Parameter / Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+            md.appendMarkdown(`$(info) **Uncertain Parameter / Fixture** ${buildSafeInlineCodeSpan(classification.paramName)}\n\n${escapeMarkdownText(classification.reason)}`);
             return md;
         }
 
-        md.appendMarkdown(`$(warning) **Unresolved Fixture** \`${classification.paramName}\`\n\n${classification.reason}`);
+        md.appendMarkdown(`$(warning) **Unresolved Fixture** ${buildSafeInlineCodeSpan(classification.paramName)}\n\n${escapeMarkdownText(classification.reason)}`);
         return md;
     }
 
@@ -2412,38 +2414,36 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
 
         if (inspection.kind === 'target_fixture_declaration') {
             const p = inspection.producer;
-            const md = new vscode.MarkdownString();
-            md.supportThemeIcons = true;
+            const md = createUntrustedMarkdownString(true);
             md.appendMarkdown(
-                `$(plug) **pytest-bdd \`target_fixture\` Producer** \`${p.name}\` &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
+                `$(plug) **pytest-bdd \`target_fixture\` Producer** ${buildSafeInlineCodeSpan(p.name)} &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
             );
-            md.appendMarkdown(`Injected after \`@${p.stepType}\` step \`${p.stepPattern}\`.\n\n`);
+            md.appendMarkdown(`Injected after ${buildSafeInlineCodeSpan(`@${p.stepType}`)} step ${buildSafeInlineCodeSpan(p.stepPattern)}.\n\n`);
             if (inspection.shadowedDefinitions.length > 0) {
                 md.appendMarkdown(
-                    `_Overrides:_ ${inspection.shadowedDefinitions.map(s => `\`${s.sourceRelativePath ?? s.origin}\``).join(', ')}`
+                    `_Overrides:_ ${inspection.shadowedDefinitions.map(s => buildSafeInlineCodeSpan(s.sourceRelativePath ?? s.origin)).join(', ')}`
                 );
             }
             return new vscode.Hover(md, spanToVsCodeRange(p.targetFixtureSpan ?? p.decoratorRange));
         }
 
         const fx = inspection.fixture;
-        const badges = [`scope: \`${fx.scope}\``];
+        const badges = [`scope: ${buildSafeInlineCodeSpan(fx.scope)}`];
         if (fx.autouse) badges.push('`autouse`');
         if (fx.isYieldFixture) badges.push('`yield`');
         if (fx.isParametrized) badges.push('`parametrized`');
-        if (fx.aliasName) badges.push(`alias for \`${fx.functionName}\``);
+        if (fx.aliasName) badges.push(`alias for ${buildSafeInlineCodeSpan(fx.functionName)}`);
 
-        const md = new vscode.MarkdownString();
-        md.supportThemeIcons = true;
+        const md = createUntrustedMarkdownString(true);
         md.appendMarkdown(
-            `$(plug) **pytest Fixture Declaration** \`${fx.name}\` &nbsp;•&nbsp; ${badges.join(' · ')} &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
+            `$(plug) **pytest Fixture Declaration** ${buildSafeInlineCodeSpan(fx.name)} &nbsp;•&nbsp; ${badges.join(' · ')} &nbsp;•&nbsp; **${inspection.consumerCount}** static consumer(s)\n\n`
         );
         if (fx.dependencies.length > 0) {
-            md.appendMarkdown(`**Depends on:** ${fx.dependencies.map(d => `\`${d}\``).join(', ')}\n\n`);
+            md.appendMarkdown(`**Depends on:** ${fx.dependencies.map(d => buildSafeInlineCodeSpan(d)).join(', ')}\n\n`);
         }
         if (inspection.shadowedDefinitions.length > 0) {
             md.appendMarkdown(
-                `_Shadows:_ ${inspection.shadowedDefinitions.map(s => `\`${s.sourceRelativePath ?? s.origin}\``).join(', ')}\n\n`
+                `_Shadows:_ ${inspection.shadowedDefinitions.map(s => buildSafeInlineCodeSpan(s.sourceRelativePath ?? s.origin)).join(', ')}\n\n`
             );
         }
         if (fx.hasDynamicInjection) {

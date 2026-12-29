@@ -12,6 +12,7 @@ import {
 import { escapeRegexLiteral } from './stepMatcher';
 import { dialectService } from './dialect';
 import { compileSafeRegex, safeRegexExec } from './utils/safeRegex';
+import { buildSafeInlineCodeSpan, createUntrustedMarkdownString } from './webview/security';
 
 export interface ComputedInlayHint {
     line: number;
@@ -191,7 +192,7 @@ export function computeStepInlayHints(
         }
 
         const label = span.typeHint ? `${span.name} (${span.typeHint}):` : `${span.name}:`;
-        const tooltip = `Python parameter \`${span.name}\`${span.typeHint ? ` (type specifier \`${span.typeHint}\`)` : ''} from \`${stepDef.functionName || 'step_impl'}\``;
+        const tooltip = `Python parameter ${buildSafeInlineCodeSpan(span.name)}${span.typeHint ? ` (type specifier ${buildSafeInlineCodeSpan(span.typeHint)})` : ''} from ${buildSafeInlineCodeSpan(stepDef.functionName || 'step_impl')}`;
 
         // Guard against out-of-bounds line offsets
         const charPos = stepTextStartCol + span.startOffset;
@@ -269,7 +270,9 @@ export class GherkinInlayHintsProvider implements vscode.InlayHintsProvider {
                     vscode.InlayHintKind.Parameter
                 );
                 hint.paddingRight = true;
-                hint.tooltip = new vscode.MarkdownString(c.tooltip);
+                const tooltipMd = createUntrustedMarkdownString();
+                tooltipMd.appendMarkdown(c.tooltip);
+                hint.tooltip = tooltipMd;
                 hints.push(hint);
             }
         }

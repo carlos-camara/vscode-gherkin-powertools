@@ -579,4 +579,32 @@ suite('Workspace Trust Enforcement Audit Suite', () => {
             msgEmitter.dispose();
         }
     });
+
+    test('Manage Workspace Trust command IDs and SuppressionEngine.saveAsync enforce trust strictly', async () => {
+        stubWorkspaceTrust(sandbox, false);
+
+        // 1. Both Execution Sidebar and Inspector host command allowlist use VS Code's real `workbench.trust.manage` command
+        const { CurrentExecutionTreeProvider } = await import('../../executionInspector/sidebarProvider');
+        const { ALLOWED_INSPECTOR_HOST_COMMANDS } = await import('../../executionInspector/webview/messageValidation');
+        assert.strictEqual(ALLOWED_INSPECTOR_HOST_COMMANDS.openManageTrust, 'workbench.trust.manage');
+
+        const store = new ExecutionResultStore();
+        const sidebarProvider = new CurrentExecutionTreeProvider(store);
+        try {
+            const items = sidebarProvider.getChildren();
+            assert.strictEqual(items.length, 1);
+            assert.strictEqual(items[0].command?.command, 'workbench.trust.manage');
+        } finally {
+            sidebarProvider.dispose();
+            store.dispose();
+        }
+
+        // 2. Direct programmatic SuppressionEngine.saveAsync() must refuse writing in Restricted Mode
+        const suppressionEngine = new SuppressionEngine(tempDir);
+        await assert.rejects(
+            () => suppressionEngine.saveAsync(),
+            (err: unknown) => err instanceof WorkspaceTrustRequiredError
+        );
+        assert.strictEqual(fs.existsSync(path.join(tempDir, '.gherkin-pt-suppressions.json')), false);
+    });
 });

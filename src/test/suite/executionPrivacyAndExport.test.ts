@@ -369,4 +369,134 @@ suite('Execution Privacy Redaction & Markdown Export Hardening Test Suite', () =
             });
         }
     });
+
+    test('Streaming PEM redactor, delimiter-aware KV redaction, Behave error redaction, and Inspector snapshot redaction protect secrets', async () => {
+        const { createLineStreamSecretRedactor, redactCommandLogText } = await import('../../utils/secretRedaction');
+        const { BehaveEventNormalizer } = await import('../../executionInspector/behaveAdapter');
+        const { buildInspectorSnapshot } = await import('../../executionInspector/webview/viewModels');
+        const { BEHAVE_CAPABILITIES } = await import('../../executionInspector/behaveAdapter');
+
+        // 1. Stateful line-stream PEM redaction collapses multiline private keys across separate lines
+        const streamRedactor = createLineStreamSecretRedactor();
+        const pemLines = [
+            'Starting test output\n',
+            '-----BEGIN RSA PRIVATE KEY-----\n',
+            'MIIEowIBAAKCAQEAtokenSecretBodyLine1111111111\n',
+            'MIIEowIBAAKCAQEAtokenSecretBodyLine2222222222\n',
+            '-----END RSA PRIVATE KEY-----\n',
+            'Finished cleanly\n'
+        ];
+        const streamed = pemLines.map(l => streamRedactor.redactLine(l)).join('');
+        assert.ok(streamed.includes('<redacted-private-key>'), 'Streamed PEM block must emit redaction placeholder');
+        assert.ok(!streamed.includes('tokenSecretBodyLine1111111111'), 'Streamed PEM body line 1 must not leak');
+        assert.ok(!streamed.includes('tokenSecretBodyLine2222222222'), 'Streamed PEM body line 2 must not leak');
+        assert.ok(streamed.includes('Finished cleanly'), 'Lines after PEM end must continue normally');
+
+        // 2. Truncated PEM blocks & ODBC/URL query delimiters are redacted
+        const truncatedPem = redactCommandLogText('-----BEGIN PRIVATE KEY-----\nMIITruncatedBody99999');
+        assert.ok(!truncatedPem.includes('MIITruncatedBody99999'));
+        assert.ok(truncatedPem.includes('<redacted-private-key>'));
+
+        const connStr = redactCommandLogText('Server=db;User Id=sa;Password=OdbcSecret99!;Encrypt=true');
+        assert.ok(!connStr.includes('OdbcSecret99!'), 'Semicolon-delimited ODBC password must be redacted');
+
+        const queryStr = redactCommandLogText('https://api.example.com/v1?api_key=QueryKey777&token=QueryTok888');
+        assert.ok(!queryStr.includes('QueryKey777'), 'Query-string api_key must be redacted');
+        assert.ok(!queryStr.includes('QueryTok888'), 'Query-string token must be redacted');
+
+        // 3. BehaveEventNormalizer redacts secrets in error message, stack trace, and structured expected/actual diff
+        const norm = new BehaveEventNormalizer('behave-red-1', vscode.Uri.file('/workspace'));
+        const resolveSc = () => ({
+            id: 'sc-behave-1',
+            scenarioId: 'sc-behave-1',
+            featureId: 'feat-behave-1',
+            featureName: 'Auth',
+            featureUri: vscode.Uri.file('/workspace/a.feature').toString(),
+            scenarioName: 'Login',
+            scenarioLine: 2,
+            isOutlineExample: false
+        });
+        norm.normalize({ event: 'feature', data: { name: 'Auth', filename: '/workspace/a.feature', line: 1 } }, resolveSc);
+        norm.normalize({ event: 'scenario', data: { name: 'Login', filename: '/workspace/a.feature', line: 2 } }, resolveSc);
+        const stepEvents = norm.normalize({
+            event: 'step',
+            data: {
+                keyword: 'Then',
+                name: 'token matches',
+                line: 3,
+                status: 'failed',
+                duration: 0.01,
+                error_message: 'AssertionError: assert "token=ActualSecret111" == "token=ExpectedSecret222"',
+                stack_trace: 'Traceback (most recent call last):\n  File "steps.py", line 10\nAssertionError: Authorization: Bearer StackBearerSecret333'
+            }
+        }, resolveSc);
+        const stepErr = stepEvents.find(e => e.type === 'step_finished')?.error;
+        assert.ok(stepErr, 'Behave step failure must produce ExecutionError');
+        assert.ok(!stepErr!.message.includes('ActualSecret111') && !stepErr!.message.includes('ExpectedSecret222'));
+        assert.ok(!String(stepErr!.stackTrace ?? '').includes('StackBearerSecret333'));
+        assert.ok(!String(stepErr!.expected ?? '').includes('ExpectedSecret222'));
+        assert.ok(!String(stepErr!.actual ?? '').includes('ActualSecret111'));
+
+        // 4. buildInspectorSnapshot redacts err.expected/actual, runtimeNodeId, and sensitive Examples values inside Behave step text
+        const store = new ExecutionResultStore();
+        try {
+            store.applyEvent({
+                type: 'run_started',
+                runId: 'snap-sec-1',
+                name: 'Run password=RunNameSecret1',
+                framework: 'Behave',
+                mode: 'run',
+                workspaceId: 'file:///workspace',
+                workspaceName: 'ws token=WsSecret2',
+                totalSelected: 1,
+                capabilities: BEHAVE_CAPABILITIES,
+                timestamp: 1000
+            });
+            store.applyEvent({
+                type: 'scenario_started',
+                runId: 'snap-sec-1',
+                scenarioId: 'sc-sec-1',
+                featureName: 'Auth',
+                scenarioName: 'Login with SuperPlainPass99',
+                runtimeNodeId: 'tests/test_auth.py::test_login[alice-SuperPlainPass99]',
+                exampleColumns: ['user', 'password'],
+                exampleValues: ['alice', 'SuperPlainPass99'],
+                timestamp: 1010
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId: 'snap-sec-1',
+                scenarioId: 'sc-sec-1',
+                stepId: 'st-sec-1',
+                keyword: 'When',
+                text: 'user enters "SuperPlainPass99"',
+                status: 'failed',
+                durationMs: 5,
+                error: {
+                    message: 'Assertion failed',
+                    expected: 'SuperPlainPass99',
+                    actual: 'password=RawActual888'
+                },
+                endTime: 1015
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId: 'snap-sec-1',
+                scenarioId: 'sc-sec-1',
+                status: 'failed',
+                endTime: 1020
+            });
+            store.applyEvent({ type: 'run_finished', runId: 'snap-sec-1', status: 'failed', timestamp: 1030 });
+            store.selectRun('snap-sec-1');
+
+            const snap = buildInspectorSnapshot(store, undefined, true);
+            const serialized = JSON.stringify(snap);
+            assert.ok(!serialized.includes('RunNameSecret1'), 'Run name secret must not leak into webview snapshot');
+            assert.ok(!serialized.includes('WsSecret2'), 'Workspace name secret must not leak into webview snapshot');
+            assert.ok(!serialized.includes('SuperPlainPass99'), 'Sensitive Examples password must not leak via step text, scenario name, runtimeNodeId, or expected diff');
+            assert.ok(!serialized.includes('RawActual888'), 'Assertion actual diff secret must not leak into webview snapshot');
+        } finally {
+            store.dispose();
+        }
+    });
 });

@@ -370,12 +370,53 @@ export function formatAntiPatternsAsSarif(
  * and redacts sensitive tokens so arbitrary text safely renders inside a single Markdown table cell.
  */
 export function escapeMarkdownTableCell(value: string): string {
-    return sanitizeCliText(value, false)
+    const sanitized = sanitizeCliText(value, false);
+    const PH_REDACTED = '\u0001REDACTED\u0002';
+    const PH_PRIVKEY = '\u0001REDACTED_PRIVATE_KEY\u0002';
+    const PH_HOME = '\u0001HOME\u0002';
+
+    return sanitized
+        .replace(/\[REDACTED_PRIVATE_KEY\](?![(\[])/g, PH_PRIVKEY)
+        .replace(/\[REDACTED\](?![(\[])/g, PH_REDACTED)
+        .replace(/\[HOME\](?![(\[])/g, PH_HOME)
         .replace(/\\/g, '\\\\')
         .replace(/\|/g, '\\|')
         .replace(/`/g, '\\`')
+        .replace(/\[/g, '\\[')
+        .replace(/\]/g, '\\]')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(new RegExp(PH_PRIVKEY, 'g'), '[REDACTED_PRIVATE_KEY]')
+        .replace(new RegExp(PH_REDACTED, 'g'), '[REDACTED]')
+        .replace(new RegExp(PH_HOME, 'g'), '[HOME]');
+}
+
+/**
+ * Wraps sanitized text in a CommonMark inline code span with a backtick fence
+ * strictly longer than any internal backtick run, preventing code-span breakout
+ * inside Markdown table cells (also escaping pipes and angle brackets).
+ */
+export function formatSafeMarkdownTableCodeCell(value: string): string {
+    const clean = sanitizeCliText(value, false)
+        .replace(/\|/g, '\\|')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
+    const runs = clean.match(/`+/g);
+    let maxRun = 0;
+    if (runs) {
+        for (const run of runs) {
+            if (run.length > maxRun) {
+                maxRun = run.length;
+            }
+        }
+    }
+    const fence = '`'.repeat(maxRun + 1);
+    const needsPad =
+        clean.length === 0 ||
+        clean.startsWith('`') ||
+        clean.endsWith('`') ||
+        (clean.startsWith(' ') && clean.endsWith(' ') && clean.trim().length > 0);
+    return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`;
 }
 
 /**
@@ -419,18 +460,18 @@ export function formatAntiPatternsAsMarkdown(
     lines.push('| :--- | :--- | :--- | :--- | :--- |');
 
     for (const ap of antiPatterns) {
-        const sev = escapeMarkdownTableCell(ap.severity.toUpperCase());
-        const ruleId = escapeMarkdownTableCell(ap.id);
+        const sev = formatSafeMarkdownTableCodeCell(ap.severity.toUpperCase());
+        const ruleId = formatSafeMarkdownTableCodeCell(ap.id);
         const category = escapeMarkdownTableCell(ap.category);
         if (ap.affectedItems && ap.affectedItems.length > 0) {
             for (const item of ap.affectedItems.slice(0, 20)) {
-                const loc = escapeMarkdownTableCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${toPositiveSarifLine(item.line)}`);
+                const loc = formatSafeMarkdownTableCodeCell(`${toRelativeArtifactUri(item.uri, workspaceRoot)}:${toPositiveSarifLine(item.line)}`);
                 const detail = escapeMarkdownTableCell(item.description || item.label || ap.explanation);
-                lines.push(`| \`${sev}\` | \`${ruleId}\` | ${category} | ${detail} | \`${loc}\` |`);
+                lines.push(`| ${sev} | ${ruleId} | ${category} | ${detail} | ${loc} |`);
             }
         } else {
             const detail = escapeMarkdownTableCell(ap.explanation);
-            lines.push(`| \`${sev}\` | \`${ruleId}\` | ${category} | ${detail} | Workspace |`);
+            lines.push(`| ${sev} | ${ruleId} | ${category} | ${detail} | Workspace |`);
         }
     }
 

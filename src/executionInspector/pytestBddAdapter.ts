@@ -22,6 +22,7 @@ import {
     validateWorkspaceScopedFilePath
 } from '../pythonRuntime';
 import { ResourceIdentity } from '../utils/resourceIdentity';
+import { createLineStreamSecretRedactor } from '../utils/secretRedaction';
 import { isVirtualWorkspaceUri } from '../utils/remoteEnvironment';
 import { isWorkspaceTrusted } from '../utils/workspaceTrust';
 import {
@@ -780,8 +781,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter {
             context.onOutput(chunk);
             reportActiveOverhead();
         };
+        const outputLineRedactor = createLineStreamSecretRedactor();
         const enqueueOutputLine = (rawLine: string) => {
-            const safeLine = redactCommandLogText(rawLine).replace(/(?<!\r)\n/g, '\r\n');
+            const safeLine = outputLineRedactor.redactLine(rawLine).replace(/(?<!\r)\n/g, '\r\n');
             if (!safeLine) {
                 return;
             }
