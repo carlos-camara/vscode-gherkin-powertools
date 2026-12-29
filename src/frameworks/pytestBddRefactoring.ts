@@ -17,6 +17,8 @@ import {
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import {
     PytestBddBindingGraph,
+    PytestBddFeatureBindingState,
+    PytestBddResolvedScenarioBinding,
     getFeatureBindingState,
     getScenarioBindings
 } from './pytestBddBindings';
@@ -1306,8 +1308,9 @@ export interface PureResolvedStepTextSpan {
 }
 
 function detectGherkinDialectFromSource(featureSource: string): Dialect {
-    const lines = featureSource.split(/\r?\n/);
-    for (let i = 0; i < Math.min(lines.length, 20); i++) {
+    const normalizedSource = featureSource.charCodeAt(0) === 0xFEFF ? featureSource.slice(1) : featureSource;
+    const lines = normalizedSource.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
         const trimmed = lines[i].trim();
         if (!trimmed) {
             continue;
@@ -1614,6 +1617,8 @@ interface FeatureStepEntry {
     readonly effectiveKeyword: 'given' | 'when' | 'then';
     readonly scenarioName?: string;
     readonly scenarioOrdinal?: number;
+    readonly ruleName?: string;
+    readonly ruleOrdinal?: number;
     readonly isBackground: boolean;
 }
 
@@ -1625,7 +1630,7 @@ function collectFeatureSteps(docAst: GherkinDocument): FeatureStepEntry[] {
 
     const pushSteps = (
         rawSteps: readonly Step[] | undefined,
-        meta: { scenarioName?: string; scenarioOrdinal?: number; isBackground: boolean }
+        meta: { scenarioName?: string; scenarioOrdinal?: number; ruleName?: string; ruleOrdinal?: number; isBackground: boolean }
     ) => {
         if (!rawSteps || rawSteps.length === 0) {
             return;
@@ -1639,6 +1644,8 @@ function collectFeatureSteps(docAst: GherkinDocument): FeatureStepEntry[] {
                 effectiveKeyword: eff[i].effectiveKeyword,
                 scenarioName: meta.scenarioName,
                 scenarioOrdinal: meta.scenarioOrdinal,
+                ruleName: meta.ruleName,
+                ruleOrdinal: meta.ruleOrdinal,
                 isBackground: meta.isBackground
             });
         }
@@ -1652,7 +1659,13 @@ function collectFeatureSteps(docAst: GherkinDocument): FeatureStepEntry[] {
         const key = JSON.stringify([ruleName ?? '', ruleOrd, name]);
         const ord = scenarioOrdByScope.get(key) ?? 0;
         scenarioOrdByScope.set(key, ord + 1);
-        pushSteps(sc.steps, { scenarioName: name, scenarioOrdinal: ord, isBackground: false });
+        pushSteps(sc.steps, {
+            scenarioName: name,
+            scenarioOrdinal: ord,
+            ruleName,
+            ruleOrdinal: ruleName !== undefined ? ruleOrd : undefined,
+            isBackground: false
+        });
     };
 
     for (const child of docAst.feature.children) {
@@ -1666,7 +1679,11 @@ function collectFeatureSteps(docAst: GherkinDocument): FeatureStepEntry[] {
             ruleOrdByName.set(rName, rOrd + 1);
             for (const rc of child.rule.children ?? []) {
                 if (rc.background) {
-                    pushSteps(rc.background.steps, { isBackground: true });
+                    pushSteps(rc.background.steps, {
+                        isBackground: true,
+                        ruleName: rName || undefined,
+                        ruleOrdinal: rOrd
+                    });
                 } else if (rc.scenario) {
                     visitScenario(rc.scenario, rName || undefined, rOrd);
                 }
@@ -1675,6 +1692,32 @@ function collectFeatureSteps(docAst: GherkinDocument): FeatureStepEntry[] {
     }
 
     return entries;
+}
+
+function resolveBindingsForFeatureStepEntry(
+    bindingGraph: PytestBddBindingGraph,
+    featureState: PytestBddFeatureBindingState,
+    entry: FeatureStepEntry
+): readonly PytestBddResolvedScenarioBinding[] {
+    if (entry.scenarioName !== undefined) {
+        return getScenarioBindings(
+            bindingGraph,
+            featureState.featureCanonicalUri,
+            entry.scenarioName,
+            entry.scenarioOrdinal,
+            undefined,
+            { ruleName: entry.ruleName, ruleOrdinal: entry.ruleOrdinal }
+        );
+    }
+    if (entry.isBackground && entry.ruleName !== undefined) {
+        const ruleScoped = featureState.bindings.filter(
+            b =>
+                b.scenario.ruleName === entry.ruleName &&
+                (entry.ruleOrdinal === undefined || (b.scenario.ruleOrdinal ?? 0) === entry.ruleOrdinal)
+        );
+        return ruleScoped;
+    }
+    return featureState.bindings;
 }
 
 /**
@@ -1948,15 +1991,7 @@ export function preparePytestBddStepRename(
         };
     }
 
-    const bindings =
-        stepEntry.scenarioName !== undefined
-            ? getScenarioBindings(
-                  ctx.bindingGraph,
-                  featureState.featureCanonicalUri,
-                  stepEntry.scenarioName,
-                  stepEntry.scenarioOrdinal
-              )
-            : featureState.bindings;
+    const bindings = resolveBindingsForFeatureStepEntry(ctx.bindingGraph, featureState, stepEntry);
 
     if (bindings.length === 0) {
         return {
@@ -2214,15 +2249,7 @@ export function planPytestBddStepRename(
             if (ctx.isCancelled?.()) {
                 return { ok: false, code: 'cancelled', message: 'Step rename was cancelled.' };
             }
-            const stepBindings =
-                entry.scenarioName !== undefined
-                    ? getScenarioBindings(
-                          ctx.bindingGraph,
-                          featureState.featureCanonicalUri,
-                          entry.scenarioName,
-                          entry.scenarioOrdinal
-                      )
-                    : featureState.bindings;
+            const stepBindings = resolveBindingsForFeatureStepEntry(ctx.bindingGraph, featureState, entry);
             if (stepBindings.length === 0) {
                 continue;
             }

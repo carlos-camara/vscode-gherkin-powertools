@@ -167,15 +167,18 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
                 stepDefinitionsChanged: stepsChanged
             });
 
-            // Phase 5: Update native TestController items atomically
-            await this.deps.testController.applyFileRenames(oldRoots, targets.featureUris);
+            // Phase 5: Update pytest-bdd discovery & invalidate editor snapshots BEFORE
+            // re-parsing TestController items so routing sees post-rename bindings.
             if (this.deps.pytestBddDiscovery && !this.disposed) {
                 await this.deps.pytestBddDiscovery.handleFilesRenamed(batch);
             }
-
-            // Phase 6: Notify passive listeners (Linter re-lint, AntiPatterns, ImpactCodeLens)
             if (!this.disposed) {
                 this.deps.eventBus.publish({ type: 'filesRenamed', files: batch });
+            }
+
+            // Phase 6: Update native TestController items atomically against fresh caches
+            if (!this.disposed) {
+                await this.deps.testController.applyFileRenames(oldRoots, targets.featureUris);
             }
         });
     }
@@ -244,12 +247,33 @@ export class FileLifecycleCoordinator implements vscode.Disposable {
             if (this.deps.pytestBddDiscovery && !this.disposed) {
                 await this.deps.pytestBddDiscovery.handleFilesCreated(batch);
             }
-            if (
-                this.disposed ||
-                (targets.featureUris.length === 0 &&
-                    targets.stepUris.length === 0 &&
-                    targets.environmentUris.length === 0)
-            ) {
+            if (this.disposed) {
+                return;
+            }
+            const hasBehaveTargets =
+                targets.featureUris.length > 0 ||
+                targets.stepUris.length > 0 ||
+                targets.environmentUris.length > 0;
+            if (!hasBehaveTargets) {
+                // Still notify listeners (e.g. pytest-bdd editor/testController) when non-Behave
+                // Python modules or pytest configs are created outside Behave's steps/ glob.
+                const hasRelevantPytestFile = batch.some(u => {
+                    const p = (u.path || u.fsPath || '').toLowerCase();
+                    return (
+                        p.endsWith('.py') ||
+                        p.endsWith('/pyproject.toml') ||
+                        p.endsWith('/pytest.ini') ||
+                        p.endsWith('/setup.cfg') ||
+                        p.endsWith('/tox.ini')
+                    );
+                });
+                if (hasRelevantPytestFile && !this.disposed) {
+                    this.deps.eventBus.publish({
+                        type: 'filesCreated',
+                        files: batch,
+                        hasStepFiles: false
+                    });
+                }
                 return;
             }
 

@@ -1390,9 +1390,10 @@ export class ExecutionInspectorController implements vscode.Disposable {
         if (normalizedFramework.length > 0 && !normalizedFramework.includes('behave')) {
             return undefined;
         }
+        const scopeUri = scenario.featureUri ? isAllowedOpenFileUri(scenario.featureUri) : undefined;
         try {
             const semanticType = this.inferSemanticType(step.keyword);
-            const matches = await this.symbolCache.getStepDefinitions(step.text, semanticType);
+            const matches = await this.symbolCache.getStepDefinitions(step.text, semanticType, scopeUri);
             if (!matches || matches.length !== 1) {
                 return undefined;
             }
@@ -1404,20 +1405,17 @@ export class ExecutionInspectorController implements vscode.Disposable {
             };
         } catch {
             // Never re-read edited feature files to reconstruct step semantics for completed historical runs
-            if (!isTerminalRun && scenario.featureUri && step.location?.line) {
+            if (!isTerminalRun && scopeUri && step.location?.line) {
                 try {
-                    const uri = isAllowedOpenFileUri(scenario.featureUri);
-                    if (uri) {
-                        const doc = await vscode.workspace.openTextDocument(uri);
-                        const semantic = dialectService.resolveDocumentLineSemanticType(doc, Math.max(0, step.location.line - 1));
-                        const matches = await this.symbolCache.getStepDefinitions(step.text, semantic);
-                        if (matches.length === 1) {
-                            return {
-                                uri: matches[0].uri.toString(),
-                                line: matches[0].decoratorRange.start.line + 1,
-                                displayPath: SourceLocationPresenter.formatShort(matches[0].uri)
-                            };
-                        }
+                    const doc = await vscode.workspace.openTextDocument(scopeUri);
+                    const semantic = dialectService.resolveDocumentLineSemanticType(doc, Math.max(0, step.location.line - 1));
+                    const matches = await this.symbolCache.getStepDefinitions(step.text, semantic, scopeUri);
+                    if (matches.length === 1) {
+                        return {
+                            uri: matches[0].uri.toString(),
+                            line: matches[0].decoratorRange.start.line + 1,
+                            displayPath: SourceLocationPresenter.formatShort(matches[0].uri)
+                        };
                     }
                 } catch {
                     return undefined;

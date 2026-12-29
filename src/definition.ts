@@ -46,8 +46,20 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
             return null;
         }
 
+        const routing = this.pytestBddEditor
+            ? await this.pytestBddEditor.resolveRoutingForUri(document.uri, token)
+            : undefined;
+        if (token?.isCancellationRequested) {
+            return null;
+        }
+        if (routing?.decision === 'ambiguous') {
+            return null;
+        }
+
         // Support Go to Definition on `@tag` -> Behave `environment.py` hooks / `@fixture`
-        if (this.environmentIndex) {
+        // Only consult Behave's environment index for Behave-owned features so pytest-bdd
+        // features never jump into an unrelated Behave `environment.py`.
+        if (this.environmentIndex && routing?.decision !== 'pytest-bdd') {
             const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
             if (tagRange) {
                 const tagName = document.getText(tagRange);
@@ -81,17 +93,8 @@ export class GherkinDefinitionProvider implements vscode.DefinitionProvider {
             }
         }
 
-        if (this.pytestBddEditor) {
-            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
-            if (token?.isCancellationRequested) {
-                return null;
-            }
-            if (routing.decision === 'pytest-bdd') {
-                return this.pytestBddEditor.provideDefinition(document, position, routing.snapshot, token);
-            }
-            if (routing.decision === 'ambiguous') {
-                return null;
-            }
+        if (routing?.decision === 'pytest-bdd' && this.pytestBddEditor) {
+            return this.pytestBddEditor.provideDefinition(document, position, routing.snapshot, token);
         }
 
         const resolved = await resolveFeatureStepAtPosition(document, position, this.cache, token);

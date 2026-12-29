@@ -1868,7 +1868,8 @@ export function getScenarioBindings(
     featureUri: string,
     scenarioName: string,
     scenarioOrdinal?: number,
-    uriOptions?: CanonicalUriOptions
+    uriOptions?: CanonicalUriOptions,
+    ruleScope?: { readonly ruleName?: string; readonly ruleOrdinal?: number }
 ): readonly PytestBddResolvedScenarioBinding[] {
     const state = getFeatureBindingState(graph, featureUri, uriOptions);
     if (!state) {
@@ -1882,6 +1883,20 @@ export function getScenarioBindings(
             }
             if (scenarioOrdinal !== undefined && b.scenario.scenarioOrdinal !== scenarioOrdinal) {
                 return false;
+            }
+            if (ruleScope !== undefined) {
+                const expectedRuleName = ruleScope.ruleName || undefined;
+                const actualRuleName = b.scenario.ruleName || undefined;
+                if (actualRuleName !== expectedRuleName) {
+                    return false;
+                }
+                if (
+                    expectedRuleName !== undefined &&
+                    ruleScope.ruleOrdinal !== undefined &&
+                    (b.scenario.ruleOrdinal ?? 0) !== ruleScope.ruleOrdinal
+                ) {
+                    return false;
+                }
             }
             return true;
         })

@@ -11,8 +11,16 @@ import { WorkspaceGraph } from '../../graph';
 import { ImpactAnalyzer } from '../../impactAnalysis';
 import { calculateHealthMetrics, getDashboardHtml } from '../../statistics';
 import {
-    createStaticPytestBddRoutingProvider
+    analyzePytestBddFileImpact,
+    analyzePytestBddProjectHealth,
+    createStaticPytestBddRoutingProvider,
+    extractAnalyzedFeatureFromGherkinDocument
 } from '../../frameworks/pytestBddWorkspaceAnalytics';
+import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
+import { buildPytestBddFixtureIntelligenceIndex } from '../../frameworks/pytestBddFixtures';
+import { buildPytestBddVisibilityIndex } from '../../frameworks/pytestBddVisibility';
+import { extractFeatureIdentitiesFromGherkinDocument } from '../../frameworks/identities';
+import { parseGherkin } from '../../parser';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../');
 const CLI_ENTRY = path.join(REPO_ROOT, 'dist', 'cli.js');
@@ -403,5 +411,160 @@ suite('pytest-bdd Dashboard, Impact Analysis & CLI Analytics', () => {
                 'Lowercased canonical URI must still resolve nested pytest_bdd_project on case-insensitive filesystems'
             );
         }
+    });
+
+    test('analytics honors multi-block Examples column order, transitive target_fixture chains, unsafe regex uncertainty, Background literals, and bounded outline impact', async () => {
+        const featureUri = 'file:///ws/features/complex.feature';
+        const pyUri = 'file:///ws/tests/test_complex.py';
+        const conftestUri = 'file:///ws/tests/conftest.py';
+
+        const extraRows = Array.from({ length: 105 }, (_, i) => `      | row-${i} |`).join('\n');
+        const featureSource = `Feature: Complex Analytics
+  Background:
+    Given literal <not_expanded> step
+
+  Scenario Outline: Multi-block columns
+    Given pair <a> and <b>
+
+    Examples: Block 1
+      | a  | b  |
+      | x1 | y1 |
+
+    Examples: Block 2
+      | b  | a  |
+      | y2 | x2 |
+
+  Scenario: Transitive target fixture
+    Given produce mid fixture
+    Then consume leaf fixture
+
+  Scenario Outline: Huge outline impact
+    Given big <val>
+
+    Examples: Rows
+      | val |
+${extraRows}
+`;
+        const conftestSource = `from pytest_bdd import given
+
+@given("produce mid fixture", target_fixture="mid_fx")
+def step_produce():
+    return 1
+`;
+        const pySource = `import pytest
+from pytest_bdd import scenarios, given, then, parsers
+
+scenarios("../features/complex.feature")
+
+@pytest.fixture
+def leaf_fx(mid_fx):
+    return mid_fx
+
+@given("literal <not_expanded> step")
+def step_bg_literal():
+    pass
+
+@given("pair x1 and y1")
+def step_pair_1():
+    pass
+
+@given("pair x2 and y2")
+def step_pair_2():
+    pass
+
+@then("consume leaf fixture")
+def step_consume(leaf_fx):
+    assert leaf_fx == 1
+
+@given("big row-0")
+def step_big_zero():
+    pass
+
+@given(parsers.re(r"big (a+)+$"))
+def step_unsafe_big():
+    pass
+`;
+
+        const parsed = await parseGherkin(featureSource);
+        assert.ok(parsed.document);
+        const ids = extractFeatureIdentitiesFromGherkinDocument(featureUri, parsed.document);
+        const analyzedFeature = extractAnalyzedFeatureFromGherkinDocument(
+            featureUri,
+            parsed.document
+        );
+        assert.ok(analyzedFeature);
+
+        const modules = [
+            { uri: conftestUri, relativePath: 'tests/conftest.py', source: conftestSource },
+            { uri: pyUri, relativePath: 'tests/test_complex.py', source: pySource }
+        ];
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: 'file:///ws',
+            features: [{ uri: featureUri, relativePath: 'features/complex.feature', scenarios: ids }],
+            modules,
+            configFiles: []
+        });
+        const visibilityIndex = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules
+        });
+        const fixtureIndex = buildPytestBddFixtureIntelligenceIndex(
+            visibilityIndex,
+            new Map([
+                [conftestUri, conftestSource],
+                [pyUri, pySource]
+            ])
+        );
+        const analyticsInput = {
+            projectRootCanonicalUri: 'file:///ws',
+            bindingGraph,
+            visibilityIndex,
+            fixtureIndex,
+            features: [analyzedFeature]
+        };
+
+        // 1. Health analysis: Background literal not interpolated, reversed block 2 columns resolve, unsafe regex not falsely marked unused
+        const health = analyzePytestBddProjectHealth(analyticsInput);
+        assert.strictEqual(
+            health.undefinedSteps.some(u => u.text === 'pair <a> and <b>'),
+            false,
+            'Multi-block reversed column order must resolve both rows cleanly'
+        );
+        assert.strictEqual(
+            health.undefinedSteps.some(u => u.text === 'literal <not_expanded> step'),
+            false,
+            'Background step containing <...> must not be interpolated as an outline placeholder'
+        );
+        assert.strictEqual(
+            health.unusedStepDefs.some(u => u.compiled.decorator.functionName === 'step_unsafe_big'),
+            false,
+            'Invalid/unsafe regex step decorator must not be falsely flagged as unused'
+        );
+        assert.ok(
+            health.uncertainties.some(
+                u =>
+                    u.kind === 'custom_parser' &&
+                    /backtracking|quantifier|unsafe|statically/i.test(u.message)
+            ),
+            'Invalid/unsafe regex must be recorded in uncertainties'
+        );
+
+        // 2. Impact analysis: modifying conftest.py propagates through target_fixture="mid_fx" -> leaf_fx -> step_consume,
+        // and modifying test_complex.py impacts the outline and records bounded_outline_expansion
+        const conftestImpact = analyzePytestBddFileImpact(analyticsInput, [conftestUri]);
+        assert.ok(
+            conftestImpact.affectedCases.some(c => c.scenarioName === 'Transitive target fixture'),
+            'Transitive step -> target_fixture -> fixture -> step chain must propagate impact'
+        );
+        assert.ok(
+            conftestImpact.affectedFixtures.includes('mid_fx') && conftestImpact.affectedFixtures.includes('leaf_fx'),
+            'Both target_fixture and downstream fixture must be marked impacted'
+        );
+
+        const pyImpact = analyzePytestBddFileImpact(analyticsInput, [pyUri]);
+        assert.ok(
+            pyImpact.unsupportedDependencies.some(u => u.kind === 'bounded_outline_expansion'),
+            'Outline exceeding row cap must surface bounded_outline_expansion uncertainty'
+        );
     });
 });
