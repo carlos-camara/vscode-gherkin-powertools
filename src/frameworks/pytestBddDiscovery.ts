@@ -1397,22 +1397,24 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
     private async walkLocalProjectFiles(
         rootUri: vscode.Uri,
         token: vscode.CancellationToken,
-        folders?: readonly vscode.WorkspaceFolder[]
+        folders?: readonly vscode.WorkspaceFolder[],
+        startDirFsPath?: string
     ): Promise<vscode.Uri[]> {
         const ignoreGlobs = this.getIgnoreGlobs(rootUri);
         const visitedRealDirs = new Set<string>();
         const results: vscode.Uri[] = [];
         let seenFiles = 0;
 
-        let realRootPath: string;
+        const walkStartDir = startDirFsPath ?? rootUri.fsPath;
+        let realStartPath: string;
         try {
-            realRootPath = await fs.promises.realpath(rootUri.fsPath);
+            realStartPath = await fs.promises.realpath(walkStartDir);
         } catch {
             return [];
         }
         const caseSensitive = isResourceUriCaseSensitive(rootUri.toString());
         const toVisitKey = (realPath: string): string => (caseSensitive ? realPath : realPath.toLowerCase());
-        visitedRealDirs.add(toVisitKey(realRootPath));
+        visitedRealDirs.add(toVisitKey(realStartPath));
 
         const walk = async (dirPath: string, depth: number): Promise<void> => {
             if (token.isCancellationRequested || depth > MAX_DIR_WALK_DEPTH || seenFiles >= MAX_DIR_WALK_FILES) {
@@ -1482,7 +1484,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
             }
         };
 
-        await walk(rootUri.fsPath, 0);
+        await walk(walkStartDir, 0);
         return results;
     }
 
@@ -1499,7 +1501,7 @@ export class PytestBddDiscoveryService implements vscode.Disposable {
             if (stat.isDirectory()) {
                 const cts = new vscode.CancellationTokenSource();
                 try {
-                    const walked = await this.walkLocalProjectFiles(uri, cts.token, folders);
+                    const walked = await this.walkLocalProjectFiles(owningRoot, cts.token, folders, uri.fsPath);
                     return walked.filter(u => this.isOwnedByProjectRoot(u, owningRoot, folders));
                 } finally {
                     cts.dispose();

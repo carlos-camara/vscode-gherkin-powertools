@@ -320,6 +320,41 @@ export class GherkinTestController {
                         void this.parseTestsInFileContents(item);
                     }
                 }
+            } else if (e.type === 'filesDeleted' || e.type === 'filesCreated' || e.type === 'filesRenamed') {
+                const touchedUris: vscode.Uri[] =
+                    e.type === 'filesRenamed'
+                        ? e.files.flatMap(pair => [pair.oldUri, pair.newUri])
+                        : [...e.files];
+                const refreshedItems = new Set<vscode.TestItem>();
+                for (const touched of touchedUris) {
+                    const lowerPath = (touched.path || touched.fsPath || '').toLowerCase();
+                    const isPyOrConfig =
+                        lowerPath.endsWith('.py') ||
+                        lowerPath.endsWith('/pyproject.toml') ||
+                        lowerPath.endsWith('/pytest.ini') ||
+                        lowerPath.endsWith('/setup.cfg') ||
+                        lowerPath.endsWith('/tox.ini');
+                    if (!isPyOrConfig) {
+                        continue;
+                    }
+                    this.markCachedPytestBddRootsStaleForUri(touched);
+                    const folder = vscode.workspace.getWorkspaceFolder(touched);
+                    if (!folder) {
+                        continue;
+                    }
+                    const rootCanon = ResourceIdentity.getCanonicalUriString(folder.uri);
+                    this.controller.items.forEach(item => {
+                        if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, rootCanon)) {
+                            const meta = this.testItemFrameworkMetaById.get(item.id);
+                            if (meta && meta.frameworkId !== 'behave') {
+                                refreshedItems.add(item);
+                            }
+                        }
+                    });
+                }
+                for (const item of refreshedItems) {
+                    void this.parseTestsInFileContents(item);
+                }
             } else if (e.type === 'textDocumentOpened' || e.type === 'textDocumentChanged') {
                 const doc = e.type === 'textDocumentOpened' ? e.document : e.event.document;
                 if (!isFeatureResourceUri(doc.uri)) { return; }

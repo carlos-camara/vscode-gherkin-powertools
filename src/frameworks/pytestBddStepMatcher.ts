@@ -1515,11 +1515,11 @@ export function resolvePytestBddStep(
         }
 
         if (!compiled.ok) {
-            if (compiled.canMatchUnknownSteps || compiled.status === 'uncertain') {
+            if (compiled.canMatchUnknownSteps || compiled.status === 'uncertain' || compiled.status === 'invalid') {
                 uncertainDefinitions.push(compiled);
                 reasons.push(
                     compiled.error ??
-                        `Step definition '${compiled.decorator.pattern}' uses an unsupported or dynamic parser.`
+                        `Step definition '${compiled.decorator.pattern}' uses an unsupported, unsafe, or unparseable matcher.`
                 );
             }
             continue;

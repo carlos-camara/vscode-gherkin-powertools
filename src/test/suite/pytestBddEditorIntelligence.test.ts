@@ -8,10 +8,18 @@ import { ConfigurationService } from '../../configuration';
 import { GherkinFormattingEditProvider } from '../../formatter';
 import { GherkinCodeActionProvider } from '../../codeAction';
 import { diagnosticRegistry, RuleDiagnostic } from '../../rules';
+import { GherkinDefinitionProvider } from '../../definition';
+import { GherkinHoverProvider } from '../../hover';
+import { SymbolCache, FeatureCache } from '../../cache';
 import {
     PytestBddEditorIntelligenceService,
     buildPytestBddQuickFixStub
 } from '../../frameworks/pytestBddEditorService';
+import { resolveEffectiveGherkinStepKeywords } from '../../frameworks/pytestBddVisibility';
+import { preparePytestBddStepRename } from '../../frameworks/pytestBddRefactoring';
+import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
+import { buildPytestBddVisibilityIndex } from '../../frameworks/pytestBddVisibility';
+import { extractFeatureIdentitiesFromGherkinDocument } from '../../frameworks/identities';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../');
 const PYTEST_BDD_FIXTURE_ROOT = path.join(
@@ -105,7 +113,24 @@ suite('pytest-bdd Editor Intelligence & Diagnostics Integration', () => {
             },
             validateRange: (r: vscode.Range) => r,
             validatePosition: (p: vscode.Position) => p,
-            getWordRangeAtPosition: () => undefined,
+            getWordRangeAtPosition: (pos: vscode.Position, regex?: RegExp) => {
+                const lineStr = lines[pos.line] ?? '';
+                const pattern = regex
+                    ? new RegExp(regex.source, regex.flags.includes('g') ? regex.flags : `${regex.flags}g`)
+                    : /\w+/g;
+                let m: RegExpExecArray | null;
+                while ((m = pattern.exec(lineStr)) !== null) {
+                    const start = m.index;
+                    const end = start + m[0].length;
+                    if (pos.character >= start && pos.character <= end) {
+                        return new vscode.Range(pos.line, start, pos.line, end);
+                    }
+                    if (m[0].length === 0) {
+                        pattern.lastIndex++;
+                    }
+                }
+                return undefined;
+            },
             save: async () => true
         } as unknown as vscode.TextDocument;
     }
@@ -519,5 +544,355 @@ def step_count(cantidad):
         const formatted = edits[0].newText;
         assert.ok(formatted.includes('  Escenario: Añadir artículo'));
         assert.ok(formatted.includes('    Dado un carrito vacío'));
+    });
+
+    test('Scenario Outline expands all Examples blocks in Hover, Definition, References, and Diagnostics, flags missing placeholders and row caps', async () => {
+        const root = makeTempProject('pytest-bdd-outline-full-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+
+        const manyRows = Array.from({ length: 105 }, (_, i) => `      | row-${i} |`).join('\n');
+        const featurePath = writeFile(
+            root,
+            'features/outlines.feature',
+            `Feature: Outlines
+  Scenario Outline: Multi-block outline
+    Given item <name>
+    When checking <missing_col>
+    Then mixed <kind>
+
+    Examples: First block
+      | name  | kind |
+      | alpha | dup  |
+
+    Examples: Second block
+      | kind | name |
+      | miss | beta |
+
+  Scenario Outline: Huge outline
+    Given item <name>
+
+    Examples: Many rows
+      | name |
+${manyRows}
+`
+        );
+        writeFile(
+            root,
+            'tests/test_outlines.py',
+            `from pytest_bdd import given, then, parsers, scenarios
+
+scenarios("../features/outlines.feature")
+
+@given("item alpha")
+def step_alpha():
+    pass
+
+@given("item beta")
+def step_beta():
+    pass
+
+@given(parsers.parse("item {name}"))
+def step_any_row(name):
+    pass
+
+@then("mixed dup")
+def step_dup_one():
+    pass
+
+@then(parsers.re(r"mixed (?:dup)"))
+def step_dup_two():
+    pass
+`
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // 1. Hover and Go to Definition on `Given item <name>` resolve definitions matching all Examples blocks
+        const hover = await service.provideHover(featureDoc, new vscode.Position(2, 10), routing.snapshot);
+        assert.ok(hover, 'Hover must resolve expanded Scenario Outline rows');
+        const hoverText = (hover.contents[0] as vscode.MarkdownString).value;
+        assert.ok(hoverText.includes('step_alpha') && hoverText.includes('step_beta'), 'Hover must include defs across both Examples blocks');
+
+        const defs = await service.provideDefinition(featureDoc, new vscode.Position(2, 10), routing.snapshot);
+        assert.ok(defs && defs.length >= 2, 'Go to Definition must resolve definitions for expanded outline rows');
+
+        // 2. Find References from Python `@given("item beta")` finds the Scenario Outline step
+        const pyDoc = openFixtureDoc(path.join(root, 'tests/test_outlines.py'), 'python');
+        const refs = await service.provideReferences(
+            pyDoc,
+            new vscode.Position(8, 10),
+            { includeDeclaration: false },
+            routing.snapshot
+        );
+        assert.ok(
+            refs &&
+                refs.some(
+                    loc =>
+                        loc.uri.fsPath.toLowerCase() === featurePath.toLowerCase() &&
+                        loc.range.start.line === 2
+                ),
+            'Find References from @given("item beta") must locate the Scenario Outline step line'
+        );
+
+        // 3. Diagnostics flag missing placeholder, BOTH ambiguous + undefined on mixed rows, and incomplete-outline-analysis for >100 rows
+        const parsed = await parseGherkin(featureDoc.getText());
+        assert.ok(parsed.document);
+        const diags: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routing, diags);
+
+        const missingPlaceholderDiag = diags.find(
+            d => d.range.start.line === 3 && d.code === 'undefined-step'
+        );
+        assert.ok(missingPlaceholderDiag, 'Missing Examples column placeholder must emit undefined-step');
+        assert.ok(missingPlaceholderDiag.message.includes('missing Examples column placeholder'));
+
+        const mixedLineDiags = diags.filter(d => d.range.start.line === 4);
+        assert.ok(mixedLineDiags.some(d => d.code === 'ambiguous-step'), 'Ambiguous row must emit ambiguous-step');
+        assert.ok(mixedLineDiags.some(d => d.code === 'undefined-step'), 'Undefined row must not be hidden by ambiguous row');
+
+        const incompleteOutlineDiag = diags.find(d => d.code === 'incomplete-outline-analysis');
+        assert.ok(incompleteOutlineDiag, 'Outline exceeding 100 rows must emit incomplete-outline-analysis');
+        assert.strictEqual(incompleteOutlineDiag.severity, vscode.DiagnosticSeverity.Information);
+    });
+
+    test('Unsafe regex emits unsupported-step-matcher with relatedInformation (not undefined-step), and multilingual helpers work without keywordType or short headers', async () => {
+        const root = makeTempProject('pytest-bdd-unsafe-matcher-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        const featurePath = writeFile(
+            root,
+            'features/unsafe.feature',
+            `Feature: Unsafe matcher
+  Scenario: ReDoS decorator
+    Given complex input aaaaa
+`
+        );
+        writeFile(
+            root,
+            'tests/test_unsafe.py',
+            `from pytest_bdd import given, parsers, scenarios
+
+scenarios("../features/unsafe.feature")
+
+@given(parsers.re(r"complex input (a+)+$"))
+def step_unsafe():
+    pass
+`
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        const parsed = await parseGherkin(featureDoc.getText());
+        assert.ok(parsed.document);
+        const diags: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routing, diags);
+
+        assert.strictEqual(
+            diags.some(d => d.code === 'undefined-step'),
+            false,
+            'Unsafe regex definition must never produce false definitive undefined-step'
+        );
+        const uncertainDiag = diags.find(d => d.code === 'unsupported-step-matcher');
+        assert.ok(uncertainDiag, 'Unsafe regex must produce unsupported-step-matcher');
+        assert.ok(
+            uncertainDiag.relatedInformation && uncertainDiag.relatedInformation.length >= 1,
+            'unsupported-step-matcher must attach DiagnosticRelatedInformation pointing to the Python decorator'
+        );
+        assert.strictEqual(uncertainDiag.relatedInformation![0].location.range.start.line, 4);
+
+        // Multilingual resolveEffectiveGherkinStepKeywords fallback without keywordType
+        const esSteps = resolveEffectiveGherkinStepKeywords([
+            { keyword: 'Dado ', text: 'un estado' },
+            { keyword: 'Y ', text: 'otro estado' },
+            { keyword: 'Cuando ', text: 'actuo' },
+            { keyword: 'Entonces ', text: 'verifico' }
+        ]);
+        assert.deepStrictEqual(
+            esSteps.map(s => s.effectiveKeyword),
+            ['given', 'given', 'when', 'then'],
+            'Multilingual keywords must resolve without keywordType'
+        );
+
+        // BOM + >20 leading comment lines before `# language: es` in preparePytestBddStepRename
+        const longHeader = '\uFEFF' + Array.from({ length: 24 }, (_, i) => `# header ${i}`).join('\n');
+        const esFeatureSource = `${longHeader}\n# language: es\nCaracterística: Larga\n  Escenario: Prueba\n    Dado paso inicial\n`;
+        const esParsed = await parseGherkin(esFeatureSource);
+        assert.ok(esParsed.document);
+        const esUri = 'file:///ws/features/es_long.feature';
+        const pyUri = 'file:///ws/tests/test_es_long.py';
+        const pySource = 'from pytest_bdd import scenarios, given\nscenarios("../features/es_long.feature")\n@given("paso inicial")\ndef step_init():\n    pass\n';
+        const ids = extractFeatureIdentitiesFromGherkinDocument(esUri, esParsed.document);
+        const graph = buildPytestBddBindingGraph({
+            projectRootUri: 'file:///ws',
+            features: [{ uri: esUri, relativePath: 'features/es_long.feature', scenarios: ids }],
+            modules: [{ uri: pyUri, relativePath: 'tests/test_es_long.py', source: pySource }],
+            configFiles: []
+        });
+        const vis = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules: [{ uri: pyUri, relativePath: 'tests/test_es_long.py', source: pySource }]
+        });
+        const prep = preparePytestBddStepRename(
+            {
+                bindingGraph: graph,
+                visibilityIndex: vis,
+                featureSourcesByCanonicalUri: new Map([[esUri, esFeatureSource]]),
+                featureAstByCanonicalUri: new Map([[esUri, esParsed.document]]),
+                moduleSourcesByCanonicalUri: new Map([[pyUri, pySource]])
+            },
+            esUri,
+            'feature',
+            27,
+            10
+        );
+        assert.strictEqual(prep.ok, true, 'BOM + >20-line header Spanish feature must prepare step rename cleanly');
+    });
+
+    test('Rule Background stays scoped to its enclosing Rule and pytest-bdd @tags never leak Behave environment.py hooks', async () => {
+        const root = makeTempProject('pytest-bdd-rule-bg-tag-');
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        const featurePath = writeFile(
+            root,
+            'features/rules.feature',
+            `@smoke
+Feature: Rule isolation
+  Rule: Alpha
+    Background:
+      Given alpha setup
+
+    Scenario: Same name
+      Then alpha ok
+
+  Rule: Beta
+    Background:
+      Given beta setup
+
+    Scenario: Same name
+      Then beta ok
+`
+        );
+        writeFile(
+            root,
+            'tests/test_alpha.py',
+            `from pytest_bdd import scenario, given, then
+
+@scenario("../features/rules.feature", "Same name")
+def test_alpha():
+    pass
+
+@given("alpha setup")
+def step_alpha_setup():
+    pass
+
+@then("alpha ok")
+def step_alpha_ok():
+    pass
+`
+        );
+        writeFile(
+            root,
+            'tests/test_beta.py',
+            `from pytest_bdd import scenario, given, then
+
+@scenario("../features/rules.feature", "Same name")
+def test_beta():
+    pass
+
+@given("beta setup")
+def step_beta_setup():
+    pass
+
+@then("beta ok")
+def step_beta_ok():
+    pass
+`
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // 1. Rule Alpha Background resolves context strictly within Rule Alpha's scenarios
+        const alphaBgCtx = await service.resolveContextForFeatureLine(featureDoc, 4, routing.snapshot);
+        assert.strictEqual(alphaBgCtx.isInBackground, true);
+        assert.strictEqual(alphaBgCtx.ruleName, 'Alpha');
+
+        // 2. Definition & Hover on `@smoke` tag in a pytest-bdd feature must NOT leak Behave environment.py
+        const fakeEnvUri = vscode.Uri.file(path.join(root, 'environment.py'));
+        const fakeEnvIndex = {
+            getSymbolsForTag: async () => [
+                {
+                    name: 'before_tag',
+                    kind: 'hook',
+                    uri: fakeEnvUri,
+                    line: 3,
+                    documentation: 'Behave hook'
+                }
+            ]
+        } as any;
+        const fakeSymbolCache = new SymbolCache();
+        const fakeFeatureCache = {
+            getTagBlastRadius: async () => 2,
+            hasStaleOrPartialFilesForTag: async () => false
+        } as unknown as FeatureCache;
+        const serviceStub = {
+            resolveRoutingForUri: async () => routing,
+            provideDefinition: (doc: vscode.TextDocument, pos: vscode.Position, snap: any, tok: any) =>
+                service.provideDefinition(doc, pos, snap, tok),
+            provideHover: (doc: vscode.TextDocument, pos: vscode.Position, snap: any, tok: any) =>
+                service.provideHover(doc, pos, snap, tok)
+        } as unknown as PytestBddEditorIntelligenceService;
+
+        const defProvider = new GherkinDefinitionProvider(fakeSymbolCache, fakeEnvIndex, serviceStub);
+        const tagDefs = await defProvider.provideDefinition(
+            featureDoc,
+            new vscode.Position(0, 2),
+            new vscode.CancellationTokenSource().token
+        );
+        assert.strictEqual(tagDefs, null, 'Go to Definition on @tag in pytest-bdd feature must not open Behave environment.py');
+
+        const hoverProvider = new GherkinHoverProvider(fakeSymbolCache, fakeFeatureCache, fakeEnvIndex, serviceStub);
+        const tagHover = await hoverProvider.provideHover(
+            featureDoc,
+            new vscode.Position(0, 2),
+            new vscode.CancellationTokenSource().token
+        );
+        assert.ok(tagHover, 'Tag blast-radius hover should still display');
+        const tagHoverMd = (tagHover.contents[0] as vscode.MarkdownString).value;
+        assert.strictEqual(
+            tagHoverMd.includes('environment.py'),
+            false,
+            'Tag hover on pytest-bdd feature must never display Behave environment.py hooks'
+        );
     });
 });

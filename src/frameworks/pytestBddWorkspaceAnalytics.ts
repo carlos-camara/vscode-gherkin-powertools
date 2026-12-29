@@ -100,6 +100,8 @@ export interface PytestBddAnalyzedScenarioInput {
     readonly id: string;
     readonly featureCanonicalUri: string;
     readonly featureName: string;
+    readonly ruleName?: string;
+    readonly ruleOrdinal?: number;
     readonly scenarioName: string;
     readonly scenarioLine: number;
     readonly scenarioOrdinal: number;
@@ -108,6 +110,7 @@ export interface PytestBddAnalyzedScenarioInput {
     readonly exampleRows: ReadonlyArray<{
         readonly line: number;
         readonly values: readonly string[];
+        readonly columns?: readonly string[];
     }>;
     readonly steps: readonly PytestBddAnalyzedStepInput[];
 }
@@ -187,20 +190,27 @@ export interface PytestBddImpactAnalysisResult {
     readonly staticCompleteness: PytestBddStaticCompleteness;
 }
 
-function expandStepPlaceholders(
+function expandStepPlaceholdersDetailed(
     text: string,
     columns: readonly string[],
     values: readonly string[]
-): string {
-    let rendered = text;
+): { readonly rendered: string; readonly hasMissingPlaceholder: boolean } {
+    const colMap = new Map<string, string>();
     for (let i = 0; i < columns.length && i < values.length; i++) {
         const col = columns[i];
-        if (!col) {
-            continue;
+        if (col && values[i] !== undefined) {
+            colMap.set(col, values[i]);
         }
-        rendered = rendered.split(`<${col}>`).join(values[i]);
     }
-    return rendered;
+    let hasMissingPlaceholder = false;
+    const rendered = text.replace(/<([^<>]+)>/g, (full, name: string) => {
+        if (colMap.has(name)) {
+            return colMap.get(name)!;
+        }
+        hasMissingPlaceholder = true;
+        return full;
+    });
+    return { rendered, hasMissingPlaceholder };
 }
 
 function makeStepKey(def: PytestBddScopedStepDefinition): string {
@@ -249,7 +259,8 @@ export function extractAnalyzedFeatureFromGherkinDocument(
     const featureCanonicalUri = canonicalizeResourceUri(featureUri);
     const featureName = feature.name || 'Unnamed Feature';
     const scenarios: PytestBddAnalyzedScenarioInput[] = [];
-    const seenOrdinalByName = new Map<string, number>();
+    const seenOrdinalByScope = new Map<string, number>();
+    const seenRuleOrdinalByName = new Map<string, number>();
 
     const toAnalyzedSteps = (
         rawSteps: readonly Step[],
@@ -282,16 +293,19 @@ export function extractAnalyzedFeatureFromGherkinDocument(
 
     const processScenario = (
         sc: NonNullable<NonNullable<typeof feature.children>[number]['scenario']>,
-        inheritedBgSteps: readonly PytestBddAnalyzedStepInput[]
+        inheritedBgSteps: readonly PytestBddAnalyzedStepInput[],
+        ruleName: string | undefined,
+        ruleOrdinal: number
     ) => {
         const scName = (sc.name || '').trim();
         const scLine = sc.location?.line ?? 1;
-        const ord = seenOrdinalByName.get(scName) ?? 0;
-        seenOrdinalByName.set(scName, ord + 1);
+        const scopeKey = JSON.stringify([ruleName ?? '', ruleOrdinal, scName]);
+        const ord = seenOrdinalByScope.get(scopeKey) ?? 0;
+        seenOrdinalByScope.set(scopeKey, ord + 1);
 
         const isOutline = Boolean(sc.examples && sc.examples.length > 0);
         const exampleColumns: string[] = [];
-        const exampleRows: Array<{ line: number; values: readonly string[] }> = [];
+        const exampleRows: Array<{ line: number; values: readonly string[]; columns?: readonly string[] }> = [];
 
         if (isOutline && sc.examples) {
             for (const ex of sc.examples) {
@@ -302,7 +316,8 @@ export function extractAnalyzedFeatureFromGherkinDocument(
                 for (const row of ex.tableBody || []) {
                     exampleRows.push({
                         line: row.location?.line ?? scLine,
-                        values: (row.cells || []).map(c => String(c.value ?? ''))
+                        values: (row.cells || []).map(c => String(c.value ?? '')),
+                        columns: headerCols
                     });
                 }
             }
@@ -313,6 +328,7 @@ export function extractAnalyzedFeatureFromGherkinDocument(
             id: `${featureCanonicalUri}#scenario:${scLine}`,
             featureCanonicalUri,
             featureName,
+            ...(ruleName !== undefined ? { ruleName, ruleOrdinal } : {}),
             scenarioName: scName,
             scenarioLine: scLine,
             scenarioOrdinal: ord,
@@ -325,8 +341,12 @@ export function extractAnalyzedFeatureFromGherkinDocument(
 
     for (const child of feature.children || []) {
         if (child.scenario) {
-            processScenario(child.scenario, featureBgSteps);
+            processScenario(child.scenario, featureBgSteps, undefined, 0);
         } else if (child.rule) {
+            const ruleName = (child.rule.name || '').trim() || undefined;
+            const ruleKey = ruleName ?? '';
+            const ruleOrd = seenRuleOrdinalByName.get(ruleKey) ?? 0;
+            seenRuleOrdinalByName.set(ruleKey, ruleOrd + 1);
             const ruleBgSteps: PytestBddAnalyzedStepInput[] = [...featureBgSteps];
             for (const rc of child.rule.children || []) {
                 if (rc.background?.steps) {
@@ -335,7 +355,7 @@ export function extractAnalyzedFeatureFromGherkinDocument(
             }
             for (const rc of child.rule.children || []) {
                 if (rc.scenario) {
-                    processScenario(rc.scenario, ruleBgSteps);
+                    processScenario(rc.scenario, ruleBgSteps, ruleName, ruleOrd);
                 }
             }
         }
@@ -390,8 +410,8 @@ export function analyzePytestBddProjectHealth(
                 viaNamedImport: false
             };
             if (dec.evaluationStatus === 'static') {
-                allStaticDefs.set(makeStepKey(scopedDef), scopedDef);
-                if (dec.parserKind !== 'custom') {
+                if (dec.parserKind !== 'custom' && compiled.ok) {
+                    allStaticDefs.set(makeStepKey(scopedDef), scopedDef);
                     const dupKey = `${dec.type}|${dec.parserKind}|${dec.pattern}`;
                     const list = byPattern.get(dupKey) ?? [];
                     list.push(scopedDef);
@@ -401,7 +421,9 @@ export function analyzePytestBddProjectHealth(
                         kind: 'custom_parser',
                         uri: mod.canonicalUri,
                         line: dec.decoratorRange.startLine + 1,
-                        message: `Step definition in ${mod.relativePath} uses a custom parser that cannot be statically matched.`
+                        message:
+                            compiled.error ??
+                            `Step definition in ${mod.relativePath} uses a custom or statically unsupported parser that cannot be statically matched.`
                     });
                 }
             } else {
@@ -476,7 +498,9 @@ export function analyzePytestBddProjectHealth(
                 bindingGraph,
                 feature.featureCanonicalUri,
                 sc.scenarioName,
-                sc.scenarioOrdinal
+                sc.scenarioOrdinal,
+                undefined,
+                sc.ruleName !== undefined ? { ruleName: sc.ruleName, ruleOrdinal: sc.ruleOrdinal } : undefined
             );
 
             if (bindings.length === 0) {
@@ -503,8 +527,9 @@ export function analyzePytestBddProjectHealth(
 
             for (const st of sc.steps) {
                 const stKey = `${st.uri}:${st.line}`;
-                const candidateTexts: string[] = [];
-                if (sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<')) {
+                const uniqueCandidateTexts = new Set<string>();
+                let hasMissingPlaceholderRow = false;
+                if (!st.isBackground && sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<')) {
                     const rowsToEval = sc.exampleRows.slice(0, MAX_OUTLINE_ROWS_EVALUATED);
                     if (sc.exampleRows.length > MAX_OUTLINE_ROWS_EVALUATED) {
                         addUncertainty({
@@ -515,20 +540,30 @@ export function analyzePytestBddProjectHealth(
                         });
                     }
                     for (const row of rowsToEval) {
-                        candidateTexts.push(expandStepPlaceholders(st.text, sc.exampleColumns, row.values));
+                        const expanded = expandStepPlaceholdersDetailed(
+                            st.text,
+                            row.columns && row.columns.length > 0 ? row.columns : sc.exampleColumns,
+                            row.values
+                        );
+                        if (expanded.hasMissingPlaceholder) {
+                            hasMissingPlaceholderRow = true;
+                        } else {
+                            uniqueCandidateTexts.add(expanded.rendered);
+                        }
                     }
                 } else {
-                    candidateTexts.push(st.text);
+                    uniqueCandidateTexts.add(st.text);
                 }
 
                 let anyMatched = false;
+                let anyUndefined = hasMissingPlaceholderRow;
                 let anyUncertain = false;
                 let uncertainKind: PytestBddUncertaintyKind = 'custom_parser';
                 let uncertainReason = '';
                 const ambiguousDefMap = new Map<string, PytestBddScopedStepDefinition>();
 
                 for (const scope of scopes) {
-                    for (const rendered of candidateTexts) {
+                    for (const rendered of uniqueCandidateTexts) {
                         const res = resolveStepInScope(scope, st.effectiveKeyword, rendered);
                         if (res.status === 'resolved' && res.winner) {
                             anyMatched = true;
@@ -548,6 +583,8 @@ export function analyzePytestBddProjectHealth(
                             } else {
                                 uncertainKind = 'dynamic_plugin_or_fixture';
                             }
+                        } else {
+                            anyUndefined = true;
                         }
                     }
                 }
@@ -557,11 +594,8 @@ export function analyzePytestBddProjectHealth(
                         step: st,
                         matchingDefs: Object.freeze(Array.from(ambiguousDefMap.values()))
                     });
-                    undefinedStepsByKey.delete(stKey);
-                } else if (anyMatched) {
-                    matchedStepCount++;
-                    undefinedStepsByKey.delete(stKey);
-                } else if (anyUncertain) {
+                }
+                if (anyUncertain) {
                     if (!uncertainStepsByKey.has(stKey)) {
                         uncertainStepsByKey.set(stKey, {
                             step: st,
@@ -569,8 +603,13 @@ export function analyzePytestBddProjectHealth(
                             reason: uncertainReason || 'Step could not be definitively proven undefined due to dynamic or custom constructs.'
                         });
                     }
-                } else if (!ambiguousStepsByKey.has(stKey) && !uncertainStepsByKey.has(stKey)) {
-                    undefinedStepsByKey.set(stKey, st);
+                } else if (anyUndefined) {
+                    if (!uncertainStepsByKey.has(stKey)) {
+                        undefinedStepsByKey.set(stKey, st);
+                    }
+                } else if (anyMatched) {
+                    matchedStepCount++;
+                    undefinedStepsByKey.delete(stKey);
                 }
             }
         }
@@ -659,7 +698,13 @@ export function analyzePytestBddFileImpact(
 
     const recordScenarioImpact = (
         sc: PytestBddAnalyzedScenarioInput,
-        opts: { viaBackground: boolean; viaSharedStep: boolean; viaFixture: boolean; isAmbiguous: boolean }
+        opts: {
+            viaBackground: boolean;
+            viaSharedStep: boolean;
+            viaFixture: boolean;
+            isAmbiguous: boolean;
+            matchingRowLines?: ReadonlySet<number>;
+        }
     ) => {
         affectedFeatureUris.add(sc.featureCanonicalUri);
         affectedScenarioIds.add(sc.id);
@@ -667,7 +712,10 @@ export function analyzePytestBddFileImpact(
             isAmbiguous = true;
         }
         if (sc.isOutline && sc.exampleRows.length > 0) {
-            for (const row of sc.exampleRows) {
+            const targetRows = opts.matchingRowLines
+                ? sc.exampleRows.filter(row => opts.matchingRowLines!.has(row.line))
+                : sc.exampleRows;
+            for (const row of targetRows) {
                 const caseId = `${sc.id}#row:${row.line}`;
                 const existing = affectedCasesMap.get(caseId);
                 if (existing) {
@@ -768,14 +816,16 @@ export function analyzePytestBddFileImpact(
         if (visMod) {
             for (const compiled of visMod.compiledSteps) {
                 const dec = compiled.decorator;
-                if (dec.evaluationStatus === 'static' && dec.parserKind !== 'custom') {
+                if (dec.evaluationStatus === 'static' && dec.parserKind !== 'custom' && compiled.ok) {
                     impactedStepDefKeys.add(makeCompiledStepKey(visMod.canonicalUri, compiled));
                 } else {
                     addUncertainty({
-                        kind: dec.parserKind === 'custom' ? 'custom_parser' : 'dynamic_step_expression',
+                        kind: dec.evaluationStatus === 'dynamic' ? 'dynamic_step_expression' : 'custom_parser',
                         uri,
                         line: dec.decoratorRange.startLine + 1,
-                        message: `Changed step definition in ${visMod.relativePath} cannot be statically matched; additional scenarios may be affected.`
+                        message:
+                            compiled.error ??
+                            `Changed step definition in ${visMod.relativePath} cannot be statically matched; additional scenarios may be affected.`
                     });
                 }
                 if (dec.targetFixture) {
@@ -848,44 +898,8 @@ export function analyzePytestBddFileImpact(
         }
     }
 
-    // 2. Transitive fixed-point propagation through scoped fixture dependencies
-    //    (fixture A -> fixture B depends on A, strictly respecting conftest shadowing!)
-    if (impactedFixtureProducers.size > 0) {
-        let changed = true;
-        let guardIterations = 0;
-        while (changed && guardIterations < 64) {
-            changed = false;
-            guardIterations++;
-            for (const [modUri, fxMeta] of Object.entries(fixtureIndex.moduleMetadataByUri)) {
-                const scope = getScope(modUri);
-                for (const fx of fxMeta.fixtures) {
-                    const fxProdKey = makeFixtureProducerKey(modUri, fx.name);
-                    if (impactedFixtureProducers.has(fxProdKey)) {
-                        continue;
-                    }
-                    const dependsOnImpacted = fx.dependencies.some(depName => {
-                        const lookup = resolveFixtureInScope(scope, depName);
-                        if (lookup.status !== 'resolved' || !lookup.fixture.sourceModuleCanonicalUri) {
-                            return false;
-                        }
-                        return impactedFixtureProducers.has(
-                            makeFixtureProducerKey(lookup.fixture.sourceModuleCanonicalUri, lookup.fixture.name)
-                        );
-                    });
-                    if (dependsOnImpacted) {
-                        impactedFixtureProducers.add(fxProdKey);
-                        affectedFixtureNames.add(fx.name);
-                        if (fx.autouse) {
-                            autouseFixtureProducers.push({ name: fx.name, sourceModuleCanonicalUri: modUri });
-                        }
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Propagate impacted fixtures to step functions & scenario functions in every module
+    // 2 & 3. Unified transitive fixed-point propagation through scoped fixture dependencies,
+    //        step `target_fixture` producers, and scenario functions (strictly respecting shadowing!)
     const fixtureImpactedStepDefKeys = new Set<string>();
     const fnUsesImpactedFixture = (
         modUri: string,
@@ -914,20 +928,51 @@ export function analyzePytestBddFileImpact(
     };
 
     if (impactedFixtureProducers.size > 0) {
-        for (const [modUri, fxMeta] of Object.entries(fixtureIndex.moduleMetadataByUri)) {
-            const scope = getScope(modUri);
-            const visMod = visibilityIndex.modulesByUri[modUri];
-            for (const fn of fxMeta.functions) {
-                if (fn.kind === 'step') {
-                    if (fnUsesImpactedFixture(modUri, fn, scope)) {
+        let changed = true;
+        let guardIterations = 0;
+        while (changed && guardIterations < 64) {
+            changed = false;
+            guardIterations++;
+            for (const [modUri, fxMeta] of Object.entries(fixtureIndex.moduleMetadataByUri)) {
+                const scope = getScope(modUri);
+                const visMod = visibilityIndex.modulesByUri[modUri];
+                for (const fx of fxMeta.fixtures) {
+                    const fxProdKey = makeFixtureProducerKey(modUri, fx.name);
+                    if (impactedFixtureProducers.has(fxProdKey)) {
+                        continue;
+                    }
+                    const dependsOnImpacted = fx.dependencies.some(depName => {
+                        const lookup = resolveFixtureInScope(scope, depName);
+                        if (lookup.status !== 'resolved' || !lookup.fixture.sourceModuleCanonicalUri) {
+                            return false;
+                        }
+                        return impactedFixtureProducers.has(
+                            makeFixtureProducerKey(lookup.fixture.sourceModuleCanonicalUri, lookup.fixture.name)
+                        );
+                    });
+                    if (dependsOnImpacted) {
+                        impactedFixtureProducers.add(fxProdKey);
+                        affectedFixtureNames.add(fx.name);
+                        if (fx.autouse) {
+                            autouseFixtureProducers.push({ name: fx.name, sourceModuleCanonicalUri: modUri });
+                        }
+                        changed = true;
+                    }
+                }
+                for (const fn of fxMeta.functions) {
+                    if (fn.kind === 'step' && fnUsesImpactedFixture(modUri, fn, scope)) {
                         for (const dec of fn.stepDecorators) {
                             if (dec.evaluationStatus === 'static' && dec.parserKind !== 'custom') {
                                 const key = `${modUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}:${dec.pattern}`;
                                 fixtureImpactedStepDefKeys.add(key);
                             }
                             if (dec.targetFixture) {
-                                impactedFixtureProducers.add(makeFixtureProducerKey(modUri, dec.targetFixture));
-                                affectedFixtureNames.add(dec.targetFixture);
+                                const tfKey = makeFixtureProducerKey(modUri, dec.targetFixture);
+                                if (!impactedFixtureProducers.has(tfKey)) {
+                                    impactedFixtureProducers.add(tfKey);
+                                    affectedFixtureNames.add(dec.targetFixture);
+                                    changed = true;
+                                }
                             }
                         }
                         if (visMod) {
@@ -935,15 +980,14 @@ export function analyzePytestBddFileImpact(
                                 if (
                                     compiled.decorator.functionName === fn.functionName &&
                                     compiled.decorator.evaluationStatus === 'static' &&
-                                    compiled.decorator.parserKind !== 'custom'
+                                    compiled.decorator.parserKind !== 'custom' &&
+                                    compiled.ok
                                 ) {
                                     fixtureImpactedStepDefKeys.add(makeCompiledStepKey(modUri, compiled));
                                 }
                             }
                         }
-                    }
-                } else if (fn.kind === 'scenario') {
-                    if (fnUsesImpactedFixture(modUri, fn, scope)) {
+                    } else if (fn.kind === 'scenario' && fnUsesImpactedFixture(modUri, fn, scope)) {
                         impactedScenarioFunctions.add(`${modUri}::${fn.functionName}`);
                     }
                 }
@@ -975,7 +1019,9 @@ export function analyzePytestBddFileImpact(
         return feat.scenarios.find(
             s =>
                 s.scenarioName === binding.scenario.scenarioName &&
-                s.scenarioOrdinal === binding.scenario.scenarioOrdinal
+                s.scenarioOrdinal === binding.scenario.scenarioOrdinal &&
+                (s.ruleName || undefined) === (binding.scenario.ruleName || undefined) &&
+                (s.ruleName === undefined || (s.ruleOrdinal ?? 0) === (binding.scenario.ruleOrdinal ?? 0))
         );
     };
 
@@ -1027,18 +1073,42 @@ export function analyzePytestBddFileImpact(
         // (d) Any step in the scenario resolves to an impacted step definition
         if (impactedStepDefKeys.size > 0 || fixtureImpactedStepDefKeys.size > 0) {
             for (const st of sc.steps) {
-                const candidateTexts: string[] = [];
-                if (sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<')) {
+                const isParameterizedOutlineStep =
+                    !st.isBackground && sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<');
+                const renderedToRowLines = new Map<string, Set<number>>();
+                if (isParameterizedOutlineStep) {
                     const rowsToEval = sc.exampleRows.slice(0, MAX_OUTLINE_ROWS_EVALUATED);
+                    if (sc.exampleRows.length > MAX_OUTLINE_ROWS_EVALUATED) {
+                        addUncertainty({
+                            kind: 'bounded_outline_expansion',
+                            uri: st.uri,
+                            line: st.line,
+                            message: `Scenario Outline impact expansion bounded to ${MAX_OUTLINE_ROWS_EVALUATED}/${sc.exampleRows.length} rows.`
+                        });
+                    }
                     for (const row of rowsToEval) {
-                        candidateTexts.push(expandStepPlaceholders(st.text, sc.exampleColumns, row.values));
+                        const expanded = expandStepPlaceholdersDetailed(
+                            st.text,
+                            row.columns && row.columns.length > 0 ? row.columns : sc.exampleColumns,
+                            row.values
+                        );
+                        if (expanded.hasMissingPlaceholder) {
+                            continue;
+                        }
+                        let rowLines = renderedToRowLines.get(expanded.rendered);
+                        if (!rowLines) {
+                            rowLines = new Set<number>();
+                            renderedToRowLines.set(expanded.rendered, rowLines);
+                        }
+                        rowLines.add(row.line);
                     }
                 } else {
-                    candidateTexts.push(st.text);
+                    renderedToRowLines.set(st.text, new Set<number>());
                 }
 
-                for (const rendered of candidateTexts) {
+                for (const [rendered, rowLines] of renderedToRowLines.entries()) {
                     const res = resolveStepInScope(scope, st.effectiveKeyword, rendered);
+                    const rowFilter = isParameterizedOutlineStep ? rowLines : undefined;
                     if (res.status === 'resolved' && res.winner) {
                         const defKey = makeStepKey(res.winner.definition);
                         const directHit = impactedStepDefKeys.has(defKey);
@@ -1048,7 +1118,8 @@ export function analyzePytestBddFileImpact(
                                 viaBackground: st.isBackground,
                                 viaSharedStep: false,
                                 viaFixture: fixtureHit && !directHit,
-                                isAmbiguous: false
+                                isAmbiguous: false,
+                                matchingRowLines: rowFilter
                             });
                         }
                     } else if (res.status === 'ambiguous') {
@@ -1059,7 +1130,8 @@ export function analyzePytestBddFileImpact(
                                 viaBackground: st.isBackground,
                                 viaSharedStep: false,
                                 viaFixture: hitFx && !hitDirect,
-                                isAmbiguous: true
+                                isAmbiguous: true,
+                                matchingRowLines: rowFilter
                             });
                         }
                     }

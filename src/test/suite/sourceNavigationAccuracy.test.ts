@@ -631,4 +631,40 @@ suite('Source Navigation Accuracy Test Suite', () => {
             (vscode.window as any).showWarningMessage = origWarn;
         }
     });
+
+    test('ExecutionInspectorController scopes Behave step definition lookup to the scenario featureUri', async () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        const cache = new SymbolCache();
+        const capturedScopeUris: Array<vscode.Uri | undefined> = [];
+        (cache as any).getStepDefinitions = async (
+            _text: string,
+            _semanticType?: string,
+            scopeUri?: vscode.Uri
+        ) => {
+            capturedScopeUris.push(scopeUri);
+            return [];
+        };
+        const controller = new ExecutionInspectorController(store, cache, {
+            rerunTarget: async () => ({ executed: false }),
+            debugTarget: async () => ({ executed: false })
+        });
+        try {
+            const featureUri = vscode.Uri.file(path.join(os.tmpdir(), 'root-a', 'features', 'login.feature')).toString();
+            await (controller as any).resolveStepImplementation(
+                { keyword: 'Given ', text: 'a shared step', status: 'passed' },
+                { id: 'sc-1', name: 'Login', featureUri },
+                true,
+                'behave'
+            );
+            assert.strictEqual(capturedScopeUris.length, 1);
+            assert.strictEqual(
+                capturedScopeUris[0]?.toString(),
+                vscode.Uri.parse(featureUri).toString(),
+                'Step definition resolution must pass scenario.featureUri as scopeUri for multi-root isolation'
+            );
+        } finally {
+            controller.dispose();
+            store.dispose();
+        }
+    });
 });

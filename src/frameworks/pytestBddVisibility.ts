@@ -1457,7 +1457,11 @@ export function resolveStepInScope(
         }
 
         if (!def.compiled.ok) {
-            if (def.compiled.canMatchUnknownSteps || def.compiled.status === 'uncertain') {
+            if (
+                def.compiled.canMatchUnknownSteps ||
+                def.compiled.status === 'uncertain' ||
+                def.compiled.status === 'invalid'
+            ) {
                 uncertainDefinitions.push(def);
                 reasons.push(
                     def.compiled.error ??
@@ -1559,6 +1563,46 @@ export function resolveStepInScope(
 // 4. Keyword Inheritance (`Given`/`When`/`Then` + `And`/`But`/`*`) & Binding Glue
 // ---------------------------------------------------------------------------
 
+let cachedDialectPrimaryStepKeywords: Map<string, 'given' | 'when' | 'then'> | undefined;
+
+function getAnyDialectPrimaryStepKeyword(rawKeyword: string): 'given' | 'when' | 'then' | undefined {
+    const lower = rawKeyword.trim().toLowerCase();
+    if (!lower) {
+        return undefined;
+    }
+    if (lower === 'given') { return 'given'; }
+    if (lower === 'when') { return 'when'; }
+    if (lower === 'then') { return 'then'; }
+    if (!cachedDialectPrimaryStepKeywords) {
+        cachedDialectPrimaryStepKeywords = new Map<string, 'given' | 'when' | 'then'>();
+        try {
+            // Pure JSON require (zero vscode dependency) for multilingual keyword fallback
+            const dialects = require('@cucumber/gherkin/dist/gherkin-languages.json') as Record<
+                string,
+                { given?: string[]; when?: string[]; then?: string[] }
+            >;
+            const register = (words: string[] | undefined, kind: 'given' | 'when' | 'then') => {
+                if (!Array.isArray(words)) { return; }
+                for (const w of words) {
+                    const trimmed = String(w || '').trim().toLowerCase();
+                    if (!trimmed || trimmed === '*') { continue; }
+                    if (!cachedDialectPrimaryStepKeywords!.has(trimmed)) {
+                        cachedDialectPrimaryStepKeywords!.set(trimmed, kind);
+                    }
+                }
+            };
+            for (const d of Object.values(dialects)) {
+                register(d.given, 'given');
+                register(d.when, 'when');
+                register(d.then, 'then');
+            }
+        } catch {
+            // Fall back to English-only map if dialect JSON is unavailable
+        }
+    }
+    return cachedDialectPrimaryStepKeywords.get(lower);
+}
+
 /**
  * Resolves Gherkin step keyword inheritance (`And`, `But`, `*`, and dialect-neutral
  * `@cucumber/messages` `keywordType`) into effective `given` | `when` | `then`
@@ -1573,7 +1617,6 @@ export function resolveEffectiveGherkinStepKeywords(
     for (const step of steps) {
         const kwType = step.keywordType?.trim();
         const rawKw = step.keyword.trim();
-        const lower = rawKw.toLowerCase();
 
         let primary: 'given' | 'when' | 'then' | undefined;
         if (kwType === 'Context') {
@@ -1582,12 +1625,8 @@ export function resolveEffectiveGherkinStepKeywords(
             primary = 'when';
         } else if (kwType === 'Outcome') {
             primary = 'then';
-        } else if (lower === 'given') {
-            primary = 'given';
-        } else if (lower === 'when') {
-            primary = 'when';
-        } else if (lower === 'then') {
-            primary = 'then';
+        } else {
+            primary = getAnyDialectPrimaryStepKeyword(rawKw);
         }
 
         if (primary) {

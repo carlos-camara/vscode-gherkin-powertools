@@ -477,4 +477,59 @@ suite('Scoped pytest-bdd Discovery & Incremental Invalidation Test Suite', () =>
             discovery.dispose();
         }
     });
+
+    test('Directory rename expands descendants against owning project root and honors ignoreGlobs', async () => {
+        const rootDir = path.join(tempRoot, 'rename-root');
+        const writeLocal = (rel: string, content: string) => {
+            const full = path.join(rootDir, rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, content, 'utf8');
+        };
+        writeLocal('pyproject.toml', '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n');
+        writeLocal('tests/old_suite/test_alpha.py', 'def test_a(): pass\n');
+        writeLocal('tests/old_suite/ignored_dir/test_skip.py', 'def test_skip(): pass\n');
+
+        const folder: vscode.WorkspaceFolder = {
+            uri: vscode.Uri.file(rootDir),
+            name: 'rename-root',
+            index: 0
+        };
+        const fakeConfig = {
+            getConfiguration: () => ({
+                behave: { ignoreGlobs: ['**/ignored_dir/**'] }
+            })
+        } as unknown as ConfigurationService;
+
+        const discovery = new PytestBddDiscoveryService();
+        discovery.configService = fakeConfig;
+        try {
+            const initial = await discovery.ensureIndexed(folder, undefined, [folder]);
+            assert.deepStrictEqual(
+                initial.pythonModules.map(u => path.basename(u.fsPath)),
+                ['test_alpha.py']
+            );
+
+            const oldDir = path.join(rootDir, 'tests', 'old_suite');
+            const newDir = path.join(rootDir, 'tests', 'new_suite');
+            fs.renameSync(oldDir, newDir);
+
+            await discovery.handleFilesRenamed(
+                [{ oldUri: vscode.Uri.file(oldDir), newUri: vscode.Uri.file(newDir) }],
+                [folder]
+            );
+
+            const updated = discovery.getProjectSnapshot(folder.uri);
+            assert.ok(updated);
+            const relPaths = updated!.pythonModules.map(u =>
+                path.relative(rootDir, u.fsPath).replace(/\\/g, '/')
+            );
+            assert.deepStrictEqual(
+                relPaths,
+                ['tests/new_suite/test_alpha.py'],
+                'Renamed directory files must stay indexed under owningRoot while respecting root-relative ignoreGlobs'
+            );
+        } finally {
+            discovery.dispose();
+        }
+    });
 });

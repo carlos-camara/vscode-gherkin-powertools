@@ -100,6 +100,13 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             return undefined;
         }
 
+        const routing = this.pytestBddEditor
+            ? await this.pytestBddEditor.resolveRoutingForUri(document.uri, token)
+            : undefined;
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+
         // First, check if the user is hovering over a tag
         const tagRange = document.getWordRangeAtPosition(position, /@[^\s@]+/);
         if (tagRange) {
@@ -128,7 +135,8 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 hoverContent.appendMarkdown(`\n\n> ⚠️ **Warning:** Some files containing this tag have unsaved syntax errors or are currently unreachable. The scenario count might be inaccurate.`);
             }
 
-            if (this.environmentIndex) {
+            // Only attach Behave environment.py hooks/fixtures when feature is not pytest-bdd or ambiguous
+            if (this.environmentIndex && routing?.decision !== 'pytest-bdd' && routing?.decision !== 'ambiguous') {
                 let envSymbols: EnvironmentSymbol[] = [];
                 try {
                     envSymbols = await this.environmentIndex.getSymbolsForTag(tagName, document.uri);
@@ -182,12 +190,8 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
             }
         }
 
-        if (this.pytestBddEditor) {
-            const routing = await this.pytestBddEditor.resolveRoutingForUri(document.uri, token);
-            if (token?.isCancellationRequested) {
-                return undefined;
-            }
-            if (routing.decision === 'pytest-bdd') {
+        if (routing) {
+            if (routing.decision === 'pytest-bdd' && this.pytestBddEditor) {
                 return this.pytestBddEditor.provideHover(document, position, routing.snapshot, token);
             }
             if (routing.decision === 'ambiguous') {
