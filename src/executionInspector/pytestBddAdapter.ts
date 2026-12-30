@@ -47,6 +47,7 @@ import {
     buildPytestFilterConflictMessage,
     inspectPytestUserFilters
 } from '../frameworks/pytestBddSelection';
+import { validatePytestNodeId } from '../frameworks/pytestNodeIdContract';
 import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGuard';
 
 /**
@@ -76,18 +77,6 @@ const MAX_CHANNEL_READ_CHUNK_BYTES = 256 * 1024;
 const MAX_TOTAL_CHANNEL_BYTES = 16 * 1024 * 1024;
 const MAX_OUTPUT_BATCH_CHARS = 16 * 1024;
 const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
-
-function hasNodeIdPathTraversal(nodeid: string): boolean {
-    const filePart = nodeid.split('::', 1)[0];
-    if (!filePart) {
-        return false;
-    }
-    const normalized = filePart.replace(/\\/g, '/');
-    if (normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized)) {
-        return true;
-    }
-    return normalized.split('/').some(seg => seg === '..');
-}
 
 export interface PytestDebugPrerequisitesResult {
     readonly available: boolean;
@@ -254,31 +243,13 @@ export function buildPytestExecutionArgv(options: {
     const validatedNodeIds: string[] = [];
     const seen = new Set<string>();
     for (const rawId of options.nodeIds) {
-        const trimmed = String(rawId ?? '').trim();
-        if (!trimmed) {
-            return { ok: false, error: 'Collected pytest nodeid cannot be empty.' };
+        const validation = validatePytestNodeId(rawId);
+        if (!validation.ok) {
+            return { ok: false, error: validation.message };
         }
-        if (trimmed.startsWith('-')) {
-            return {
-                ok: false,
-                error: `Invalid pytest nodeid "${redactCommandLogText(trimmed)}": nodeid cannot start with '-'.`
-            };
-        }
-        if (CONTROL_CHAR_RE.test(trimmed)) {
-            return {
-                ok: false,
-                error: 'Invalid pytest nodeid containing control characters.'
-            };
-        }
-        if (hasNodeIdPathTraversal(trimmed)) {
-            return {
-                ok: false,
-                error: `Refusing pytest nodeid with unsafe path traversal or absolute path outside project root: "${redactCommandLogText(trimmed)}".`
-            };
-        }
-        if (!seen.has(trimmed)) {
-            seen.add(trimmed);
-            validatedNodeIds.push(trimmed);
+        if (!seen.has(validation.nodeid)) {
+            seen.add(validation.nodeid);
+            validatedNodeIds.push(validation.nodeid);
         }
     }
 

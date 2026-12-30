@@ -423,6 +423,32 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     }
 
     if (matchedCollected.length > 0) {
+        const unrepresentableItem = matchedCollected.find(i => i.nodeidUnrepresentable);
+        if (unrepresentableItem) {
+            const metadata: TestItemFrameworkMetadata = Object.freeze({
+                frameworkId: 'pytest-bdd',
+                projectRootCanonicalUri,
+                state: 'static_uncollected',
+                runnable: false,
+                nonRunnableReason:
+                    unrepresentableItem.unrepresentableNodeIdReason ||
+                    'Collected pytest nodeid exceeds the unified transport limit and cannot be executed safely.',
+                bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+                bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+                bindingSymbolNames: Object.freeze(bindingSymbolNames),
+                collectedNodeIds: Object.freeze([]),
+                customParameterIds: Object.freeze([]),
+                ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+                ...(isCollectionStale ? { stale: true } : {}),
+                dynamicBindingPossible,
+                hasUnresolvedDynamicMetadata: true
+            });
+            return Object.freeze({
+                metadata,
+                description: `${baseLabel} · pytest-bdd (unrepresentable nodeid)`
+            });
+        }
+
         const collectedNodeIds = matchedCollected.map(i => i.nodeid);
         const customParameterIds = Array.from(
             new Set(matchedCollected.map(i => i.callspecId).filter((id): id is string => Boolean(id)))

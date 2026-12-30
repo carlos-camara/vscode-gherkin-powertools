@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as vscode from 'vscode';
 import {
     PYTEST_EVENTS_CHANNEL_ENV,
     PYTEST_REPORTER_PLUGIN_MODULE,
@@ -10,8 +11,18 @@ import {
     PytestBddEventStreamParser,
     resolveBundledPytestReporterPath
 } from '../../executionInspector/pytestBddReporter';
+import {
+    PytestBddExecutionAdapter,
+    buildPytestDebugConfiguration,
+    buildPytestExecutionArgv
+} from '../../executionInspector/pytestBddAdapter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
+import { collectPytestBddScenarios } from '../../frameworks/pytestBddCollection';
+import { resolvePytestBddSelectionPlan } from '../../frameworks/pytestBddSelection';
+import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
+import { classifyPytestBddScenarioOrExampleForTree } from '../../frameworks/testExplorerMetadata';
+import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
 import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
@@ -31,7 +42,7 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
     const localProbe = probeLocalPytest();
 
     function makeTempDir(prefix: string): string {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
         tempDirs.push(dir);
         return dir;
     }
@@ -451,5 +462,286 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
             assert.strictEqual(liveFinal.summary.ordinaryItemCount, 1);
             assert.ok(liveFinal.summary.bddCaseCount >= 5);
         }
+    });
+
+    test('maintains consistent nodeid acceptance across collection, selection, argv, debug, reporting, and rerun for 1023/1024/1025/1108-char, shared-prefix, Unicode, and unrepresentable IDs', async function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddReporter unified nodeid contract' })) {
+            return;
+        }
+
+        const root = makeTempDir('gherkin-pytest-nodeid-');
+        const rootUri = vscode.Uri.file(root);
+        const rootCanon = canonicalizeResourceUri(rootUri.toString());
+        const featPath = writeFile(
+            root,
+            'features/long_ids.feature',
+            [
+                'Feature: Long Node IDs',
+                '  Scenario Outline: Long cases',
+                '    Given payload <a>',
+                ''
+            ].join('\n')
+        );
+        const featCanon = canonicalizeResourceUri(vscode.Uri.file(featPath).toString());
+
+        // Exact prefix: "tests/test_long.py::test_case[" (30 chars) + "]" (1 char) = 31 overhead chars
+        // Target exact total nodeid lengths: 1023, 1024, 1025, 1108 (3 x 360 cols), two shared-prefix >1050 IDs, and Unicode
+        const overhead = 'tests/test_long.py::test_case[]'.length; // 31
+        const id1023 = 'a'.repeat(1023 - overhead);
+        const id1024 = 'b'.repeat(1024 - overhead);
+        const id1025 = 'c'.repeat(1025 - overhead);
+        const id1108 = `${'x'.repeat(360)}-${'y'.repeat(360)}-${'z'.repeat(355)}`; // 360+1+360+1+355 = 1077 -> +31 = 1108!
+        const commonPrefix = 'p'.repeat(1060);
+        const idSharedA = `${commonPrefix}-alpha`;
+        const idSharedB = `${commonPrefix}-beta`;
+        const idUnicode = `${'ñáéíóú测试🚀'.repeat(110)}-end`; // >1100 chars & >2400 UTF-8 bytes
+        const secretUnrepMarker = 'PRIVATE_USER_PAYLOAD_DO_NOT_LEAK';
+        const idUnrepresentable = `${secretUnrepMarker}_${'u'.repeat(4200)}`; // > 4096 chars
+
+        writeFile(
+            root,
+            'pyproject.toml',
+            [
+                '[project]',
+                'dependencies = ["pytest-bdd>=8.1.0"]',
+                '[tool.pytest.ini_options]',
+                'disable_test_id_escaping_and_forfeit_all_rights_to_community_support = true',
+                ''
+            ].join('\n')
+        );
+        writeFile(
+            root,
+            'tests/test_long.py',
+            [
+                'from types import SimpleNamespace',
+                'import pytest',
+                '',
+                `FEATURE = SimpleNamespace(filename=r"${featPath}", rel_filename="features/long_ids.feature", name="Long Node IDs", tags=set())`,
+                '',
+                'CASES = [',
+                `    ("${id1023}", {"a": "1023"}),`,
+                `    ("${id1024}", {"a": "1024"}),`,
+                `    ("${id1025}", {"a": "1025"}),`,
+                `    ("${id1108}", {"a": "1108"}),`,
+                `    ("${idSharedA}", {"a": "sharedA"}),`,
+                `    ("${idSharedB}", {"a": "sharedB"}),`,
+                `    ("${idUnicode}", {"a": "unicode"}),`,
+                ']',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [c[1] for c in CASES], ids=[c[0] for c in CASES])',
+                'def test_case(_pytest_bdd_example):',
+                '    assert _pytest_bdd_example["a"] != "sharedB"',
+                'test_case.__scenario__ = SimpleNamespace(feature=FEATURE, name="Long cases", line_number=2, templated=True, tags=set())',
+                '',
+                `@pytest.mark.parametrize("_pytest_bdd_example", [{"a": "huge"}], ids=["${idUnrepresentable}"])`,
+                'def test_unrep(_pytest_bdd_example):',
+                '    assert True',
+                'test_unrep.__scenario__ = SimpleNamespace(feature=FEATURE, name="Huge case", line_number=6, templated=True, tags=set())',
+                ''
+            ].join('\n')
+        );
+
+        // 1. Collect via real Python collector
+        const colRes = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: root,
+            projectRootUri: rootUri,
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(colRes.ok, true, `Collection failed: ${colRes.message}`);
+        const report = colRes.report!;
+
+        const representableItems = report.items.filter(i => i.functionName === 'test_case');
+        assert.strictEqual(representableItems.length, 7, 'All 7 representable long/Unicode nodeids must be collected');
+
+        const expectedLengths = [1023, 1024, 1025, 1108];
+        for (const expectedLen of expectedLengths) {
+            assert.ok(
+                representableItems.some(i => i.nodeid.length === expectedLen),
+                `Expected collected nodeid with exact length ${expectedLen}`
+            );
+        }
+        const sharedAItem = representableItems.find(i => i.nodeid.endsWith('-alpha]'))!;
+        const sharedBItem = representableItems.find(i => i.nodeid.endsWith('-beta]'))!;
+        const unicodeItem = representableItems.find(i => i.nodeid.includes('ñáéíóú测试🚀'))!;
+        assert.ok(sharedAItem && sharedBItem && unicodeItem, 'Expected shared-prefix and Unicode items');
+        assert.notStrictEqual(sharedAItem.nodeid, sharedBItem.nodeid);
+        assert.ok(Buffer.byteLength(unicodeItem.nodeid, 'utf8') > unicodeItem.nodeid.length, 'Unicode nodeid must have UTF-8 bytes > char length');
+
+        const collectedNodeIds = representableItems.map(i => i.nodeid);
+
+        // 2. Selection, Run argv, and Debug config accept ALL 7 representable nodeids verbatim without cutting
+        const selPlan = resolvePytestBddSelectionPlan({
+            includedTargets: [
+                {
+                    id: `${featCanon}#scenario:2`,
+                    label: 'Long cases',
+                    frameworkId: 'pytest-bdd',
+                    projectRootCanonicalUri: rootCanon,
+                    state: 'collected',
+                    runnable: true,
+                    collectedNodeIds
+                }
+            ]
+        });
+        assert.strictEqual(selPlan.ok, true, 'Selection plan must accept all 7 representable nodeids');
+        if (selPlan.ok) {
+            assert.deepStrictEqual(selPlan.nodeIds, collectedNodeIds, 'Selection plan must preserve exact original nodeids');
+        }
+
+        const argvRes = buildPytestExecutionArgv({ nodeIds: collectedNodeIds });
+        assert.strictEqual(argvRes.ok, true, 'buildPytestExecutionArgv must accept all 7 representable nodeids');
+        if (argvRes.ok) {
+            const sepIdx = argvRes.args.indexOf('--');
+            assert.deepStrictEqual(
+                argvRes.args.slice(sepIdx + 1),
+                collectedNodeIds,
+                'Exact original nodeids must be delivered to pytest without truncation'
+            );
+        }
+
+        const dbgCfgRes = buildPytestDebugConfiguration({
+            nodeIds: collectedNodeIds,
+            cwd: root,
+            pythonExecutable: localProbe.pythonExe,
+            reporterAssetsDir: ASSETS_DIR,
+            eventsFilePath: path.join(root, 'dbg-events.ndjson'),
+            debugSessionId: 'dbg-long-ids'
+        });
+        assert.strictEqual(dbgCfgRes.ok, true, 'Debug configuration must accept the exact same nodeid contract');
+        if (dbgCfgRes.ok) {
+            const dbgArgs = dbgCfgRes.config.args as string[];
+            const sepIdx = dbgArgs.indexOf('--');
+            assert.deepStrictEqual(dbgArgs.slice(sepIdx + 1), collectedNodeIds);
+        }
+
+        // 3. Execute real pytest with exact argv and verify PytestBddEventNormalizer reconciles ALL 7 cases cleanly
+        const eventsFile = path.join(root, 'long-events.ndjson');
+        const pyPath = process.env.PYTHONPATH
+            ? `${ASSETS_DIR}${path.delimiter}${process.env.PYTHONPATH}`
+            : ASSETS_DIR;
+        const runRes = cp.spawnSync(
+            localProbe.pythonExe,
+            ['-m', 'pytest', ...(argvRes.ok ? argvRes.args : [])],
+            {
+                cwd: root,
+                encoding: 'utf8',
+                shell: false,
+                env: {
+                    ...process.env,
+                    PYTHONDONTWRITEBYTECODE: '1',
+                    PYTHONPATH: pyPath,
+                    [PYTEST_EVENTS_CHANNEL_ENV]: eventsFile
+                }
+            }
+        );
+        assert.strictEqual(runRes.status, 1, `Expected exit 1 (6 pass + 1 intentional sharedB fail), got ${runRes.status}\n${runRes.stderr}`);
+        assert.ok(fs.existsSync(eventsFile));
+
+        const normalizer = new PytestBddEventNormalizer({
+            runId: 'long-nodeid-run',
+            expectedCaseCount: collectedNodeIds.length,
+            resolveNodeId: nid => ({
+                scenarioId: `sc:${nid}`,
+                featureName: 'Long Node IDs',
+                scenarioName: 'Long cases',
+                runtimeNodeId: nid
+            })
+        });
+        normalizer.feedChunk(fs.readFileSync(eventsFile, 'utf8'));
+        const { summary } = normalizer.finalizeSession({ exitCode: runRes.status });
+
+        assert.strictEqual(summary.malformedEventCount, 0, `Unexpected diagnostics: ${JSON.stringify(summary.streamDiagnostics)}`);
+        assert.strictEqual(summary.bddCaseCount, 7, 'All 7 representable cases must reconcile (zero dropped as invalid_nodeid)');
+        assert.strictEqual(summary.runOutcome.missingEvents, false, 'Passing/failing long nodeids must never become missingEvents');
+        for (const nid of collectedNodeIds) {
+            const outcome = summary.caseOutcomesByNodeId[nid];
+            assert.ok(outcome, `Expected reconciled outcome keyed by exact original nodeid (len=${nid.length})`);
+            const expectedStatus = nid === sharedBItem.nodeid ? 'failed' : 'passed';
+            assert.strictEqual(outcome.status, expectedStatus, `Expected ${expectedStatus} for nodeid len=${nid.length}`);
+        }
+
+        // 4. Unrepresentable nodeid (> 4096 chars / > 8192 bytes) is caught BEFORE process spawn with char+byte counts and ZERO leaked user text
+        const unrepItems = report.items.filter(i => i.functionName === 'test_unrep');
+        assert.strictEqual(unrepItems.length, 1);
+        assert.strictEqual((unrepItems[0] as any).nodeidUnrepresentable, true, 'Collector/reader must mark unrepresentable nodeid');
+        assert.ok(
+            !JSON.stringify(unrepItems[0]).includes(secretUnrepMarker),
+            'Unrepresentable nodeid metadata must never dump raw user data'
+        );
+
+        const emptyGraph = buildPytestBddBindingGraph({ projectRootUri: rootCanon, features: [], modules: [] });
+        const unrepTree = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'outline',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'Huge case',
+            scenarioLine: 6,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.strictEqual(unrepTree.metadata.runnable, false, 'Unrepresentable case must be marked non-runnable before launch');
+        assert.ok(/chars/i.test(unrepTree.metadata.nonRunnableReason ?? '') && /bytes/i.test(unrepTree.metadata.nonRunnableReason ?? ''));
+        assert.ok(!(unrepTree.metadata.nonRunnableReason ?? '').includes(secretUnrepMarker));
+
+        const hugeRawNodeId = `tests/test_long.py::test_unrep[${idUnrepresentable}]`;
+        const hugePlan = resolvePytestBddSelectionPlan({
+            includedTargets: [
+                {
+                    id: `${featCanon}#scenario:6`,
+                    label: 'Huge case',
+                    frameworkId: 'pytest-bdd',
+                    projectRootCanonicalUri: rootCanon,
+                    state: 'collected',
+                    runnable: true,
+                    collectedNodeIds: [hugeRawNodeId]
+                }
+            ]
+        });
+        assert.strictEqual(hugePlan.ok, false, 'Selection plan must reject unrepresentable nodeid before launch');
+        if (!hugePlan.ok) {
+            assert.ok(/chars/i.test(hugePlan.reason) && /bytes/i.test(hugePlan.reason));
+            assert.ok(!hugePlan.reason.includes(secretUnrepMarker), 'Selection error must never dump user data');
+        }
+
+        const hugeArgv = buildPytestExecutionArgv({ nodeIds: [hugeRawNodeId] });
+        assert.strictEqual(hugeArgv.ok, false, 'buildPytestExecutionArgv must reject unrepresentable nodeid before launch');
+        if (!hugeArgv.ok) {
+            assert.ok(/chars/i.test(hugeArgv.error) && /bytes/i.test(hugeArgv.error));
+            assert.ok(!hugeArgv.error.includes(secretUnrepMarker), 'Argv error must never dump user data');
+        }
+
+        let spawnCalled = 0;
+        const adapter = new PytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: localProbe.pythonExe,
+            isWorkspaceTrustedOverride: true,
+            spawnFn: (() => {
+                spawnCalled++;
+                throw new Error('must not spawn for unrepresentable nodeid');
+            }) as unknown as typeof cp.spawn
+        });
+        const cts = new vscode.CancellationTokenSource();
+        const blockedRun = await adapter.runTarget({
+            runId: 'unrep-block-run',
+            targetUri: vscode.Uri.file(featPath),
+            projectRootUri: rootUri,
+            configService: undefined as any,
+            targetNodeIds: [hugeRawNodeId],
+            token: cts.token,
+            resolveScenario: () => undefined,
+            onOutput: () => {},
+            onEvent: () => {}
+        });
+        cts.dispose();
+        assert.strictEqual(spawnCalled, 0, 'Unrepresentable nodeid must block BEFORE spawning any process');
+        assert.strictEqual(blockedRun.abortedBeforeStart, true);
+        assert.ok(/chars/i.test(blockedRun.classifiedFailureMessage ?? '') && /bytes/i.test(blockedRun.classifiedFailureMessage ?? ''));
+        assert.ok(!(blockedRun.classifiedFailureMessage ?? '').includes(secretUnrepMarker));
     });
 });

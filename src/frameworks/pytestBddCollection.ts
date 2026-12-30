@@ -37,6 +37,10 @@ import {
     unsupportedResult
 } from './contracts';
 import {
+    formatUnrepresentablePytestNodeIdReason,
+    validatePytestNodeId
+} from './pytestNodeIdContract';
+import {
     CollectionIdentityMap,
     CollectionNodeIdentity,
     FeatureScenarioIdentity,
@@ -155,6 +159,9 @@ export interface PytestBddExampleParamsTruncation {
 
 export interface PytestBddRawCollectedItem {
     readonly nodeid: string;
+    readonly nodeidUnrepresentable?: boolean | null;
+    readonly nodeidCharLength?: number | null;
+    readonly nodeidUtf8ByteLength?: number | null;
     readonly modulePath?: string | null;
     readonly moduleRelPath?: string | null;
     readonly functionName?: string | null;
@@ -216,6 +223,11 @@ export interface PytestBddCollectionError {
 
 export interface PytestBddCollectedItem {
     readonly nodeid: string;
+    /** True when the collected pytest nodeid exceeds the unified transport contract and cannot be executed safely. */
+    readonly nodeidUnrepresentable?: boolean;
+    readonly nodeidCharLength?: number;
+    readonly nodeidUtf8ByteLength?: number;
+    readonly unrepresentableNodeIdReason?: string;
     readonly modulePath?: string;
     readonly moduleCanonicalUri?: string;
     readonly moduleRelPath?: string;
@@ -538,9 +550,40 @@ export function normalizePytestBddCollectionPayload(
     let truncatedExampleItemCount = 0;
 
     for (const rawItem of rawItems) {
-        const nodeid = typeof rawItem?.nodeid === 'string' ? rawItem.nodeid.trim() : '';
-        if (!nodeid || /[\x00-\x1F\x7F]/.test(nodeid)) {
-            continue;
+        const rawNodeId = typeof rawItem?.nodeid === 'string' ? rawItem.nodeid : '';
+        let nodeid = '';
+        let nodeidUnrepresentable = rawItem?.nodeidUnrepresentable === true;
+        let nodeidCharLength =
+            typeof rawItem?.nodeidCharLength === 'number' && Number.isInteger(rawItem.nodeidCharLength) && rawItem.nodeidCharLength >= 0
+                ? rawItem.nodeidCharLength
+                : rawNodeId.trim().length;
+        let nodeidUtf8ByteLength =
+            typeof rawItem?.nodeidUtf8ByteLength === 'number' && Number.isInteger(rawItem.nodeidUtf8ByteLength) && rawItem.nodeidUtf8ByteLength >= 0
+                ? rawItem.nodeidUtf8ByteLength
+                : Buffer.byteLength(rawNodeId.trim(), 'utf8');
+        let unrepresentableNodeIdReason: string | undefined;
+
+        if (nodeidUnrepresentable) {
+            unrepresentableNodeIdReason = formatUnrepresentablePytestNodeIdReason(
+                nodeidCharLength,
+                nodeidUtf8ByteLength
+            );
+        } else {
+            const nodeValidation = validatePytestNodeId(rawNodeId);
+            if (!nodeValidation.ok) {
+                if (nodeValidation.reasonCode === 'exceeds_limit') {
+                    nodeidUnrepresentable = true;
+                    nodeidCharLength = nodeValidation.charLength;
+                    nodeidUtf8ByteLength = nodeValidation.utf8ByteLength;
+                    unrepresentableNodeIdReason = nodeValidation.message;
+                } else {
+                    continue;
+                }
+            } else {
+                nodeid = nodeValidation.nodeid;
+                nodeidCharLength = nodeValidation.charLength;
+                nodeidUtf8ByteLength = nodeValidation.utf8ByteLength;
+            }
         }
 
         const modulePath = typeof rawItem.modulePath === 'string' && rawItem.modulePath.trim()
@@ -578,6 +621,9 @@ export function normalizePytestBddCollectionPayload(
         }
         if (!scenarioName && !unresolvedReasons.includes('scenario_name_unavailable')) {
             unresolvedReasons.push('scenario_name_unavailable');
+        }
+        if (nodeidUnrepresentable && !unresolvedReasons.includes('nodeid_exceeds_transport_limit')) {
+            unresolvedReasons.push('nodeid_exceeds_transport_limit');
         }
         const dynamicMetadataUnresolved =
             Boolean(rawItem.dynamicMetadataUnresolved) || unresolvedReasons.length > 0;
@@ -697,7 +743,7 @@ export function normalizePytestBddCollectionPayload(
         let bindingIdentity: FrameworkBindingIdentity | undefined;
         let logicalCase: LogicalCaseIdentity | undefined;
 
-        if (featureCanonicalUri && scenarioName) {
+        if (featureCanonicalUri && scenarioName && !nodeidUnrepresentable && nodeid) {
             const lineList = scenarioLinesByFeatureAndName.get(`${featureCanonicalUri}\0${scenarioName}`) ?? [];
             const scenarioOrdinal = scenarioLine !== undefined ? Math.max(0, lineList.indexOf(scenarioLine)) : 0;
 
@@ -763,6 +809,14 @@ export function normalizePytestBddCollectionPayload(
         normalizedItems.push(
             Object.freeze({
                 nodeid,
+                ...(nodeidUnrepresentable
+                    ? {
+                          nodeidUnrepresentable: true,
+                          nodeidCharLength,
+                          nodeidUtf8ByteLength,
+                          unrepresentableNodeIdReason
+                      }
+                    : {}),
                 ...(modulePath ? { modulePath } : {}),
                 ...(moduleCanonicalUri ? { moduleCanonicalUri } : {}),
                 ...(moduleRelPath ? { moduleRelPath } : {}),
@@ -784,7 +838,7 @@ export function normalizePytestBddCollectionPayload(
                     ? { xfailReason: sanitizeUntrustedSingleLineText(rawItem.xfailReason) }
                     : {}),
                 ...(typeof rawItem.xfailStrict === 'boolean' ? { xfailStrict: rawItem.xfailStrict } : {}),
-                ...(callspecId !== undefined ? { callspecId } : {}),
+                ...(callspecId !== undefined && !nodeidUnrepresentable ? { callspecId } : {}),
                 ...(exampleIndex !== undefined ? { exampleIndex } : {}),
                 ...(exampleParams ? { exampleParams } : {}),
                 ...(exampleParamsTruncated !== undefined ? { exampleParamsTruncated } : {}),
