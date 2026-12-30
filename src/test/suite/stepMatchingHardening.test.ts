@@ -634,6 +634,26 @@ suite('Step Matching & Ambiguity Detection Hardening Suite', () => {
             assert.ok(hoverText.includes('Step Match Uncertain'));
             assert.ok(hoverText.includes('my_custom_glob'));
 
+            // Hover escapes backslashes before brackets in unsupported matcher explanations
+            const origGetUnsupported = cache.getUnsupportedStepDefinitions.bind(cache);
+            cache.getUnsupportedStepDefinitions = async () => [
+                {
+                    ...(unsupRes.unsupportedDefinitions[0]),
+                    customMatcherName: 'bad\\[link](https://evil.example)'
+                }
+            ];
+            try {
+                const escapedHover = await hoverProvider.provideHover(doc, new vscode.Position(3, 10), token);
+                assert.ok(escapedHover, 'Hover should still render escaped unsupported-matcher explanation');
+                const escapedHoverText = (escapedHover!.contents[0] as vscode.MarkdownString).value;
+                assert.ok(
+                    escapedHoverText.includes('bad\\\\\\[link\\]'),
+                    `Backslash before bracket must be escaped in hover explanation, got: ${escapedHoverText}`
+                );
+            } finally {
+                cache.getUnsupportedStepDefinitions = origGetUnsupported;
+            }
+
             // WorkspaceGraph & Health Metrics distinguish `unsupported` from `undefined`
             const graphSteps = graph.currentGeneration.getAllStepNodes();
             const customGraphStep = graphSteps.find(s => s.text === 'custom syntax alice logs in')!;

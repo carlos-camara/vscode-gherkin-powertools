@@ -19,7 +19,8 @@ import {
 import {
     escapeMarkdownTableCell,
     formatAntiPatternsAsMarkdown,
-    formatAntiPatternsAsSarif
+    formatAntiPatternsAsSarif,
+    formatSafeMarkdownTableCodeCell
 } from '../../cli/sarif';
 import type { AntiPattern } from '../../antiPatternEngine';
 import type { ProjectHealthMetrics } from '../../healthMetricsTypes';
@@ -443,5 +444,9 @@ suite('CLI Security, Path Validation, Symlink & Report Sanitization Suite', () =
         const backtickMd = formatAntiPatternsAsMarkdown(backtickFindings, createMinimalMetrics(), ws);
         assert.ok(backtickMd.includes('``features/a`b.feature:2``'), 'Backtick filename must use a multi-backtick CommonMark code span');
         assert.ok(backtickMd.includes('\\[img\\]'), 'Markdown image injection in findings details must be escaped');
+
+        // Backslashes must be escaped before pipes so `\|` cannot unescape a table separator
+        const backslashPipeCell = formatSafeMarkdownTableCodeCell('a\\|b');
+        assert.strictEqual(backslashPipeCell, '`a\\\\\\|b`', 'Backslash before pipe must be escaped before escaping pipe');
     });
 });

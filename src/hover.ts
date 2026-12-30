@@ -252,6 +252,7 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 const uLink = SourceLocationPresenter.formatMarkdownLink(uDef.uri, uLine);
                 const diagnosis = describeUnsupportedMatcher(uDef);
                 const safeExplanation = diagnosis.explanation
+                    .replace(/\\/g, '\\\\')
                     .replace(/\[/g, '\\[')
                     .replace(/\]/g, '\\]')
                     .replace(/</g, '&lt;')

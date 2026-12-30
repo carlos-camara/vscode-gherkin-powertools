@@ -398,6 +398,7 @@ export function escapeMarkdownTableCell(value: string): string {
  */
 export function formatSafeMarkdownTableCodeCell(value: string): string {
     const clean = sanitizeCliText(value, false)
+        .replace(/\\/g, '\\\\')
         .replace(/\|/g, '\\|')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
