@@ -787,7 +787,6 @@ export function validateExecutionDirectory(
         };
     }
 
-    let finalCwd = resolvedCwd;
     if (options?.workspaceRootPath && options.workspaceRootPath.trim()) {
         const resolvedRoot = path.resolve(options.workspaceRootPath.trim());
         let realRoot: string;
@@ -812,10 +811,9 @@ export function validateExecutionDirectory(
                 message: `Refusing execution working directory outside workspace root: "${redactCommandLogText(trimmed)}".`
             };
         }
-        finalCwd = realCwd;
     }
 
-    return { ok: true, resolvedCwd: finalCwd };
+    return { ok: true, resolvedCwd };
 }
 
 export type WorkspaceScopedFileValidationResult =

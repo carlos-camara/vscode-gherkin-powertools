@@ -356,13 +356,20 @@ suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', ()
 
         // Exercise PytestBddExecutionAdapter debug cancellation late-start timer tracking and disposal via registry
         let lateSubDisposed = false;
+        let markDebugStarted: (() => void) | undefined;
+        const debugStartedPromise = new Promise<void>(resolve => {
+            markDebugStarted = resolve;
+        });
         const pytestAdapter = new PytestBddExecutionAdapter({
             extensionPath: require('path').resolve(__dirname, '../../../'),
             isWorkspaceTrustedOverride: true,
             explicitInterpreter: process.execPath,
             debugHarness: {
                 debuggerType: 'debugpy',
-                startDebugging: async () => true,
+                startDebugging: async () => {
+                    markDebugStarted?.();
+                    return true;
+                },
                 stopDebugging: async () => {},
                 onDidStartDebugSession: () => ({ dispose: () => { lateSubDisposed = true; } }),
                 onDidTerminateDebugSession: () => ({ dispose: () => {} })
@@ -384,7 +391,8 @@ suite('Service Disposal, Subscriptions & Resource Baseline Audit Test Suite', ()
                 onOutput: () => {},
                 onEvent: () => {}
             });
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await debugStartedPromise;
+            await new Promise(resolve => setImmediate(resolve));
             dbgCts.cancel();
             await dbgPromise;
             assert.strictEqual(pytestAdapter.getPendingCleanupCount(), 1, 'Cancelled debug session should track pending late-start cleanup');
