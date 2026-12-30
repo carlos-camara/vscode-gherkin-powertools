@@ -62,7 +62,7 @@ suite('pytest-bdd Scenario Outline Results Integration', () => {
     const localProbe = probeLocalPytest();
 
     function makeTempDir(prefix: string): string {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
         tempDirs.push(dir);
         return dir;
     }
