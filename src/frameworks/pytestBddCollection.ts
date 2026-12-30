@@ -157,6 +157,11 @@ export interface PytestBddExampleParamsTruncation {
     readonly inferredFromLegacyPayload?: boolean;
 }
 
+export type PytestBddBindingLocationKind =
+    | 'user_function'
+    | 'scenarios_call'
+    | 'module_only';
+
 export interface PytestBddRawCollectedItem {
     readonly nodeid: string;
     readonly nodeidUnrepresentable?: boolean | null;
@@ -166,6 +171,9 @@ export interface PytestBddRawCollectedItem {
     readonly moduleRelPath?: string | null;
     readonly functionName?: string | null;
     readonly functionLine?: number | null;
+    readonly bindingLocationKind?: string | null;
+    readonly wrapperPath?: string | null;
+    readonly wrapperLine?: number | null;
     readonly featurePath?: string | null;
     readonly featureRelPath?: string | null;
     readonly featureName?: string | null;
@@ -233,6 +241,20 @@ export interface PytestBddCollectedItem {
     readonly moduleRelPath?: string;
     readonly functionName: string;
     readonly functionLine?: number;
+    /**
+     * Origin of `functionLine` inside `modulePath`:
+     * - `'user_function'`: verified user test function line inside `modulePath`
+     * - `'scenarios_call'`: verified `scenarios(...)` binding call line inside `modulePath`
+     * - `'module_only'`: user module is known, but no specific binding line could be verified
+     */
+    readonly bindingLocationKind?: PytestBddBindingLocationKind;
+    /**
+     * Diagnostic-only runtime wrapper file path (e.g. `site-packages/pytest_bdd/scenario.py`)
+     * when pytest `item.location` originated outside the user test module.
+     */
+    readonly wrapperPath?: string;
+    /** Diagnostic-only 1-based line inside `wrapperPath`. Never paired with `modulePath`. */
+    readonly wrapperLine?: number;
     readonly featurePath?: string;
     readonly featureCanonicalUri?: string;
     readonly featureRelPath?: string;
@@ -481,6 +503,41 @@ function toCanonicalFileUri(
     return canonicalizeResourceUri(vscode.Uri.file(path.resolve(fsPath)).toString());
 }
 
+function deriveProjectRelativePosixPath(
+    targetPath: string,
+    rootPath: string
+): string | undefined {
+    if (!targetPath.trim() || !rootPath.trim()) {
+        return undefined;
+    }
+    const resolvedTarget = path.resolve(targetPath);
+    const resolvedRoot = path.resolve(rootPath);
+    let rel = path.relative(resolvedRoot, resolvedTarget);
+    if (process.platform === 'win32' && rel && (path.isAbsolute(rel) || rel.startsWith('..'))) {
+        const lowerRoot = resolvedRoot.toLowerCase().replace(/[\\/]+$/, '') + path.sep;
+        const lowerTarget = resolvedTarget.toLowerCase();
+        if (lowerTarget.startsWith(lowerRoot)) {
+            rel = resolvedTarget.slice(lowerRoot.length);
+        }
+    }
+    const posix = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!posix || posix === '.' || posix.startsWith('..') || path.isAbsolute(rel) || hasParentTraversalSegment(posix)) {
+        return undefined;
+    }
+    return posix;
+}
+
+function parseBindingLocationKind(raw: unknown): PytestBddBindingLocationKind | undefined {
+    if (raw === 'user_function' || raw === 'scenarios_call' || raw === 'module_only') {
+        return raw;
+    }
+    return undefined;
+}
+
+function resolveMaybeRelativePath(rawPath: string, baseDir: string): string {
+    return path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(baseDir, rawPath);
+}
+
 /**
  * Pure, deterministic parser and identity normalizer transforming the raw JSON
  * payload produced by `assets/vscode_pytest_bdd_collector.py` into a validated
@@ -546,6 +603,11 @@ export function normalizePytestBddCollectionPayload(
         }
     }
 
+    const effectiveRootPath =
+        typeof obj.rootPath === 'string' && obj.rootPath.trim()
+            ? obj.rootPath.trim()
+            : options.projectRootPath;
+
     let unresolvedItemCount = 0;
     let truncatedExampleItemCount = 0;
 
@@ -590,14 +652,91 @@ export function normalizePytestBddCollectionPayload(
             ? rawItem.modulePath
             : undefined;
         const moduleCanonicalUri = toCanonicalFileUri(modulePath, projectRootCanonicalUri);
-        const moduleRelPath = typeof rawItem.moduleRelPath === 'string' ? rawItem.moduleRelPath : undefined;
+        const rawModuleRelPath = typeof rawItem.moduleRelPath === 'string' && rawItem.moduleRelPath.trim()
+            ? rawItem.moduleRelPath.trim()
+            : undefined;
         const functionName = typeof rawItem.functionName === 'string' && rawItem.functionName.trim()
             ? rawItem.functionName.trim()
             : nodeid.split('::').pop() || nodeid;
-        const functionLine =
-            typeof rawItem.functionLine === 'number' && rawItem.functionLine > 0
+        const rawFunctionLine =
+            typeof rawItem.functionLine === 'number' && Number.isInteger(rawItem.functionLine) && rawItem.functionLine > 0
                 ? rawItem.functionLine
                 : undefined;
+
+        let wrapperPath =
+            typeof rawItem.wrapperPath === 'string' && rawItem.wrapperPath.trim()
+                ? rawItem.wrapperPath.trim()
+                : undefined;
+        let wrapperLine =
+            typeof rawItem.wrapperLine === 'number' && Number.isInteger(rawItem.wrapperLine) && rawItem.wrapperLine > 0
+                ? rawItem.wrapperLine
+                : undefined;
+        let bindingLocationKind = parseBindingLocationKind(rawItem.bindingLocationKind);
+        let moduleRelPath: string | undefined;
+        let functionLine: number | undefined = rawFunctionLine;
+
+        if (modulePath) {
+            // Always derive moduleRelPath from the same user module that originated modulePath.
+            moduleRelPath =
+                deriveProjectRelativePosixPath(modulePath, effectiveRootPath) ??
+                deriveProjectRelativePosixPath(modulePath, options.projectRootPath);
+
+            // Detect legacy or third-party reports where moduleRelPath/functionLine originated
+            // from a different file (such as site-packages/pytest_bdd/scenario.py).
+            if (rawModuleRelPath) {
+                const resolvedRawRel = resolveMaybeRelativePath(rawModuleRelPath, effectiveRootPath);
+                const rawRelCanonicalUri = toCanonicalFileUri(resolvedRawRel, projectRootCanonicalUri);
+                const rawRelMatchesModule = Boolean(
+                    rawRelCanonicalUri && moduleCanonicalUri && rawRelCanonicalUri === moduleCanonicalUri
+                );
+                if (!rawRelMatchesModule) {
+                    if (!wrapperPath) {
+                        wrapperPath = resolvedRawRel;
+                    }
+                    if (wrapperLine === undefined && rawFunctionLine !== undefined) {
+                        wrapperLine = rawFunctionLine;
+                    }
+                    functionLine = undefined;
+                    bindingLocationKind = 'module_only';
+                }
+            }
+
+            if (bindingLocationKind === 'module_only') {
+                functionLine = undefined;
+            } else if (functionLine === undefined) {
+                bindingLocationKind = 'module_only';
+            } else if (!bindingLocationKind) {
+                bindingLocationKind = 'user_function';
+            }
+        } else if (rawModuleRelPath) {
+            const normalizedRawRel = rawModuleRelPath.replace(/\\/g, '/').replace(/^\.\//, '');
+            if (hasParentTraversalSegment(normalizedRawRel) || path.isAbsolute(rawModuleRelPath)) {
+                if (!wrapperPath) {
+                    wrapperPath = resolveMaybeRelativePath(rawModuleRelPath, effectiveRootPath);
+                }
+                if (wrapperLine === undefined && rawFunctionLine !== undefined) {
+                    wrapperLine = rawFunctionLine;
+                }
+                moduleRelPath = undefined;
+                functionLine = undefined;
+                bindingLocationKind = 'module_only';
+            } else {
+                moduleRelPath = normalizedRawRel;
+                if (bindingLocationKind === 'module_only') {
+                    functionLine = undefined;
+                } else if (functionLine === undefined) {
+                    bindingLocationKind = 'module_only';
+                } else if (!bindingLocationKind) {
+                    bindingLocationKind = 'user_function';
+                }
+            }
+        } else {
+            if (bindingLocationKind === 'module_only') {
+                functionLine = undefined;
+            } else if (functionLine === undefined) {
+                bindingLocationKind = 'module_only';
+            }
+        }
 
         const featurePath = typeof rawItem.featurePath === 'string' && rawItem.featurePath.trim()
             ? rawItem.featurePath
@@ -757,7 +896,7 @@ export function normalizePytestBddCollectionPayload(
 
             bindingIdentity = createFrameworkBindingIdentity({
                 frameworkId: 'pytest-bdd',
-                bindingKind: 'scenario_decorator',
+                bindingKind: bindingLocationKind === 'scenarios_call' ? 'scenarios_bulk' : 'scenario_decorator',
                 ...(moduleCanonicalUri ? { bindingSourceUri: moduleCanonicalUri } : {}),
                 symbolName: functionName,
                 ...(functionLine !== undefined ? { sourceLine: functionLine } : {})
@@ -822,6 +961,9 @@ export function normalizePytestBddCollectionPayload(
                 ...(moduleRelPath ? { moduleRelPath } : {}),
                 functionName,
                 ...(functionLine !== undefined ? { functionLine } : {}),
+                ...(bindingLocationKind ? { bindingLocationKind } : {}),
+                ...(wrapperPath ? { wrapperPath } : {}),
+                ...(wrapperLine !== undefined ? { wrapperLine } : {}),
                 ...(featurePath ? { featurePath } : {}),
                 ...(featureCanonicalUri ? { featureCanonicalUri } : {}),
                 ...(featureRelPath ? { featureRelPath } : {}),

@@ -10,25 +10,32 @@ import { ExecutionAdapter, ExecutionAdapterRegistry } from '../../executionInspe
 import { createDefaultCapabilities } from '../../executionInspector/models';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
-import { normalizePytestBddCollectionPayload } from '../../frameworks/pytestBddCollection';
+import {
+    collectPytestBddScenarios,
+    normalizePytestBddCollectionPayload
+} from '../../frameworks/pytestBddCollection';
+import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
 import {
     classifyPytestBddFeatureForTree,
     classifyPytestBddScenarioOrExampleForTree,
     createAmbiguousItemMetadata
 } from '../../frameworks/testExplorerMetadata';
+import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../');
 const BEHAVE_HELLO_PATH = path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'behave', 'features', 'hello.feature');
 const PYTEST_BDD_ROOT = path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'python-bdd', 'pytest_bdd_project');
 const PYTEST_CORE_FEATURE = path.join(PYTEST_BDD_ROOT, 'features', 'core_parity.feature');
+const PYTEST_NESTED_FEATURE = path.join(PYTEST_BDD_ROOT, 'features', 'nested_scope.feature');
 const PYTEST_OUTLINES_FEATURE = path.join(PYTEST_BDD_ROOT, 'features', 'outlines_and_duplicates.feature');
 
 suite('Framework-Aware Native Test Explorer Integration', () => {
     const tempDirs: string[] = [];
     const disposables: vscode.Disposable[] = [];
+    const localProbe = probeLocalPytest();
 
     function makeTempProject(prefix: string): string {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
         tempDirs.push(dir);
         return dir;
     }
@@ -481,5 +488,443 @@ suite('Framework-Aware Native Test Explorer Integration', () => {
             (vscode.debug as any).startDebugging = origStartDebugging;
             (vscode.window as any).showWarningMessage = origWarn;
         }
+    });
+
+    test('separates pytest-bdd wrapper locations from verified user binding locations across @scenario and scenarios() under an external venv', async function () {
+        this.timeout(25_000);
+        if (!ensureLocalPytestAvailable(localProbe, { requirePytestBdd: true, context: 'pytestBddTestExplorer wrapper separation' })) {
+            return;
+        }
+
+        const result = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'test_refresh',
+            projectRootPath: PYTEST_BDD_ROOT,
+            projectRootUri: vscode.Uri.file(PYTEST_BDD_ROOT),
+            explicitInterpreter: localProbe.pythonExe,
+            allowPathFallback: false,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(result.ok, true, `Expected collection to succeed: ${result.message}`);
+        assert.ok(result.report, 'Expected collection report');
+        const report = result.report!;
+
+        // 1. @scenario fixture (`tests/nested/test_nested_scope.py::test_nested_conftest_override`)
+        const nestedItem = report.items.find(
+            i => i.nodeid === 'tests/nested/test_nested_scope.py::test_nested_conftest_override'
+        );
+        assert.ok(nestedItem, 'Expected test_nested_conftest_override in collected items');
+        assert.strictEqual(
+            nestedItem.moduleRelPath,
+            'tests/nested/test_nested_scope.py',
+            `moduleRelPath must come from the user module, not pytest-bdd wrapper (got ${nestedItem.moduleRelPath})`
+        );
+        assert.ok(
+            !nestedItem.moduleRelPath.includes('site-packages') && !nestedItem.moduleRelPath.includes('pytest_bdd'),
+            'moduleRelPath must never point into site-packages/pytest_bdd'
+        );
+        assert.ok(nestedItem.modulePath, 'modulePath must be populated');
+        const nestedSourceLines = fs.readFileSync(nestedItem.modulePath!, 'utf8').split(/\r?\n/);
+        assert.ok(
+            nestedItem.functionLine !== undefined &&
+                nestedItem.functionLine >= 1 &&
+                nestedItem.functionLine <= nestedSourceLines.length,
+            `Expected verified functionLine within test_nested_scope.py (1..${nestedSourceLines.length}), got ${String(nestedItem.functionLine)}`
+        );
+        const nestedWindow = nestedSourceLines
+            .slice(Math.max(0, nestedItem.functionLine! - 1), Math.min(nestedSourceLines.length, nestedItem.functionLine! + 2))
+            .join('\n');
+        assert.ok(
+            nestedWindow.includes('test_nested_conftest_override') || nestedWindow.includes('@scenario'),
+            `Expected proposed line ${nestedItem.functionLine} in test_nested_scope.py to belong to test_nested_conftest_override, got:\n${nestedWindow}`
+        );
+        assert.strictEqual(nestedItem.bindingLocationKind, 'user_function');
+        assert.strictEqual(nestedItem.bindingIdentity?.sourceLine, nestedItem.functionLine);
+        assert.ok(
+            nestedItem.wrapperPath && nestedItem.wrapperPath.replace(/\\/g, '/').includes('pytest_bdd/scenario.py'),
+            `Expected internal pytest-bdd wrapperPath diagnostic, got: ${String(nestedItem.wrapperPath)}`
+        );
+        assert.ok(
+            typeof nestedItem.wrapperLine === 'number' && nestedItem.wrapperLine > nestedSourceLines.length,
+            `Expected wrapperLine to remain separated in diagnostics (got ${String(nestedItem.wrapperLine)})`
+        );
+
+        // 2. scenarios() fixture (`tests/test_core_parity.py`)
+        const coreItem = report.items.find(
+            i => i.nodeid === 'tests/test_core_parity.py::test_literal_braces_parse_cfparse_and_re_parsers_all_match_deterministically'
+        );
+        assert.ok(coreItem, 'Expected scenarios()-bound test in test_core_parity.py');
+        assert.strictEqual(
+            coreItem.moduleRelPath,
+            'tests/test_core_parity.py',
+            `moduleRelPath for scenarios() must come from user module (got ${coreItem.moduleRelPath})`
+        );
+        assert.ok(coreItem.modulePath, 'modulePath must be populated for scenarios() item');
+        const coreSourceLines = fs.readFileSync(coreItem.modulePath!, 'utf8').split(/\r?\n/);
+        assert.strictEqual(coreItem.bindingLocationKind, 'scenarios_call');
+        assert.ok(
+            coreItem.functionLine !== undefined &&
+                coreItem.functionLine >= 1 &&
+                coreItem.functionLine <= coreSourceLines.length,
+            `Proposed scenarios() line ${String(coreItem.functionLine)} must exist in test_core_parity.py (1..${coreSourceLines.length})`
+        );
+        assert.ok(
+            coreSourceLines[coreItem.functionLine! - 1].includes('scenarios('),
+            `Proposed scenarios() line ${coreItem.functionLine} must point to scenarios() call, got: ${coreSourceLines[coreItem.functionLine! - 1]}`
+        );
+        assert.ok(
+            coreItem.wrapperPath && coreItem.wrapperPath.replace(/\\/g, '/').includes('pytest_bdd/scenario.py'),
+            `Expected separated wrapperPath diagnostic for scenarios() item, got: ${String(coreItem.wrapperPath)}`
+        );
+
+        // 3. When static metadata is unavailable (empty binding graph), Test Explorer labels and
+        // navigation locations must point to the user project modules, NEVER to site-packages/pytest_bdd/scenario.py.
+        const emptyGraph = buildPytestBddBindingGraph({
+            projectRootUri: vscode.Uri.file(PYTEST_BDD_ROOT).toString(),
+            features: [],
+            modules: []
+        });
+        const nestedFeatureCls = classifyPytestBddFeatureForTree({
+            fileName: 'nested_scope.feature',
+            featureCanonicalUri: vscode.Uri.file(PYTEST_NESTED_FEATURE).toString(),
+            projectRootCanonicalUri: vscode.Uri.file(PYTEST_BDD_ROOT).toString(),
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(
+            nestedFeatureCls.fileDescription.includes('test_nested_scope.py'),
+            `Expected fileDescription to reference test_nested_scope.py, got: ${nestedFeatureCls.fileDescription}`
+        );
+        assert.ok(
+            !nestedFeatureCls.fileDescription.includes('scenario.py'),
+            `fileDescription must never leak internal pytest-bdd scenario.py: ${nestedFeatureCls.fileDescription}`
+        );
+        assert.deepStrictEqual(nestedFeatureCls.metadata.bindingModuleRelativePaths, [
+            'tests/nested/test_nested_scope.py'
+        ]);
+
+        const nestedScenarioCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(PYTEST_NESTED_FEATURE).toString(),
+            projectRootCanonicalUri: vscode.Uri.file(PYTEST_BDD_ROOT).toString(),
+            scenarioName: nestedItem.scenarioName!,
+            scenarioLine: nestedItem.scenarioLine!,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(
+            nestedScenarioCls.description.includes('test_nested_scope.py'),
+            `Expected scenario description to reference test_nested_scope.py, got: ${nestedScenarioCls.description}`
+        );
+        assert.ok(
+            !nestedScenarioCls.description.includes('scenario.py'),
+            `Scenario description must never leak internal pytest-bdd scenario.py: ${nestedScenarioCls.description}`
+        );
+        assert.strictEqual(nestedScenarioCls.metadata.bindingLocations?.length, 1);
+        const nestedLoc = nestedScenarioCls.metadata.bindingLocations![0];
+        assert.strictEqual(nestedLoc.source, 'collected');
+        assert.strictEqual(nestedLoc.kind, 'user_function');
+        assert.strictEqual(nestedLoc.moduleRelativePath, 'tests/nested/test_nested_scope.py');
+        assert.strictEqual(nestedLoc.line, nestedItem.functionLine);
+        assert.strictEqual(nestedLoc.lineUnavailable, undefined);
+
+        const coreScenarioCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(PYTEST_CORE_FEATURE).toString(),
+            projectRootCanonicalUri: vscode.Uri.file(PYTEST_BDD_ROOT).toString(),
+            scenarioName: coreItem.scenarioName!,
+            scenarioLine: coreItem.scenarioLine!,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(coreScenarioCls.description.includes('test_core_parity.py'));
+        assert.ok(!coreScenarioCls.description.includes('scenario.py'));
+        assert.strictEqual(coreScenarioCls.metadata.bindingLocations?.length, 1);
+        assert.strictEqual(coreScenarioCls.metadata.bindingLocations![0].kind, 'scenarios_call');
+        assert.strictEqual(coreScenarioCls.metadata.bindingLocations![0].line, coreItem.functionLine);
+    });
+
+    test('handles dynamic @scenario, single dynamic scenarios(), and ambiguous multi-scenarios() bindings without cross-origin file/line leaks', async function () {
+        this.timeout(25_000);
+        if (!ensureLocalPytestAvailable(localProbe, { requirePytestBdd: true, context: 'pytestBddTestExplorer dynamic bindings' })) {
+            return;
+        }
+
+        const root = makeTempProject('gherkin-te-dyn-loc-');
+        writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n');
+        const featAlpha = writeFile(
+            root,
+            'features/alpha.feature',
+            'Feature: Alpha\n  Scenario: Alpha dynamic scenario\n    Given alpha step\n'
+        );
+        const featBeta = writeFile(
+            root,
+            'features/beta.feature',
+            'Feature: Beta\n  Scenario: Beta single bulk\n    Given beta step\n'
+        );
+        const featGamma = writeFile(
+            root,
+            'features/gamma.feature',
+            'Feature: Gamma\n  Scenario: Gamma first bulk\n    Given gamma step\n'
+        );
+        const featDelta = writeFile(
+            root,
+            'features/delta.feature',
+            'Feature: Delta\n  Scenario: Delta second bulk\n    Given delta step\n'
+        );
+
+        const modDynScenario = writeFile(
+            root,
+            'tests/test_dynamic_scenario.py',
+            [
+                'from pytest_bdd import given, scenario',
+                '',
+                'FEAT_NAME = "alpha.feature"',
+                'SCEN_NAME = "Alpha dynamic scenario"',
+                '',
+                '@scenario(FEAT_NAME, SCEN_NAME)',
+                'def test_alpha_dynamic():',
+                '    pass',
+                '',
+                '@given("alpha step")',
+                'def step_alpha():',
+                '    pass',
+                ''
+            ].join('\n')
+        );
+        const modSingleBulk = writeFile(
+            root,
+            'tests/test_dynamic_single_bulk.py',
+            [
+                'from pytest_bdd import given, scenarios',
+                '',
+                'TARGET_FEATURE = "beta.feature"',
+                '',
+                'scenarios(TARGET_FEATURE)',
+                '',
+                '@given("beta step")',
+                'def step_beta():',
+                '    pass',
+                ''
+            ].join('\n')
+        );
+        writeFile(
+            root,
+            'tests/test_dynamic_multi_bulk.py',
+            [
+                'from pytest_bdd import given, scenarios',
+                '',
+                'FIRST_TARGET = "gamma.feature"',
+                'SECOND_TARGET = "delta.feature"',
+                '',
+                'scenarios(FIRST_TARGET)',
+                'scenarios(SECOND_TARGET)',
+                '',
+                '@given("gamma step")',
+                'def step_gamma():',
+                '    pass',
+                '',
+                '@given("delta step")',
+                'def step_delta():',
+                '    pass',
+                ''
+            ].join('\n')
+        );
+
+        const result = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'test_refresh',
+            projectRootPath: root,
+            projectRootUri: vscode.Uri.file(root),
+            explicitInterpreter: localProbe.pythonExe,
+            allowPathFallback: false,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(result.ok, true, `Dynamic collection failed: ${result.message}`);
+        assert.ok(result.report);
+        const report = result.report!;
+        const rootUri = vscode.Uri.file(root).toString();
+        const emptyGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootUri,
+            features: [],
+            modules: []
+        });
+
+        // 1. Dynamic @scenario: verified user function line inside test_dynamic_scenario.py
+        const alphaItem = report.items.find(i => i.nodeid === 'tests/test_dynamic_scenario.py::test_alpha_dynamic');
+        assert.ok(alphaItem, 'Expected dynamic @scenario item');
+        assert.strictEqual(alphaItem.moduleRelPath, 'tests/test_dynamic_scenario.py');
+        assert.strictEqual(alphaItem.bindingLocationKind, 'user_function');
+        const alphaLines = fs.readFileSync(modDynScenario, 'utf8').split(/\r?\n/);
+        assert.ok(
+            alphaItem.functionLine !== undefined &&
+                alphaItem.functionLine >= 1 &&
+                alphaItem.functionLine <= alphaLines.length
+        );
+        const alphaSnippet = alphaLines.slice(alphaItem.functionLine! - 1, alphaItem.functionLine! + 1).join('\n');
+        assert.ok(alphaSnippet.includes('@scenario') || alphaSnippet.includes('def test_alpha_dynamic'));
+        assert.ok(alphaItem.wrapperPath?.replace(/\\/g, '/').includes('pytest_bdd/scenario.py'));
+
+        const alphaCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(featAlpha).toString(),
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Alpha dynamic scenario',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(alphaCls.description.includes('test_dynamic_scenario.py'));
+        assert.ok(!alphaCls.description.includes('line unavailable'));
+        assert.strictEqual(alphaCls.metadata.bindingLocations?.[0]?.line, alphaItem.functionLine);
+
+        // 2. Dynamic single scenarios(TARGET_FEATURE): proven single call line inside test_dynamic_single_bulk.py
+        const betaItem = report.items.find(i => i.nodeid === 'tests/test_dynamic_single_bulk.py::test_beta_single_bulk');
+        assert.ok(betaItem, 'Expected single dynamic scenarios() item');
+        assert.strictEqual(betaItem.moduleRelPath, 'tests/test_dynamic_single_bulk.py');
+        assert.strictEqual(betaItem.bindingLocationKind, 'scenarios_call');
+        const betaLines = fs.readFileSync(modSingleBulk, 'utf8').split(/\r?\n/);
+        assert.strictEqual(betaItem.functionLine, 5);
+        assert.ok(betaLines[betaItem.functionLine! - 1].includes('scenarios(TARGET_FEATURE)'));
+
+        const betaCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(featBeta).toString(),
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Beta single bulk',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(betaCls.description.includes('test_dynamic_single_bulk.py'));
+        assert.ok(!betaCls.description.includes('line unavailable'));
+        assert.strictEqual(betaCls.metadata.bindingLocations?.[0]?.kind, 'scenarios_call');
+        assert.strictEqual(betaCls.metadata.bindingLocations?.[0]?.line, 5);
+
+        // 3. Dynamic multi-scenarios(): cannot prove which call bound which feature -> module-only + explicit line unavailable
+        const gammaItem = report.items.find(i => i.nodeid === 'tests/test_dynamic_multi_bulk.py::test_gamma_first_bulk');
+        const deltaItem = report.items.find(i => i.nodeid === 'tests/test_dynamic_multi_bulk.py::test_delta_second_bulk');
+        assert.ok(gammaItem && deltaItem, 'Expected both multi-scenarios() items');
+        for (const multiItem of [gammaItem, deltaItem]) {
+            assert.strictEqual(multiItem.moduleRelPath, 'tests/test_dynamic_multi_bulk.py');
+            assert.strictEqual(multiItem.functionLine, undefined, 'Ambiguous multi-scenarios() must not fabricate a line');
+            assert.strictEqual(multiItem.bindingLocationKind, 'module_only');
+            assert.strictEqual(multiItem.bindingIdentity?.sourceLine, undefined);
+            assert.ok(multiItem.wrapperPath?.replace(/\\/g, '/').includes('pytest_bdd/scenario.py'));
+            assert.ok(typeof multiItem.wrapperLine === 'number' && multiItem.wrapperLine > 0);
+        }
+
+        const gammaCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(featGamma).toString(),
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Gamma first bulk',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(gammaCls.description.includes('test_dynamic_multi_bulk.py'));
+        assert.ok(gammaCls.description.includes('line unavailable'));
+        assert.ok(!gammaCls.description.includes('scenario.py'));
+        assert.strictEqual(gammaCls.metadata.bindingLocations?.length, 1);
+        assert.strictEqual(gammaCls.metadata.bindingLocations![0].kind, 'module_only');
+        assert.strictEqual(gammaCls.metadata.bindingLocations![0].line, undefined);
+        assert.strictEqual(gammaCls.metadata.bindingLocations![0].lineUnavailable, true);
+
+        const deltaCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: vscode.Uri.file(featDelta).toString(),
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Delta second bulk',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: report
+        });
+        assert.ok(deltaCls.description.includes('test_dynamic_multi_bulk.py'));
+        assert.ok(deltaCls.description.includes('line unavailable'));
+        assert.strictEqual(deltaCls.metadata.bindingLocations![0].lineUnavailable, true);
+    });
+
+    test('normalizes legacy mismatched wrapper moduleRelPath and functionLine without combining cross-origin file and line', () => {
+        const root = makeTempProject('gherkin-te-legacy-wrapper-');
+        const featPath = writeFile(
+            root,
+            'features/auth.feature',
+            'Feature: Auth\n  Scenario: Login works\n    Given a user\n'
+        );
+        const modPath = writeFile(
+            root,
+            'tests/nested/test_auth.py',
+            'from pytest_bdd import scenario\n\n@scenario("auth.feature", "Login works")\ndef test_login():\n    pass\n'
+        );
+        const rootUri = vscode.Uri.file(root).toString();
+        const featUri = vscode.Uri.file(featPath).toString();
+
+        const normalized = normalizePytestBddCollectionPayload(
+            {
+                schemaVersion: 1,
+                exitStatus: 0,
+                rootPath: root,
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                bddItems: [
+                    {
+                        nodeid: 'tests/nested/test_auth.py::test_login',
+                        modulePath: modPath,
+                        moduleRelPath: '../../../../external-venv/lib/site-packages/pytest_bdd/scenario.py',
+                        functionName: 'test_login',
+                        functionLine: 303,
+                        featurePath: featPath,
+                        scenarioName: 'Login works',
+                        scenarioLine: 2,
+                        isOutline: false
+                    }
+                ]
+            },
+            {
+                projectRootPath: root,
+                projectRootCanonicalUri: rootUri
+            }
+        );
+        assert.strictEqual(normalized.ok, true);
+        if (!normalized.ok) {
+            return;
+        }
+        const item = normalized.report.items[0];
+        assert.strictEqual(item.moduleRelPath, 'tests/nested/test_auth.py');
+        assert.strictEqual(item.functionLine, undefined, 'Cross-origin wrapper line 303 must be rejected');
+        assert.strictEqual(item.bindingLocationKind, 'module_only');
+        assert.strictEqual(item.bindingIdentity?.sourceLine, undefined, 'bindingIdentity must not pair user module with wrapper line');
+        assert.ok(item.wrapperPath?.replace(/\\/g, '/').includes('site-packages/pytest_bdd/scenario.py'));
+        assert.strictEqual(item.wrapperLine, 303);
+
+        const emptyGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootUri,
+            features: [],
+            modules: []
+        });
+        const scenarioCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: featUri,
+            projectRootCanonicalUri: rootUri,
+            scenarioName: 'Login works',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: normalized.report
+        });
+        assert.ok(scenarioCls.description.includes('test_auth.py'));
+        assert.ok(scenarioCls.description.includes('line unavailable'));
+        assert.ok(!scenarioCls.description.includes('scenario.py'));
+        assert.strictEqual(scenarioCls.metadata.bindingLocations?.[0]?.line, undefined);
+        assert.strictEqual(scenarioCls.metadata.bindingLocations?.[0]?.lineUnavailable, true);
+        assert.strictEqual(scenarioCls.metadata.bindingLocations?.[0]?.moduleRelativePath, 'tests/nested/test_auth.py');
     });
 });

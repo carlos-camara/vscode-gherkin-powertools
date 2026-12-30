@@ -22,6 +22,7 @@ Design & security invariants:
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import os
@@ -230,6 +231,260 @@ def _resolve_abs_path(raw_path: Any, base_dir: Optional[str]) -> Optional[str]:
             return str(raw_path)
 
 
+def _paths_equal(path_a: Optional[str], path_b: Optional[str]) -> bool:
+    if not path_a or not path_b:
+        return False
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        try:
+            return os.path.normcase(os.path.abspath(path_a)) == os.path.normcase(
+                os.path.abspath(path_b)
+            )
+        except Exception:
+            return path_a == path_b
+
+
+def _derive_module_rel_path(module_path: Optional[str], root_path: Optional[str]) -> Optional[str]:
+    """
+    Derives a root-relative POSIX path strictly from `module_path` relative to
+    `root_path`. Returns `None` when `module_path` lies outside `root_path` so
+    external/framework paths are never exposed as project-relative module paths.
+    """
+    if not module_path or not root_path:
+        return None
+    try:
+        mod_p = Path(module_path).resolve()
+        root_p = Path(root_path).resolve()
+        try:
+            rel = mod_p.relative_to(root_p).as_posix()
+            return rel if rel and rel != "." else None
+        except ValueError:
+            mod_str = str(mod_p)
+            root_str = str(root_p)
+            norm_root = os.path.normcase(root_str).rstrip("\\/") + os.sep
+            norm_mod = os.path.normcase(mod_str)
+            if norm_mod.startswith(norm_root):
+                suffix = mod_str[len(root_str.rstrip("\\/")) + 1 :].replace("\\", "/")
+                return suffix if suffix and suffix != "." else None
+            return None
+    except Exception:
+        return None
+
+
+def _analyze_module_source(
+    module_path: str, cache: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    cached = cache.get(module_path)
+    if cached is not None:
+        return cached
+
+    info: Dict[str, Any] = {
+        "line_count": None,
+        "scenarios_call_lines": [],
+        "has_star_import": False,
+        "imported_names": set(),
+    }
+    try:
+        with open(module_path, "r", encoding="utf-8", errors="replace") as fh:
+            source = fh.read()
+        info["line_count"] = len(source.splitlines())
+        tree = ast.parse(source, filename=module_path)
+
+        scenarios_aliases: set = set()
+        module_aliases: set = set()
+        imported_names: set = set()
+        has_star_import = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    imported_names.add(bound)
+                    if alias.name in ("pytest_bdd", "pytest_bdd.scenario"):
+                        module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = node.module or ""
+                for alias in node.names:
+                    if alias.name == "*":
+                        has_star_import = True
+                        if mod_name in ("pytest_bdd", "pytest_bdd.scenario"):
+                            scenarios_aliases.add("scenarios")
+                        continue
+                    bound = alias.asname or alias.name
+                    imported_names.add(bound)
+                    if mod_name in ("pytest_bdd", "pytest_bdd.scenario") and alias.name == "scenarios":
+                        scenarios_aliases.add(bound)
+                    elif mod_name == "pytest_bdd" and alias.name == "scenario":
+                        module_aliases.add(bound)
+
+        call_lines: List[int] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            matched = False
+            if isinstance(func, ast.Name) and func.id in scenarios_aliases:
+                matched = True
+            elif isinstance(func, ast.Attribute) and func.attr == "scenarios":
+                val = func.value
+                if isinstance(val, ast.Name) and val.id in module_aliases:
+                    matched = True
+                elif (
+                    isinstance(val, ast.Attribute)
+                    and val.attr == "scenario"
+                    and isinstance(val.value, ast.Name)
+                    and val.value.id in module_aliases
+                ):
+                    matched = True
+            if matched and isinstance(getattr(node, "lineno", None), int) and node.lineno >= 1:
+                call_lines.append(int(node.lineno))
+
+        info["scenarios_call_lines"] = sorted(set(call_lines))
+        info["has_star_import"] = has_star_import
+        info["imported_names"] = imported_names
+    except Exception:
+        pass
+
+    cache[module_path] = info
+    return info
+
+
+def _validate_line_in_module(
+    line_1: Optional[int],
+    module_path: Optional[str],
+    source_cache: Dict[str, Dict[str, Any]],
+) -> Optional[int]:
+    if not isinstance(line_1, int) or line_1 < 1 or not module_path:
+        return None
+    info = _analyze_module_source(module_path, source_cache)
+    line_count = info.get("line_count")
+    if isinstance(line_count, int) and 1 <= line_1 <= line_count:
+        return line_1
+    return None
+
+
+def _extract_inner_scenario_callable(fn: Any) -> Tuple[Optional[Any], bool]:
+    """
+    Unwraps `pytest-bdd`'s `scenario_wrapper` to recover the decorated user test
+    function (for `@scenario`) or detect bulk-generated `scenarios()` wrappers
+    without ever trusting internal `site-packages/pytest_bdd` line numbers.
+    """
+    if fn is None:
+        return None, False
+
+    candidates = [fn]
+    try:
+        unwrapped = inspect.unwrap(fn)
+        if unwrapped is not fn:
+            candidates.append(unwrapped)
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        code = getattr(candidate, "__code__", None)
+        closure = getattr(candidate, "__closure__", None)
+        if code is None or not closure:
+            continue
+        freevars = getattr(code, "co_freevars", ()) or ()
+        for var_name, cell in zip(freevars, closure):
+            if var_name != "fn":
+                continue
+            try:
+                inner = cell.cell_contents
+            except ValueError:
+                continue
+            if not callable(inner):
+                continue
+            qualname = str(getattr(inner, "__qualname__", "") or "")
+            if qualname.endswith("scenarios.<locals>._scenario"):
+                return inner, True
+            try:
+                inner_unwrapped = inspect.unwrap(inner)
+            except Exception:
+                inner_unwrapped = inner
+            return inner_unwrapped, False
+
+    return (candidates[-1] if len(candidates) > 1 else None), False
+
+
+def _resolve_binding_location(
+    item: Any,
+    module_path: Optional[str],
+    function_name: str,
+    root_path: Optional[str],
+    source_cache: Dict[str, Dict[str, Any]],
+) -> Tuple[Optional[int], str, Optional[str], Optional[int]]:
+    """
+    Returns `(function_line, binding_location_kind, wrapper_path, wrapper_line)`.
+
+    Guarantees that `function_line` is ALWAYS verified to exist within
+    `module_path` and never mixes a user module path with a line from an
+    internal `pytest-bdd` wrapper (which is returned separately via
+    `wrapper_path`/`wrapper_line` for diagnostics only).
+    """
+    loc_abs_path: Optional[str] = None
+    loc_line_1: Optional[int] = None
+    loc = getattr(item, "location", None)
+    if isinstance(loc, (tuple, list)) and len(loc) >= 2:
+        if loc[0]:
+            loc_abs_path = _resolve_abs_path(str(loc[0]), root_path)
+        if isinstance(loc[1], int) and loc[1] >= 0:
+            loc_line_1 = int(loc[1]) + 1
+
+    # Direct match: pytest item.location already points into the user's module file.
+    if module_path and loc_abs_path and _paths_equal(loc_abs_path, module_path):
+        validated = _validate_line_in_module(loc_line_1, module_path, source_cache)
+        return (
+            validated,
+            "user_function" if validated is not None else "module_only",
+            None,
+            None,
+        )
+
+    wrapper_path = loc_abs_path
+    wrapper_line = loc_line_1
+
+    fn = getattr(item, "obj", None)
+    if fn is None:
+        fn = getattr(item, "function", None)
+    inner, is_scenarios_generated = _extract_inner_scenario_callable(fn)
+
+    if is_scenarios_generated:
+        if module_path:
+            info = _analyze_module_source(module_path, source_cache)
+            call_lines = info.get("scenarios_call_lines") or []
+            imported_names = info.get("imported_names") or set()
+            if (
+                not info.get("has_star_import")
+                and function_name not in imported_names
+                and len(call_lines) == 1
+            ):
+                validated_call = _validate_line_in_module(
+                    call_lines[0], module_path, source_cache
+                )
+                if validated_call is not None:
+                    return validated_call, "scenarios_call", wrapper_path, wrapper_line
+        return None, "module_only", wrapper_path, wrapper_line
+
+    if inner is not None and module_path:
+        inner_code = getattr(inner, "__code__", None)
+        inner_file = getattr(inner_code, "co_filename", None)
+        if not inner_file:
+            try:
+                inner_file = inspect.getsourcefile(inner)
+            except Exception:
+                inner_file = None
+        inner_abs = _resolve_abs_path(inner_file, root_path)
+        if _paths_equal(inner_abs, module_path):
+            raw_line = getattr(inner_code, "co_firstlineno", None)
+            validated_fn = _validate_line_in_module(raw_line, module_path, source_cache)
+            if validated_fn is not None:
+                return validated_fn, "user_function", wrapper_path, wrapper_line
+
+    return None, "module_only", wrapper_path, wrapper_line
+
+
 def _extract_marker_info(item: Any) -> Tuple[List[str], Optional[str], Optional[str], Optional[bool]]:
     marker_names: List[str] = []
     seen = set()
@@ -372,6 +627,7 @@ class _GherkinPowerToolsCollectionPlugin:
         # directly after `pytest_generate_tests` (before fixture reordering or `-k`/`-m` filtering).
         self._generated_example_indices: Dict[Tuple[int, int], Tuple[Any, int]] = {}
         self._ambiguous_example_fns: set = set()
+        self._module_source_cache: Dict[str, Dict[str, Any]] = {}
 
     @_generate_tests_wrapper
     def pytest_generate_tests(self, metafunc: Any) -> Any:
@@ -546,17 +802,20 @@ class _GherkinPowerToolsCollectionPlugin:
 
             module_raw = getattr(item, "path", None) or getattr(item, "fspath", None)
             module_path = _resolve_abs_path(module_raw, self.root_path)
-
-            loc_line_0: Optional[int] = None
-            loc_rel_path: Optional[str] = None
-            loc = getattr(item, "location", None)
-            if isinstance(loc, (tuple, list)) and len(loc) >= 2:
-                loc_rel_path = str(loc[0])
-                if isinstance(loc[1], int) and loc[1] >= 0:
-                    loc_line_0 = int(loc[1])
+            module_rel_path = _derive_module_rel_path(module_path, self.root_path)
 
             function_name = str(
                 getattr(item, "originalname", None) or getattr(item, "name", "") or ""
+            )
+
+            function_line, binding_location_kind, wrapper_path, wrapper_line = (
+                _resolve_binding_location(
+                    item,
+                    module_path,
+                    function_name,
+                    self.root_path,
+                    self._module_source_cache,
+                )
             )
 
             markers, skip_reason, xfail_reason, xfail_strict = _extract_marker_info(item)
@@ -578,9 +837,12 @@ class _GherkinPowerToolsCollectionPlugin:
                     "nodeidCharLength": nodeid_char_len,
                     "nodeidUtf8ByteLength": nodeid_utf8_bytes,
                     "modulePath": module_path,
-                    "moduleRelPath": loc_rel_path,
+                    "moduleRelPath": module_rel_path,
                     "functionName": function_name,
-                    "functionLine": (loc_line_0 + 1) if loc_line_0 is not None else None,
+                    "functionLine": function_line,
+                    "bindingLocationKind": binding_location_kind,
+                    "wrapperPath": wrapper_path,
+                    "wrapperLine": wrapper_line,
                     "featurePath": feature_path,
                     "featureRelPath": str(feature_rel_path) if feature_rel_path is not None else None,
                     "featureName": str(feature_name) if feature_name is not None else None,
