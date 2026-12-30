@@ -143,6 +143,7 @@ export interface PytestBddRawCollectedItem {
     readonly xfailReason?: string | null;
     readonly xfailStrict?: boolean | null;
     readonly callspecId?: string | null;
+    readonly exampleIndex?: number | null;
     readonly exampleParams?: Readonly<Record<string, string>> | null;
     readonly nonExampleParamNames?: readonly string[];
     readonly dynamicMetadataUnresolved?: boolean;
@@ -203,6 +204,12 @@ export interface PytestBddCollectedItem {
     readonly xfailReason?: string;
     readonly xfailStrict?: boolean;
     readonly callspecId?: string;
+    /**
+     * Verifiable 0-based example occurrence index within the Scenario Outline's
+     * `_pytest_bdd_example` parametrization (independent of fixture reordering,
+     * custom IDs, or `-k`/`-m` filtering).
+     */
+    readonly exampleIndex?: number;
     readonly exampleParams?: Readonly<Record<string, string>>;
     readonly nonExampleParamNames: readonly string[];
     readonly dynamicMetadataUnresolved: boolean;
@@ -547,6 +554,13 @@ export function normalizePytestBddCollectionPayload(
                 ? rawItem.callspecId
                 : undefined;
 
+        const exampleIndex =
+            typeof rawItem.exampleIndex === 'number' &&
+            Number.isInteger(rawItem.exampleIndex) &&
+            rawItem.exampleIndex >= 0
+                ? rawItem.exampleIndex
+                : undefined;
+
         let exampleParams: Readonly<Record<string, string>> | undefined;
         if (rawItem.exampleParams && typeof rawItem.exampleParams === 'object' && !Array.isArray(rawItem.exampleParams)) {
             const cleaned: Record<string, string> = {};
@@ -660,6 +674,7 @@ export function normalizePytestBddCollectionPayload(
                     : {}),
                 ...(typeof rawItem.xfailStrict === 'boolean' ? { xfailStrict: rawItem.xfailStrict } : {}),
                 ...(callspecId !== undefined ? { callspecId } : {}),
+                ...(exampleIndex !== undefined ? { exampleIndex } : {}),
                 ...(exampleParams ? { exampleParams } : {}),
                 nonExampleParamNames,
                 dynamicMetadataUnresolved,

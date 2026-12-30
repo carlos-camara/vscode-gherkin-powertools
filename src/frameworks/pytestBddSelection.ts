@@ -270,8 +270,84 @@ export function resolvePytestBddRowItems(
         );
 
         if (valueMatches.length > 0) {
+            const withExampleIndex = valueMatches.filter(i => i.exampleIndex !== undefined);
+            if (withExampleIndex.length > 0) {
+                if (withExampleIndex.length !== valueMatches.length) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row #${exampleRow.rowIndexInOutline + 1} has partial exampleIndex metadata across collected items. ` +
+                            'Refresh Testing Explorer to recollect exact pytest-bdd metadata.'
+                    });
+                }
+                if (!Number.isInteger(exampleRow.rowIndexInOutline) || exampleRow.rowIndexInOutline < 0) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row index #${exampleRow.rowIndexInOutline + 1} is invalid for exampleIndex resolution. ` +
+                            'Refresh Testing Explorer to recollect.'
+                    });
+                }
+                const exactByIndex = valueMatches.filter(
+                    i => i.exampleIndex === exampleRow.rowIndexInOutline
+                );
+                if (exactByIndex.length === 0) {
+                    continue;
+                }
+                if (
+                    exactByIndex.length > 1 &&
+                    exactByIndex.every(i => i.nonExampleParamNames.length === 0)
+                ) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row #${exampleRow.rowIndexInOutline + 1} matched ${exactByIndex.length} collected pytest nodeids with identical exampleIndex and no parametrized fixtures. ` +
+                            'Refresh Testing Explorer to recollect before running.'
+                    });
+                }
+                matchedBindings++;
+                if (exactByIndex.length > maxFixtureFactor) {
+                    maxFixtureFactor = exactByIndex.length;
+                }
+                if (
+                    exactByIndex.length > 1 ||
+                    exactByIndex.some(i => i.nonExampleParamNames.length > 0)
+                ) {
+                    hasParametrizedFixture = true;
+                }
+                resolvedItems.push(...exactByIndex);
+                continue;
+            }
+
             if (totalDupes > 1) {
-                if (valueMatches.length < totalDupes || valueMatches.length % totalDupes !== 0) {
+                const hasParametrizedFixtures =
+                    valueMatches.length > totalDupes ||
+                    valueMatches.some(i => i.nonExampleParamNames.length > 0);
+                if (hasParametrizedFixtures) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Cannot unambiguously map duplicate Examples row #${dupeIndex + 1} of ${totalDupes} across parametrized fixtures without a verifiable exampleIndex. ` +
+                            'Refresh Testing Explorer to recollect pytest-bdd scenarios before running.'
+                    });
+                }
+                if (valueMatches.length !== totalDupes) {
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
@@ -284,10 +360,8 @@ export function resolvePytestBddRowItems(
                             'Refresh Testing Explorer or adjust active pytest filters before running.'
                     });
                 }
-                const perRow = valueMatches.length / totalDupes;
-                const start = dupeIndex * perRow;
-                const slice = valueMatches.slice(start, start + perRow);
-                if (slice.length !== perRow) {
+                const singleMatch = valueMatches[dupeIndex];
+                if (!singleMatch) {
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
@@ -298,13 +372,7 @@ export function resolvePytestBddRowItems(
                     });
                 }
                 matchedBindings++;
-                if (perRow > maxFixtureFactor) {
-                    maxFixtureFactor = perRow;
-                }
-                if (perRow > 1 || slice.some(i => i.nonExampleParamNames.length > 0)) {
-                    hasParametrizedFixture = true;
-                }
-                resolvedItems.push(...slice);
+                resolvedItems.push(singleMatch);
                 continue;
             }
 
@@ -350,9 +418,37 @@ export function resolvePytestBddRowItems(
 
         // Positional fallback ONLY when every collected item in this binding group is an
         // outline item lacking `exampleParams` AND `totalOutlineRows` + `rowIndexInOutline`
-        // prove an exact 1-to-N alignment without guessing.
+        // prove an exact alignment without fixture-ordering ambiguity.
         const allOutlineNoParams = groupItems.every(i => i.isOutline && i.exampleParams === undefined);
         if (!allOutlineNoParams) {
+            continue;
+        }
+
+        const posWithIndex = groupItems.filter(i => i.exampleIndex !== undefined);
+        if (posWithIndex.length > 0) {
+            if (posWithIndex.length !== groupItems.length) {
+                return Object.freeze({
+                    status: 'ambiguous',
+                    items: Object.freeze([]),
+                    bindingCount: bindingGroups.size,
+                    fixtureMultiplicationFactor: 0,
+                    multipliedByFixtures: false,
+                    reason:
+                        `Examples row #${exampleRow.rowIndexInOutline + 1} has partial exampleIndex metadata. ` +
+                        'Refresh Testing Explorer to recollect.'
+                });
+            }
+            const exactPos = groupItems.filter(i => i.exampleIndex === exampleRow.rowIndexInOutline);
+            if (exactPos.length > 0) {
+                matchedBindings++;
+                if (exactPos.length > maxFixtureFactor) {
+                    maxFixtureFactor = exactPos.length;
+                }
+                if (exactPos.length > 1 || exactPos.some(i => i.nonExampleParamNames.length > 0)) {
+                    hasParametrizedFixture = true;
+                }
+                resolvedItems.push(...exactPos);
+            }
             continue;
         }
 
@@ -380,6 +476,21 @@ export function resolvePytestBddRowItems(
             });
         }
         const perRow = groupItems.length / totalRows;
+        if (
+            totalRows > 1 &&
+            (perRow > 1 || groupItems.some(i => i.nonExampleParamNames.length > 0))
+        ) {
+            return Object.freeze({
+                status: 'ambiguous',
+                items: Object.freeze([]),
+                bindingCount: bindingGroups.size,
+                fixtureMultiplicationFactor: 0,
+                multipliedByFixtures: false,
+                reason:
+                    `Cannot safely map Examples row #${exampleRow.rowIndexInOutline + 1} positionally across parametrized fixtures without exampleIndex metadata. ` +
+                    'Refresh Testing Explorer to recollect.'
+            });
+        }
         const start = exampleRow.rowIndexInOutline * perRow;
         const slice = groupItems.slice(start, start + perRow);
         if (slice.length !== perRow) {
