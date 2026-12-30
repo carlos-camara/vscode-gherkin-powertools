@@ -24,7 +24,11 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`impactCodeLens.ts`** & **`antiPatternEngine.ts`**: Real-time Blast Radius CodeLenses on Python step definitions and heuristic BDD anti-pattern analysis.
 - **`environmentIndex.ts`** & **`behaveConfig.ts`**: Indexes Behave `environment.py` hooks/fixtures and auto-discovers `behave.ini` / `pyproject.toml` step paths.
 - **`testController.ts`**, **`execution.ts`**, **`pythonRuntime.ts`**, **`projectConfigResolution.ts`**: Native VS Code Test Explorer controller, shared 4-tier Python runtime resolution and managed `shell: false` process orchestration, live step tracking (Run & Debug), duration badges, and unified project config resolution.
-- **`src/frameworks/`**: Multi-framework contracts, registry, per-project ownership, normalized identities (`contracts.ts`, `registry.ts`, `ownership.ts`, `identities.ts`), zero-execution `pytest-bdd` detection/discovery/bindings/extractors/matchers/visibility/fixtures/editor/refactoring/analytics (`pytestBdd*.ts`), trusted collection (`pytestBddCollection.ts`), exact selection (`pytestBddSelection.ts`), serial-mode guard (`pytestExecutionModeGuard.ts`), and Test Explorer metadata (`testExplorerMetadata.ts`).
+- **`src/frameworks/`**: Multi-framework contracts, registry, per-project ownership, normalized identities
+  (`contracts.ts`, `registry.ts`, `ownership.ts`, `identities.ts`), zero-execution `pytest-bdd` static
+  pipeline (`pytestBdd*.ts`), trusted collection (`pytestBddCollection.ts`), exact selection
+  (`pytestBddSelection.ts`), serial-mode guard (`pytestExecutionModeGuard.ts`), and Test Explorer metadata
+  (`testExplorerMetadata.ts`).
 - **`statistics.ts`**: Generates the interactive HTML Webview dashboard by parsing workspace files to count BDD metrics.
 - **`codeAction.ts`**: Generates quick fixes (💡) for undefined steps or syntax typos.
 - **`completion.ts`**: Smart IntelliSense autocompletion parsing regex into Snippets.
@@ -38,7 +42,11 @@ Here is a breakdown of the core modules located in the `src/` directory:
 - **`ast.ts`**, **`graph.ts`**, **`bootstrap.ts`**: Centralized memoized AST repository, transactional `WorkspaceGraph`, and cancellable `DeferredBootstrap` lifecycle.
 - **`configuration.ts`**, **`defaults.ts`**, **`rules.ts`**, **`suppressions.ts`**: Unified configuration resolution, rule metadata registry, and `.gherkin-pt-suppressions.json` ledger.
 - **`refactoring.ts`**, **`impactAnalysis.ts`**, **`commandCenter.ts`**, **`onboarding.ts`**, **`contextualDiscovery.ts`**, **`history.ts`**, **`fileLifecycle.ts`**, **`indexingFeedback.ts`**: Refactoring, impact analysis, Command Center, deferred onboarding, contextual discovery, branch-isolated history, root-removal cleanup, and startup indexing feedback.
-- **`src/executionInspector/`**: Framework-independent `ExecutionAdapter` and `ExecutionAdapterRegistry` (`adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`, `pytestBddAdapter.ts`, `pytestBddReporter.ts`, `pytestOutcomes.ts`), normalized models and pure zero-`vscode` analytics/exporters (`core.ts`, `vocabulary.ts`, `fingerprint.ts`, `analytics/`), bounded `ExecutionResultStore` (`store.ts`), sidebar (`sidebarProvider.ts`), and webview (`webview/`).
+- **`src/executionInspector/`**: Framework-independent `ExecutionAdapter` and `ExecutionAdapterRegistry`
+  (`adapter.ts`, `defaultAdapters.ts`, `behaveAdapter.ts`, `pytestBddAdapter.ts`, `pytestBddReporter.ts`,
+  `pytestOutcomes.ts`), normalized models and pure zero-`vscode` analytics/exporters (`core.ts`,
+  `vocabulary.ts`, `fingerprint.ts`, `analytics/`), bounded `ExecutionResultStore` (`store.ts`), sidebar
+  (`sidebarProvider.ts`), and webview (`webview/`).
 - **`src/webview/`**, **`src/utils/`**, **`src/cli/`**: Shared webview CSP/XSS/theme/a11y/messaging/state-persistence primitives (`src/webview/`), cross-platform URI canonicalization, ReDoS-safe regexes, pinned Python BDD toolchain matrix (`toolchainMatrix.ts`), non-blocking fs probes, and Workspace Trust guards (`src/utils/`), and the standalone CLI + SARIF 2.1.0 reporter (`src/cli/`).
 
 ### Architecture Rules
@@ -147,7 +155,7 @@ Baseline `v1.9.0` coverage exceeds `85%` lines and `75%` branches across `1,550+
 | **Navigation, Hover, Completion & Refactoring** | `navigationProvidersValidation.test.ts`, `intellisenseRankingAccuracy.test.ts`, `multilingualStepRename.test.ts`, `pythonStepRenameRangePrecision.test.ts`, `integrationHover.test.ts` | Closed: replaced 0-assertion, 4s sleep in `integrationHover.test.ts` with polling, `try/finally` cleanup, and real assertions. |
 | **Workspace Graph, Config & Anti-Patterns** | `graph.test.ts`, `configSync.test.ts`, `configValidationMessages.test.ts`, `multiRootWorkspaceIsolation.test.ts`, `antiPatternDiagnostics.test.ts` | Closed: replaced vacuous assertions in `graph.test.ts` and `antiPatternDiagnostics.test.ts` and removed 2s blind sleep in `configSync.test.ts`. |
 | **Native Testing & Execution Inspector** | `testController.test.ts`, `executionContracts.test.ts`, `executionAnalyticsPure.test.ts`, `executionEmptyErrorStates.test.ts`, `outlineParameterInsights.test.ts`, `terminologyIconsAudit.test.ts` | Verified: pure zero-`vscode` analytics suites plus full Extension Host and webview integration checks. |
-| **Multi-Framework (`pytest-bdd`) & Mixed Workspaces** | `frameworkOwnership.test.ts`, `pytestBddCollection.test.ts`, `pytestBddExecutionAdapter.test.ts`, `pytestBddDebugging.test.ts`, `pytestWorkspaceAnalytics.test.ts`, `mixedWorkspacePlatformMatrix.test.ts`, `behaveSharedRegressionGuard.test.ts` | Verified: live pinned Behave + `pytest-bdd` minimum (`3.10`) and current (`3.13`) matrix pairs, mixed multi-root isolation, and Behave regression guards. |
+| **Multi-Framework (`pytest-bdd`) & Mixed** | `frameworkOwnership.test.ts`, `pytestBddCollection.test.ts`, `pytestBddExecutionAdapter.test.ts`, `mixedWorkspacePlatformMatrix.test.ts`, `behaveSharedRegressionGuard.test.ts` | Verified: live pinned Behave + `pytest-bdd` minimum (`3.10`) and current (`3.13`) matrix pairs, mixed multi-root isolation, and Behave regression guards. |
 | **Security, Trust, CSP, CLI & Packaging** | `workspaceTrustEnforcement.test.ts`, `webviewCspAudit.test.ts`, `unsafeHtmlRenderingPrevention.test.ts`, `processExecutionSecurity.test.ts`, `cliSecurityValidation.test.ts`, `vsixPackageAudit.test.ts` | Verified: negative paths, boundary validation, and supply-chain gates covered across unit and subprocess tests. |
 
 Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
@@ -220,7 +228,7 @@ npm run verify:vsix
 
 ### Validating Bundled Resources & Clean-Profile Installation
 
-To confirm the packaged `.vsix` runs independently of the source tree (including icons, JSON schemas, TextMate grammar, offline `assets/vendor/chart.umd.min.js`, walkthrough media, `assets/vscode_behave_formatter.py`, `assets/vscode_pytest_bdd_collector.py`, and `assets/vscode_pytest_bdd_reporter.py`), install it into a clean isolated VS Code profile (for example under a directory containing spaces):
+To confirm the packaged `.vsix` runs independently of the source tree (including icons, JSON schemas, TextMate grammar, offline `assets/vendor/chart.umd.min.js`, walkthrough media, `assets/vscode_behave_formatter.py`, `assets/vscode_pytest_bdd_collector.py`, and `assets/vscode_pytest_bdd_reporter.py`), install it into a clean isolated VS Code profile:
 
 ```bash
 npx vsce package --out /tmp/gherkin-powertools.vsix
@@ -314,13 +322,17 @@ To ensure high-quality, secure releases, we use an explicit two-step release arc
 
 3. **What happens automatically (Mandatory Release Quality Gate)**:
    - **`build-and-validate` (unprivileged, no cache)**:
-     Compiles and bundles the extension (`setup-build` with `use-cache: 'false'`), provisions isolated Python `3.13` Behave and `pytest-bdd` virtualenvs, and runs `typecheck`, `lint`, `check:config`, `check:test-quality`, `check:release-gate`, `check:reproducible-build`, `check:ci-reliability`, `check:release-notes`, `check:media`, `check:marketplace`, `check:recovery`, `check:workflows`, `check:security`, `npm audit --omit=dev --audit-level=high`, `check:deps`, `test:analytics`, `test`, `test:stable`, and `test:e2e`.
-     It then builds and smoke-tests the standalone CLI across both Behave and `pytest-bdd` fixtures (including SARIF 2.1.0 output), packages and audits the `.vsix` (`vsce package`, `verify:vsix`), generates cryptographic provenance and changelog notes (`scripts/verify-release-candidate.js`), runs strict isolated-profile VSIX smoke testing (`scripts/smoke-test-release-candidate.js --mode smoke --require-vscode-cli --write-report`), and uploads `*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, and `smoke-test-report.json` with `if-no-files-found: error`.
+     Compiles and bundles the extension (`setup-build` with `use-cache: 'false'`) and provisions isolated Python `3.13` Behave and `pytest-bdd` virtualenvs.
+     Runs all static policy gates (`typecheck`, `lint`, `check:config`, `check:test-quality`, `check:release-gate`, `check:reproducible-build`, `check:ci-reliability`, `check:release-notes`, `check:media`, `check:marketplace`, `check:recovery`, `check:workflows`, `check:security`).
+     It also runs `npm audit --omit=dev --audit-level=high`, `check:deps`, `test:analytics`, `test`, `test:stable`, and `test:e2e`.
+     It then builds and smoke-tests the standalone CLI across both Behave and `pytest-bdd` fixtures (including SARIF 2.1.0 output), packages and audits the `.vsix` (`vsce package`, `verify:vsix`), and generates provenance and changelog notes (`scripts/verify-release-candidate.js`).
+     Finally, it runs strict isolated-profile VSIX smoke testing (`scripts/smoke-test-release-candidate.js --mode smoke --require-vscode-cli --write-report`) and uploads `*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, and `smoke-test-report.json` with `if-no-files-found: error`.
    - **`python-bdd-matrix` (unprivileged, `contents: read`, `fail-fast: false`)**:
      Runs `npm run test:python-matrix` across all 4 mandatory OS/toolchain legs (`ubuntu-latest` and `windows-latest` × minimum Python `3.10` and current Python `3.13` Behave + `pytest-bdd` pairs) and uploads SHA-bound JSON attestations via `scripts/release-quality-gate.js --mode record-matrix`.
    - **`release-quality-gate` (unprivileged, `if: always()`)**:
      Independently runs `scripts/release-quality-gate.js --mode gate --require-smoke-report --require-matrix-reports --matrix-reports-dir ...` without `npm ci` to verify every required upstream job (`build-and-validate`, `python-bdd-matrix`) succeeded (blocking `failure`, `cancelled`, `skipped`, or missing status).
-     It also verifies that `release.yml` contains zero failure-ignoring bypasses (`continue-on-error: true`, `|| true`, `; true`, `set +e`), that all 4 mandatory Python BDD matrix attestations match the exact candidate SHA, and that every required release candidate artifact (`*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, `smoke-test-report.json`) is present, non-empty, version-matched, and SHA-256 verified.
+     It also verifies that `release.yml` contains zero failure-ignoring bypasses (`continue-on-error: true`, `|| true`, `; true`, `set +e`) and that all 4 mandatory Python BDD matrix attestations match the exact candidate SHA.
+     Every required release candidate artifact (`*.vsix`, `provenance.json`, `checksums.txt`, `release_notes.md`, `smoke-test-report.json`) must be present, non-empty, version-matched, and SHA-256 verified.
    - **`publish` (privileged, gated on `needs: [build-and-validate, python-bdd-matrix, release-quality-gate]`)**:
      Cannot run unless `build-and-validate`, `python-bdd-matrix`, and `release-quality-gate` all succeed.
      Re-verifies artifact provenance (`scripts/verify-publish-artifact.js`), enforces `refs/heads/main` for live publishes (`dry_run=false`), and creates the Git Tag, GitHub Release, and VSIX asset upload.

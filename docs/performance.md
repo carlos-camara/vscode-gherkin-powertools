@@ -177,7 +177,8 @@ Enforced regression budgets in `scripts/benchmark-workspace-indexing.js` (note: 
 
 ### Mixed Behave + `pytest-bdd` Workspace Indexing Benchmark (`npm run bench:mixed`)
 
-To guard mixed multi-root and `pytest-bdd` workspaces against quadratic invalidation or cross-root cache thrashing, `scripts/benchmark-mixed-workspace.js` (`npm run bench:mixed`, covered by `src/test/suite/mixedWorkspaceBenchmark.bench.test.ts`) measures cold/warm indexing, completion hot-path latency distributions (`min`/`p50`/`p95`/`max`), rapid step-edit bursts, nested `conftest.py` invalidation, and real committed fixtures:
+To guard mixed multi-root and `pytest-bdd` workspaces against quadratic invalidation or cross-root cache thrashing, `scripts/benchmark-mixed-workspace.js` (`npm run bench:mixed`, covered by `src/test/suite/mixedWorkspaceBenchmark.bench.test.ts`) measures cold/warm indexing and completion latency distributions (`min`/`p50`/`p95`/`max`).
+It also exercises rapid step-edit bursts, nested `conftest.py` invalidation, and real committed fixtures:
 - `PytestBddEditorIntelligenceService` caches parsed feature ASTs (`featureAstCache`) and per-index module visibility scopes (`scopeCacheByIndex`), avoids redundant disk reads during active step-line typing, and prevents Behave file changes from evicting unrelated `pytest-bdd` project caches.
 - `WorkspaceGraph.runAtomicFullBuild()` reuses freshly indexed step resolutions and indexed `unsupportedDefinitions` from `SymbolCache`, avoiding `O(S × D)` rescans across mixed workspaces.
 

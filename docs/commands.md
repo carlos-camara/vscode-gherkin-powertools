@@ -191,7 +191,8 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
 - **Input**: Opens an interactive dialog to enter additional runner arguments for the active workspace folder (for example `--tags=@wip` for Behave or `-k checkout -m smoke` for `pytest-bdd`).
-- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments`, via **Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
+- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` via **Save to Workspace**), apply them in memory for the current folder and framework (**Just for this session**), or clear an override (**Reset to Workspace Settings**).
+  Secrets are never persisted to settings, and this command does not automatically trigger a test run.
 - **Related setting**: `gherkinPowerTools.behave.additionalArguments`, `gherkinPowerTools.pytest.additionalArguments`
 - **Default shortcut**: None.
 
