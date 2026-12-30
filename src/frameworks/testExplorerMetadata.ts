@@ -31,6 +31,23 @@ export type PytestBddTreeItemState =
     | 'unbound'
     | 'collection_error';
 
+export interface PytestBddBindingLocation {
+    readonly moduleCanonicalUri: string;
+    readonly moduleRelativePath: string;
+    /** Verified 1-based line inside `moduleCanonicalUri`, omitted when only the module is known. */
+    readonly line?: number;
+    /** True when the user test module is known, but no specific binding line could be verified. */
+    readonly lineUnavailable?: boolean;
+    readonly symbolName?: string;
+    readonly source: 'static' | 'collected';
+    readonly kind:
+        | 'scenario_decorator'
+        | 'scenarios_bulk'
+        | 'user_function'
+        | 'scenarios_call'
+        | 'module_only';
+}
+
 export interface TestItemFrameworkMetadata {
     readonly frameworkId: TestItemFrameworkKind;
     readonly projectRootCanonicalUri?: string;
@@ -39,12 +56,14 @@ export interface TestItemFrameworkMetadata {
     readonly runnable: boolean;
     /** Human-readable reason when `runnable` is `false`. */
     readonly nonRunnableReason?: string;
-    /** Relative paths of Python test modules statically binding this feature/scenario. */
+    /** Relative paths of Python test modules binding this feature/scenario (static first, then verified collected). */
     readonly bindingModuleRelativePaths: readonly string[];
-    /** Canonical URIs of Python test modules statically binding this feature/scenario. */
+    /** Canonical URIs of Python test modules binding this feature/scenario (static first, then verified collected). */
     readonly bindingModuleCanonicalUris: readonly string[];
     /** Python test function symbol name(s) binding this scenario, when known. */
     readonly bindingSymbolNames: readonly string[];
+    /** Verified user binding locations (static bindings preferred; collected user module fallback never includes internal wrappers). */
+    readonly bindingLocations?: readonly PytestBddBindingLocation[];
     /** Exact pytest `nodeid`s mapped from trusted collection (empty until collected). */
     readonly collectedNodeIds: readonly string[];
     /** Optional custom pytest `callspec.id`s mapped for this item. */
@@ -135,11 +154,108 @@ function formatBindingModulesShort(relPaths: readonly string[]): string {
     if (relPaths.length === 0) {
         return '';
     }
-    const baseNames = Array.from(new Set(relPaths.map(p => path.posix.basename(p.replace(/\\/g, '/')))));
+    const baseNames = Array.from(
+        new Set(
+            relPaths
+                .map(p => path.posix.basename(p.replace(/\\/g, '/')))
+                .filter(Boolean)
+        )
+    );
+    if (baseNames.length === 0) {
+        return '';
+    }
     if (baseNames.length === 1) {
         return baseNames[0];
     }
     return `${baseNames[0]} +${baseNames.length - 1}`;
+}
+
+function resolveUserModuleDisplayPath(item: PytestBddCollectedItem): string | undefined {
+    if (item.moduleRelPath) {
+        const normalized = item.moduleRelPath.replace(/\\/g, '/');
+        if (!normalized.split('/').some(seg => seg === '..')) {
+            return normalized;
+        }
+    }
+    if (item.modulePath) {
+        return path.posix.basename(item.modulePath.replace(/\\/g, '/'));
+    }
+    return undefined;
+}
+
+/**
+ * Resolves user-facing Python binding navigation locations.
+ *
+ * Prefers static AST bindings when available; when static metadata is absent
+ * (e.g. dynamic `@scenario` / `scenarios()`), falls back strictly to verified
+ * user module metadata from collection and never exposes internal runtime
+ * wrapper paths/lines (`wrapperPath` / `wrapperLine`).
+ */
+export function resolvePytestBddBindingLocations(
+    staticBindings: readonly PytestBddResolvedScenarioBinding[],
+    collectedItems: readonly PytestBddCollectedItem[]
+): readonly PytestBddBindingLocation[] {
+    const locations: PytestBddBindingLocation[] = [];
+    const seen = new Set<string>();
+
+    if (staticBindings.length > 0) {
+        for (const b of staticBindings) {
+            const line1 = b.navigationRange.startLine + 1;
+            const key = `static\0${b.moduleCanonicalUri}\0${line1}\0${b.bindingKind}\0${b.functionName ?? ''}`;
+            if (seen.has(key)) {
+                continue;
+            }
+            seen.add(key);
+            locations.push(
+                Object.freeze({
+                    moduleCanonicalUri: b.moduleCanonicalUri,
+                    moduleRelativePath: b.moduleRelativePath,
+                    line: line1,
+                    ...(b.functionName ? { symbolName: b.functionName } : {}),
+                    source: 'static',
+                    kind: b.bindingKind
+                })
+            );
+        }
+        return Object.freeze(locations);
+    }
+
+    for (const item of collectedItems) {
+        const moduleCanonicalUri = item.moduleCanonicalUri;
+        const moduleRelativePath = resolveUserModuleDisplayPath(item);
+        if (!moduleCanonicalUri || !moduleRelativePath) {
+            continue;
+        }
+        const hasVerifiedLine =
+            typeof item.functionLine === 'number' &&
+            Number.isInteger(item.functionLine) &&
+            item.functionLine > 0 &&
+            item.bindingLocationKind !== 'module_only';
+        const kind: PytestBddBindingLocation['kind'] = hasVerifiedLine
+            ? item.bindingLocationKind === 'scenarios_call'
+                ? 'scenarios_call'
+                : 'user_function'
+            : 'module_only';
+        const line = hasVerifiedLine ? item.functionLine : undefined;
+        const symbolName = item.functionName || undefined;
+        const key = `collected\0${moduleCanonicalUri}\0${line ?? 'none'}\0${kind}\0${symbolName ?? ''}`;
+        if (seen.has(key)) {
+            continue;
+        }
+        seen.add(key);
+        locations.push(
+            Object.freeze({
+                moduleCanonicalUri,
+                moduleRelativePath,
+                ...(line !== undefined ? { line } : { lineUnavailable: true }),
+                ...(symbolName ? { symbolName } : {}),
+                source: 'collected',
+                kind
+            })
+        );
+    }
+
+    return Object.freeze(locations);
 }
 
 /**
@@ -192,19 +308,47 @@ export function classifyPytestBddFeatureForTree(options: {
     );
 
     if (collectedNodeIds.length > 0) {
-        const modHint = formatBindingModulesShort(
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, collectedForFeature);
+        const effectiveBindingModuleRelativePaths =
             bindingModuleRelativePaths.length > 0
                 ? bindingModuleRelativePaths
-                : collectedForFeature.map(i => i.moduleRelPath || i.modulePath || '').filter(Boolean)
-        );
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.moduleRelativePath)
+                              .filter(Boolean)
+                      )
+                  ).sort();
+        const effectiveBindingModuleCanonicalUris =
+            bindingModuleCanonicalUris.length > 0
+                ? bindingModuleCanonicalUris
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.moduleCanonicalUri)
+                              .filter(Boolean)
+                      )
+                  ).sort();
+        const effectiveBindingSymbolNames =
+            bindingSymbolNames.length > 0
+                ? bindingSymbolNames
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.symbolName)
+                              .filter((n): n is string => Boolean(n))
+                      )
+                  ).sort();
+        const modHint = formatBindingModulesShort(effectiveBindingModuleRelativePaths);
         const metadata: TestItemFrameworkMetadata = Object.freeze({
             frameworkId: 'pytest-bdd',
             projectRootCanonicalUri,
             state: 'collected',
             runnable: true,
-            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
-            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
-            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            bindingModuleRelativePaths: Object.freeze(effectiveBindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(effectiveBindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(effectiveBindingSymbolNames),
+            bindingLocations,
             collectedNodeIds: Object.freeze(collectedNodeIds),
             customParameterIds: Object.freeze(customParameterIds),
             ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
@@ -249,6 +393,7 @@ export function classifyPytestBddFeatureForTree(options: {
 
     if (staticBindings.length > 0) {
         const modHint = formatBindingModulesShort(bindingModuleRelativePaths);
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, []);
         const metadata: TestItemFrameworkMetadata = Object.freeze({
             frameworkId: 'pytest-bdd',
             projectRootCanonicalUri,
@@ -259,6 +404,7 @@ export function classifyPytestBddFeatureForTree(options: {
             bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
             bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
             bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            bindingLocations,
             collectedNodeIds: Object.freeze([]),
             customParameterIds: Object.freeze([]),
             dynamicBindingPossible,
@@ -453,11 +599,42 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         const customParameterIds = Array.from(
             new Set(matchedCollected.map(i => i.callspecId).filter((id): id is string => Boolean(id)))
         );
-        const modHint = formatBindingModulesShort(
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, matchedCollected);
+        const effectiveBindingModuleRelativePaths =
             bindingModuleRelativePaths.length > 0
                 ? bindingModuleRelativePaths
-                : matchedCollected.map(i => i.moduleRelPath || i.modulePath || '').filter(Boolean)
-        );
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.moduleRelativePath)
+                              .filter(Boolean)
+                      )
+                  ).sort();
+        const effectiveBindingModuleCanonicalUris =
+            bindingModuleCanonicalUris.length > 0
+                ? bindingModuleCanonicalUris
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.moduleCanonicalUri)
+                              .filter(Boolean)
+                      )
+                  ).sort();
+        const effectiveBindingSymbolNames =
+            bindingSymbolNames.length > 0
+                ? bindingSymbolNames
+                : Array.from(
+                      new Set(
+                          bindingLocations
+                              .map(l => l.symbolName)
+                              .filter((n): n is string => Boolean(n))
+                      )
+                  ).sort();
+        const modHint = formatBindingModulesShort(effectiveBindingModuleRelativePaths);
+        const allLinesUnavailable =
+            staticBindings.length === 0 &&
+            bindingLocations.length > 0 &&
+            bindingLocations.every(l => l.lineUnavailable === true);
         const paramHint =
             customParameterIds.length === 1
                 ? `[${customParameterIds[0]}]`
@@ -467,7 +644,7 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
 
         const descParts = [baseLabel, 'pytest-bdd'];
         if (modHint) {
-            descParts.push(modHint);
+            descParts.push(allLinesUnavailable ? `${modHint} (line unavailable)` : modHint);
         }
         if (bindingCount && bindingCount > 1) {
             descParts.push(`${bindingCount} bindings`);
@@ -486,9 +663,10 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
             projectRootCanonicalUri,
             state: 'collected',
             runnable: true,
-            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
-            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
-            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            bindingModuleRelativePaths: Object.freeze(effectiveBindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(effectiveBindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(effectiveBindingSymbolNames),
+            bindingLocations,
             collectedNodeIds: Object.freeze(collectedNodeIds),
             customParameterIds: Object.freeze(customParameterIds),
             ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
@@ -532,6 +710,7 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
 
     if (staticBindings.length > 0) {
         const modHint = formatBindingModulesShort(bindingModuleRelativePaths);
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, []);
         const metadata: TestItemFrameworkMetadata = Object.freeze({
             frameworkId: 'pytest-bdd',
             projectRootCanonicalUri,
@@ -541,6 +720,7 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
             bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
             bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
             bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            bindingLocations,
             collectedNodeIds: Object.freeze([]),
             customParameterIds: Object.freeze([]),
             dynamicBindingPossible,
