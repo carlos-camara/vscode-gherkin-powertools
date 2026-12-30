@@ -1404,8 +1404,7 @@ export class GherkinTestController {
                 const bodyRows: any[] = exBlock.tableBody || [];
                 for (const r of bodyRows) {
                     const vals: string[] = (r.cells || []).map((c: any) => String(c.value ?? ''));
-                    const cols = hdr.length > 0 ? hdr : vals.map((_, i) => `col${i + 1}`);
-                    const key = buildOutlineRowValueKey(cols, vals);
+                    const key = buildOutlineRowValueKey(hdr, vals);
                     totalDupesByKey.set(key, (totalDupesByKey.get(key) ?? 0) + 1);
                     totalOutlineRows++;
                 }
@@ -1450,7 +1449,7 @@ export class GherkinTestController {
                     const orderedColumns: string[] = headerCells.length > 0
                         ? [...headerCells]
                         : cellValues.map((_, i) => `col${i + 1}`);
-                    const rowValueKey = buildOutlineRowValueKey(orderedColumns, cellValues);
+                    const rowValueKey = buildOutlineRowValueKey(headerCells, cellValues);
                     const duplicateOccurrenceIndex = seenDupesByKey.get(rowValueKey) ?? 0;
                     seenDupesByKey.set(rowValueKey, duplicateOccurrenceIndex + 1);
                     const totalDuplicateOccurrences = totalDupesByKey.get(rowValueKey) ?? 1;
@@ -1477,7 +1476,7 @@ export class GherkinTestController {
                             collectionReport: routingCtx.collectionReport,
                             isCollectionStale: routingCtx.isCollectionStale,
                             exampleRow: {
-                                columns: orderedColumns,
+                                columns: [...headerCells],
                                 values: cellValues,
                                 rowIndexInOutline,
                                 totalOutlineRows,
