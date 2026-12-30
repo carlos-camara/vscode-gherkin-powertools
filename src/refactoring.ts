@@ -23,6 +23,7 @@ import { dialectService } from './dialect';
 import { isPythonResourceUri, toZeroBasedUsageLine } from './utils/sourceNavigation';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import {
+    buildLiteralBehaveStepPattern,
     encodeTripleSingleQuotedBody,
     generateStepFunctionName,
     hasExistingStepDefinition,
@@ -877,9 +878,7 @@ export class StepRefactoringService {
             const pyContent = typeof pyDoc.getText === 'function' ? pyDoc.getText() : '';
             const activeMatcher = detectActiveStepMatcher(pyContent);
             const effectiveMatcher = activeMatcher === 're' || activeMatcher === 'cfparse' ? activeMatcher : 'parse';
-            const effectivePattern = effectiveMatcher === 're'
-                ? `^${escapeRegexLiteral(cleanNewName)}$`
-                : cleanNewName.replace(/\{/g, '{{').replace(/\}/g, '}}');
+            const effectivePattern = buildLiteralBehaveStepPattern(cleanNewName, effectiveMatcher);
 
             if (hasExistingStepDefinition(pyContent, effectivePattern, keyword, effectiveMatcher, cleanNewName)) {
                 vscode.window.showWarningMessage(

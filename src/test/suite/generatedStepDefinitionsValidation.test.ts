@@ -38,6 +38,56 @@ function findPythonBinary(): string | undefined {
 
 const PYTHON_BIN = findPythonBinary();
 
+function resolveBehavePythonBinary(): string | undefined {
+    const envExe = process.env.GHERKIN_PT_BEHAVE_PYTHON?.trim();
+    const matrixTier = process.env.GHERKIN_PT_MATRIX_TIER?.trim();
+    const candidates = envExe
+        ? [envExe]
+        : (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']);
+    for (const cmd of candidates) {
+        const probe = cp.spawnSync(cmd, ['-c', 'import behave; print(behave.__version__)'], {
+            encoding: 'utf8',
+            timeout: 8000,
+            windowsHide: true,
+            shell: false,
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+        });
+        if (!probe.error && probe.status === 0) {
+            return cmd;
+        }
+    }
+    if (envExe || matrixTier) {
+        assert.fail(
+            `Provisioned Behave environment requires behave (GHERKIN_PT_BEHAVE_PYTHON=${envExe || '<unset>'}, GHERKIN_PT_MATRIX_TIER=${matrixTier || '<unset>'}).`
+        );
+    }
+    return undefined;
+}
+
+function runBehaveInProject(pythonExe: string, projectDir: string, extraArgs: readonly string[] = []): cp.SpawnSyncReturns<string> {
+    return cp.spawnSync(
+        pythonExe,
+        ['-m', 'behave', '--no-color', '--no-capture', '--no-snippets', ...extraArgs],
+        {
+            cwd: projectDir,
+            encoding: 'utf8',
+            timeout: 15000,
+            windowsHide: true,
+            shell: false,
+            env: {
+                ...process.env,
+                PYTHONDONTWRITEBYTECODE: '1',
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8'
+            }
+        }
+    );
+}
+
+function replacePendingBodyWithPass(code: string): string {
+    return code.replace(/^[ \t]*raise NotImplementedError\([^\r\n]*\)/gm, '    pass');
+}
+
 function assertValidPythonSyntax(source: string, label: string): void {
     if (!PYTHON_BIN) {
         return;
@@ -84,7 +134,7 @@ suite('Generated Step Definitions Validation Suite', () => {
 
     setup(() => {
         sandbox = sinon.createSandbox();
-        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-gen-steps-'));
+        tempDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-gen-steps-')));
     });
 
     teardown(() => {
@@ -551,5 +601,262 @@ suite('Generated Step Definitions Validation Suite', () => {
         assert.ok(stub.insertText.includes('user_name'), 'Hyphenated placeholder <user-name> must be sanitized');
         assert.ok(stub.insertText.includes('\\x07'), 'Control characters must be safely escaped');
         assertValidPythonSyntax(`${asyncSource}\n${stub.insertText}`, 'pytest-bdd quick fix stub with keyword placeholder and braces');
+    });
+
+    test('Generated Behave re, parse, and cfparse step definitions register and execute cleanly in real Behave across single, batch, extraction, and literal dollar cases', async function () {
+        this.timeout(25_000);
+        const behavePython = resolveBehavePythonBinary();
+
+        // 1. Direct buildGeneratedStepDefinition contract for matcherType: 're'
+        const payGen = buildGeneratedStepDefinition('I pay £5.50', 'Given', { matcherType: 're' });
+        assert.strictEqual(payGen.matcherType, 're');
+        assert.ok(!payGen.pattern.startsWith('^'), `Behave re pattern must not start with ^: ${payGen.pattern}`);
+        assert.ok(!payGen.pattern.endsWith('$'), `Behave re pattern must not end with $: ${payGen.pattern}`);
+
+        const trailingDollarGen = buildGeneratedStepDefinition('the currency symbol is $', 'Given', { matcherType: 're' });
+        assert.ok(!trailingDollarGen.pattern.endsWith('$'), `Trailing literal $ must not end with $: ${trailingDollarGen.pattern}`);
+
+        const numericTrailingDollarGen = buildGeneratedStepDefinition('I pay 10$', 'When', { matcherType: 're' });
+        assert.ok(!numericTrailingDollarGen.pattern.endsWith('$'), `Numeric + trailing $ must not end with $: ${numericTrailingDollarGen.pattern}`);
+
+        const reTemplateCases: Array<{ keyword: 'Given' | 'When' | 'Then'; stepText: string; concreteText: string }> = [
+            { keyword: 'Given', stepText: 'I pay £5.50', concreteText: 'I pay £5.50' },
+            { keyword: 'Given', stepText: 'the currency symbol is $', concreteText: 'the currency symbol is $' },
+            { keyword: 'When', stepText: 'I pay 10$', concreteText: 'I pay 10$' },
+            { keyword: 'Then', stepText: 'the invoice total is $19.99 (USD)', concreteText: 'the invoice total is $19.99 (USD)' },
+            { keyword: 'Given', stepText: '^caret starts the step', concreteText: '^caret starts the step' },
+            { keyword: 'When', stepText: 'the customer "Alice" orders 3 items', concreteText: 'the customer "Alice" orders 3 items' },
+            { keyword: 'When', stepText: 'user enters "" in field "notes"', concreteText: 'user enters "" in field "notes"' },
+            { keyword: 'Then', stepText: 'user says "hello \\"world\\""', concreteText: 'user says "hello \\"world\\""' },
+            { keyword: 'Given', stepText: 'user "<user-name>" buys <item> for 25 EUR', concreteText: 'user "bob" buys book for 25 EUR' },
+            { keyword: 'When', stepText: "I'm at C:\\temp\\report.csv", concreteText: "I'm at C:\\temp\\report.csv" },
+            { keyword: 'Then', stepText: 'price matches [a-z]+ and (group)? literally', concreteText: 'price matches [a-z]+ and (group)? literally' },
+            { keyword: 'Given', stepText: 'el usuario recibe café con 2 croissants', concreteText: 'el usuario recibe café con 2 croissants' }
+        ];
+
+        // Verify TS matcher still enforces full-line boundaries (exact matches; prefix/suffix rejected)
+        const tsReDir = path.join(tempDir, 'ts-re-bounds');
+        fs.mkdirSync(tsReDir, { recursive: true });
+        const tsReserved = new Set<string>();
+        const tsBlocks = ['from behave import given, when, then, step, use_step_matcher', 'use_step_matcher("re")', ''];
+        for (const c of reTemplateCases) {
+            const gen = buildGeneratedStepDefinition(c.stepText, c.keyword, {
+                matcherType: 're',
+                reservedFuncNames: tsReserved
+            });
+            tsReserved.add(gen.funcName);
+            assert.ok(!gen.pattern.startsWith('^') && !gen.pattern.endsWith('$'), `Forbidden boundary anchor in: ${gen.pattern}`);
+            tsBlocks.push(replacePendingBodyWithPass(gen.code));
+        }
+        const tsReSource = tsBlocks.join('\n');
+        const tsRePath = path.join(tsReDir, 're_steps.py');
+        fs.writeFileSync(tsRePath, tsReSource, 'utf8');
+        const tsCache = new SymbolCache();
+        (tsCache as unknown as { isInitialized: boolean }).isInitialized = true;
+        await tsCache.updateFile(vscode.Uri.file(tsRePath));
+
+        for (const c of reTemplateCases) {
+            const pyKw = c.keyword.toLowerCase() as 'given' | 'when' | 'then';
+            const exact = await tsCache.resolveStep(c.concreteText, pyKw);
+            assert.strictEqual(exact.status, 'resolved', `TS cache must resolve exact re step "${c.concreteText}"`);
+            const prefix = await tsCache.resolveStep(`prefix ${c.concreteText}`, pyKw);
+            assert.strictEqual(prefix.status, 'undefined', `TS cache must reject extra prefix for "${c.concreteText}"`);
+            const suffix = await tsCache.resolveStep(`${c.concreteText} suffix`, pyKw);
+            assert.strictEqual(suffix.status, 'undefined', `TS cache must reject extra suffix for "${c.concreteText}"`);
+        }
+
+        // Duplicate check must also enforce full-step boundaries rather than substring matches
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'I pay £5.50', 'given', 're', 'I pay £5.50'),
+            true
+        );
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'prefix I pay £5.50', 'given', 're', 'prefix I pay £5.50'),
+            false
+        );
+        assert.strictEqual(
+            hasExistingStepDefinition(tsReSource, 'I pay £5.50 suffix', 'given', 're', 'I pay £5.50 suffix'),
+            false
+        );
+
+        // 2. Exercise createStepDefinition (single), batchCreateStepDefinitions (batch), and extractStep under re, parse, cfparse
+        const projectDir = path.join(tempDir, 'behave-live-project');
+        const stepsDir = path.join(projectDir, 'features', 'steps');
+        fs.mkdirSync(stepsDir, { recursive: true });
+
+        // 2a. Single generation under `re` via createStepDefinition
+        const singleRePath = path.join(stepsDir, 'single_re_steps.py');
+        const singleReHeader = 'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("re")\n';
+        fs.writeFileSync(singleRePath, singleReHeader, 'utf8');
+        const singleReUri = vscode.Uri.file(singleRePath);
+
+        const getStepFilesStub = sandbox.stub(discoveryService, 'getStepFiles').resolves([singleReUri]);
+        const applyEditStub = sandbox.stub(vscode.workspace, 'applyEdit').callsFake(async (edit: vscode.WorkspaceEdit) => {
+            for (const [uri, edits] of edit.entries()) {
+                let text = fs.existsSync(uri.fsPath) ? fs.readFileSync(uri.fsPath, 'utf8') : '';
+                for (const te of edits) {
+                    text += te.newText;
+                }
+                fs.writeFileSync(uri.fsPath, text, 'utf8');
+            }
+            return true;
+        });
+        const openDocStub = sandbox.stub(vscode.workspace, 'openTextDocument').callsFake(async (uriOrPath: any) => {
+            const uri = typeof uriOrPath === 'string' ? vscode.Uri.file(uriOrPath) : (uriOrPath as vscode.Uri);
+            const content = fs.existsSync(uri.fsPath) ? fs.readFileSync(uri.fsPath, 'utf8') : '';
+            return createMockDoc(content, uri, 1, uri.fsPath.endsWith('.py') ? 'python' : 'feature');
+        });
+        sandbox.stub(vscode.window, 'showTextDocument').callsFake((async (doc: any) => ({
+            document: doc,
+            selection: new vscode.Selection(0, 0, 0, 0),
+            revealRange: () => undefined
+        })) as any);
+
+        const singleUriOut = await createStepDefinition('I pay £5.50', 'Given');
+        assert.strictEqual(singleUriOut?.toString(), singleReUri.toString());
+        fs.writeFileSync(singleRePath, replacePendingBodyWithPass(fs.readFileSync(singleRePath, 'utf8')), 'utf8');
+
+        // 2b. Batch generation under `re` via batchCreateStepDefinitions (remaining 11 re templates)
+        const batchRePath = path.join(stepsDir, 'batch_re_steps.py');
+        const batchReHeader = 'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("re")\n';
+        fs.writeFileSync(batchRePath, batchReHeader, 'utf8');
+        const batchReUri = vscode.Uri.file(batchRePath);
+        getStepFilesStub.resolves([batchReUri]);
+
+        const batchUriOut = await batchCreateStepDefinitions(
+            reTemplateCases.slice(1).map(c => ({ text: c.stepText, keyword: c.keyword }))
+        );
+        assert.strictEqual(batchUriOut?.toString(), batchReUri.toString());
+        fs.writeFileSync(batchRePath, replacePendingBodyWithPass(fs.readFileSync(batchRePath, 'utf8')), 'utf8');
+
+        // 2c. Extraction under `re` via StepRefactoringService.extractStep (including trailing literal $)
+        const extractRePath = path.join(stepsDir, 'extract_re_steps.py');
+        const extractReHeader = [
+            'from behave import given, when, then, step, use_step_matcher',
+            'use_step_matcher("re")',
+            '',
+            '@given(r"inner step one")',
+            'def step_inner_one(context):',
+            '    pass',
+            '',
+            '@given(r"inner step two")',
+            'def step_inner_two(context):',
+            '    pass',
+            ''
+        ].join('\n');
+        fs.writeFileSync(extractRePath, extractReHeader, 'utf8');
+        const extractReUri = vscode.Uri.file(extractRePath);
+
+        const cacheForExtract = new SymbolCache();
+        const graphForExtract = new WorkspaceGraph(cacheForExtract);
+        const refactoring = new StepRefactoringService(graphForExtract, cacheForExtract);
+        const extractFeatureUri = vscode.Uri.file(path.join(tempDir, 'tmp_extract.feature'));
+        const extractFeatureText = [
+            'Feature: Extract',
+            '  Scenario: Composite',
+            '    Given inner step one',
+            '    And inner step two'
+        ].join('\n');
+        const extractFeatureDoc = createMockDoc(extractFeatureText, extractFeatureUri, 1, 'feature');
+        const extractRange = new vscode.Range(2, 0, 3, '    And inner step two'.length);
+
+        const extractEdit = await refactoring.extractStep(
+            extractFeatureDoc,
+            extractRange,
+            'composite payment ends with $',
+            extractReUri
+        );
+        assert.ok(extractEdit, 'extractStep under re matcher must produce WorkspaceEdit');
+        const extractPyEdits = extractEdit.entries().find(e => e[0].toString() === extractReUri.toString());
+        assert.ok(extractPyEdits, 'extractStep must edit target Python file');
+        const extractedPySnippet = extractPyEdits[1][0].newText;
+        assert.ok(!extractedPySnippet.includes("r'^") && !extractedPySnippet.includes('$")') && !extractedPySnippet.includes("$')"));
+        fs.writeFileSync(extractRePath, extractReHeader + extractedPySnippet, 'utf8');
+
+        // 2d. Batch generation under `parse` and `cfparse`
+        const parsePath = path.join(stepsDir, 'parse_steps.py');
+        fs.writeFileSync(parsePath, 'from behave import given, when, then, step\n', 'utf8');
+        getStepFilesStub.resolves([vscode.Uri.file(parsePath)]);
+        await batchCreateStepDefinitions([
+            { text: 'parse customer "Dana" pays 42.50 $', keyword: 'Given' }
+        ]);
+        fs.writeFileSync(parsePath, replacePendingBodyWithPass(fs.readFileSync(parsePath, 'utf8')), 'utf8');
+
+        const cfparsePath = path.join(stepsDir, 'cfparse_steps.py');
+        fs.writeFileSync(
+            cfparsePath,
+            'from behave import given, when, then, step, use_step_matcher\nuse_step_matcher("cfparse")\n',
+            'utf8'
+        );
+        getStepFilesStub.resolves([vscode.Uri.file(cfparsePath)]);
+        await batchCreateStepDefinitions([
+            { text: 'cfparse user "Evan" adds 7 items for $', keyword: 'When' }
+        ]);
+        fs.writeFileSync(cfparsePath, replacePendingBodyWithPass(fs.readFileSync(cfparsePath, 'utf8')), 'utf8');
+
+        // Keep existing user file untouched check
+        const existingUserFilePath = path.join(stepsDir, 'existing_user_steps.py');
+        const existingUserContent = 'from behave import then\n\n@then("untouched user step")\ndef step_untouched(context):\n    pass\n';
+        fs.writeFileSync(existingUserFilePath, existingUserContent, 'utf8');
+
+        applyEditStub.restore();
+        openDocStub.restore();
+
+        if (!behavePython) {
+            return;
+        }
+
+        // 3. Execute ALL generated steps in real `python -m behave`
+        const validFeaturePath = path.join(projectDir, 'features', 'all_generated.feature');
+        const validFeatureLines = [
+            'Feature: Valid generated Behave steps',
+            '  Scenario: Exact matches for re, parse, cfparse, and extracted steps',
+            ...reTemplateCases.map(c => `    ${c.keyword} ${c.concreteText}`),
+            '    Given composite payment ends with $',
+            '    Given parse customer "Dana" pays 42.50 $',
+            '    When cfparse user "Evan" adds 7 items for $',
+            '    Then untouched user step',
+            ''
+        ];
+        fs.writeFileSync(validFeaturePath, validFeatureLines.join('\n'), 'utf8');
+
+        const passRun = runBehaveInProject(behavePython, projectDir, ['features/all_generated.feature']);
+        assert.strictEqual(
+            passRun.status,
+            0,
+            `Real behave must import and pass all generated steps.\nSTDOUT:\n${passRun.stdout}\nSTDERR:\n${passRun.stderr}`
+        );
+        assert.strictEqual(
+            fs.readFileSync(existingUserFilePath, 'utf8'),
+            existingUserContent,
+            'Existing user step file must remain untouched'
+        );
+
+        // 4. Verify boundary enforcement in real Behave: extra prefix or suffix must NOT match
+        const boundaryCases = [
+            { name: 'extra-prefix-gbp', step: 'Given extra prefix I pay £5.50' },
+            { name: 'extra-suffix-gbp', step: 'Given I pay £5.50 extra suffix' },
+            { name: 'extra-prefix-dollar', step: 'Given extra the currency symbol is $' },
+            { name: 'extra-suffix-dollar', step: 'Given the currency symbol is $ extra' },
+            { name: 'extra-suffix-extracted', step: 'Given composite payment ends with $ extra' }
+        ];
+        for (const bc of boundaryCases) {
+            const negRel = `features/neg_${bc.name}.feature`;
+            fs.writeFileSync(
+                path.join(projectDir, negRel),
+                `Feature: Boundary ${bc.name}\n  Scenario: Should not match\n    ${bc.step}\n`,
+                'utf8'
+            );
+            const negRun = runBehaveInProject(behavePython, projectDir, [negRel]);
+            assert.notStrictEqual(
+                negRun.status,
+                0,
+                `Boundary case ${bc.name} ("${bc.step}") must NOT match in real behave.\nSTDOUT:\n${negRun.stdout}`
+            );
+            assert.ok(
+                !/AssertionError|ValueError/i.test(`${negRun.stdout}\n${negRun.stderr}`),
+                `Boundary failure must be undefined step, not step registration crash:\n${negRun.stdout}\n${negRun.stderr}`
+            );
+        }
     });
 });

@@ -76,6 +76,7 @@ module.exports = defineConfig([
     files: [
       'out/test/suite/mixedWorkspacePlatformMatrix.test.js',
       'out/test/suite/pythonBddFixtureContracts.test.js',
+      'out/test/suite/generatedStepDefinitionsValidation.test.js',
       'out/test/suite/toolchainMatrix.test.js',
       'out/test/suite/pytestBddReadiness.test.js',
       'out/test/suite/pytestBddCollection.test.js',

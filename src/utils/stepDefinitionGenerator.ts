@@ -185,6 +185,42 @@ function findClosingDoubleQuote(text: string, openIndex: number): number {
 }
 
 /**
+ * Formats a Behave `use_step_matcher("re")` regex body so it is accepted by
+ * Behave's `SimplifiedRegexMatcher` (which adds `^...$` boundaries itself and
+ * rejects any pattern starting with `^` or ending with `$`, including a trailing
+ * escaped `\$`). Preserves literal trailing `$` via `[$]`.
+ */
+export function formatBehaveRePattern(rawRegexBody: string): string {
+    let result = rawRegexBody;
+    if (result.startsWith('^')) {
+        result = result.slice(1);
+    }
+    if (result.endsWith('$')) {
+        const prefix = result.slice(0, -1);
+        if (hasOddTrailingBackslashes(prefix)) {
+            result = `${prefix.slice(0, -1)}[$]`;
+        } else {
+            result = prefix;
+        }
+    }
+    return result;
+}
+
+/**
+ * Formats a literal (non-parameterized) Gherkin step text into a valid Behave
+ * decorator pattern for the target matcher (`parse`, `cfparse`, or `re`).
+ */
+export function buildLiteralBehaveStepPattern(
+    stepText: string,
+    matcherType: StepMatcherType = 'parse'
+): string {
+    if (matcherType === 're') {
+        return formatBehaveRePattern(escapeRegexLiteral(stepText));
+    }
+    return stepText.replace(/\{/g, '{{').replace(/\}/g, '}}');
+}
+
+/**
  * Extracts parameters (quoted strings, Scenario Outline `<placeholders>`, standalone numbers)
  * from Gherkin step text and formats a valid Behave pattern for the target matcher
  * (`parse`, `cfparse`, or `re`). Escapes literal `{`/`}` braces for `parse`/`cfparse`
@@ -292,7 +328,7 @@ export function extractGeneratedStepParameters(
         }
     }
 
-    const pattern = isRegexMatcher ? `^${out}$` : out;
+    const pattern = isRegexMatcher ? formatBehaveRePattern(out) : out;
     return { pattern, funcArgs, effectiveMatcher };
 }
 
@@ -393,6 +429,7 @@ export function hasExistingStepDefinition(
             if (compiled.ok && compiled.regexSource) {
                 const safe = compileSafeRegex(compiled.regexSource, {
                     flags: compiled.flags,
+                    anchorFullMatch: true,
                     strictWildcards: decMatcher === 're'
                 });
                 if (safe.ok && safe.regex) {
