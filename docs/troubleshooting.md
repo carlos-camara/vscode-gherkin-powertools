@@ -81,7 +81,7 @@ Virtual environments (`.venv`, `env`, `node_modules`, etc.) are automatically ex
 ## Rule Configuration (like `maxSteps`) is ignored
 **Symptom:** You configured a rule like `oversized-scenario` to use a custom threshold (e.g. `maxSteps: 20`), but the engine still uses the default threshold.
 **Likely Causes:** A `.gherkin-powertoolsrc.json` file at the workspace root is overriding your VS Code settings, or the threshold value is invalid (thresholds such as `maxSteps` and `maxTags` must be positive integers `>= 1`).
-**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`—both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
+**Resolution:** Define rule thresholds directly in `gherkinPowerTools.rules` (VS Code settings) or `rules` inside `.gherkin-powertoolsrc.json`. Both work identically across the Editor, Health Dashboard, and CLI (legacy nested `params` objects are also accepted):
 ```json
 "gherkinPowerTools.rules": {
     "oversized-scenario": {

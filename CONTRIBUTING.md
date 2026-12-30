@@ -153,7 +153,7 @@ Baseline `v1.9.0` coverage exceeds `85%` lines and `75%` branches across `1,550+
 Run `npm run check:test-quality` (`node scripts/audit-test-quality.js`) to detect unallowlisted skipped tests (`benchmark.perf.test.ts` is the sole allowlisted opt-in `RUN_BENCHMARKS=true` suite), vacuous `assert.ok(true)` assertions, zero-assertion suites, mock-only swallowed failures, and flaky multi-second sleeps.
 
 ### CLI Build & Conformance Tests
-To bundle the self-contained, zero-runtime-dependency standalone CLI package (`dist-cli/`)—verified to require only Node.js built-in modules—and check CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
+To bundle the self-contained, zero-runtime-dependency standalone CLI package (`dist-cli/`, verified to require only Node.js built-in modules) and check CLI conformance against the extension engine (CLI tests run as part of the unit test suite):
 ```bash
 npm run build:cli
 node dist-cli/cli.js --version
@@ -191,7 +191,7 @@ To prevent supply-chain attacks, **all third-party GitHub Actions must be pinned
 This guarantees that the exact execution logic cannot be silently altered by an upstream provider.
 - You must leave a readable comment next to the SHA indicating the intended version/tag (e.g., `# v2.1.0`).
 - `.github/actions/setup-build/action.yml` pins `actions/setup-node` to `v7.2.0` (`node24` runtime) and sets `package-manager-cache: false` on its clean release step (`inputs.use-cache != 'true'`) so automatic caching cannot re-enable during release builds.
-- If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally—the same check is also enforced automatically in CI via `.github/workflows/lint.yml`—to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
+- If you add or modify a GitHub workflow, run `npm run check:workflows` (`node scripts/test-workflow-policy.js`) locally (the same check is also enforced automatically in CI via `.github/workflows/lint.yml`) to verify that all third-party action references are pinned to immutable 40-character commit SHAs.
 
 Coverage reporting and other QA gates are handled by these rigorously pinned actions.
 
@@ -205,7 +205,7 @@ All workflows enforce:
 - **Split-Job Pages Deployment (`pages.yml`)**: Documentation builds run in an unprivileged `build` job (`contents: read`) that uploads the `github-pages` artifact, while a separate `deploy` job (`needs: build`) holds `pages: write` and `id-token: write` to run `actions/deploy-pages`.
   Separating these jobs prevents back-to-back artifact metadata lookup race conditions and isolates Pages OIDC tokens from Python dependency installation.
 - **Dry-Run-Safe Pages Triggers (`pages.yml`)**: Because `release.yml` creates GitHub Releases with `GITHUB_TOKEN` (which suppresses `on: release` triggers), `pages.yml` listens to `workflow_run` for `📦 Create Release` and runs a read-only `check-trigger` gate (`contents: read`, `actions: read`).
-  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`—automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
+  The gate confirms the `🚀 Ensure GitHub Release` step succeeded before running `build` and `deploy`, automatically skipping `dry_run: true` runs while keeping manual `workflow_dispatch` on `main` available.
 - **Combined Marketplace + Open VSX Badge (`badges.yml`)**: Runs daily on `main` (and via `workflow_dispatch`) using `scripts/update-download-badge.js` to sum VS Code Marketplace (`install + updateCount`) and Open VSX (`downloadCount`) downloads, publishing `downloads.json` solely to the orphan `badges` branch via `GITHUB_TOKEN` so `main` history stays clean.
 
 ---

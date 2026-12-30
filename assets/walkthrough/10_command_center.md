@@ -45,4 +45,4 @@ Everything Gherkin PowerTools can do, from a single searchable menu.
 
 ---
 
-> **Tip:** Every action in the Command Center is also available as an individual VS Code command — you can bind any of them to a custom keyboard shortcut via `Keyboard Shortcuts` (`Cmd+K Cmd+S`).
+> **Tip:** Every action in the Command Center is also available as an individual VS Code command, so you can bind any of them to a custom keyboard shortcut via `Keyboard Shortcuts` (`Cmd+K Cmd+S`).

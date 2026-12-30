@@ -94,7 +94,7 @@ If a heuristic anti-pattern finding (such as an oversized scenario or a specific
 3. You will be prompted to provide a mandatory **reason** (e.g. "Approved legacy component").
 4. The suppression is recorded in an external structural ledger at the root of your workspace (`.gherkin-pt-suppressions.json`).
 
-The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header displays a clickable shield badge (`🛡️ N Suppressed`) showing the number of active suppressions—click it to open `.gherkin-pt-suppressions.json` directly in VS Code. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
+The diagnostic is immediately removed from the editor and filtered out of the Health Dashboard. The Dashboard header displays a clickable shield badge (`🛡️ N Suppressed`) showing the number of active suppressions. Click it to open `.gherkin-pt-suppressions.json` directly in VS Code. Core parse errors (e.g., `syntax-error`) cannot be suppressed.
 
 ---
 
@@ -152,7 +152,7 @@ You can manage your historical data using the Command Palette:
 
 In addition to the global dashboard, the extension provides inline analytics for tags via Hover.
 
-Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calculate how many Scenarios and `Scenario Outline` Example rows that tag affects across your entire workspace — and inspect matching `environment.py` `@fixture` and `before_tag`/`after_tag` hooks (with docstrings and `F12` Go to Definition links).
+Hover your mouse over any `@tag` or `@fixture.*` in a `.feature` file to calculate how many Scenarios and `Scenario Outline` Example rows that tag affects across your entire workspace, and inspect matching `environment.py` `@fixture` and `before_tag`/`after_tag` hooks (with docstrings and `F12` Go to Definition links).
 
 This helps you understand the "blast radius" of executing a specific tag before you push code to CI.
 
