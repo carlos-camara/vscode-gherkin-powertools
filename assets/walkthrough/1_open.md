@@ -1,8 +1,8 @@
 # 🥒 Welcome to Gherkin PowerTools
 
-**The professional-grade Gherkin IDE for VS Code.** Everything you need to write, navigate, and execute your Python Behave and `pytest-bdd` test suites — without leaving your editor.
+**The professional-grade Gherkin IDE for VS Code.** Everything you need to write, navigate, and execute your Python Behave and `pytest-bdd` test suites without leaving your editor.
 
-Open any `.feature` file to activate the extension. All features work immediately — no configuration required for standard Behave or `pytest-bdd` project layouts.
+Open any `.feature` file to activate the extension. All features work immediately with no configuration required for standard Behave or `pytest-bdd` project layouts.
 
 ```gherkin
 Feature: User Authentication

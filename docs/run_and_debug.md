@@ -337,7 +337,7 @@ Localized Gherkin keywords (such as `Dado`, `Cuando`, `Entonces`, `Wenn`, or `So
 
 ### Framework Compatibility, Privacy & Known Limitations
 
-- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models—powering both built-in **Python Behave** and **`pytest-bdd`** adapters and ready for future frameworks (such as `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
+- **Framework-Independent Model:** All sidebar and inspector views consume normalized `ExecutionRun`, `ScenarioExecution`, `StepExecution`, and `ExecutionCapabilities` models, powering both built-in **Python Behave** and **`pytest-bdd`** adapters and ready for future frameworks (such as `Cucumber.js`, `Cucumber JVM`, or `Reqnroll`) while gracefully handling unavailable capabilities.
 - **Local & Private:** 100% local and offline with zero telemetry, zero external servers, strict nonce CSP, and no automatic capture of HTTP traffic, credentials, or environment variables.
   Output buffers are size-bounded in memory and never persisted to disk.
   Exported Markdown summaries (**Copy Summary**) automatically redact known secret patterns (PEM keys, auth/cookie headers, JWTs, API tokens, credentialed URLs, and home paths) and escape Markdown/HTML characters; pattern-based redaction is best-effort, so review summaries before posting to public channels.
