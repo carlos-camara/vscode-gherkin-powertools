@@ -24,7 +24,7 @@ The real-time AST linter parses your `.feature` files as you type. It immediatel
 - **Syntax Errors (`syntax-error`)**: The document contains invalid Gherkin syntax that prevents parsing.
 - **Undefined Steps (`undefined-step`)**: No matching Python step definition was found for the current step keyword. If the exact step exists under a different Behave decorator (for example, `@given` instead of `@then`), the diagnostic calls it out directly (`defined as @given`).
 - **Ambiguous Steps (`ambiguous-step`)**: Multiple Python step definitions match the step (deterministically ordered with no arbitrary winner).
-- **Unsupported Step Matcher (`unsupported-step-matcher`)**: Emitted when static resolution is incomplete instead of falsely reporting `undefined-step`—covering dynamic Python decorators (variables, concatenations, calls, and interpolated f-strings), malformed regex or `parse`/`cfparse` syntax,
+- **Unsupported Step Matcher (`unsupported-step-matcher`)**: Emitted when static resolution is incomplete instead of falsely reporting `undefined-step`, covering dynamic Python decorators (variables, concatenations, calls, and interpolated f-strings), malformed regex or `parse`/`cfparse` syntax,
   ReDoS-rejected or timed-out regexes, custom `use_step_matcher(...)` names, unsafe custom types, and incomplete step indexing.
   On `.feature` files, diagnostics include human-readable reasons, actionable fix hints, and clickable `relatedInformation` links to the offending Python decorators; on Python step files (`steps/*.py`), `UnsupportedStepMatcherRule` surfaces inline diagnostics directly on non-evaluable or opaque-custom-type decorators, and non-evaluable definitions are excluded from `unused-steps`.
 - **Missing Colon (`missing-colon`)**: A required trailing colon is missing after a keyword (e.g. Feature, Scenario).
@@ -79,7 +79,7 @@ These rules evaluate the design of your test suite. Their severity and threshold
 
 You can customize the severity of every rule (except `syntax-error`, which is always an error) across both the Linter and the Anti-Pattern Engine.
 
-Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings or threshold objects—both formats work identically across the Editor, Health Dashboard, and CLI:
+Configure `gherkinPowerTools.rules` in your VS Code settings or `.gherkin-powertoolsrc.json` team configuration using severity strings or threshold objects. Both formats work identically across the Editor, Health Dashboard, and CLI:
 
 ```json
 "gherkinPowerTools.rules": {

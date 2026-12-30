@@ -13,7 +13,7 @@ The built-in formatter is powered by the official `@cucumber/gherkin` AST, ensur
 You can format the entire document, just a selection, or align tables automatically as you type:
 - **Format Document:** <kbd>Shift+Alt+F</kbd> (<kbd>Shift+Option+F</kbd> on macOS)
 - **Format Selection:** <kbd>Ctrl+K Ctrl+F</kbd> (<kbd>Cmd+K Cmd+F</kbd> on macOS)
-- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults — automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
+- **Format On Type (`|` and `Enter`):** Enabled out of the box for `.feature` files via language-scoped `[feature]` defaults. It automatically aligns the active Data Table or `Examples:` table whenever you close a cell with `|` or press <kbd>Enter</kbd> at the end of a row.
   It works locally even while the current row or other scenarios are incomplete, respects escaped `\|` pipes, and ignores tables inside DocStrings.
 
 To disable live on-type table alignment while keeping manual formatting (`Shift+Alt+F`), override it in your VS Code settings:
@@ -135,7 +135,7 @@ The extension natively integrates with VS Code's Outline view and Breadcrumbs.
 ### Semantic Folding & Native Editing Ergonomics
 
 Gherkin PowerTools ships a native `language-configuration.json` and an AST-backed `FoldingRangeProvider` for `.feature` files:
-- **Line Comments (`Toggle Line Comment` — <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
+- **Line Comments (`Toggle Line Comment`, <kbd>Ctrl+/</kbd> / <kbd>Cmd+/</kbd>, or <kbd>Ctrl+K Ctrl+C</kbd> on non-US keyboards):** Comment and uncomment individual steps or entire selections with `#`.
 - **Auto-Closing & Surrounding Pairs:** Typing `"` or `<` automatically closes the pair, and selecting text before typing `"`, `'`, `<`, or `|` wraps the selection cleanly; `"""` and ```` ``` ```` DocStrings auto-close as well.
 - **Smart Auto-Indentation:** Pressing <kbd>Enter</kbd> after `Feature:`, `Rule:`, `Background:`, `Scenario:`, `Scenario Outline:`, or `Examples:` (including localized EN/ES/FR/DE/PT keywords) automatically indents the next line.
 - **AST Semantic Folding:** Collapse and expand `Feature`, `Rule`, `Background`, `Scenario`, `Scenario Outline`, `Examples`, Data Tables, multi-line DocStrings (even with internal blank lines), and `#` comment blocks across all 70+ Gherkin dialects.
@@ -157,7 +157,7 @@ Ambiguous, unsupported/dynamic, empty, cancelled, stale-document, or untrusted r
 
 ### Stale Reference & Remote Navigation Safety
 Across Go to Definition, Impact Details QuickPick, the Project Health Dashboard, and the Execution Inspector, navigation targets are verified against canonical resource identity and live file availability (both local `file://` and remote `vscode-remote://` / `vscode-vfs://` workspaces).
-If a historical file was renamed, deleted, or modified after a run, the extension reports the stale reference clearly—and rejects unrelated out-of-workspace paths—instead of silently opening a lookalike file with the same basename.
+If a historical file was renamed, deleted, or modified after a run, the extension reports the stale reference clearly (and rejects unrelated out-of-workspace paths) instead of silently opening a lookalike file with the same basename.
 
 ### AST-Based Parameter Completion & Multi-Row Outline Resolution
 When authoring `Scenario Outline` steps, typing `<` automatically triggers IntelliSense populated with the headers from your `Examples:` tables (cleanly consuming any auto-closed `>` right after the cursor so accepting a suggestion never produces double `>>`).

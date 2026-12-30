@@ -4,14 +4,14 @@ Gherkin PowerTools provides a full suite of navigation and intelligence features
 
 ---
 
-## Go to Definition — `F12`
+## Go to Definition (`F12`)
 
 Right-click any Gherkin step (or press `F12`) to jump directly to the Python `@given`, `@when`, or `@then` decorator that implements it.
 
 - Works with **`parse`**, **`cfparse`**, and **`re`** step matchers (respecting `use_step_matcher(...)`)
 - Automatically resolves **`And`** and **`But`** steps by scanning upward to inherit the correct preceding keyword context (`Given`, `When`, `Then`)
 - Also jumps from `@tag` / `@fixture.*` annotations directly to matching hooks and `@fixture` definitions in `environment.py`
-- Supports **multi-file workspaces** — the definition can be in any indexed `.py` file
+- Supports **multi-file workspaces**: the definition can be in any indexed `.py` file
 
 ---
 
@@ -34,7 +34,7 @@ After typing `Given`, `When`, `Then`, `And`, or `But` plus a space, the extensio
 
 Type `@` on a tag line to autocomplete `@fixture.*` definitions and `before_tag`/`after_tag` hooks from `environment.py` alongside workspace tags ranked by scenario frequency.
 
-Inside a `Scenario Outline`, type `<` to trigger **parameter autocompletion** — the extension reads your `Examples:` table headers and inserts the correct `<column>` placeholder.
+Inside a `Scenario Outline`, type `<` to trigger **parameter autocompletion**: the extension reads your `Examples:` table headers and inserts the correct `<column>` placeholder.
 
 ---
 
@@ -47,7 +47,7 @@ Feature: User Authentication
   ├─ Scenario: Successful login
   │    ├─ Given the user is on the login page
   │    └─ Then the dashboard is displayed
-  ├─ Scenario: Failed login — wrong password
+  ├─ Scenario: Failed login (wrong password)
   └─ Scenario Outline: Login with multiple roles
        └─ Given the user logs in as "<role>"
 ```

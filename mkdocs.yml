@@ -2,8 +2,8 @@
 site_name: Gherkin PowerTools
 site_url: https://carlos-camara.github.io/vscode-gherkin-powertools/
 site_description: >
-  A configurable formatter, structural linter, quick fixes,
-  and Python/Behave navigation tool for Gherkin inside VS Code.
+  A configurable Gherkin formatter, structural linter, quick fixes, Execution Inspector,
+  and Python Behave & pytest-bdd tooling for VS Code.
 site_author: Carlos Camara
 repo_name: carlos-camara/vscode-gherkin-powertools
 repo_url: https://github.com/carlos-camara/vscode-gherkin-powertools

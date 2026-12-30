@@ -98,7 +98,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 ## Show Impact Details
 - **Identifier**: `gherkinPowerTools.showImpactDetails`
 - **Where it appears**: CodeLens directly above Python step definitions (also contributed in Command Palette).
-- **Required context**: A configured Python Behave workspace and `gherkinPowerTools.impactAnalysis.enabled` must be true.
+- **Required context**: A configured Python Behave or `pytest-bdd` workspace and `gherkinPowerTools.impactAnalysis.enabled` must be true.
 - **Input**: Clicking the CodeLens above a step definition.
 - **Result**: Opens a QuickPick menu listing all scenarios that use the selected step definition. Selecting a scenario navigates you directly to it.
 - **Default shortcut**: None.
@@ -151,7 +151,7 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Where it appears**: Command Palette.
 - **Required context**: None.
 - **Input**: None.
-- **Result**: Resets the extension's first-run state and triggers the workspace discovery process again, showing the welcome notification if a Python Behave project is detected.
+- **Result**: Resets the extension's first-run state and triggers the workspace discovery process again, showing the welcome notification if a Python Behave or `pytest-bdd` project is detected.
 - **Default shortcut**: None.
 
 ---
@@ -190,9 +190,10 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
 - **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
-- **Input**: Opens an interactive dialog to enter Behave arguments (e.g., `--tags=@wip`).
-- **Result**: Prompts to save non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` (**Save to Workspace**), apply them in memory for the current workspace folder and framework (**Just for this session**), or clear an active override (**Reset to Workspace Settings**). Secrets are never persisted to settings. Does not automatically trigger a test run.
-- **Related setting**: `gherkinPowerTools.behave.additionalArguments`
+- **Input**: Opens an interactive dialog to enter additional runner arguments for the active workspace folder (for example `--tags=@wip` for Behave or `-k checkout -m smoke` for `pytest-bdd`).
+- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` via **Save to Workspace**), apply them in memory for the current folder and framework (**Just for this session**), or clear an override (**Reset to Workspace Settings**).
+  Secrets are never persisted to settings, and this command does not automatically trigger a test run.
+- **Related setting**: `gherkinPowerTools.behave.additionalArguments`, `gherkinPowerTools.pytest.additionalArguments`
 - **Default shortcut**: None.
 
 ---
@@ -223,7 +224,7 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 
 ### Run Feature
 - **Identifier**: `gherkinPowerTools.runFeature`
-- **Result**: Executes the entire `.feature` file using Python Behave.
+- **Result**: Executes the entire `.feature` file using the workspace folder's resolved Python BDD runner (Behave or `pytest-bdd`).
 
 ### Run Scenario
 - **Identifier**: `gherkinPowerTools.runScenario`
@@ -231,7 +232,7 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 
 ### Debug Feature
 - **Identifier**: `gherkinPowerTools.debugFeature`
-- **Result**: Launches the Python debugger, attaching it to the Behave execution of the `.feature` file. Allows stopping at breakpoints in step definitions.
+- **Result**: Launches the Python debugger (`debugpy`), attaching it to the Behave or `pytest-bdd` execution of the `.feature` file so execution pauses at breakpoints in step definitions or fixtures.
 
 ### Debug Scenario
 - **Identifier**: `gherkinPowerTools.debugScenario`

@@ -107,10 +107,10 @@ Disabled actions will display a clean, native VS Code tooltip or a notification 
 ---
 
 > [!WARNING]
-> **Workspace Folder Required:** To use Python Behave execution and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
+> **Workspace Folder Required:** To use Python Behave or `pytest-bdd` collection, execution, and step generation features, you **must** have a valid Workspace Folder opened in VS Code.
 > Attempting to run tests or generate steps for standalone `.feature` files outside of an active workspace is explicitly blocked for security and context-resolution reasons.
 
-On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
+On your first run in a Python workspace, the **First-Run Onboarding Experience** automatically detects if it is a Behave or `pytest-bdd` project. If detected, a welcome notification will appear, providing a quick summary of the features found and direct links to the Walkthrough and Project Health Dashboard.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/carlos-camara/vscode-gherkin-powertools/main/assets/onboarding.gif" alt="First-Run Onboarding Experience" width="680" />
@@ -132,7 +132,7 @@ You can also view the exact **Blast Radius** of your step definitions via intera
 
 - **No folder opened:** The **Gherkin Execution** sidebar shows an **Open Folder** welcome view; single loose `.feature` files still get formatting, highlighting, folding, and linting.
 - **Fresh workspace before your first run:** Opening the **Gherkin Execution** sidebar or **Open Execution Inspector** displays an explicit **No Execution Yet** empty state with **Open Testing View** and **Diagnose Workspace** actions rather than a blank panel.
-- **Without Python or Behave installed:** Formatting, linting, syntax highlighting, semantic folding, Outline, Gherkin Health Dashboard, and the standalone CLI all work immediately with zero Python requirement.
+- **Without Python, Behave, or `pytest-bdd` installed:** Formatting, linting, syntax highlighting, semantic folding, Outline, Gherkin Health Dashboard, and the standalone CLI all work immediately with zero Python requirement.
 - **Guided Execution Inspector onboarding:** Open **Welcome: Open Walkthrough...** and choose **Gherkin PowerTools: Execution Inspector** to preview a read-only sample `.feature` and walk through native Testing, Overview, Timeline, Failures, and capability limits without running tests automatically or forcing panels open.
 
 To run your tests, simply open the **Testing** panel in the VS Code sidebar. The extension automatically detects your Scenarios and lets you run, debug, and visually track them in real-time.

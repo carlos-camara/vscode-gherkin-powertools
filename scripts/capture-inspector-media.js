@@ -1431,7 +1431,8 @@ function buildSyntheticDashboardShowcaseHtml(options) {
     const chartJsPath = path.join(REPO_ROOT, 'assets', 'vendor', 'chart.umd.min.js');
     const chartJsSource = fs.readFileSync(chartJsPath, 'utf8');
 
-    let html = getDashboardHtml(metrics, recommendations, '1.8.9', snapshots, 1, {
+    const pkgVersion = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version || '1.9.0';
+    let html = getDashboardHtml(metrics, recommendations, pkgVersion, snapshots, 1, {
         nonce,
         cspSource: 'self',
         workspaceSignature: 'ws-checkout-demo'

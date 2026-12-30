@@ -384,7 +384,7 @@ function validateMarketplaceListing(options = {}) {
         });
     }
 
-    // 7. Verify README embeds the verified v1.8.9 showcase assets
+    // 7. Verify README embeds the verified Marketplace showcase assets
     const referencedPaths = new Set(refs.map(r => r.relativePath));
     for (const requiredAsset of [
         'assets/logo-transparent.png',
@@ -395,7 +395,7 @@ function validateMarketplaceListing(options = {}) {
         'assets/execution-inspector-demo.gif'
     ]) {
         if (!referencedPaths.has(requiredAsset)) {
-            errors.push(`README.md is missing required v1.8.9 Marketplace visual asset: ${requiredAsset}`);
+            errors.push(`README.md is missing required Marketplace visual asset: ${requiredAsset}`);
         }
     }
 

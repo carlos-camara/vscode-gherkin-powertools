@@ -153,7 +153,7 @@ flowchart LR
 
 ## Step Matchers, Generation & Safe Refactoring
 
-- **Matcher Semantics:** Matches `pytest-bdd` defaults faithfully — plain string decorators (`@given("exact {text}")` / `parsers.string`) are case-sensitive literals preserving raw braces; `parsers.parse`, `parsers.cfparse` (including `?`/`+`/`*` cardinality and static `extra_types`), and `parsers.re` (`re.fullmatch` with named groups) are compiled with bounded regex safety.
+- **Matcher Semantics:** Matches `pytest-bdd` defaults faithfully. Plain string decorators (`@given("exact {text}")` / `parsers.string`) are case-sensitive literals preserving raw braces; `parsers.parse`, `parsers.cfparse` (including `?`/`+`/`*` cardinality and static `extra_types`), and `parsers.re` (`re.fullmatch` with named groups) are compiled with bounded regex safety.
 - **Clean Python 3 Step Generation:** Press <kbd>Ctrl+.</kbd> (<kbd>Cmd+.</kbd> on macOS) on an undefined step (or use **Create all N missing step definitions**) in a trusted workspace to generate clean Python 3 stubs without Behave's `context` parameter, merging imports into existing `from pytest_bdd import ...` statements and targeting the bound test module or shared ancestor `conftest.py`.
 - **Safe Scoped Rename (<kbd>F2</kbd>):** Renames static step patterns across Python decorators and bound `.feature` usages (with Refactor Preview on multi-file edits) while atomically refusing ambiguous, custom-parser, dynamic, or unbound renames.
 

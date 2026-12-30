@@ -68,7 +68,7 @@ gh run cancel <run-id>
 
 ```bash
 gh release view v1.9.0 || echo "v1.9.0 not published yet"
-node scripts/release-quality-gate.js --mode gate --workflow .github/workflows/release.yml --artifact-dir <artifact-dir> --expected-commit <sha> --require-smoke-report --require-matrix-reports --matrix-report-dir <matrix-dir> --job build-and-validate=failure --job python-bdd-matrix=skipped
+node scripts/release-quality-gate.js --mode gate --workflow .github/workflows/release.yml --artifact-dir <artifact-dir> --expected-commit <sha> --require-smoke-report --require-matrix-reports --matrix-reports-dir <matrix-dir> --job build-and-validate=failure --job python-bdd-matrix=skipped
 ```
 
 4. **Halt manual distribution channels:** Do not upload the `.vsix` to the VS Code Marketplace Publisher Portal, do not run `vsce publish`, and do not run `npm publish` from `dist-cli/`.

@@ -106,6 +106,7 @@ function evaluateBadCandidateStopPublish(artifactDir, options = {}) {
         : ['build-and-validate'];
     const jobResults = options.jobResults || { 'build-and-validate': 'success' };
 
+    const matrixReportsDir = options.matrixReportsDir || options.matrixReportDir;
     const gateEval = evaluateReleaseQualityGate({
         mode: 'gate',
         workflowPath,
@@ -114,7 +115,7 @@ function evaluateBadCandidateStopPublish(artifactDir, options = {}) {
         expectedCommit: options.expectedCommit,
         requireSmokeReport: true,
         requireMatrixReports: Boolean(options.requireMatrixReports),
-        matrixReportDir: options.matrixReportDir,
+        matrixReportsDir,
         requiredJobs,
         jobResults
     });

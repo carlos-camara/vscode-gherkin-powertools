@@ -58,13 +58,14 @@ Workspace Trust is enforced consistently at command boundaries, webview message 
   in-memory single-document safe Quick Fixes (`missing-colon`, `invalid-keyword`, `scenario-with-examples`,
   table and Examples column edits), read-only Project Health Dashboard views, and read-only Execution Inspector
   views/exports.
-- **Blocked in Restricted Mode (command, webview, and backend):** Behave test execution and debugging
-  (`run*`, `debug*`, `testExplorerEditAndRun`, native Test Explorer runs, and Execution Inspector rerun/debug
-  messages), Python step definition generation (`createStepDefinition`, `batchCreateStepDefinitions`,
-  Health Dashboard `autoFix`), cross-file refactoring (`refactor.extractStep`, `refactor.renameStep`),
-  workspace suppression writes (`.gherkin-pt-suppressions.json`), onboarding configuration writes
-  (`.vscode/settings.json`, `.gherkin-powertoolsrc.json`), workspace settings migrations, and execution overrides
-  from `.gherkin-powertoolsrc.json`.
+- **Blocked in Restricted Mode (command, webview, and backend):** Behave and `pytest-bdd` collection, readiness
+  probing, test execution, and debugging (`run*`, `debug*`, `testExplorerEditAndRun`, native Test Explorer runs
+  and trusted `pytest --collect-only` refreshes, and Execution Inspector rerun/debug messages), Python step
+  definition generation (`createStepDefinition`, `batchCreateStepDefinitions`, Health Dashboard `autoFix`),
+  cross-file refactoring (`refactor.extractStep`, `refactor.renameStep`), workspace suppression writes
+  (`.gherkin-pt-suppressions.json`), onboarding configuration writes (`.vscode/settings.json`,
+  `.gherkin-powertoolsrc.json`), workspace settings migrations, and execution overrides from
+  `.gherkin-powertoolsrc.json`.
 - **Dynamic Trust Grant:** When you trust the workspace during a session (`onDidGrantWorkspaceTrust`),
   deferred workspace migrations run, restricted project execution settings reload automatically, open Gherkin
   diagnostics refresh, and any open Execution Inspector panel updates live.
@@ -122,13 +123,13 @@ Detecting a framework or dependency file in a repository does **not** imply blan
 - **Continuous Minimum-Version Verification:** Both `.vscode-test.js` test profiles (`unitTests` and `e2eTests`) pin `version: '1.93.0'` across Ubuntu, macOS, and Windows in CI.
   `src/test/suite/minVscodeCompatibility.test.ts` validates manifest alignment, bundle syntax parsing on the live VS Code `1.93.0` runtime, clean activation and command registration, native Testing and Execution Inspector runs, and safe failure-path recovery.
 - **Current Stable VS Code Validation (`npm run test:stable`):** `.vscode-test.js` also defines a `stableCompatTests` profile targeting `version: 'stable'`, wired into both `.github/workflows/test.yml` (`stable-compat`) and `.github/workflows/release.yml`.
-  It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, and native `GherkinTestController` suites (`80` tests) against the latest stable VS Code release.
+  It runs the critical compatibility, theme, Execution Inspector webview, state-machine, Scenario Outline, cross-platform, Workspace Trust, native `GherkinTestController`, `pytest-bdd` adapter, mixed-workspace platform matrix, Behave regression guard, and multi-framework UX/accessibility suites against the latest stable VS Code release.
 - **Installation & Upgrade Compatibility (`v1.8.9` -> `v1.9.0`):** Zero supported `v1.8.9` settings or commands are removed (`package.json` preserves all settings, commands, and all 4 project config aliases: `.gherkin-powertoolsrc.json`, `.gherkin-powertoolsrc`, `.gherkin.json`, `.gherkin`).
   `migrateLegacyExecutionSettings()` migrates deprecated `behave.command` across Global, Workspace, and multi-root `WorkspaceFolder` scopes without overwriting an existing `behave.execution` setting or deleting `behave.command` if a write fails, and defers workspace/folder migrations in Restricted Mode.
   `MetricsHistory` migrates legacy `v0` snapshot arrays, preserves `v1` history, and archives corrupted state safely; Execution Inspector and Project Health Dashboard persisted view states degrade cleanly when absent or version-mismatched.
   Verified via isolated-profile VSIX installation (`scripts/smoke-test-release-candidate.js --require-vscode-cli`) on VS Code `1.93.0` plus `src/test/suite/installUpgradeValidation.test.ts`.
-- **End-to-End Release Acceptance:** `src/test/suite/releaseAcceptanceE2e.test.ts` validates a representative real Python Behave project end-to-end across discovery, formatting, live execution (pass, failure, skip, and Scenario Outline rows), debug launch, and mid-run cancellation.
-  It also verifies Execution Inspector view models and Markdown export, isolated Health Dashboard analytics, standalone CLI SARIF/stats output, multi-root isolation, untrusted workspaces, and missing-executable failure recovery on the active release candidate.
+- **End-to-End Release Acceptance:** `src/test/suite/releaseAcceptanceE2e.test.ts` validates representative real Python Behave and `pytest-bdd` projects end-to-end across discovery, formatting, live execution (pass, failure, skip, and Scenario Outline rows), debug launch, and mid-run cancellation.
+  It also verifies Execution Inspector view models and sanitized exports, isolated Health Dashboard analytics, standalone CLI SARIF/stats output across both frameworks, multi-root isolation, untrusted workspaces, and missing-executable failure recovery on the active release candidate.
 
 ## Workspace Constraints
 
