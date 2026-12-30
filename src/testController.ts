@@ -64,6 +64,7 @@ import {
 import {
     PytestBddSelectionTargetInput,
     buildOutlineRowValueKey,
+    buildScopedPytestNodeKey,
     resolvePytestBddSelectionPlan
 } from './frameworks/pytestBddSelection';
 import { evaluatePytestExecutionMode } from './frameworks/pytestExecutionModeGuard';
@@ -1663,15 +1664,22 @@ export class GherkinTestController {
         }
 
         const liveExcluded: vscode.TestItem[] = [];
+        const seenExcludedIds = new Set<string>();
         if (origin.excludedIds.size > 0) {
             const collectExcluded = (node: vscode.TestItem) => {
                 if (origin.excludedIds.has(node.id)) {
-                    liveExcluded.push(node);
+                    if (!seenExcludedIds.has(node.id)) {
+                        seenExcludedIds.add(node.id);
+                        liveExcluded.push(node);
+                    }
                     return;
                 }
                 node.children.forEach(collectExcluded);
             };
             liveItems.forEach(collectExcluded);
+            if (seenExcludedIds.size < origin.excludedIds.size) {
+                this.controller.items.forEach(collectExcluded);
+            }
         }
 
         const cts = new vscode.CancellationTokenSource();
@@ -2474,15 +2482,17 @@ export class GherkinTestController {
             );
         }
 
-        // Partition targets into deterministic batches by (adapter.id, workspaceId) so
-        // mixed multi-root workspaces with distinct adapters execute independently with
-        // accurate per-adapter capabilities, framework IDs, and store runs while sharing
-        // the single native VS Code TestRun.
+        // Partition targets into deterministic batches by (adapter.id, projectRoot/workspaceId)
+        // so mixed multi-root workspaces AND sibling pytest projects inside a single VS Code
+        // folder execute independently with accurate per-project scope, capabilities, and runs
+        // while sharing the single native VS Code TestRun.
         interface ExecutionBatch {
             readonly key: string;
             readonly adapter: ExecutionAdapter;
             readonly folder?: vscode.WorkspaceFolder;
             readonly workspaceId: string;
+            readonly projectRootCanonicalUri?: string;
+            readonly projectName?: string;
             readonly items: vscode.TestItem[];
         }
         const batches: ExecutionBatch[] = [];
@@ -2490,8 +2500,20 @@ export class GherkinTestController {
         const defaultFolder = vscode.workspace.workspaceFolders?.[0];
         for (const item of effectiveExecutionItems) {
             const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : defaultFolder;
+            const itemMeta = this.getTestItemFrameworkMetadata(item);
             const adapter = itemAdapterMap.get(item) ?? this.adapterRegistry.resolve(item.uri, itemFolder);
-            const workspaceId = itemFolder ? ResourceIdentity.getCanonicalUriString(itemFolder.uri) : 'workspace:default';
+            const folderWorkspaceId = itemFolder
+                ? ResourceIdentity.getCanonicalUriString(itemFolder.uri)
+                : 'workspace:default';
+            const itemProjectRoot =
+                adapter.frameworkKey === 'pytest-bdd' && itemMeta?.projectRootCanonicalUri
+                    ? canonicalizeResourceUri(itemMeta.projectRootCanonicalUri)
+                    : undefined;
+            const workspaceId = itemProjectRoot ?? folderWorkspaceId;
+            const projectName =
+                itemProjectRoot && itemProjectRoot !== folderWorkspaceId
+                    ? getUriBaseName(vscode.Uri.parse(itemProjectRoot))
+                    : itemFolder?.name;
             const batchKey = `${adapter.id}::${workspaceId}`;
             let batch = batchMap.get(batchKey);
             if (!batch) {
@@ -2500,6 +2522,8 @@ export class GherkinTestController {
                     adapter,
                     folder: itemFolder,
                     workspaceId,
+                    ...(itemProjectRoot ? { projectRootCanonicalUri: itemProjectRoot } : {}),
+                    ...(projectName ? { projectName } : {}),
                     items: []
                 };
                 batchMap.set(batchKey, batch);
@@ -2586,6 +2610,9 @@ export class GherkinTestController {
                 if (folder) {
                     batchScopeUris.add(getCanonicalId(folder.uri));
                 }
+                if (batch.projectRootCanonicalUri) {
+                    batchScopeUris.add(batch.projectRootCanonicalUri);
+                }
                 for (const bi of batchItems) {
                     if (bi.uri) {
                         batchScopeUris.add(getCanonicalId(bi.uri));
@@ -2606,7 +2633,11 @@ export class GherkinTestController {
                 const excludedPytestNodeIdSet = new Set<string>();
                 for (const exTarget of excludedPytestTargets) {
                     for (const nid of exTarget.collectedNodeIds) {
-                        excludedPytestNodeIdSet.add(nid);
+                        if (nid.trim()) {
+                            excludedPytestNodeIdSet.add(
+                                buildScopedPytestNodeKey(exTarget.projectRootCanonicalUri, nid)
+                            );
+                        }
                     }
                 }
                 const enqueuedDescriptors: ExecutionScenarioDescriptor[] = [];
@@ -2614,9 +2645,14 @@ export class GherkinTestController {
                     const baseDesc = this.describeExecutableItem(leaf);
                     if (adapter.frameworkKey === 'pytest-bdd') {
                         const leafMeta = this.getTestItemFrameworkMetadata(leaf);
-                        const leafNodeIds = (leafMeta?.collectedNodeIds ?? []).filter(
-                            nid => !excludedPytestNodeIdSet.has(nid)
+                        const leafProjectRoot = leafMeta?.projectRootCanonicalUri ?? batch.projectRootCanonicalUri;
+                        const collectedLeafNodeIds = leafMeta?.collectedNodeIds ?? [];
+                        const leafNodeIds = collectedLeafNodeIds.filter(
+                            nid => !excludedPytestNodeIdSet.has(buildScopedPytestNodeKey(leafProjectRoot, nid))
                         );
+                        if (collectedLeafNodeIds.length > 0 && leafNodeIds.length === 0) {
+                            continue;
+                        }
                         if (leafNodeIds.length > 1) {
                             expectedInvocationsByLeafId.set(leaf.id, leafNodeIds.length);
                             const invIds: string[] = [];
@@ -2726,9 +2762,30 @@ export class GherkinTestController {
                     const originTargets = batchItems
                         .filter((it): it is vscode.TestItem & { uri: vscode.Uri } => Boolean(it.uri))
                         .map(it => ({ uri: it.uri, line: resolveTargetLine(it) }));
+                    const batchExcludedIds = new Set<string>();
+                    if (request.exclude && request.exclude.length > 0) {
+                        const batchRootScope = batch.projectRootCanonicalUri
+                            ?? (folder ? ResourceIdentity.getCanonicalUriString(folder.uri) : undefined);
+                        for (const exItem of request.exclude) {
+                            if (!batchRootScope) {
+                                batchExcludedIds.add(exItem.id);
+                                continue;
+                            }
+                            const exMeta = this.getTestItemFrameworkMetadata(exItem);
+                            const exRootCanon = exMeta?.projectRootCanonicalUri
+                                ? canonicalizeResourceUri(exMeta.projectRootCanonicalUri)
+                                : undefined;
+                            if (
+                                (exRootCanon && exRootCanon === batchRootScope) ||
+                                (exItem.uri && ResourceIdentity.isUriUnderRoot(exItem.uri, batchRootScope))
+                            ) {
+                                batchExcludedIds.add(exItem.id);
+                            }
+                        }
+                    }
                     this.runOriginItems.set(runId, {
                         targets: originTargets,
-                        excludedIds: new Set(excludedIds)
+                        excludedIds: batchExcludedIds
                     });
                     while (this.runOriginItems.size > 20) {
                         const oldestKey = this.runOriginItems.keys().next().value;
@@ -2744,12 +2801,13 @@ export class GherkinTestController {
                     const isFullWorkspaceRun =
                         batches.length === 1 &&
                         (!request.include || request.include.length === 0) &&
-                        excludedIds.size === 0 &&
+                        batchExcludedIds.size === 0 &&
                         !hasSelectionFilterArg;
+                    const batchProjectName = batch.projectName ?? folder?.name;
                     const fingerprint = captureExecutionFingerprint({
                         framework: adapter.id,
                         mode,
-                        projectName: folder?.name,
+                        projectName: batchProjectName,
                         selectionKind: isFullWorkspaceRun ? 'full' : 'partial',
                         selectedCount: enqueuedDescriptors.length,
                         additionalArgs: firstItemArgs
@@ -2779,8 +2837,8 @@ export class GherkinTestController {
                         framework: adapter.id,
                         mode,
                         workspaceId: batch.workspaceId,
-                        workspaceName: folder?.name,
-                        projectName: folder?.name,
+                        workspaceName: batchProjectName,
+                        projectName: batchProjectName,
                         capabilities: adapter.capabilities,
                         selection: {
                             kind: isFullWorkspaceRun ? 'full' : 'partial',
@@ -2858,15 +2916,20 @@ export class GherkinTestController {
                             const debugProjectRootUri = debugItemMeta?.projectRootCanonicalUri
                                 ? vscode.Uri.parse(debugItemMeta.projectRootCanonicalUri)
                                 : undefined;
-                            // Pre-index executable leaves once for O(1) nodeid lookup (avoiding O(N^2) on 1,000+ outline rows)
+                            const debugProjectRootCanonical =
+                                debugItemMeta?.projectRootCanonicalUri ?? batch.projectRootCanonicalUri;
+                            // Pre-index executable leaves once for O(1) project-scoped nodeid lookup
+                            // (avoiding O(N^2) on 1,000+ outline rows and preventing cross-root collisions)
                             const debugLeafByNodeId = new Map<string, vscode.TestItem>();
                             const indexDebugLeaves = (rootNode: vscode.TestItem) => {
                                 if (isExecutableLeafTestItem(rootNode)) {
                                     const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
                                     if (nodeMeta) {
+                                        const leafRoot = nodeMeta.projectRootCanonicalUri ?? debugProjectRootCanonical;
                                         for (const nid of nodeMeta.collectedNodeIds) {
-                                            if (!debugLeafByNodeId.has(nid)) {
-                                                debugLeafByNodeId.set(nid, rootNode);
+                                            const scopedKey = buildScopedPytestNodeKey(leafRoot, nid);
+                                            if (!debugLeafByNodeId.has(scopedKey)) {
+                                                debugLeafByNodeId.set(scopedKey, rootNode);
                                             }
                                         }
                                     }
@@ -2882,7 +2945,9 @@ export class GherkinTestController {
                             const resolveDebugDescriptorForNodeId = (
                                 runtimeNodeId: string
                             ): ExecutionScenarioDescriptor | undefined => {
-                                const matched = debugLeafByNodeId.get(runtimeNodeId);
+                                const matched = debugLeafByNodeId.get(
+                                    buildScopedPytestNodeKey(debugProjectRootCanonical, runtimeNodeId)
+                                );
                                 if (!matched) {
                                     return undefined;
                                 }
@@ -3003,6 +3068,9 @@ export class GherkinTestController {
                             let itemReportedFailure = false;
                             let adapterResult: ExecutionTargetResult = { exitCode: null, executionEventsEmitted: 0 };
 
+                            const runItemMetaForIndex = this.getTestItemFrameworkMetadata(item);
+                            const runItemProjectRoot =
+                                runItemMetaForIndex?.projectRootCanonicalUri ?? batch.projectRootCanonicalUri;
                             // Pre-index executable leaves once per target item so 1,000+ outline rows resolve in O(1)
                             const leafByIdIndex = new Map<string, vscode.TestItem>();
                             const leafByLineIndex = new Map<number, vscode.TestItem>();
@@ -3016,9 +3084,11 @@ export class GherkinTestController {
                                     }
                                     const nodeMeta = this.testItemFrameworkMetaById.get(rootNode.id);
                                     if (nodeMeta) {
+                                        const leafRoot = nodeMeta.projectRootCanonicalUri ?? runItemProjectRoot;
                                         for (const nid of nodeMeta.collectedNodeIds) {
-                                            if (!leafByNodeIdIndex.has(nid)) {
-                                                leafByNodeIdIndex.set(nid, rootNode);
+                                            const scopedKey = buildScopedPytestNodeKey(leafRoot, nid);
+                                            if (!leafByNodeIdIndex.has(scopedKey)) {
+                                                leafByNodeIdIndex.set(scopedKey, rootNode);
                                             }
                                         }
                                     }
@@ -3291,10 +3361,14 @@ export class GherkinTestController {
                             };
 
                             const itemFwMeta = this.getTestItemFrameworkMetadata(item);
+                            const itemProjectRootCanonical =
+                                itemFwMeta?.projectRootCanonicalUri ?? batch.projectRootCanonicalUri;
                             const resolveDescriptorForNodeId = (
                                 runtimeNodeId: string
                             ): ExecutionScenarioDescriptor | undefined => {
-                                const matched = leafByNodeIdIndex.get(runtimeNodeId);
+                                const matched = leafByNodeIdIndex.get(
+                                    buildScopedPytestNodeKey(itemProjectRootCanonical, runtimeNodeId)
+                                );
                                 if (!matched) {
                                     return undefined;
                                 }

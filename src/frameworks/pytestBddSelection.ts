@@ -1,4 +1,5 @@
 import type { PytestBddCollectedItem } from './pytestBddCollection';
+import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
 /**
  * Pure `pytest-bdd` exact selection, duplicate-row mapping, include/exclude
@@ -534,6 +535,23 @@ export function resolvePytestBddRowItems(
 }
 
 /**
+ * Builds a deterministic project-scoped key for a pytest `nodeid` so identical
+ * relative nodeids across independent roots (e.g. `file:///A` vs `file:///B`)
+ * never collide during exclusion matching, deduplication, or result lookup.
+ *
+ * The raw pytest `nodeid` passed to the pytest CLI must remain untouched.
+ */
+export function buildScopedPytestNodeKey(
+    projectRootCanonicalUri: string | undefined,
+    nodeid: string
+): string {
+    const trimmedNodeId = nodeid.trim();
+    const rawRoot = projectRootCanonicalUri?.trim() ?? '';
+    const canonicalRoot = rawRoot ? canonicalizeResourceUri(rawRoot) : '';
+    return `${canonicalRoot}\0${trimmedNodeId}`;
+}
+
+/**
  * Resolves an exact, verified set of pytest `nodeid`s for an included/excluded
  * selection of `pytest-bdd` TestItems. Refuses stale, unbound, uncollected,
  * ambiguous, or include/exclude-colliding selections instead of broadening scope.
@@ -622,7 +640,7 @@ export function resolvePytestBddSelectionPlan(options: {
     for (const ex of excludedTargets) {
         for (const nid of ex.collectedNodeIds) {
             if (nid.trim()) {
-                excludedSet.add(nid.trim());
+                excludedSet.add(buildScopedPytestNodeKey(ex.projectRootCanonicalUri, nid));
             }
         }
     }
@@ -630,6 +648,7 @@ export function resolvePytestBddSelectionPlan(options: {
     const finalNodeIds: string[] = [];
     const seen = new Set<string>();
     const excludedApplied: string[] = [];
+    const excludedAppliedKeys = new Set<string>();
     const fixtureMultipliedIds: string[] = [];
 
     for (const target of includedTargets) {
@@ -641,14 +660,16 @@ export function resolvePytestBddSelectionPlan(options: {
             if (!nid) {
                 continue;
             }
-            if (excludedSet.has(nid)) {
-                if (!excludedApplied.includes(nid)) {
+            const scopedKey = buildScopedPytestNodeKey(target.projectRootCanonicalUri, nid);
+            if (excludedSet.has(scopedKey)) {
+                if (!excludedAppliedKeys.has(scopedKey)) {
+                    excludedAppliedKeys.add(scopedKey);
                     excludedApplied.push(nid);
                 }
                 continue;
             }
-            if (!seen.has(nid)) {
-                seen.add(nid);
+            if (!seen.has(scopedKey)) {
+                seen.add(scopedKey);
                 finalNodeIds.push(nid);
             }
         }

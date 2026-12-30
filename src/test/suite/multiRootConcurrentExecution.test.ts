@@ -27,9 +27,22 @@ import {
     computeExecutionCounts,
     computeRunComparisonDelta,
     createDefaultCapabilities,
-    getComparableRuns
+    getComparableRuns,
+    getScenarioComparisonKey
 } from '../../executionInspector/models';
+import { CollectionIdentityMap } from '../../frameworks/identities';
+import {
+    PytestBddCollectedItem,
+    PytestBddCollectionReport
+} from '../../frameworks/pytestBddCollection';
+import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
+import {
+    buildScopedPytestNodeKey,
+    resolvePytestBddSelectionPlan
+} from '../../frameworks/pytestBddSelection';
+import { buildPytestExecutionArgv } from '../../executionInspector/pytestBddAdapter';
 import { ResourceIdentity } from '../../utils/resourceIdentity';
+import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
 interface DualSameNameRoots {
     tmpRoot: string;
@@ -776,6 +789,448 @@ suite('Multi-Root & Concurrent Execution Integration Suite', () => {
             assert.strictEqual(recoveredRun.status, 'passed');
         } finally {
             dispose();
+            store.dispose();
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    test('pytest-bdd exclusions, deduplication, process roots, and Inspector result keys stay isolated across separate roots, sibling roots in one folder, Behave coexistence, and reruns', async () => {
+        // 1. Direct plan-level reproduction: identical relative nodeid in A and B
+        const targetA = {
+            id: 'file:///A/features/login.feature#scenario:2',
+            label: 'Login (A)',
+            frameworkId: 'pytest-bdd' as const,
+            projectRootCanonicalUri: 'file:///A',
+            state: 'collected' as const,
+            runnable: true,
+            collectedNodeIds: ['tests/test_login.py::test_login']
+        };
+        const targetB = {
+            id: 'file:///B/features/login.feature#scenario:2',
+            label: 'Login (B)',
+            frameworkId: 'pytest-bdd' as const,
+            projectRootCanonicalUri: 'file:///B',
+            state: 'collected' as const,
+            runnable: true,
+            collectedNodeIds: ['tests/test_login.py::test_login']
+        };
+
+        const includeBExcludeA = resolvePytestBddSelectionPlan({
+            includedTargets: [targetB],
+            excludedTargets: [targetA]
+        });
+        assert.strictEqual(includeBExcludeA.ok, true, 'Excluding A must not block B with the same relative nodeid');
+        if (includeBExcludeA.ok) {
+            assert.deepStrictEqual(includeBExcludeA.nodeIds, ['tests/test_login.py::test_login']);
+            assert.deepStrictEqual(includeBExcludeA.excludedNodeIds, []);
+        }
+
+        const includeAExcludeB = resolvePytestBddSelectionPlan({
+            includedTargets: [targetA],
+            excludedTargets: [targetB]
+        });
+        assert.strictEqual(includeAExcludeB.ok, true, 'Excluding B must not block A with the same relative nodeid');
+        if (includeAExcludeB.ok) {
+            assert.deepStrictEqual(includeAExcludeB.nodeIds, ['tests/test_login.py::test_login']);
+            assert.deepStrictEqual(includeAExcludeB.excludedNodeIds, []);
+        }
+
+        const includeBExcludeB = resolvePytestBddSelectionPlan({
+            includedTargets: [targetB],
+            excludedTargets: [targetB]
+        });
+        assert.strictEqual(includeBExcludeB.ok, false, 'Excluding B in B must remove it');
+        if (!includeBExcludeB.ok) {
+            assert.strictEqual(includeBExcludeB.reasonCode, 'exclude_conflict');
+        }
+
+        // Deduplication is project-scoped: duplicates within B collapse to 1, while distinct roots A and B do not collide
+        assert.notStrictEqual(
+            buildScopedPytestNodeKey('file:///A', 'tests/test_login.py::test_login'),
+            buildScopedPytestNodeKey('file:///B', 'tests/test_login.py::test_login')
+        );
+        const dedupeSameRoot = resolvePytestBddSelectionPlan({
+            includedTargets: [targetB, targetB]
+        });
+        assert.strictEqual(dedupeSameRoot.ok, true);
+        if (dedupeSameRoot.ok) {
+            assert.deepStrictEqual(dedupeSameRoot.nodeIds, ['tests/test_login.py::test_login']);
+        }
+        const includeBothRoots = resolvePytestBddSelectionPlan({
+            includedTargets: [targetA, targetB]
+        });
+        assert.strictEqual(includeBothRoots.ok, true);
+        if (includeBothRoots.ok) {
+            assert.deepStrictEqual(includeBothRoots.nodeIds, [
+                'tests/test_login.py::test_login',
+                'tests/test_login.py::test_login'
+            ]);
+        }
+        const argvCheck = buildPytestExecutionArgv({
+            nodeIds: includeBExcludeA.ok ? includeBExcludeA.nodeIds : []
+        });
+        assert.strictEqual(argvCheck.ok, true);
+        if (argvCheck.ok) {
+            const sepIdx = argvCheck.args.indexOf('--');
+            assert.deepStrictEqual(
+                argvCheck.args.slice(sepIdx + 1),
+                ['tests/test_login.py::test_login'],
+                'Final pytest CLI target after -- must preserve the exact original nodeid'
+            );
+        }
+
+        // 2. End-to-end controller + Inspector isolation across:
+        //    - Two separate VS Code folders (folderA, folderB) with identical relative pytest modules
+        //    - Two sibling pytest-bdd roots inside one VS Code folder (monoFolder/project-a, monoFolder/project-b)
+        //    - A coexisting Behave folder (folderBehave)
+        const tmpRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'mr-pytest-scope-')));
+        const dirA = path.join(tmpRoot, 'proj-a');
+        const dirB = path.join(tmpRoot, 'proj-b');
+        const dirMono = path.join(tmpRoot, 'mono');
+        const dirMonoA = path.join(dirMono, 'project-a');
+        const dirMonoB = path.join(dirMono, 'project-b');
+        const dirBehave = path.join(tmpRoot, 'behave-proj');
+
+        const loginFeature = [
+            'Feature: Auth',
+            '  Scenario: User logs in',
+            '    Given a registered user',
+            '    Then login succeeds',
+            '  Scenario: User logs out',
+            '    Given an active session',
+            '    Then logout succeeds',
+            ''
+        ].join('\n');
+
+        const setupPytestRoot = (rootDir: string): { featUri: vscode.Uri; pyUri: vscode.Uri; report: PytestBddCollectionReport } => {
+            fs.mkdirSync(path.join(rootDir, 'features'), { recursive: true });
+            fs.mkdirSync(path.join(rootDir, 'tests'), { recursive: true });
+            fs.writeFileSync(path.join(rootDir, 'pyproject.toml'), '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n', 'utf8');
+            const featPath = path.join(rootDir, 'features', 'login.feature');
+            const pyPath = path.join(rootDir, 'tests', 'test_login.py');
+            fs.writeFileSync(featPath, loginFeature, 'utf8');
+            fs.writeFileSync(
+                pyPath,
+                [
+                    'from pytest_bdd import scenarios',
+                    'scenarios("../features/login.feature")',
+                    ''
+                ].join('\n'),
+                'utf8'
+            );
+            const rootUri = vscode.Uri.file(rootDir);
+            const featUri = vscode.Uri.file(featPath);
+            const pyUri = vscode.Uri.file(pyPath);
+            const rootCanon = canonicalizeResourceUri(rootUri.toString());
+            const featCanon = canonicalizeResourceUri(featUri.toString());
+            const pyCanon = canonicalizeResourceUri(pyUri.toString());
+            const makeItem = (name: string, line: number, fn: string): PytestBddCollectedItem => ({
+                nodeid: `tests/test_login.py::${fn}`,
+                modulePath: pyPath,
+                moduleCanonicalUri: pyCanon,
+                moduleRelPath: 'tests/test_login.py',
+                functionName: fn,
+                functionLine: 1,
+                featurePath: featPath,
+                featureCanonicalUri: featCanon,
+                featureRelPath: 'features/login.feature',
+                featureName: 'Auth',
+                scenarioName: name,
+                scenarioLine: line,
+                isOutline: false,
+                tags: [],
+                markers: [],
+                nonExampleParamNames: [],
+                dynamicMetadataUnresolved: false,
+                unresolvedReasons: []
+            });
+            const report: PytestBddCollectionReport = {
+                collectionId: `col-${path.basename(rootDir)}`,
+                projectRootCanonicalUri: rootCanon,
+                rootPath: rootDir,
+                exitCode: 0,
+                items: [
+                    makeItem('User logs in', 2, 'test_login'),
+                    makeItem('User logs out', 5, 'test_logout')
+                ],
+                identityMap: new CollectionIdentityMap(`col-${path.basename(rootDir)}`, rootCanon, 'pytest-bdd'),
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                deselectedBddNodeIds: [],
+                collectionErrors: [],
+                unresolvedItemCount: 0,
+                warnings: [],
+                inventory: { frameworkId: 'pytest-bdd', cases: [], warnings: [] },
+                stdout: '',
+                stderr: ''
+            };
+            return { featUri, pyUri, report };
+        };
+
+        const rootA = setupPytestRoot(dirA);
+        const rootB = setupPytestRoot(dirB);
+        const rootMonoA = setupPytestRoot(dirMonoA);
+        const rootMonoB = setupPytestRoot(dirMonoB);
+
+        fs.mkdirSync(path.join(dirBehave, 'features', 'steps'), { recursive: true });
+        const behaveFeatPath = path.join(dirBehave, 'features', 'login.feature');
+        fs.writeFileSync(behaveFeatPath, loginFeature, 'utf8');
+        fs.writeFileSync(path.join(dirBehave, 'behave.ini'), '[behave]\n', 'utf8');
+        const behaveFeatUri = vscode.Uri.file(behaveFeatPath);
+
+        const folderA: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirA), name: 'service', index: 0 };
+        const folderB: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirB), name: 'service', index: 1 };
+        const folderMono: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirMono), name: 'monorepo', index: 2 };
+        const folderBehave: vscode.WorkspaceFolder = { uri: vscode.Uri.file(dirBehave), name: 'behave-service', index: 3 };
+
+        Object.defineProperty(vscode.workspace, 'workspaceFolders', {
+            value: [folderA, folderB, folderMono, folderBehave],
+            configurable: true
+        });
+        (vscode.workspace as any).getWorkspaceFolder = (u: vscode.Uri) => {
+            if (ResourceIdentity.isUriUnderRoot(u, folderA.uri)) { return folderA; }
+            if (ResourceIdentity.isUriUnderRoot(u, folderB.uri)) { return folderB; }
+            if (ResourceIdentity.isUriUnderRoot(u, folderMono.uri)) { return folderMono; }
+            if (ResourceIdentity.isUriUnderRoot(u, folderBehave.uri)) { return folderBehave; }
+            return undefined;
+        };
+
+        const configService = new ConfigurationService(configDiags, { async load() { return null; } });
+        const editorService = new PytestBddEditorIntelligenceService(configService);
+        const store = new ExecutionResultStore({ maxCompletedRuns: 20 });
+
+        const pytestCalls: Array<{
+            projectRootUri?: string;
+            targetUri: string;
+            targetNodeIds?: readonly string[];
+            resolvedScenarioIds: string[];
+        }> = [];
+        const behaveCalls: Array<{ targetUri: string }> = [];
+
+        const stubBehaveAdapter: ExecutionAdapter = {
+            id: 'behave',
+            displayName: 'Behave',
+            frameworkKey: 'behave',
+            capabilities: createDefaultCapabilities({ scenarioStatus: true, stepStatus: true }),
+            async runTarget(ctx: ExecutionRunContext): Promise<ExecutionTargetResult> {
+                behaveCalls.push({ targetUri: canonicalizeResourceUri(ctx.targetUri.toString()) });
+                const sc = ctx.resolveScenario(ctx.targetLine ?? 2, 'User logs in')!;
+                ctx.onEvent({
+                    type: 'scenario_started',
+                    runId: ctx.runId,
+                    scenarioId: sc.id,
+                    testItemId: sc.testItemId,
+                    featureId: sc.featureId,
+                    featureName: sc.featureName,
+                    featureUri: sc.featureUri,
+                    scenarioName: sc.scenarioName,
+                    line: sc.line
+                });
+                ctx.onEvent({
+                    type: 'scenario_finished',
+                    runId: ctx.runId,
+                    scenarioId: sc.id,
+                    status: 'passed'
+                });
+                return { exitCode: 0, executionEventsEmitted: 2 };
+            }
+        };
+
+        const stubPytestAdapter: ExecutionAdapter = {
+            id: 'pytest-bdd',
+            displayName: 'pytest-bdd',
+            frameworkKey: 'pytest-bdd',
+            capabilities: createDefaultCapabilities({ scenarioStatus: true, stepStatus: true, outlineExampleGranularity: true }),
+            async runTarget(ctx: ExecutionRunContext): Promise<ExecutionTargetResult> {
+                const resolvedScenarioIds: string[] = [];
+                const nodeIds = ctx.targetNodeIds ?? [];
+                let emitted = 0;
+                for (const nid of nodeIds) {
+                    const desc = ctx.resolveNodeId?.(nid);
+                    assert.ok(desc, `Expected resolveNodeId to resolve '${nid}' within its own root`);
+                    resolvedScenarioIds.push(desc.id);
+                    ctx.onEvent({
+                        type: 'scenario_started',
+                        runId: ctx.runId,
+                        scenarioId: desc.id,
+                        testItemId: desc.testItemId,
+                        featureId: desc.featureId,
+                        featureName: desc.featureName,
+                        featureUri: desc.featureUri,
+                        scenarioName: desc.scenarioName,
+                        line: desc.line,
+                        runtimeNodeId: desc.runtimeNodeId
+                    });
+                    ctx.onEvent({
+                        type: 'scenario_finished',
+                        runId: ctx.runId,
+                        scenarioId: desc.id,
+                        status: 'passed'
+                    });
+                    emitted += 2;
+                }
+                pytestCalls.push({
+                    projectRootUri: ctx.projectRootUri
+                        ? canonicalizeResourceUri(ctx.projectRootUri.toString())
+                        : undefined,
+                    targetUri: canonicalizeResourceUri(ctx.targetUri.toString()),
+                    targetNodeIds: [...nodeIds],
+                    resolvedScenarioIds
+                });
+                return { exitCode: 0, executionEventsEmitted: emitted };
+            }
+        };
+
+        controllerSeq++;
+        const disposables: vscode.Disposable[] = [];
+        const adapterRegistry = new ExecutionAdapterRegistry(stubBehaveAdapter, [stubPytestAdapter]);
+        const controller = new GherkinTestController(
+            { subscriptions: disposables } as unknown as vscode.ExtensionContext,
+            configService,
+            `multi-root-pytest-scope-${Date.now()}-${controllerSeq}`,
+            store,
+            adapterRegistry,
+            editorService
+        );
+        const priv = controller as any;
+
+        try {
+            await controller.indexFeatureFile(rootA.featUri);
+            await controller.indexFeatureFile(rootB.featUri);
+            await controller.indexFeatureFile(rootMonoA.featUri);
+            await controller.indexFeatureFile(rootMonoB.featUri);
+            await controller.indexFeatureFile(behaveFeatUri);
+
+            await controller.applyPytestBddCollectionReport(folderA.uri, rootA.report);
+            await controller.applyPytestBddCollectionReport(folderB.uri, rootB.report);
+            await controller.applyPytestBddCollectionReport(vscode.Uri.file(dirMonoA), rootMonoA.report);
+            await controller.applyPytestBddCollectionReport(vscode.Uri.file(dirMonoB), rootMonoB.report);
+
+            const findScenario = (featUri: vscode.Uri, line: number): vscode.TestItem => {
+                const fileItem = priv.controller.items.get(canonicalizeResourceUri(featUri.toString()));
+                assert.ok(fileItem, `Expected file TestItem for ${featUri.fsPath}`);
+                const item = priv.findItemByLineRecursive(fileItem, line);
+                assert.ok(item, `Expected scenario TestItem at line ${line} in ${featUri.fsPath}`);
+                return item;
+            };
+
+            const fileItemB = priv.controller.items.get(canonicalizeResourceUri(rootB.featUri.toString())) as vscode.TestItem;
+            const scenA = findScenario(rootA.featUri, 2);
+            const scenB = findScenario(rootB.featUri, 2);
+            const scenBLogout = findScenario(rootB.featUri, 5);
+            const scenMonoA = findScenario(rootMonoA.featUri, 2);
+            const scenMonoB = findScenario(rootMonoB.featUri, 2);
+            const scenBehave = findScenario(behaveFeatUri, 2);
+
+            // 2a. Include B + Behave, Exclude A (same relative nodeid tests/test_login.py::test_login)
+            const cts1 = new vscode.CancellationTokenSource();
+            const ran1 = await priv.runHandler(new vscode.TestRunRequest([scenB, scenBehave], [scenA]), cts1.token, 'run');
+            cts1.dispose();
+            assert.strictEqual(ran1, true, 'Including B + Behave while excluding A must succeed');
+            assert.strictEqual(pytestCalls.length, 1, 'Only B pytest target should run');
+            assert.strictEqual(pytestCalls[0].projectRootUri, canonicalizeResourceUri(folderB.uri.toString()));
+            assert.deepStrictEqual(pytestCalls[0].targetNodeIds, ['tests/test_login.py::test_login']);
+            assert.strictEqual(behaveCalls.length, 1, 'Coexisting Behave target should run independently');
+            assert.strictEqual(behaveCalls[0].targetUri, canonicalizeResourceUri(behaveFeatUri.toString()));
+
+            const runB = store.getAllRuns().find(r => r.framework === 'pytest-bdd' && ResourceIdentity.areEqual(r.workspaceId, folderB.uri));
+            assert.ok(runB, 'Inspector must record a pytest-bdd run scoped strictly to Root B');
+            assert.strictEqual(runB.scenarios.length, 1);
+            assert.strictEqual(
+                canonicalizeResourceUri(runB.scenarios[0].featureUri ?? ''),
+                canonicalizeResourceUri(rootB.featUri.toString())
+            );
+            assert.strictEqual(runB.scenarios[0].runtimeNodeId, 'tests/test_login.py::test_login');
+            assert.strictEqual(
+                store.getAllRuns().some(r => ResourceIdentity.areEqual(r.workspaceId, folderA.uri)),
+                false,
+                'Excluded Root A must have zero Inspector runs'
+            );
+
+            // 2b. Symmetry: Include A, Exclude B
+            pytestCalls.length = 0;
+            const cts2 = new vscode.CancellationTokenSource();
+            const ran2 = await priv.runHandler(new vscode.TestRunRequest([scenA], [scenB]), cts2.token, 'run');
+            cts2.dispose();
+            assert.strictEqual(ran2, true, 'Including A while excluding B must succeed');
+            assert.strictEqual(pytestCalls.length, 1);
+            assert.strictEqual(pytestCalls[0].projectRootUri, canonicalizeResourceUri(folderA.uri.toString()));
+            assert.deepStrictEqual(pytestCalls[0].targetNodeIds, ['tests/test_login.py::test_login']);
+
+            const runA = store.getAllRuns().find(r => r.framework === 'pytest-bdd' && ResourceIdentity.areEqual(r.workspaceId, folderA.uri));
+            assert.ok(runA, 'Inspector must record a pytest-bdd run scoped strictly to Root A');
+            assert.notStrictEqual(
+                getScenarioComparisonKey(runA.scenarios[0], runA),
+                getScenarioComparisonKey(runB.scenarios[0], runB),
+                'Inspector comparison keys must distinguish identical relative nodeids across Root A and Root B'
+            );
+
+            // 2c. Two sibling pytest-bdd projects inside ONE VS Code folder (mono/project-a and mono/project-b):
+            //     Include mono/project-b while excluding mono/project-a, then run both and verify separate Inspector runs/keys
+            pytestCalls.length = 0;
+            const cts3 = new vscode.CancellationTokenSource();
+            const ran3 = await priv.runHandler(new vscode.TestRunRequest([scenMonoB], [scenMonoA]), cts3.token, 'run');
+            cts3.dispose();
+            assert.strictEqual(ran3, true, 'Excluding sibling project-a inside one VS Code folder must leave project-b intact');
+            assert.strictEqual(pytestCalls.length, 1);
+            assert.strictEqual(pytestCalls[0].projectRootUri, canonicalizeResourceUri(vscode.Uri.file(dirMonoB).toString()));
+            assert.deepStrictEqual(pytestCalls[0].targetNodeIds, ['tests/test_login.py::test_login']);
+
+            pytestCalls.length = 0;
+            const cts4 = new vscode.CancellationTokenSource();
+            const ran4 = await priv.runHandler(new vscode.TestRunRequest([scenMonoA, scenMonoB]), cts4.token, 'run');
+            cts4.dispose();
+            assert.strictEqual(ran4, true);
+            assert.strictEqual(pytestCalls.length, 2);
+            const monoARootCanon = canonicalizeResourceUri(vscode.Uri.file(dirMonoA).toString());
+            const monoBRootCanon = canonicalizeResourceUri(vscode.Uri.file(dirMonoB).toString());
+            const runMonoA = store.getAllRuns().find(r => r.framework === 'pytest-bdd' && ResourceIdentity.areEqual(r.workspaceId, monoARootCanon));
+            const runMonoB = store.getAllRuns().find(r => r.framework === 'pytest-bdd' && ResourceIdentity.areEqual(r.workspaceId, monoBRootCanon));
+            assert.ok(runMonoA, 'Sibling mono/project-a must have its own project-scoped Inspector run');
+            assert.ok(runMonoB, 'Sibling mono/project-b must have its own project-scoped Inspector run');
+            assert.notStrictEqual(runMonoA.id, runMonoB.id, 'Sibling pytest projects in one VS Code folder must not merge into one batch');
+            assert.notStrictEqual(
+                getScenarioComparisonKey(runMonoA.scenarios[0], runMonoA),
+                getScenarioComparisonKey(runMonoB.scenarios[0], runMonoB),
+                'Sibling pytest projects in one VS Code folder must have distinct Inspector comparison keys'
+            );
+            assert.strictEqual(
+                getComparableRuns(store.getAllRuns(), runMonoA).some(c => c.id === runMonoB.id),
+                false,
+                'Runs from sibling pytest roots in one VS Code folder must not be cross-compared'
+            );
+
+            // 2d. Exclusions inside B remove the excluded scenario and never reappear on rerunRun
+            //     (and cross-project exclusions from A are never leaked into B's runOriginItems)
+            pytestCalls.length = 0;
+            const cts5 = new vscode.CancellationTokenSource();
+            const ran5 = await priv.runHandler(new vscode.TestRunRequest([fileItemB], [scenA, scenBLogout]), cts5.token, 'run');
+            cts5.dispose();
+            assert.strictEqual(ran5, true);
+            assert.strictEqual(pytestCalls.length, 1);
+            assert.deepStrictEqual(pytestCalls[0].targetNodeIds, ['tests/test_login.py::test_login']);
+            const excludedRunId = store.getLatestRun()!.id;
+            const savedOrigin = priv.runOriginItems.get(excludedRunId);
+            assert.ok(savedOrigin, 'Expected saved runOriginItems for Root B');
+            assert.strictEqual(savedOrigin.excludedIds.has(scenBLogout.id), true, 'Root B exclusion must be retained for rerun');
+            assert.strictEqual(savedOrigin.excludedIds.has(scenA.id), false, 'Root A exclusion must not leak into Root B runOriginItems');
+
+            pytestCalls.length = 0;
+            const rerunRes = await controller.rerunRun(excludedRunId);
+            assert.strictEqual(rerunRes.executed, true);
+            assert.strictEqual(pytestCalls.length, 1);
+            assert.deepStrictEqual(
+                pytestCalls[0].targetNodeIds,
+                ['tests/test_login.py::test_login'],
+                'Excluded scenario in Root B must not reappear when repeating the run'
+            );
+        } finally {
+            controller.dispose();
+            editorService.dispose();
+            for (const d of disposables) {
+                try { d.dispose(); } catch { /* ignore */ }
+            }
             store.dispose();
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
