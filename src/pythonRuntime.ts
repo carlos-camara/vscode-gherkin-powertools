@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { probeFilesystemCaseSensitivity } from './utils/uriCanonicalizer';
 import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { BoundedAsyncProbeCache, probeFileStat } from './utils/asyncFs';
 import {
@@ -705,11 +706,25 @@ export function sanitizePythonChildEnv(
     return clean;
 }
 
-function isRealPathWithinRoot(candidatePath: string, rootPath: string): boolean {
-    const normRoot = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath;
-    const normCandidate = process.platform === 'win32' ? candidatePath.toLowerCase() : candidatePath;
+function isRealPathWithinRoot(
+    candidatePath: string,
+    rootPath: string,
+    caseSensitive?: boolean
+): boolean {
+    const effectiveCaseSensitive =
+        caseSensitive ??
+        (probeFilesystemCaseSensitivity(rootPath) ??
+            (process.platform !== 'win32' && process.platform !== 'darwin'));
+    const normRoot = effectiveCaseSensitive ? rootPath : rootPath.toLowerCase();
+    const normCandidate = effectiveCaseSensitive ? candidatePath : candidatePath.toLowerCase();
     const rel = path.relative(normRoot, normCandidate);
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function tryRealpathNative(targetPath: string): string {
+    return typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(targetPath)
+        : fs.realpathSync(targetPath);
 }
 
 export type ExecutionDirectoryValidationResult =
@@ -774,28 +789,26 @@ export function validateExecutionDirectory(
 
     if (options?.workspaceRootPath && options.workspaceRootPath.trim()) {
         const resolvedRoot = path.resolve(options.workspaceRootPath.trim());
-        if (!isRealPathWithinRoot(resolvedCwd, resolvedRoot)) {
-            return {
-                ok: false,
-                code: 'cwd_escapes_workspace',
-                message: `Refusing execution working directory outside workspace root: "${redactCommandLogText(trimmed)}".`
-            };
-        }
+        let realRoot: string;
+        let realCwd: string;
         try {
-            const realRoot = fs.realpathSync(resolvedRoot);
-            const realCwd = fs.realpathSync(resolvedCwd);
-            if (!isRealPathWithinRoot(realCwd, realRoot)) {
-                return {
-                    ok: false,
-                    code: 'cwd_escapes_workspace',
-                    message: `Refusing execution working directory that resolves via symlink outside workspace root: "${redactCommandLogText(trimmed)}".`
-                };
-            }
+            realRoot = tryRealpathNative(resolvedRoot);
+            realCwd = tryRealpathNative(resolvedCwd);
         } catch {
             return {
                 ok: false,
                 code: 'cwd_not_found',
                 message: `Unable to resolve execution working directory safely: "${redactCommandLogText(trimmed)}".`
+            };
+        }
+        const caseSensitive =
+            probeFilesystemCaseSensitivity(realRoot) ??
+            (process.platform !== 'win32' && process.platform !== 'darwin');
+        if (!isRealPathWithinRoot(realCwd, realRoot, caseSensitive)) {
+            return {
+                ok: false,
+                code: 'cwd_escapes_workspace',
+                message: `Refusing execution working directory outside workspace root: "${redactCommandLogText(trimmed)}".`
             };
         }
     }
@@ -842,19 +855,22 @@ export function validateWorkspaceScopedFilePath(
         ? path.resolve(trimmed)
         : path.resolve(resolvedRoot, trimmed);
 
-    if (!isRealPathWithinRoot(resolvedTarget, resolvedRoot)) {
+    let realRoot = resolvedRoot;
+    try {
+        realRoot = tryRealpathNative(resolvedRoot);
+    } catch {
+        // Keep lexical root if boundary is virtual/uncreated in unit test
+    }
+    const caseSensitive =
+        probeFilesystemCaseSensitivity(realRoot) ??
+        (process.platform !== 'win32' && process.platform !== 'darwin');
+
+    if (!isRealPathWithinRoot(resolvedTarget, resolvedRoot, caseSensitive)) {
         return {
             ok: false,
             code: 'path_escapes_workspace',
             message: `Refusing ${label} outside workspace boundary: "${redactCommandLogText(trimmed)}".`
         };
-    }
-
-    let realRoot = resolvedRoot;
-    try {
-        realRoot = fs.realpathSync(resolvedRoot);
-    } catch {
-        // Keep lexical root if boundary is virtual/uncreated in unit test
     }
 
     try {
@@ -866,8 +882,8 @@ export function validateWorkspaceScopedFilePath(
                 message: `Configured ${label} points to a directory instead of a file: "${redactCommandLogText(trimmed)}".`
             };
         }
-        const realTarget = fs.realpathSync(resolvedTarget);
-        if (!isRealPathWithinRoot(realTarget, realRoot)) {
+        const realTarget = tryRealpathNative(resolvedTarget);
+        if (!isRealPathWithinRoot(realTarget, realRoot, caseSensitive)) {
             return {
                 ok: false,
                 code: 'symlink_escape',
@@ -893,10 +909,10 @@ export function validateWorkspaceScopedFilePath(
         }
         // Check existing ancestor segments for symlink escape even if leaf does not exist yet
         let cursor = path.dirname(resolvedTarget);
-        while (cursor && cursor !== path.dirname(cursor) && isRealPathWithinRoot(cursor, resolvedRoot)) {
+        while (cursor && cursor !== path.dirname(cursor) && isRealPathWithinRoot(cursor, resolvedRoot, caseSensitive)) {
             try {
-                const realAncestor = fs.realpathSync(cursor);
-                if (!isRealPathWithinRoot(realAncestor, realRoot)) {
+                const realAncestor = tryRealpathNative(cursor);
+                if (!isRealPathWithinRoot(realAncestor, realRoot, caseSensitive)) {
                     return {
                         ok: false,
                         code: 'symlink_escape',

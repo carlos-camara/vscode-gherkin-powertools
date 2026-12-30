@@ -70,6 +70,9 @@ import {
 export const PYTEST_COLLECTION_REPORT_ENV = 'GHERKIN_POWERTOOLS_COLLECTION_REPORT';
 export const PYTEST_COLLECTOR_PLUGIN_MODULE = 'vscode_pytest_bdd_collector';
 export const PYTEST_COLLECTION_SCHEMA_VERSION = 1;
+export const PYTEST_MAX_EXAMPLE_COLUMNS = 50;
+export const PYTEST_MAX_EXAMPLE_CELL_CHARS = 500;
+export const PYTEST_TRUNCATED_CELL_SUFFIX = '... [truncated]';
 
 const DEFAULT_COLLECTION_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_SNIPPET_CHARS = 4000;
@@ -125,6 +128,31 @@ export type PytestBddCollectionReasonCode =
     | 'report_missing'
     | 'report_malformed';
 
+export interface PytestBddRawExampleParamsTruncation {
+    readonly truncated?: boolean;
+    readonly columnsTruncated?: boolean;
+    readonly totalColumnCount?: number;
+    readonly retainedColumnCount?: number;
+    readonly maxColumns?: number;
+    readonly keysTruncated?: boolean;
+    readonly valuesTruncated?: boolean;
+    readonly truncatedValueColumns?: readonly string[];
+    readonly maxCellChars?: number;
+}
+
+export interface PytestBddExampleParamsTruncation {
+    readonly truncated: boolean;
+    readonly columnsTruncated: boolean;
+    readonly totalColumnCount?: number;
+    readonly retainedColumnCount: number;
+    readonly maxColumns: number;
+    readonly keysTruncated: boolean;
+    readonly valuesTruncated: boolean;
+    readonly truncatedValueColumns: readonly string[];
+    readonly maxCellChars: number;
+    readonly inferredFromLegacyPayload?: boolean;
+}
+
 export interface PytestBddRawCollectedItem {
     readonly nodeid: string;
     readonly modulePath?: string | null;
@@ -145,6 +173,8 @@ export interface PytestBddRawCollectedItem {
     readonly callspecId?: string | null;
     readonly exampleIndex?: number | null;
     readonly exampleParams?: Readonly<Record<string, string>> | null;
+    readonly exampleParamsTruncated?: boolean | null;
+    readonly exampleParamsTruncation?: PytestBddRawExampleParamsTruncation | null;
     readonly nonExampleParamNames?: readonly string[];
     readonly dynamicMetadataUnresolved?: boolean;
     readonly unresolvedReasons?: readonly string[];
@@ -211,6 +241,13 @@ export interface PytestBddCollectedItem {
      */
     readonly exampleIndex?: number;
     readonly exampleParams?: Readonly<Record<string, string>>;
+    /**
+     * Explicit indicator that `exampleParams` was bounded for display/report size
+     * (`true`), confirmed complete (`false`), or absent in a legacy report (`undefined`).
+     */
+    readonly exampleParamsTruncated?: boolean;
+    /** Structured truncation details when `exampleParamsTruncated` is `true`. */
+    readonly exampleParamsTruncation?: PytestBddExampleParamsTruncation;
     readonly nonExampleParamNames: readonly string[];
     readonly dynamicMetadataUnresolved: boolean;
     readonly unresolvedReasons: readonly string[];
@@ -236,6 +273,7 @@ export interface PytestBddCollectionReport {
     readonly deselectedBddNodeIds: readonly string[];
     readonly collectionErrors: readonly PytestBddCollectionError[];
     readonly unresolvedItemCount: number;
+    readonly truncatedExampleItemCount?: number;
     readonly warnings: readonly string[];
     readonly inventory: CollectedTestInventory;
     readonly stdout: string;
@@ -497,6 +535,7 @@ export function normalizePytestBddCollectionPayload(
     }
 
     let unresolvedItemCount = 0;
+    let truncatedExampleItemCount = 0;
 
     for (const rawItem of rawItems) {
         const nodeid = typeof rawItem?.nodeid === 'string' ? rawItem.nodeid.trim() : '';
@@ -568,6 +607,78 @@ export function normalizePytestBddCollectionPayload(
                 cleaned[String(k)] = String(v);
             }
             exampleParams = Object.freeze(cleaned);
+        }
+
+        let exampleParamsTruncated: boolean | undefined;
+        let exampleParamsTruncation: PytestBddExampleParamsTruncation | undefined;
+        const rawTrunc =
+            rawItem.exampleParamsTruncation &&
+            typeof rawItem.exampleParamsTruncation === 'object' &&
+            !Array.isArray(rawItem.exampleParamsTruncation)
+                ? rawItem.exampleParamsTruncation
+                : undefined;
+        const retainedCount = exampleParams ? Object.keys(exampleParams).length : 0;
+
+        if (rawItem.exampleParamsTruncated === true || rawTrunc?.truncated === true) {
+            const truncCols = Array.isArray(rawTrunc?.truncatedValueColumns)
+                ? Object.freeze(rawTrunc.truncatedValueColumns.slice(0, PYTEST_MAX_EXAMPLE_COLUMNS).map(c => String(c)))
+                : Object.freeze([]);
+            exampleParamsTruncated = true;
+            exampleParamsTruncation = Object.freeze({
+                truncated: true,
+                columnsTruncated: Boolean(rawTrunc?.columnsTruncated),
+                ...(typeof rawTrunc?.totalColumnCount === 'number' &&
+                Number.isInteger(rawTrunc.totalColumnCount) &&
+                rawTrunc.totalColumnCount >= 0
+                    ? { totalColumnCount: rawTrunc.totalColumnCount }
+                    : {}),
+                retainedColumnCount:
+                    typeof rawTrunc?.retainedColumnCount === 'number' &&
+                    Number.isInteger(rawTrunc.retainedColumnCount) &&
+                    rawTrunc.retainedColumnCount >= 0
+                        ? rawTrunc.retainedColumnCount
+                        : retainedCount,
+                maxColumns:
+                    typeof rawTrunc?.maxColumns === 'number' &&
+                    Number.isInteger(rawTrunc.maxColumns) &&
+                    rawTrunc.maxColumns > 0
+                        ? rawTrunc.maxColumns
+                        : PYTEST_MAX_EXAMPLE_COLUMNS,
+                keysTruncated: Boolean(rawTrunc?.keysTruncated),
+                valuesTruncated: Boolean(rawTrunc?.valuesTruncated || truncCols.length > 0),
+                truncatedValueColumns: truncCols,
+                maxCellChars:
+                    typeof rawTrunc?.maxCellChars === 'number' &&
+                    Number.isInteger(rawTrunc.maxCellChars) &&
+                    rawTrunc.maxCellChars > 0
+                        ? rawTrunc.maxCellChars
+                        : PYTEST_MAX_EXAMPLE_CELL_CHARS
+            });
+        } else if (rawItem.exampleParamsTruncated === false) {
+            exampleParamsTruncated = false;
+        } else if (exampleParams) {
+            // Backward compatibility for legacy collection reports without explicit truncation fields:
+            // infer value truncation from the collector's "... [truncated]" marker.
+            const legacyTruncCols = Object.entries(exampleParams)
+                .filter(([, val]) => val.endsWith(PYTEST_TRUNCATED_CELL_SUFFIX))
+                .map(([col]) => col);
+            if (legacyTruncCols.length > 0) {
+                exampleParamsTruncated = true;
+                exampleParamsTruncation = Object.freeze({
+                    truncated: true,
+                    columnsTruncated: false,
+                    retainedColumnCount: retainedCount,
+                    maxColumns: PYTEST_MAX_EXAMPLE_COLUMNS,
+                    keysTruncated: false,
+                    valuesTruncated: true,
+                    truncatedValueColumns: Object.freeze(legacyTruncCols),
+                    maxCellChars: PYTEST_MAX_EXAMPLE_CELL_CHARS,
+                    inferredFromLegacyPayload: true
+                });
+            }
+        }
+        if (exampleParamsTruncated === true) {
+            truncatedExampleItemCount++;
         }
 
         const nonExampleParamNames = Array.isArray(rawItem.nonExampleParamNames)
@@ -676,6 +787,8 @@ export function normalizePytestBddCollectionPayload(
                 ...(callspecId !== undefined ? { callspecId } : {}),
                 ...(exampleIndex !== undefined ? { exampleIndex } : {}),
                 ...(exampleParams ? { exampleParams } : {}),
+                ...(exampleParamsTruncated !== undefined ? { exampleParamsTruncated } : {}),
+                ...(exampleParamsTruncation ? { exampleParamsTruncation } : {}),
                 nonExampleParamNames,
                 dynamicMetadataUnresolved,
                 unresolvedReasons: Object.freeze(unresolvedReasons),
@@ -722,6 +835,11 @@ export function normalizePytestBddCollectionPayload(
             `${unresolvedItemCount} collected pytest-bdd item(s) had incomplete dynamic feature/scenario metadata and were marked unresolved.`
         );
     }
+    if (truncatedExampleItemCount > 0) {
+        warnings.push(
+            `${truncatedExampleItemCount} collected pytest-bdd outline item(s) had truncated Examples display metadata (exceeding ${PYTEST_MAX_EXAMPLE_COLUMNS} columns or ${PYTEST_MAX_EXAMPLE_CELL_CHARS} characters per cell).`
+        );
+    }
     if (deselectedBddCount > 0) {
         warnings.push(`${deselectedBddCount} pytest-bdd item(s) were deselected by pytest filters or hooks.`);
     }
@@ -761,6 +879,7 @@ export function normalizePytestBddCollectionPayload(
             deselectedBddNodeIds,
             collectionErrors: Object.freeze(collectionErrors),
             unresolvedItemCount,
+            truncatedExampleItemCount,
             warnings: Object.freeze(warnings),
             inventory,
             stdout: redactCommandLogText((options.stdout ?? '').slice(0, MAX_OUTPUT_SNIPPET_CHARS)),

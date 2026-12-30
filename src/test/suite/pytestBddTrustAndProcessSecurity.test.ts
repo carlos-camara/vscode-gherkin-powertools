@@ -488,6 +488,18 @@ suite('pytest-bdd Trust Boundaries & Process Security Audit Suite', () => {
         assert.strictEqual(validateExecutionDirectory(path.join(wsRoot, 'missing-dir')).ok, false);
         assert.strictEqual(validateExecutionDirectory(outsideRoot, { workspaceRootPath: wsRoot }).ok, false);
         assert.strictEqual(validateExecutionDirectory(wsRoot, { workspaceRootPath: wsRoot }).ok, true);
+        if (process.platform === 'win32' || process.platform === 'darwin') {
+            const mixedCaseSub = path.join(wsRoot, 'SubProject');
+            fs.mkdirSync(mixedCaseSub, { recursive: true });
+            const lowerVariant = mixedCaseSub.toLowerCase();
+            if (fs.existsSync(lowerVariant)) {
+                assert.strictEqual(
+                    validateExecutionDirectory(lowerVariant, { workspaceRootPath: wsRoot }).ok,
+                    true,
+                    'Case-insensitive volume must accept lowercased canonical cwd inside mixed-case workspace root'
+                );
+            }
+        }
 
         assert.strictEqual(validateWorkspaceScopedFilePath('../outside/evil.ini', wsRoot, 'pytest config').ok, false);
         assert.strictEqual(validateWorkspaceScopedFilePath(outsideFile, wsRoot, 'pytest config').ok, false);

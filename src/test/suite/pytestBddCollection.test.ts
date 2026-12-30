@@ -12,6 +12,10 @@ import {
     normalizePytestBddCollectionPayload,
     resolveBundledPytestCollectorPath
 } from '../../frameworks/pytestBddCollection';
+import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
+import { resolvePytestBddRowItems } from '../../frameworks/pytestBddSelection';
+import { classifyPytestBddScenarioOrExampleForTree } from '../../frameworks/testExplorerMetadata';
+import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
 
 import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
@@ -30,7 +34,7 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
     const localProbe = probeLocalPytest();
 
     function makeTempProject(prefix: string): string {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
         tempDirs.push(dir);
         return dir;
     }
@@ -590,5 +594,396 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
                 'Ordinary sentinel must never appear in runnable BDD cases'
             );
         }
+    });
+
+    test('propagates explicit truncation metadata for 49/50/51 columns and 499/500/501-char cells, uses reliable exampleIndex when present, and handles legacy reports safely', async function () {
+        this.timeout(30000);
+
+        const root = makeTempProject('gherkin-pytest-trunc-');
+        const rootUri = vscode.Uri.file(root);
+        const rootCanon = canonicalizeResourceUri(rootUri.toString());
+        const featPath = path.join(root, 'features', 'wide.feature');
+        const featCanon = canonicalizeResourceUri(vscode.Uri.file(featPath).toString());
+        const pyPath = path.join(root, 'tests', 'test_wide.py');
+        const shared500 = 'x'.repeat(500);
+        const cols51 = ['a', ...Array.from({ length: 50 }, (_, i) => `c${i}`)]; // a, c0..c49 (51 cols)
+        const vals51Row0 = ['X', ...Array.from({ length: 49 }, (_, i) => String(i)), 'FIRST'];
+        const vals51Row1 = ['X', ...Array.from({ length: 49 }, (_, i) => String(i)), 'SECOND'];
+        const legacyFirst50: Record<string, string> = {};
+        for (let i = 0; i < 50; i++) {
+            legacyFirst50[cols51[i]] = vals51Row0[i];
+        }
+
+        // 1. Legacy previous-version report (schemaVersion 1 WITHOUT exampleParamsTruncated / exampleIndex):
+        //    a) Two 501-char cells sharing their first 500 chars -> consumer infers truncation and disables only row run
+        const legacy501Normalized = normalizePytestBddCollectionPayload(
+            {
+                schemaVersion: 1,
+                exitStatus: 0,
+                rootPath: root,
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                bddItems: [
+                    {
+                        nodeid: 'tests/test_wide.py::test_long[row0]',
+                        modulePath: pyPath,
+                        moduleRelPath: 'tests/test_wide.py',
+                        functionName: 'test_long',
+                        featurePath: featPath,
+                        featureRelPath: 'features/wide.feature',
+                        featureName: 'Wide',
+                        scenarioName: 'Long cells',
+                        scenarioLine: 2,
+                        isOutline: true,
+                        callspecId: 'row0',
+                        exampleParams: { payload: `${shared500}... [truncated]` },
+                        nonExampleParamNames: []
+                    },
+                    {
+                        nodeid: 'tests/test_wide.py::test_long[row1]',
+                        modulePath: pyPath,
+                        moduleRelPath: 'tests/test_wide.py',
+                        functionName: 'test_long',
+                        featurePath: featPath,
+                        featureRelPath: 'features/wide.feature',
+                        featureName: 'Wide',
+                        scenarioName: 'Long cells',
+                        scenarioLine: 2,
+                        isOutline: true,
+                        callspecId: 'row1',
+                        exampleParams: { payload: `${shared500}... [truncated]` },
+                        nonExampleParamNames: []
+                    }
+                ]
+            },
+            { projectRootPath: root, projectRootCanonicalUri: rootCanon, collectionId: 'col-legacy-501' }
+        );
+        assert.strictEqual(legacy501Normalized.ok, true);
+        if (legacy501Normalized.ok) {
+            const rep = legacy501Normalized.report;
+            assert.strictEqual(rep.items[0].exampleParamsTruncated, true, 'Legacy "... [truncated]" value must be flagged truncated');
+            assert.strictEqual(rep.items[0].exampleParamsTruncation?.valuesTruncated, true);
+            assert.strictEqual(rep.items[0].exampleParamsTruncation?.inferredFromLegacyPayload, true);
+            assert.deepStrictEqual(rep.items[0].exampleParamsTruncation?.truncatedValueColumns, ['payload']);
+
+            const rowRes = resolvePytestBddRowItems(rep.items, {
+                columns: ['payload'],
+                values: [`${shared500}A`],
+                rowIndexInOutline: 0,
+                totalOutlineRows: 2
+            });
+            assert.strictEqual(rowRes.status, 'ambiguous', 'Legacy truncated 501-char rows without exampleIndex must be ambiguous');
+            assert.deepStrictEqual(rowRes.items, []);
+            assert.ok(/truncat|500/i.test(rowRes.reason ?? ''), `Expected truncation reason, got: ${rowRes.reason}`);
+
+            const emptyGraph = buildPytestBddBindingGraph({ projectRootUri: rootCanon, features: [], modules: [] });
+            const rowTree = classifyPytestBddScenarioOrExampleForTree({
+                kind: 'example',
+                featureCanonicalUri: featCanon,
+                projectRootCanonicalUri: rootCanon,
+                scenarioName: 'Long cells',
+                scenarioLine: 2,
+                scenarioOrdinal: 0,
+                bindingGraph: emptyGraph,
+                collectionReport: rep,
+                exampleRow: { columns: ['payload'], values: [`${shared500}A`], rowIndexInOutline: 0, totalOutlineRows: 2 }
+            });
+            assert.strictEqual(rowTree.metadata.runnable, false, 'Imprecise truncated row must be non-runnable');
+            assert.ok(/truncat|500/i.test(rowTree.metadata.nonRunnableReason ?? ''));
+
+            const outlineTree = classifyPytestBddScenarioOrExampleForTree({
+                kind: 'outline',
+                featureCanonicalUri: featCanon,
+                projectRootCanonicalUri: rootCanon,
+                scenarioName: 'Long cells',
+                scenarioLine: 2,
+                scenarioOrdinal: 0,
+                bindingGraph: emptyGraph,
+                collectionReport: rep
+            });
+            assert.strictEqual(outlineTree.metadata.runnable, true, 'Parent Scenario Outline must stay runnable when only row precision is lost');
+            assert.strictEqual(outlineTree.metadata.collectedNodeIds.length, 2);
+        }
+
+        //    b) Legacy 51-column report (old collector silently capped at 50 keys with no truncation field)
+        const legacy51Normalized = normalizePytestBddCollectionPayload(
+            {
+                schemaVersion: 1,
+                exitStatus: 0,
+                rootPath: root,
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                bddItems: [
+                    {
+                        nodeid: 'tests/test_wide.py::test_51[r0]',
+                        modulePath: pyPath,
+                        functionName: 'test_51',
+                        featurePath: featPath,
+                        scenarioName: 'Wide 51',
+                        scenarioLine: 10,
+                        isOutline: true,
+                        exampleParams: { ...legacyFirst50 },
+                        nonExampleParamNames: []
+                    },
+                    {
+                        nodeid: 'tests/test_wide.py::test_51[r1]',
+                        modulePath: pyPath,
+                        functionName: 'test_51',
+                        featurePath: featPath,
+                        scenarioName: 'Wide 51',
+                        scenarioLine: 10,
+                        isOutline: true,
+                        exampleParams: { ...legacyFirst50 },
+                        nonExampleParamNames: []
+                    }
+                ]
+            },
+            { projectRootPath: root, projectRootCanonicalUri: rootCanon, collectionId: 'col-legacy-51' }
+        );
+        assert.strictEqual(legacy51Normalized.ok, true);
+        if (legacy51Normalized.ok) {
+            const row51Legacy = resolvePytestBddRowItems(legacy51Normalized.report.items, {
+                columns: cols51,
+                values: vals51Row0,
+                rowIndexInOutline: 0,
+                totalOutlineRows: 2
+            });
+            assert.strictEqual(row51Legacy.status, 'ambiguous', 'Legacy 50-key capped item for 51-col outline must be ambiguous');
+            assert.deepStrictEqual(row51Legacy.items, []);
+            assert.ok(/50|column|truncat/i.test(row51Legacy.reason ?? ''), `Expected 50-column truncation reason, got: ${row51Legacy.reason}`);
+        }
+
+        //    c) Explicit exampleParamsTruncated=false in new report avoids false positives on literal "... [truncated]" text
+        const literalSuffixRes = normalizePytestBddCollectionPayload(
+            {
+                schemaVersion: 1,
+                exitStatus: 0,
+                rootPath: root,
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                bddItems: [
+                    {
+                        nodeid: 'tests/test_wide.py::test_lit[0]',
+                        modulePath: pyPath,
+                        functionName: 'test_lit',
+                        featurePath: featPath,
+                        scenarioName: 'Literal',
+                        scenarioLine: 20,
+                        isOutline: true,
+                        exampleParams: { msg: 'hello... [truncated]' },
+                        exampleParamsTruncated: false,
+                        nonExampleParamNames: []
+                    }
+                ]
+            },
+            { projectRootPath: root, projectRootCanonicalUri: rootCanon, collectionId: 'col-literal' }
+        );
+        assert.strictEqual(literalSuffixRes.ok, true);
+        if (literalSuffixRes.ok) {
+            assert.strictEqual(literalSuffixRes.report.items[0].exampleParamsTruncated, false);
+        }
+
+        // 2. Real Python collector tests for 49/50/51 columns and 499/500/501-character values
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddCollection truncation bounds' })) {
+            return;
+        }
+
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        writeFile(root, 'features/wide.feature', 'Feature: Wide\n  Scenario Outline: Boundaries\n    Given <a>\n');
+        writeFile(
+            root,
+            'tests/test_wide.py',
+            [
+                'from types import SimpleNamespace',
+                'import pytest',
+                `FEATURE = SimpleNamespace(filename=r"${featPath}", rel_filename="features/wide.feature", name="Wide", tags=set())`,
+                '',
+                'def _make_row(n_cols, last_val):',
+                '    d = {"a": "X"}',
+                '    for i in range(n_cols - 2):',
+                '        d[f"c{i}"] = str(i)',
+                '    d[f"c{n_cols - 2}"] = last_val',
+                '    return d',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [_make_row(49, "FIRST"), _make_row(49, "SECOND")], ids=["r0", "r1"])',
+                'def test_cols_49(_pytest_bdd_example): pass',
+                'test_cols_49.__scenario__ = SimpleNamespace(feature=FEATURE, name="Cols 49", line_number=2, templated=True, tags=set())',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [_make_row(50, "FIRST"), _make_row(50, "SECOND")], ids=["r0", "r1"])',
+                'def test_cols_50(_pytest_bdd_example): pass',
+                'test_cols_50.__scenario__ = SimpleNamespace(feature=FEATURE, name="Cols 50", line_number=10, templated=True, tags=set())',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [_make_row(51, "FIRST"), _make_row(51, "SECOND")], ids=["r0", "r1"])',
+                'def test_cols_51(_pytest_bdd_example): pass',
+                'test_cols_51.__scenario__ = SimpleNamespace(feature=FEATURE, name="Cols 51", line_number=20, templated=True, tags=set())',
+                '',
+                'P498 = "x" * 498',
+                'P499 = "x" * 499',
+                'P500 = "x" * 500',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [{"payload": P498 + "A"}, {"payload": P498 + "B"}], ids=["r0", "r1"])',
+                'def test_len_499(_pytest_bdd_example): pass',
+                'test_len_499.__scenario__ = SimpleNamespace(feature=FEATURE, name="Len 499", line_number=30, templated=True, tags=set())',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [{"payload": P499 + "A"}, {"payload": P499 + "B"}], ids=["r0", "r1"])',
+                'def test_len_500(_pytest_bdd_example): pass',
+                'test_len_500.__scenario__ = SimpleNamespace(feature=FEATURE, name="Len 500", line_number=40, templated=True, tags=set())',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [{"payload": P500 + "A"}, {"payload": P500 + "B"}], ids=["r0", "r1"])',
+                'def test_len_501(_pytest_bdd_example): pass',
+                'test_len_501.__scenario__ = SimpleNamespace(feature=FEATURE, name="Len 501", line_number=50, templated=True, tags=set())',
+                ''
+            ].join('\n')
+        );
+
+        const colRes = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: root,
+            projectRootUri: rootUri,
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(colRes.ok, true, `Collection failed: ${colRes.message}`);
+        const rep = colRes.report!;
+
+        const byFn = (fn: string) => rep.items.filter(i => i.functionName === fn);
+
+        // 49 and 50 columns: NOT truncated
+        for (const [fn, expectedCols] of [['test_cols_49', 49], ['test_cols_50', 50]] as const) {
+            const items = byFn(fn);
+            assert.strictEqual(items.length, 2);
+            for (const it of items) {
+                assert.strictEqual(it.exampleParamsTruncated, false, `${fn} must not be truncated`);
+                assert.strictEqual(it.exampleParamsTruncation, undefined);
+                assert.strictEqual(Object.keys(it.exampleParams!).length, expectedCols);
+            }
+        }
+
+        // 51 columns: explicitly truncated, collector stays bounded at 50 keys (c49 NOT dumped!)
+        const items51 = byFn('test_cols_51');
+        assert.strictEqual(items51.length, 2);
+        for (const it of items51) {
+            assert.strictEqual(it.exampleParamsTruncated, true, '51-column outline must set exampleParamsTruncated=true');
+            assert.strictEqual(it.exampleParamsTruncation?.columnsTruncated, true);
+            assert.strictEqual(it.exampleParamsTruncation?.totalColumnCount, 51);
+            assert.strictEqual(it.exampleParamsTruncation?.retainedColumnCount, 50);
+            assert.strictEqual(Object.keys(it.exampleParams!).length, 50, 'Collector must remain bounded at 50 columns');
+            assert.strictEqual(Object.prototype.hasOwnProperty.call(it.exampleParams, 'c49'), false, 'Dropped column c49 must not be recorded');
+        }
+
+        // With verifiable exampleIndex from live collector, Row 0 resolves to ONLY r0 and Row 1 to ONLY r1
+        const resolved51Row0 = resolvePytestBddRowItems(items51, {
+            columns: cols51,
+            values: vals51Row0,
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(resolved51Row0.status, 'resolved');
+        assert.deepStrictEqual(resolved51Row0.items.map(i => i.nodeid), ['tests/test_wide.py::test_cols_51[r0]']);
+
+        const resolved51Row1 = resolvePytestBddRowItems(items51, {
+            columns: cols51,
+            values: vals51Row1,
+            rowIndexInOutline: 1,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(resolved51Row1.status, 'resolved');
+        assert.deepStrictEqual(resolved51Row1.items.map(i => i.nodeid), ['tests/test_wide.py::test_cols_51[r1]']);
+
+        // Without exampleIndex, 51-column truncated items MUST return ambiguous (never both nodeids!)
+        const items51NoIdx = items51.map(i => ({ ...i, exampleIndex: undefined }));
+        const amb51 = resolvePytestBddRowItems(items51NoIdx, {
+            columns: cols51,
+            values: vals51Row0,
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(amb51.status, 'ambiguous');
+        assert.deepStrictEqual(amb51.items, []);
+        assert.ok(/51/.test(amb51.reason ?? '') && /50/.test(amb51.reason ?? ''), `Expected 51/50 truncation cause, got: ${amb51.reason}`);
+
+        // 499 and 500 chars: NOT truncated
+        for (const [fn, expectedLen] of [['test_len_499', 499], ['test_len_500', 500]] as const) {
+            const items = byFn(fn);
+            assert.strictEqual(items.length, 2);
+            for (const it of items) {
+                assert.strictEqual(it.exampleParamsTruncated, false, `${fn} must not be truncated`);
+                assert.strictEqual(it.exampleParamsTruncation, undefined);
+                assert.strictEqual(it.exampleParams!.payload.length, expectedLen);
+            }
+        }
+
+        // 501 chars: explicitly truncated, collector stays bounded (500 + "... [truncated]"), char 501 NOT dumped!
+        const items501 = byFn('test_len_501');
+        assert.strictEqual(items501.length, 2);
+        for (const it of items501) {
+            assert.strictEqual(it.exampleParamsTruncated, true, '501-char cell must set exampleParamsTruncated=true');
+            assert.strictEqual(it.exampleParamsTruncation?.valuesTruncated, true);
+            assert.deepStrictEqual(it.exampleParamsTruncation?.truncatedValueColumns, ['payload']);
+            assert.strictEqual(it.exampleParams!.payload, `${shared500}... [truncated]`);
+        }
+
+        // With verifiable exampleIndex, 501-char Row 0 resolves to ONLY r0 and Row 1 to ONLY r1
+        const resolved501Row0 = resolvePytestBddRowItems(items501, {
+            columns: ['payload'],
+            values: [`${shared500}A`],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(resolved501Row0.status, 'resolved');
+        assert.deepStrictEqual(resolved501Row0.items.map(i => i.nodeid), ['tests/test_wide.py::test_len_501[r0]']);
+
+        const resolved501Row1 = resolvePytestBddRowItems(items501, {
+            columns: ['payload'],
+            values: [`${shared500}B`],
+            rowIndexInOutline: 1,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(resolved501Row1.status, 'resolved');
+        assert.deepStrictEqual(resolved501Row1.items.map(i => i.nodeid), ['tests/test_wide.py::test_len_501[r1]']);
+
+        // Without exampleIndex, 501-char truncated items MUST return ambiguous with explicit 500-char cause
+        const items501NoIdx = items501.map(i => ({ ...i, exampleIndex: undefined }));
+        const amb501 = resolvePytestBddRowItems(items501NoIdx, {
+            columns: ['payload'],
+            values: [`${shared500}A`],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(amb501.status, 'ambiguous');
+        assert.deepStrictEqual(amb501.items, []);
+        assert.ok(/500|payload/i.test(amb501.reason ?? ''), `Expected 500-char truncation cause, got: ${amb501.reason}`);
+
+        // Report-level truncation count and warning reflect exactly the 4 truncated items (2 from 51-col + 2 from 501-char)
+        assert.strictEqual(rep.truncatedExampleItemCount, 4);
+        assert.ok(
+            rep.warnings.some(w => /4 collected pytest-bdd outline item\(s\) had truncated Examples/i.test(w)),
+            `Expected report truncation warning, got: ${JSON.stringify(rep.warnings)}`
+        );
+
+        // A truncated 51-column item without exampleIndex must NEVER falsely match a 50-column block row
+        const cols50 = cols51.slice(0, 50);
+        const vals50 = vals51Row0.slice(0, 50);
+        const nonTrunc50Item = byFn('test_cols_50')[0];
+        const mixed50And51 = [
+            { ...nonTrunc50Item, exampleIndex: undefined, exampleParams: { ...legacyFirst50 } },
+            { ...items51[0], functionName: nonTrunc50Item.functionName, exampleIndex: undefined }
+        ];
+        const resolved50InMixed = resolvePytestBddRowItems(mixed50And51, {
+            columns: cols50,
+            values: vals50,
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(resolved50InMixed.status, 'resolved');
+        assert.deepStrictEqual(
+            resolved50InMixed.items.map(i => i.nodeid),
+            [nonTrunc50Item.nodeid],
+            '51-column truncated item must never match a 50-column Examples block row'
+        );
     });
 });
