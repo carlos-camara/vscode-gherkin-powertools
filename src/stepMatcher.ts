@@ -247,7 +247,7 @@ export function compileParsePlaceholderToken(
     let opaqueCustomType: string | undefined;
 
     if (baseSpec === '') {
-        atom = '.*';
+        atom = '.+';
         isWildcard = true;
     } else if (Object.prototype.hasOwnProperty.call(BUILTIN_PARSE_SPEC_PATTERNS, baseSpec)) {
         atom = BUILTIN_PARSE_SPEC_PATTERNS[baseSpec];

@@ -9,8 +9,13 @@ import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { createWorkspaceScopePredicate } from './utils/workspaceScope';
 import { requireWorkspaceTrust } from './utils/workspaceTrust';
 import {
+    OutlineExampleRowInput,
+    OutlineStepAnalysis,
+    UnsupportedEmptyOutlineRow,
+    analyzeOutlineStepForGeneration,
     buildGeneratedStepDefinition,
     extractGeneratedStepParameters,
+    extractOutlineExampleRowsFromFeatureText,
     generateStepFunctionName,
     hasExistingStepDefinition,
     normalizePythonStepKeyword,
@@ -40,8 +45,13 @@ export {
     buildTableRefactoringActions,
     escapeGherkinTableCell,
     extractStepLiterals,
+    OutlineExampleRowInput,
+    OutlineStepAnalysis,
+    UnsupportedEmptyOutlineRow,
+    analyzeOutlineStepForGeneration,
     buildGeneratedStepDefinition,
     extractGeneratedStepParameters,
+    extractOutlineExampleRowsFromFeatureText,
     generateStepFunctionName,
     hasExistingStepDefinition,
     normalizePythonStepKeyword,
@@ -1027,6 +1037,22 @@ async function resolveNewStepDestination(
     return { targetUri, isNewFile };
 }
 
+async function readFeatureSourceSafely(documentUri?: vscode.Uri): Promise<string | undefined> {
+    if (!documentUri) {
+        return undefined;
+    }
+    const openFeature = vscode.workspace.textDocuments.find(d => d.uri.toString() === documentUri.toString());
+    if (openFeature) {
+        return openFeature.getText();
+    }
+    try {
+        const bytes = await vscode.workspace.fs.readFile(documentUri);
+        return Buffer.from(bytes).toString('utf8');
+    } catch {
+        return undefined;
+    }
+}
+
 /**
  * Handles the creation of a new Python step definition.
  */
@@ -1109,9 +1135,14 @@ export async function createStepDefinition(
         }
 
         const activeMatcher = detectActiveStepMatcher(fileContent);
+        const featureSource = await readFeatureSourceSafely(documentUri);
+        const outlineExamples = featureSource
+            ? await extractOutlineExampleRowsFromFeatureText(featureSource, stepText)
+            : undefined;
         const generated = buildGeneratedStepDefinition(stepText, pyKeyword, {
             matcherType: activeMatcher,
-            existingContent: fileContent
+            existingContent: fileContent,
+            ...(outlineExamples && outlineExamples.length > 0 ? { outlineExamples } : {})
         });
 
         if (
@@ -1128,6 +1159,18 @@ export async function createStepDefinition(
                 `A matching @${generated.pyKeyword} step definition already exists in ${SourceLocationPresenter.formatShort(targetUri)}.`
             );
             return undefined;
+        }
+
+        if (generated.requiresUnavailableConverter && generated.warnings && generated.warnings.length > 0) {
+            const previewText = generated.previewCode ? `\n\nPreview:\n${generated.previewCode}` : '';
+            const choice = await vscode.window.showWarningMessage(
+                `${generated.warnings[0]}${previewText}`,
+                'Generate Anyway',
+                'Cancel'
+            );
+            if (choice !== 'Generate Anyway' || token?.isCancellationRequested) {
+                return undefined;
+            }
         }
 
         let snippet = '';
@@ -1312,8 +1355,11 @@ export async function batchCreateStepDefinitions(
         }
 
         const activeMatcher = detectActiveStepMatcher(fileContent);
+        const featureSource = await readFeatureSourceSafely(documentUri);
         const generatedKeys = new Set<string>();
         const reservedFuncNames = new Set<string>();
+        const converterWarnings: string[] = [];
+        const converterPreviews: string[] = [];
         let addedCount = 0;
 
         for (const step of steps) {
@@ -1323,10 +1369,14 @@ export async function batchCreateStepDefinitions(
             if (!step.text) {
                 continue;
             }
+            const outlineExamples = featureSource
+                ? await extractOutlineExampleRowsFromFeatureText(featureSource, step.text)
+                : undefined;
             const generated = buildGeneratedStepDefinition(step.text, step.keyword, {
                 matcherType: activeMatcher,
                 existingContent: fileContent,
-                reservedFuncNames
+                reservedFuncNames,
+                ...(outlineExamples && outlineExamples.length > 0 ? { outlineExamples } : {})
             });
 
             // Avoid generating duplicate patterns in the same batch or when a compatible decorator already exists
@@ -1351,6 +1401,12 @@ export async function batchCreateStepDefinitions(
 
             generatedKeys.add(batchKey);
             reservedFuncNames.add(generated.funcName);
+            if (generated.requiresUnavailableConverter && generated.warnings) {
+                converterWarnings.push(...generated.warnings);
+                if (generated.previewCode) {
+                    converterPreviews.push(generated.previewCode);
+                }
+            }
             addedCount++;
             snippet += `${generated.code}\n`;
         }
@@ -1362,6 +1418,18 @@ export async function batchCreateStepDefinitions(
         if (addedCount === 0) {
             vscode.window.showInformationMessage("No new step definitions to generate.");
             return undefined;
+        }
+
+        if (converterWarnings.length > 0) {
+            const previewBlock = converterPreviews.length > 0 ? `\n\nPreview:\n${converterPreviews[0]}` : '';
+            const choice = await vscode.window.showWarningMessage(
+                `${converterWarnings.join(' ')}${previewBlock}`,
+                'Generate Anyway',
+                'Cancel'
+            );
+            if (choice !== 'Generate Anyway' || token?.isCancellationRequested) {
+                return undefined;
+            }
         }
 
         if (openDocument && (openDocument.isClosed || openDocument.version !== openDocVersion)) {
