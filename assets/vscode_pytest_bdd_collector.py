@@ -38,7 +38,8 @@ MAX_DESELECTED_RECORDED = 5000
 MAX_COLLECTION_ERRORS_RECORDED = 200
 MAX_ERROR_LONGREPR_CHARS = 8000
 MAX_SHORT_TEXT_CHARS = 2000
-MAX_NODEID_CHARS = 1024
+MAX_NODEID_CHARS = 4096
+MAX_NODEID_UTF8_BYTES = 8192
 MAX_EXAMPLE_COLUMNS = 50
 MAX_EXAMPLE_CELL_CHARS = 500
 MAX_TAGS_OR_MARKERS = 100
@@ -560,9 +561,22 @@ class _GherkinPowerToolsCollectionPlugin:
 
             markers, skip_reason, xfail_reason, xfail_strict = _extract_marker_info(item)
 
+            raw_nodeid = str(getattr(item, "nodeid", "") or "").strip()
+            nodeid_char_len = len(raw_nodeid)
+            nodeid_utf8_bytes = len(raw_nodeid.encode("utf-8"))
+            nodeid_unrepresentable = (
+                nodeid_char_len > MAX_NODEID_CHARS
+                or nodeid_utf8_bytes > MAX_NODEID_UTF8_BYTES
+            )
+            if nodeid_unrepresentable:
+                unresolved_reasons.append("nodeid_exceeds_transport_limit")
+
             collected.append(
                 {
-                    "nodeid": str(getattr(item, "nodeid", "")),
+                    "nodeid": "" if nodeid_unrepresentable else raw_nodeid,
+                    "nodeidUnrepresentable": nodeid_unrepresentable,
+                    "nodeidCharLength": nodeid_char_len,
+                    "nodeidUtf8ByteLength": nodeid_utf8_bytes,
                     "modulePath": module_path,
                     "moduleRelPath": loc_rel_path,
                     "functionName": function_name,
@@ -578,7 +592,7 @@ class _GherkinPowerToolsCollectionPlugin:
                     "skipReason": skip_reason,
                     "xfailReason": xfail_reason,
                     "xfailStrict": xfail_strict,
-                    "callspecId": callspec_id,
+                    "callspecId": None if nodeid_unrepresentable else callspec_id,
                     "exampleIndex": example_index,
                     "exampleParams": example_params,
                     "exampleParamsTruncated": bool(example_params_truncation is not None),

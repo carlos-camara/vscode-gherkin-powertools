@@ -47,6 +47,9 @@ MAX_DESELECTED_NODEIDS = 2000
 MAX_STEP_TEXT_CHARS = 2000
 MAX_LABEL_CHARS = 500
 MAX_TAGS_COUNT = 100
+MAX_NODEID_CHARS = 4096
+MAX_NODEID_UTF8_BYTES = 8192
+INLINE_NODEID_MAX_CHARS = 512
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _PEM_BLOCK_RE = re.compile(
@@ -302,6 +305,44 @@ class _GherkinPowerToolsPytestReporter:
         self._step_counters: Dict[str, int] = {}
         self._active_step_starts: Dict[str, Tuple[int, float]] = {}
         self._runtime_unsupported_modes: List[Dict[str, str]] = []
+        self._node_refs: Dict[str, str] = {}
+
+    def _encode_node_identity(self, nodeid: str) -> Dict[str, Any]:
+        """
+        Encodes a pytest `nodeid` using the unified transport contract:
+        - Short IDs (<= INLINE_NODEID_MAX_CHARS) stay inline as `nodeid`.
+        - Long representable IDs (<= MAX_NODEID_CHARS and <= MAX_NODEID_UTF8_BYTES)
+          register a reversible run-scoped `nodeRef` once via `node_register`
+          so per-step and per-phase frames stay compact without ever cutting the ID.
+        - Unrepresentable IDs above the contract limits are flagged with lengths only.
+        """
+        trimmed = str(nodeid or "").strip()
+        if not trimmed:
+            return {"nodeid": ""}
+        char_len = len(trimmed)
+        utf8_bytes = len(trimmed.encode("utf-8"))
+        if char_len > MAX_NODEID_CHARS or utf8_bytes > MAX_NODEID_UTF8_BYTES:
+            return {
+                "nodeidUnrepresentable": True,
+                "nodeidCharLength": char_len,
+                "nodeidUtf8ByteLength": utf8_bytes,
+            }
+        if char_len <= INLINE_NODEID_MAX_CHARS:
+            return {"nodeid": trimmed}
+        ref = self._node_refs.get(trimmed)
+        if ref is None:
+            ref = f"n{len(self._node_refs)}"
+            self._node_refs[trimmed] = ref
+            self._emit(
+                "node_register",
+                {
+                    "nodeRef": ref,
+                    "nodeid": trimmed,
+                    "charLength": char_len,
+                    "utf8ByteLength": utf8_bytes,
+                },
+            )
+        return {"nodeRef": ref}
 
     def _open_channel(self) -> None:
         if self._fh is not None:
@@ -532,7 +573,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_scenario_start",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "featurePath": feature_path,
                 "featureName": feature_name,
                 "scenarioName": scenario_name,
@@ -556,7 +597,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_step_start",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "stepIndex": idx,
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
@@ -594,7 +635,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_step_end",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "stepIndex": step_idx,
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
@@ -635,7 +676,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_step_end",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "stepIndex": step_idx,
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
@@ -662,7 +703,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_step_missing",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "stepIndex": idx,
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
@@ -687,7 +728,7 @@ class _GherkinPowerToolsPytestReporter:
         self._emit(
             "bdd_scenario_end",
             {
-                "nodeid": nodeid,
+                **self._encode_node_identity(nodeid),
                 "scenarioName": sc_name,
                 "durationSec": duration_sec,
                 "timingSource": "framework" if duration_sec is not None else "unavailable",
@@ -728,7 +769,7 @@ class _GherkinPowerToolsPytestReporter:
                 strict_xpass = True
 
         data: Dict[str, Any] = {
-            "nodeid": nodeid,
+            **self._encode_node_identity(nodeid),
             "when": when,
             "outcome": outcome,
             "durationSec": duration_sec,

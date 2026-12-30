@@ -2,6 +2,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import {
+    PYTEST_NODEID_MAX_CHARS,
+    PYTEST_NODE_REF_RE,
+    formatUnrepresentablePytestNodeIdReason,
+    validatePytestNodeId
+} from '../frameworks/pytestNodeIdContract';
+import {
     ExecutionError,
     ExecutionFailureOrigin,
     ExecutionOutcomeAnnotation,
@@ -51,7 +57,8 @@ export const PYTEST_REPORTER_PLUGIN_MODULE = 'vscode_pytest_bdd_reporter';
 export const PYTEST_REPORTER_SCHEMA_VERSION = 1;
 export const MAX_PYTEST_EVENT_LINE_BYTES = 65_536;
 export const MAX_PYTEST_STREAM_DIAGNOSTICS = 100;
-const MAX_NODEID_CHARS = 1024;
+const MAX_NODEID_CHARS = PYTEST_NODEID_MAX_CHARS;
+const MAX_REGISTERED_NODE_REFS = 20_000;
 const MAX_STEP_TEXT_CHARS = 2000;
 const MAX_LABEL_CHARS = 500;
 const MAX_TAGS_PER_SCENARIO = 100;
@@ -68,6 +75,7 @@ const ENCODED_TRAVERSAL_RE = /(?:^|[\\/]|%2f|%5c)(?:\.%2e|%2e\.|%2e%2e)(?:[\\/]|
 
 export type PytestBddReporterEventType =
     | 'session_start'
+    | 'node_register'
     | 'unsupported_mode'
     | 'collection_error'
     | 'deselected'
@@ -191,6 +199,7 @@ export interface PytestBddNormalizedSessionSummary {
 
 const KNOWN_EVENT_TYPES = new Set<string>([
     'session_start',
+    'node_register',
     'unsupported_mode',
     'collection_error',
     'deselected',
@@ -444,18 +453,8 @@ function sanitizeUntrustedTextField(raw: unknown, maxChars: number): string {
 }
 
 function validateSafeEventNodeId(raw: unknown): string | undefined {
-    if (typeof raw !== 'string') {
-        return undefined;
-    }
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > MAX_NODEID_CHARS || CONTROL_CHAR_RE.test(trimmed)) {
-        return undefined;
-    }
-    const filePart = trimmed.split('::', 1)[0];
-    if (filePart && PATH_TRAVERSAL_RE.test(filePart)) {
-        return undefined;
-    }
-    return trimmed;
+    const res = validatePytestNodeId(raw);
+    return res.ok ? res.nodeid : undefined;
 }
 
 function resolveRemotePosixSourceUri(rawPath: string, workspaceRootUri: string): string | undefined {
@@ -571,6 +570,7 @@ export class PytestBddEventNormalizer {
     private readonly runtimeUnsupportedModes: PytestRuntimeUnsupportedMode[] = [];
     private readonly ordinaryNodeIds = new Set<string>();
     private readonly deselectedBddNodeIds = new Set<string>();
+    private readonly nodeIdByRef = new Map<string, string>();
 
     private pytestVersion?: string;
     private pytestBddVersion?: string;
@@ -643,6 +643,7 @@ export class PytestBddEventNormalizer {
         this.runtimeUnsupportedModes.length = 0;
         this.ordinaryNodeIds.clear();
         this.deselectedBddNodeIds.clear();
+        this.nodeIdByRef.clear();
         this.normalizerDiagnostics.length = 0;
         this.parser.flush();
     }
@@ -651,6 +652,55 @@ export class PytestBddEventNormalizer {
         if (this.normalizerDiagnostics.length < MAX_PYTEST_STREAM_DIAGNOSTICS) {
             this.normalizerDiagnostics.push(Object.freeze({ code, lineNumber: seq, message }));
         }
+    }
+
+    private resolveEventNodeId(
+        data: Readonly<Record<string, unknown>>,
+        seq: number,
+        eventName: PytestBddReporterEventType,
+        reportInvalid: boolean = false
+    ): string | undefined {
+        if (data.nodeidUnrepresentable === true) {
+            if (reportInvalid) {
+                const chars = typeof data.nodeidCharLength === 'number' ? data.nodeidCharLength : 0;
+                const bytes = typeof data.nodeidUtf8ByteLength === 'number' ? data.nodeidUtf8ByteLength : 0;
+                this.recordNormalizerDiagnostic(
+                    'invalid_nodeid',
+                    seq,
+                    `Dropped ${eventName}: ${formatUnrepresentablePytestNodeIdReason(chars, bytes)}`
+                );
+            }
+            return undefined;
+        }
+        if (typeof data.nodeRef === 'string') {
+            const ref = data.nodeRef.trim();
+            if (PYTEST_NODE_REF_RE.test(ref)) {
+                const mapped = this.nodeIdByRef.get(ref);
+                if (mapped) {
+                    return mapped;
+                }
+            }
+            if (reportInvalid) {
+                this.recordNormalizerDiagnostic(
+                    'invalid_nodeid',
+                    seq,
+                    `Dropped ${eventName} with unregistered nodeRef.`
+                );
+            }
+            return undefined;
+        }
+        const validation = validatePytestNodeId(data.nodeid);
+        if (!validation.ok) {
+            if (reportInvalid && typeof data.nodeid === 'string' && data.nodeid.trim()) {
+                this.recordNormalizerDiagnostic(
+                    'invalid_nodeid',
+                    seq,
+                    `Dropped ${eventName}: ${validation.message}`
+                );
+            }
+            return undefined;
+        }
+        return validation.nodeid;
     }
 
     /**
@@ -705,6 +755,25 @@ export class PytestBddEventNormalizer {
                     runId: this.runId,
                     frameworkVersion: verSummary
                 });
+            }
+            return out;
+        }
+
+        if (event === 'node_register') {
+            const ref = typeof data.nodeRef === 'string' ? data.nodeRef.trim() : '';
+            const validation = validatePytestNodeId(data.nodeid);
+            if (!PYTEST_NODE_REF_RE.test(ref) || !validation.ok) {
+                this.recordNormalizerDiagnostic(
+                    'invalid_nodeid',
+                    envelope.seq,
+                    validation.ok
+                        ? 'Dropped node_register with invalid nodeRef.'
+                        : `Dropped node_register: ${validation.message}`
+                );
+                return out;
+            }
+            if (this.nodeIdByRef.size < MAX_REGISTERED_NODE_REFS || this.nodeIdByRef.has(ref)) {
+                this.nodeIdByRef.set(ref, validation.nodeid);
             }
             return out;
         }
@@ -777,11 +846,8 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'bdd_scenario_start') {
-            const nodeid = validateSafeEventNodeId(data.nodeid);
+            const nodeid = this.resolveEventNodeId(data, envelope.seq, event, true);
             if (!nodeid) {
-                if (typeof data.nodeid === 'string' && data.nodeid.trim()) {
-                    this.recordNormalizerDiagnostic('invalid_nodeid', envelope.seq, 'Dropped bdd_scenario_start with invalid nodeid.');
-                }
                 return out;
             }
             const tracker = this.getOrCreateTracker(nodeid);
@@ -809,7 +875,7 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'bdd_step_start') {
-            const nodeid = validateSafeEventNodeId(data.nodeid);
+            const nodeid = this.resolveEventNodeId(data, envelope.seq, event);
             if (!nodeid) {
                 return out;
             }
@@ -861,7 +927,7 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'bdd_step_end' || event === 'bdd_step_missing') {
-            const nodeid = validateSafeEventNodeId(data.nodeid);
+            const nodeid = this.resolveEventNodeId(data, envelope.seq, event);
             if (!nodeid) {
                 return out;
             }
@@ -963,7 +1029,7 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'phase_report') {
-            const nodeid = validateSafeEventNodeId(data.nodeid);
+            const nodeid = this.resolveEventNodeId(data, envelope.seq, event, true);
             const when = data.when as PytestExecutionPhase;
             const outcome = data.outcome as PytestRawOutcome;
             if (!nodeid || (when !== 'setup' && when !== 'call' && when !== 'teardown')) {

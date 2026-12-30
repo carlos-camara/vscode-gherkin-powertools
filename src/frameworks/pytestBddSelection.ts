@@ -4,6 +4,7 @@ import {
     PYTEST_TRUNCATED_CELL_SUFFIX,
     type PytestBddCollectedItem
 } from './pytestBddCollection';
+import { validatePytestNodeId } from './pytestNodeIdContract';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
 /**
@@ -66,6 +67,7 @@ export type PytestBddSelectionBlockReasonCode =
     | 'collection_error'
     | 'stale'
     | 'exclude_conflict'
+    | 'invalid_nodeid'
     | 'unresolved';
 
 export type PytestBddSelectionPlanResult =
@@ -885,10 +887,17 @@ export function resolvePytestBddSelectionPlan(options: {
             fixtureMultipliedIds.push(target.id);
         }
         for (const raw of target.collectedNodeIds) {
-            const nid = raw.trim();
-            if (!nid) {
-                continue;
+            const validation = validatePytestNodeId(raw);
+            if (!validation.ok) {
+                return Object.freeze({
+                    ok: false,
+                    reasonCode: 'invalid_nodeid',
+                    reason: validation.message,
+                    blockedTargetIds: Object.freeze([target.id]),
+                    staleRootCanonicalUris: Object.freeze([])
+                });
             }
+            const nid = validation.nodeid;
             const scopedKey = buildScopedPytestNodeKey(target.projectRootCanonicalUri, nid);
             if (excludedSet.has(scopedKey)) {
                 if (!excludedAppliedKeys.has(scopedKey)) {
