@@ -256,9 +256,74 @@ try:
     import pytest as _pytest_mod  # type: ignore
 
     _trylast_hookimpl = _pytest_mod.hookimpl(trylast=True)
+    _generate_tests_wrapper = _pytest_mod.hookimpl(tryfirst=True, hookwrapper=True)
 except Exception:
     def _trylast_hookimpl(fn: Any) -> Any:
         return fn
+
+    def _generate_tests_wrapper(fn: Any) -> Any:
+        return fn
+
+
+def _extract_example_index_from_markers(item: Any, raw_example: Any) -> Tuple[bool, Optional[int]]:
+    """
+    Inspects `@pytest.mark.parametrize` markers targeting `_pytest_bdd_example` and
+    returns `(marker_found, verifiable_0_based_index_or_none)`.
+
+    Returns `(True, None)` when the marker exists but cannot prove a unique row
+    index (e.g., two rows reuse the exact same dict instance or argvalues is not a
+    sequence), preventing unsafe fallback guesses.
+    """
+    iter_markers = getattr(item, "iter_markers", None)
+    if not callable(iter_markers):
+        return False, None
+
+    try:
+        for mark in iter_markers("parametrize"):
+            argnames = mark.args[0] if len(mark.args) > 0 else mark.kwargs.get("argnames")
+            argvalues = mark.args[1] if len(mark.args) > 1 else mark.kwargs.get("argvalues")
+
+            col_pos: Optional[int] = None
+            if isinstance(argnames, str):
+                parts = [p.strip() for p in argnames.split(",") if p.strip()]
+                if "_pytest_bdd_example" in parts:
+                    col_pos = parts.index("_pytest_bdd_example") if len(parts) > 1 else -1
+            elif isinstance(argnames, (list, tuple)):
+                names_list = [str(p).strip() for p in argnames]
+                if "_pytest_bdd_example" in names_list:
+                    col_pos = names_list.index("_pytest_bdd_example") if len(names_list) > 1 else -1
+
+            if col_pos is None:
+                continue
+
+            if not isinstance(argvalues, (list, tuple)):
+                return True, None
+
+            extracted: List[Any] = []
+            for entry in argvalues:
+                raw_vals = getattr(entry, "values", None)
+                if raw_vals is not None and not callable(raw_vals) and isinstance(raw_vals, (list, tuple)):
+                    val = raw_vals[0] if col_pos == -1 else (raw_vals[col_pos] if col_pos < len(raw_vals) else None)
+                elif col_pos == -1:
+                    val = entry
+                elif isinstance(entry, (list, tuple)) and col_pos < len(entry):
+                    val = entry[col_pos]
+                else:
+                    return True, None
+                extracted.append(val)
+
+            # Verify every row entry is a distinct object reference so identity matches are unique.
+            if len({id(v) for v in extracted}) != len(extracted):
+                return True, None
+
+            for idx, candidate in enumerate(extracted):
+                if candidate is raw_example:
+                    return True, idx
+            return True, None
+    except Exception:
+        return False, None
+
+    return False, None
 
 
 class _GherkinPowerToolsCollectionPlugin:
@@ -277,6 +342,48 @@ class _GherkinPowerToolsCollectionPlugin:
         self.collection_errors: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
         self._report_written: bool = False
+        # Maps `(id(fn), id(example_obj)) -> (example_obj, 0-based example index)` captured
+        # directly after `pytest_generate_tests` (before fixture reordering or `-k`/`-m` filtering).
+        self._generated_example_indices: Dict[Tuple[int, int], Tuple[Any, int]] = {}
+        self._ambiguous_example_fns: set = set()
+
+    @_generate_tests_wrapper
+    def pytest_generate_tests(self, metafunc: Any) -> Any:
+        yield
+        try:
+            calls = getattr(metafunc, "_calls", None)
+            if not calls:
+                return
+            fn = getattr(metafunc, "function", None)
+            if fn is None:
+                return
+            fn_id = id(fn)
+            order: List[int] = []
+            seen_combo: set = set()
+            entries: List[Tuple[Any, int]] = []
+            for cs in calls:
+                params = getattr(cs, "params", None)
+                if not isinstance(params, dict) or "_pytest_bdd_example" not in params:
+                    continue
+                ex_obj = params["_pytest_bdd_example"]
+                ex_oid = id(ex_obj)
+                other_sig = tuple(
+                    sorted((str(k), id(v)) for k, v in params.items() if k != "_pytest_bdd_example")
+                )
+                combo = (ex_oid, other_sig)
+                if combo in seen_combo:
+                    # Same example dict object reused across multiple rows under identical fixtures;
+                    # cannot prove row index by object identity.
+                    self._ambiguous_example_fns.add(fn_id)
+                    return
+                seen_combo.add(combo)
+                if ex_oid not in order:
+                    order.append(ex_oid)
+                    entries.append((ex_obj, len(order) - 1))
+            for ex_obj, idx in entries:
+                self._generated_example_indices[(fn_id, id(ex_obj))] = (ex_obj, idx)
+        except Exception:
+            pass
 
     def pytest_configure(self, config: Any) -> None:
         rootpath = getattr(config, "rootpath", None) or getattr(config, "rootdir", None)
@@ -378,6 +485,7 @@ class _GherkinPowerToolsCollectionPlugin:
             callspec = getattr(item, "callspec", None)
             callspec_id: Optional[str] = None
             non_example_param_names: List[str] = []
+            example_index: Optional[int] = None
             if callspec is not None:
                 raw_id = getattr(callspec, "id", None)
                 if raw_id is not None:
@@ -387,6 +495,21 @@ class _GherkinPowerToolsCollectionPlugin:
                     non_example_param_names = sorted(
                         str(k) for k in params.keys() if k != "_pytest_bdd_example"
                     )
+                    if "_pytest_bdd_example" in params:
+                        raw_example = params.get("_pytest_bdd_example")
+                        marker_found, marker_idx = _extract_example_index_from_markers(
+                            item, raw_example
+                        )
+                        if marker_found:
+                            example_index = marker_idx
+                        else:
+                            item_fn = getattr(item, "function", None)
+                            if item_fn is not None and id(item_fn) not in self._ambiguous_example_fns:
+                                rec = self._generated_example_indices.get(
+                                    (id(item_fn), id(raw_example))
+                                )
+                                if rec is not None and rec[0] is raw_example:
+                                    example_index = rec[1]
 
             is_outline = bool(
                 (scenario is not None and getattr(scenario, "templated", False))
@@ -429,6 +552,7 @@ class _GherkinPowerToolsCollectionPlugin:
                     "xfailReason": xfail_reason,
                     "xfailStrict": xfail_strict,
                     "callspecId": callspec_id,
+                    "exampleIndex": example_index,
                     "exampleParams": example_params,
                     "nonExampleParamNames": non_example_param_names,
                     "dynamicMetadataUnresolved": len(unresolved_reasons) > 0,

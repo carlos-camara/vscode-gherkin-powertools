@@ -17,8 +17,10 @@ import { buildInspectorSnapshot, resolveSelectionForRun } from '../../executionI
 import { CollectionIdentityMap } from '../../frameworks/identities';
 import {
     PytestBddCollectedItem,
-    PytestBddCollectionReport
+    PytestBddCollectionReport,
+    collectPytestBddScenarios
 } from '../../frameworks/pytestBddCollection';
+import { resolvePytestBddRowItems } from '../../frameworks/pytestBddSelection';
 import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
 import { GherkinTestController } from '../../testController';
 import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
@@ -60,7 +62,7 @@ suite('pytest-bdd Scenario Outline Results Integration', () => {
     const localProbe = probeLocalPytest();
 
     function makeTempDir(prefix: string): string {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
         tempDirs.push(dir);
         return dir;
     }
@@ -528,6 +530,319 @@ suite('pytest-bdd Scenario Outline Results Integration', () => {
         assert.deepStrictEqual(
             rows.map(r => r.status).sort(),
             ['failed', 'passed']
+        );
+    });
+
+    test('preserves duplicate Examples row identity across module-scoped parametrized fixtures, reordered reports, custom IDs, -k filters, and rerun', async function () {
+        this.timeout(60000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddOutlineResults fixture-ordered duplicates' })) {
+            return;
+        }
+
+        const root = makeTempDir('gherkin-pytest-outline-modfix-');
+        const rootUri = vscode.Uri.file(root);
+        const invocationsFile = path.join(root, 'modfix_invocations.log');
+
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        const featPath = writeFile(
+            root,
+            'features/colors.feature',
+            [
+                'Feature: Duplicate Rows With Module Fixture',
+                '  Scenario Outline: Paint item',
+                '    Given item <item>',
+                '    Examples:',
+                '      | item |',
+                '      | X    |',
+                '      | X    |',
+                ''
+            ].join('\n')
+        );
+        const featUri = vscode.Uri.file(featPath);
+
+        writeFile(
+            root,
+            'tests/test_color_dup.py',
+            [
+                'from pathlib import Path',
+                'from types import SimpleNamespace',
+                'import pytest',
+                '',
+                `FEATURE = SimpleNamespace(filename=r"${featPath}", name="Duplicate Rows With Module Fixture")`,
+                `LOG = Path(r"${invocationsFile}")`,
+                '',
+                '@pytest.fixture(scope="module", params=["red", "blue"], autouse=True)',
+                'def color(request):',
+                '    return request.param',
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [{"item": "X"}, {"item": "X"}], ids=["first-case", "second-case"])',
+                'def test_dup(_pytest_bdd_example, request):',
+                '    with LOG.open("a", encoding="utf-8") as fh:',
+                '        fh.write(request.node.nodeid + "\\n")',
+                '    assert _pytest_bdd_example["item"] == "X"',
+                'test_dup.__scenario__ = SimpleNamespace(feature=FEATURE, name="Paint item", line_number=2)',
+                ''
+            ].join('\n')
+        );
+
+        const colRes = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: root,
+            projectRootUri: rootUri,
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(colRes.ok, true, `Collection failed: ${colRes.message}`);
+        const report = colRes.report!;
+        assert.strictEqual(report.items.length, 4, 'Expected 2 duplicate rows x 2 module fixture colors');
+
+        // Confirm pytest really grouped by module fixture scope (red-first, red-second, blue-first, blue-second)
+        assert.deepStrictEqual(
+            report.items.map(i => i.nodeid),
+            [
+                'tests/test_color_dup.py::test_dup[red-first-case]',
+                'tests/test_color_dup.py::test_dup[red-second-case]',
+                'tests/test_color_dup.py::test_dup[blue-first-case]',
+                'tests/test_color_dup.py::test_dup[blue-second-case]'
+            ]
+        );
+
+        const configService = createConfigService();
+        const store = new ExecutionResultStore();
+        disposables.push(store);
+        const editorService = new PytestBddEditorIntelligenceService(configService);
+        disposables.push(editorService);
+
+        const adapterRegistry = new ExecutionAdapterRegistry(createBehaveExecutionAdapter(), [
+            createPytestBddExecutionAdapter({
+                extensionPath: REPO_ROOT,
+                explicitInterpreter: localProbe.pythonExe,
+                isWorkspaceTrustedOverride: true
+            })
+        ]);
+
+        const origGetWsFolder = vscode.workspace.getWorkspaceFolder;
+        (vscode.workspace as any).getWorkspaceFolder = () => ({ uri: rootUri, name: 'modfix-root', index: 0 });
+        const controller = new GherkinTestController(
+            { subscriptions: [], extensionPath: REPO_ROOT } as unknown as vscode.ExtensionContext,
+            configService,
+            `gherkin-pytest-modfix-${Date.now()}`,
+            store,
+            adapterRegistry,
+            editorService
+        );
+        disposables.push({
+            dispose: () => {
+                controller.dispose();
+                (vscode.workspace as any).getWorkspaceFolder = origGetWsFolder;
+            }
+        });
+
+        await controller.indexFeatureFile(featUri);
+        await controller.applyPytestBddCollectionReport(rootUri, report);
+
+        const getRowNodeIdsSorted = (lineNum: number): string[] => {
+            const priv = controller as any;
+            const fileItem =
+                priv.controller.items.get(canonicalizeResourceUri(featUri.toString())) ??
+                Array.from(priv.controller.items as Iterable<[string, vscode.TestItem]>)[0]?.[1];
+            const rowItem = priv.findItemByLineRecursive(fileItem, lineNum) as vscode.TestItem;
+            assert.ok(rowItem, `Expected TestItem at line ${lineNum}`);
+            const meta = controller.getTestItemFrameworkMetadata(rowItem);
+            assert.ok(meta, `Expected framework metadata at line ${lineNum}`);
+            return [...meta.collectedNodeIds].sort();
+        };
+
+        const row0Before = getRowNodeIdsSorted(6);
+        const row1Before = getRowNodeIdsSorted(7);
+        assert.deepStrictEqual(row0Before, [
+            'tests/test_color_dup.py::test_dup[blue-first-case]',
+            'tests/test_color_dup.py::test_dup[red-first-case]'
+        ]);
+        assert.deepStrictEqual(row1Before, [
+            'tests/test_color_dup.py::test_dup[blue-second-case]',
+            'tests/test_color_dup.py::test_dup[red-second-case]'
+        ]);
+
+        // Reorder collected report items arbitrarily and confirm each row preserves its exact sorted ID set
+        const reorderedReport: PytestBddCollectionReport = {
+            ...report,
+            collectionId: 'col-reordered',
+            items: [report.items[3], report.items[0], report.items[2], report.items[1]]
+        };
+        await controller.applyPytestBddCollectionReport(rootUri, reorderedReport);
+        const row0After = getRowNodeIdsSorted(6);
+        const row1After = getRowNodeIdsSorted(7);
+        assert.deepStrictEqual(row0After, row0Before, 'Reordering collection report must preserve Row 0 nodeid set');
+        assert.deepStrictEqual(row1After, row1Before, 'Reordering collection report must preserve Row 1 nodeid set');
+
+        // Rerun Row 0 (line 6) executes ONLY red-first-case and blue-first-case, never second-case
+        if (fs.existsSync(invocationsFile)) {
+            fs.unlinkSync(invocationsFile);
+        }
+        const rerunRow0 = await controller.rerunTarget(featUri, 6);
+        assert.strictEqual(rerunRow0.executed, true);
+        const loggedRow0 = fs
+            .readFileSync(invocationsFile, 'utf8')
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .filter(Boolean)
+            .sort();
+        assert.deepStrictEqual(loggedRow0, [
+            'tests/test_color_dup.py::test_dup[blue-first-case]',
+            'tests/test_color_dup.py::test_dup[red-first-case]'
+        ]);
+
+        // Filtering one fixture parameter (-k red) preserves row 0 -> red-first-case and row 1 -> red-second-case
+        const redOnlyCol = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: root,
+            projectRootUri: rootUri,
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            additionalArguments: ['-k', 'red'],
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(redOnlyCol.ok, true);
+        await controller.applyPytestBddCollectionReport(rootUri, redOnlyCol.report!);
+        assert.deepStrictEqual(getRowNodeIdsSorted(6), ['tests/test_color_dup.py::test_dup[red-first-case]']);
+        assert.deepStrictEqual(getRowNodeIdsSorted(7), ['tests/test_color_dup.py::test_dup[red-second-case]']);
+
+        // Filtering to only second-case leaves Row 0 unrunnable (never steals Row 1) and keeps Row 1 exact
+        const secondOnlyCol = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: root,
+            projectRootUri: rootUri,
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            additionalArguments: ['-k', 'second-case'],
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(secondOnlyCol.ok, true);
+        await controller.applyPytestBddCollectionReport(rootUri, secondOnlyCol.report!);
+        assert.deepStrictEqual(getRowNodeIdsSorted(6), []);
+        assert.deepStrictEqual(getRowNodeIdsSorted(7), [
+            'tests/test_color_dup.py::test_dup[blue-second-case]',
+            'tests/test_color_dup.py::test_dup[red-second-case]'
+        ]);
+
+        // Without a verifiable exampleIndex (even when nodeid suffixes look like X0/X1), duplicate rows
+        // multiplied by parametrized fixtures MUST return ambiguous with recollection guidance instead of guessing.
+        const noIndexItems: PytestBddCollectedItem[] = [
+            makeCollectedOutlineItem({
+                nodeid: 'tests/test_color_dup.py::test_dup[red-X0]',
+                callspecId: 'red-X0',
+                exampleParams: { item: 'X' },
+                nonExampleParamNames: ['color']
+            }),
+            makeCollectedOutlineItem({
+                nodeid: 'tests/test_color_dup.py::test_dup[red-X1]',
+                callspecId: 'red-X1',
+                exampleParams: { item: 'X' },
+                nonExampleParamNames: ['color']
+            }),
+            makeCollectedOutlineItem({
+                nodeid: 'tests/test_color_dup.py::test_dup[blue-X0]',
+                callspecId: 'blue-X0',
+                exampleParams: { item: 'X' },
+                nonExampleParamNames: ['color']
+            }),
+            makeCollectedOutlineItem({
+                nodeid: 'tests/test_color_dup.py::test_dup[blue-X1]',
+                callspecId: 'blue-X1',
+                exampleParams: { item: 'X' },
+                nonExampleParamNames: ['color']
+            })
+        ];
+        const ambigNoIndex = resolvePytestBddRowItems(noIndexItems, {
+            columns: ['item'],
+            values: ['X'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 0,
+            totalDuplicateOccurrences: 2
+        });
+        assert.strictEqual(ambigNoIndex.status, 'ambiguous');
+        assert.deepStrictEqual(ambigNoIndex.items, []);
+        assert.ok(
+            ambigNoIndex.reason?.toLowerCase().includes('refresh') ||
+                ambigNoIndex.reason?.toLowerCase().includes('recollect'),
+            `Expected recollection guidance in ambiguous reason, got: ${ambigNoIndex.reason}`
+        );
+
+        // Verify metafunc.parametrize path (used by pytest_generate_tests hooks) also emits verifiable exampleIndex
+        const metaRoot = makeTempDir('gherkin-pytest-outline-meta-');
+        writeFile(metaRoot, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=9.0.1"]\n');
+        const metaFeatPath = writeFile(
+            metaRoot,
+            'features/meta.feature',
+            'Feature: Meta\n  Scenario Outline: Dynamic\n    Given item <item>\n    Examples:\n      | item |\n      | X |\n      | X |\n'
+        );
+        writeFile(
+            metaRoot,
+            'tests/conftest.py',
+            [
+                'import pytest',
+                '@pytest.fixture(scope="module", params=["red", "blue"], autouse=True)',
+                'def color(request):',
+                '    return request.param',
+                'def pytest_generate_tests(metafunc):',
+                '    if metafunc.function.__name__ == "test_meta_dup":',
+                '        metafunc.parametrize("_pytest_bdd_example", [{"item": "X"}, {"item": "X"}], ids=["m-first", "m-second"])',
+                ''
+            ].join('\n')
+        );
+        writeFile(
+            metaRoot,
+            'tests/test_meta_dup.py',
+            [
+                'from types import SimpleNamespace',
+                `FEATURE = SimpleNamespace(filename=r"${metaFeatPath}", name="Meta")`,
+                'def test_meta_dup(_pytest_bdd_example):',
+                '    assert _pytest_bdd_example["item"] == "X"',
+                'test_meta_dup.__scenario__ = SimpleNamespace(feature=FEATURE, name="Dynamic", line_number=2)',
+                ''
+            ].join('\n')
+        );
+        const metaCol = await collectPytestBddScenarios({
+            trusted: true,
+            trigger: 'explicit_command',
+            projectRootPath: metaRoot,
+            projectRootUri: vscode.Uri.file(metaRoot),
+            explicitInterpreter: localProbe.pythonExe,
+            extensionPath: REPO_ROOT,
+            isWorkspaceTrustedOverride: true
+        });
+        assert.strictEqual(metaCol.ok, true, `Meta collection failed: ${metaCol.message}`);
+        const metaRow0 = resolvePytestBddRowItems(metaCol.report!.items, {
+            columns: ['item'],
+            values: ['X'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 0,
+            totalDuplicateOccurrences: 2
+        });
+        const metaRow1 = resolvePytestBddRowItems(metaCol.report!.items, {
+            columns: ['item'],
+            values: ['X'],
+            rowIndexInOutline: 1,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 1,
+            totalDuplicateOccurrences: 2
+        });
+        assert.strictEqual(metaRow0.status, 'resolved');
+        assert.strictEqual(metaRow1.status, 'resolved');
+        assert.deepStrictEqual(
+            metaRow0.items.map(i => i.nodeid).sort(),
+            ['tests/test_meta_dup.py::test_meta_dup[blue-m-first]', 'tests/test_meta_dup.py::test_meta_dup[red-m-first]']
+        );
+        assert.deepStrictEqual(
+            metaRow1.items.map(i => i.nodeid).sort(),
+            ['tests/test_meta_dup.py::test_meta_dup[blue-m-second]', 'tests/test_meta_dup.py::test_meta_dup[red-m-second]']
         );
     });
 });

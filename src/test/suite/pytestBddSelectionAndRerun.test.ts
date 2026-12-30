@@ -56,6 +56,7 @@ function makeCollectedItem(overrides: Partial<PytestBddCollectedItem> & { nodeid
         tags: overrides.tags ?? [],
         markers: overrides.markers ?? [],
         callspecId: overrides.callspecId,
+        exampleIndex: overrides.exampleIndex,
         exampleParams: overrides.exampleParams,
         nonExampleParamNames: overrides.nonExampleParamNames ?? [],
         dynamicMetadataUnresolved: overrides.dynamicMetadataUnresolved ?? false,
@@ -107,36 +108,42 @@ suite('pytest-bdd Exact Selection, Filter Conflicts & Rerun', () => {
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[alpha-1-dev-r1]',
                 callspecId: 'alpha-1-dev-r1',
+                exampleIndex: 0,
                 exampleParams: { name: 'alpha', val: '1' },
                 nonExampleParamNames: ['env']
             }),
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[alpha-1-prod-r1]',
                 callspecId: 'alpha-1-prod-r1',
+                exampleIndex: 0,
                 exampleParams: { name: 'alpha', val: '1' },
                 nonExampleParamNames: ['env']
             }),
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[beta-2-dev]',
                 callspecId: 'beta-2-dev',
+                exampleIndex: 1,
                 exampleParams: { name: 'beta', val: '2' },
                 nonExampleParamNames: ['env']
             }),
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[beta-2-prod]',
                 callspecId: 'beta-2-prod',
+                exampleIndex: 1,
                 exampleParams: { name: 'beta', val: '2' },
                 nonExampleParamNames: ['env']
             }),
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[alpha-1-dev-r2]',
                 callspecId: 'alpha-1-dev-r2',
+                exampleIndex: 2,
                 exampleParams: { name: 'alpha', val: '1' },
                 nonExampleParamNames: ['env']
             }),
             makeCollectedItem({
                 nodeid: 'tests/test_outline.py::test_outline[alpha-1-prod-r2]',
                 callspecId: 'alpha-1-prod-r2',
+                exampleIndex: 2,
                 exampleParams: { name: 'alpha', val: '1' },
                 nonExampleParamNames: ['env']
             })
