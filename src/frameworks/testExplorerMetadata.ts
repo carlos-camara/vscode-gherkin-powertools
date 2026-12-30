@@ -373,10 +373,11 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     let fixtureMultiplicationFactor: number | undefined;
 
     // For an individual Scenario Outline example row, narrow strictly via exact
-    // duplicate-aware & fixture-multiplication-aware row resolution.
+    // full-schema, duplicate-aware & fixture-multiplication-aware row resolution.
     if (kind === 'example' && exampleRow && matchedCollected.length > 0) {
         const rowRes = resolvePytestBddRowItems(matchedCollected, exampleRow);
-        if (rowRes.status === 'ambiguous') {
+        if (rowRes.status === 'ambiguous' || rowRes.status === 'unmatched') {
+            const stateTag = rowRes.status === 'ambiguous' ? 'ambiguous' : 'unresolved';
             const metadata: TestItemFrameworkMetadata = Object.freeze({
                 frameworkId: 'pytest-bdd',
                 projectRootCanonicalUri,
@@ -384,7 +385,9 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
                 runnable: false,
                 nonRunnableReason:
                     rowRes.reason ||
-                    `Cannot unambiguously map Examples row #${exampleRow.rowIndexInOutline + 1}; refusing to broaden scope.`,
+                    (rowRes.status === 'ambiguous'
+                        ? `Cannot unambiguously map Examples row #${exampleRow.rowIndexInOutline + 1}; refusing to broaden scope.`
+                        : `Examples row #${exampleRow.rowIndexInOutline + 1} did not match any collected pytest-bdd nodeid; refusing to broaden scope.`),
                 bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
                 bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
                 bindingSymbolNames: Object.freeze(bindingSymbolNames),
@@ -397,7 +400,7 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
             });
             return Object.freeze({
                 metadata,
-                description: `${baseLabel} · pytest-bdd (ambiguous)`
+                description: `${baseLabel} · pytest-bdd (${stateTag})`
             });
         }
         matchedCollected = [...rowRes.items];

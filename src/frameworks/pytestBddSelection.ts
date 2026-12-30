@@ -89,13 +89,61 @@ export interface PytestUserFilterInspection {
 }
 
 /**
+ * Validates that a Gherkin `Examples:` row has a non-empty, unique, complete
+ * header list whose length matches its cell values.
+ */
+function validateOutlineRowSchema(
+    columns: readonly string[],
+    values: readonly string[]
+): { readonly valid: true } | { readonly valid: false; readonly reason: string } {
+    if (columns.length === 0) {
+        return {
+            valid: false,
+            reason: 'Examples row has no header columns; refusing to match or broaden execution scope.'
+        };
+    }
+    if (columns.length !== values.length) {
+        return {
+            valid: false,
+            reason:
+                `Examples row has mismatched column/value counts (${columns.length} column(s) vs ${values.length} value(s)); ` +
+                'refusing to match or broaden execution scope.'
+        };
+    }
+    const seen = new Set<string>();
+    for (const col of columns) {
+        if (typeof col !== 'string' || col.trim().length === 0) {
+            return {
+                valid: false,
+                reason: 'Examples row has an empty or incomplete header column; refusing to match or broaden execution scope.'
+            };
+        }
+        if (seen.has(col)) {
+            return {
+                valid: false,
+                reason: `Examples row has duplicate header column "${col}"; refusing to match or broaden execution scope.`
+            };
+        }
+        seen.add(col);
+    }
+    return { valid: true };
+}
+
+/**
  * Normalizes a Gherkin Examples row into a stable value key for counting
  * duplicate occurrences across one or more `Examples:` blocks.
+ * Valid rows are sorted canonically by column name so identical semantic
+ * `column -> value` maps with reordered columns share the same duplicate key.
  */
 export function buildOutlineRowValueKey(
     columns: readonly string[],
     values: readonly string[]
 ): string {
+    if (validateOutlineRowSchema(columns, values).valid) {
+        const canonicalPairs: Array<[string, string]> = columns.map((col, idx) => [col, values[idx]]);
+        canonicalPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        return JSON.stringify(canonicalPairs.map(([col, val]) => `${col}=${val}`));
+    }
     const pairs: string[] = [];
     const len = Math.max(columns.length, values.length);
     for (let i = 0; i < len; i++) {
@@ -108,27 +156,36 @@ export function buildOutlineRowValueKey(
 
 /**
  * Checks whether a collected pytest item's `_pytest_bdd_example` parameter map
- * matches a specific Gherkin `Examples:` row's columns and values.
+ * matches a specific Gherkin `Examples:` row's full schema and exact values.
+ * Requires complete own-property key equality (no missing/extra columns),
+ * valid matching lengths, unique non-empty headers, and exact string values
+ * independent of column position.
  */
 export function exampleParamsMatchOutlineRow(
     exampleParams: Readonly<Record<string, string>> | undefined,
     columns: readonly string[],
     values: readonly string[]
 ): boolean {
-    if (!exampleParams) {
+    if (!exampleParams || typeof exampleParams !== 'object') {
+        return false;
+    }
+    if (!validateOutlineRowSchema(columns, values).valid) {
         return false;
     }
     const keys = Object.keys(exampleParams);
-    if (keys.length === 0 || columns.length === 0) {
+    if (keys.length !== columns.length) {
         return false;
     }
-    for (let i = 0; i < columns.length && i < values.length; i++) {
+    for (let i = 0; i < columns.length; i++) {
         const col = columns[i];
-        if (col in exampleParams && exampleParams[col] !== values[i]) {
+        if (!Object.prototype.hasOwnProperty.call(exampleParams, col)) {
+            return false;
+        }
+        if (typeof exampleParams[col] !== 'string' || exampleParams[col] !== values[i]) {
             return false;
         }
     }
-    return columns.some(col => col in exampleParams);
+    return true;
 }
 
 /**
@@ -170,6 +227,20 @@ export function resolvePytestBddRowItems(
         list.push(item);
     }
 
+    // Refuse malformed, truncated, empty-header, or duplicate-header Examples rows
+    // up front so they never match partially or fall through to positional slicing.
+    const schemaCheck = validateOutlineRowSchema(exampleRow.columns, exampleRow.values);
+    if (!schemaCheck.valid) {
+        return Object.freeze({
+            status: 'ambiguous',
+            items: Object.freeze([]),
+            bindingCount: bindingGroups.size,
+            fixtureMultiplicationFactor: 0,
+            multipliedByFixtures: false,
+            reason: schemaCheck.reason
+        });
+    }
+
     const totalDupes = Math.max(1, exampleRow.totalDuplicateOccurrences ?? 1);
     const dupeIndex = Math.max(0, exampleRow.duplicateOccurrenceIndex ?? 0);
     const resolvedItems: PytestBddCollectedItem[] = [];
@@ -178,6 +249,22 @@ export function resolvePytestBddRowItems(
     let hasParametrizedFixture = false;
 
     for (const groupItems of bindingGroups.values()) {
+        const itemsWithParams = groupItems.filter(i => i.exampleParams !== undefined);
+        const itemsWithoutParams = groupItems.filter(i => i.exampleParams === undefined);
+        const hasEmptyParamsObject = itemsWithParams.some(i => Object.keys(i.exampleParams!).length === 0);
+        if ((itemsWithParams.length > 0 && itemsWithoutParams.length > 0) || hasEmptyParamsObject) {
+            return Object.freeze({
+                status: 'ambiguous',
+                items: Object.freeze([]),
+                bindingCount: bindingGroups.size,
+                fixtureMultiplicationFactor: 0,
+                multipliedByFixtures: false,
+                reason:
+                    `Examples row #${exampleRow.rowIndexInOutline + 1} cannot be mapped because collected pytest-bdd items have partial or empty parameter metadata. ` +
+                    'Refusing to broaden execution scope.'
+            });
+        }
+
         const valueMatches = groupItems.filter(item =>
             exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
         );
@@ -262,44 +349,57 @@ export function resolvePytestBddRowItems(
         }
 
         // Positional fallback ONLY when every collected item in this binding group is an
-        // outline item lacking `exampleParams` AND the count aligns cleanly with totalOutlineRows.
-        const allOutlineNoParams = groupItems.every(i => i.isOutline && !i.exampleParams);
+        // outline item lacking `exampleParams` AND `totalOutlineRows` + `rowIndexInOutline`
+        // prove an exact 1-to-N alignment without guessing.
+        const allOutlineNoParams = groupItems.every(i => i.isOutline && i.exampleParams === undefined);
         if (!allOutlineNoParams) {
             continue;
         }
 
         const totalRows = exampleRow.totalOutlineRows;
-        if (totalRows !== undefined && totalRows > 0) {
-            if (groupItems.length < totalRows || groupItems.length % totalRows !== 0) {
-                return Object.freeze({
-                    status: 'ambiguous',
-                    items: Object.freeze([]),
-                    bindingCount: bindingGroups.size,
-                    fixtureMultiplicationFactor: 0,
-                    multipliedByFixtures: false,
-                    reason:
-                        `Cannot map Examples row #${exampleRow.rowIndexInOutline + 1} positionally ` +
-                        `(${groupItems.length} collected item(s) for ${totalRows} outline rows without parameter metadata). ` +
-                        'Refusing to broaden execution scope.'
-                });
-            }
-            const perRow = groupItems.length / totalRows;
-            const start = exampleRow.rowIndexInOutline * perRow;
-            const slice = groupItems.slice(start, start + perRow);
-            if (slice.length === perRow) {
-                matchedBindings++;
-                if (perRow > maxFixtureFactor) {
-                    maxFixtureFactor = perRow;
-                }
-                if (perRow > 1) {
-                    hasParametrizedFixture = true;
-                }
-                resolvedItems.push(...slice);
-            }
-        } else if (exampleRow.rowIndexInOutline < groupItems.length) {
-            matchedBindings++;
-            resolvedItems.push(groupItems[exampleRow.rowIndexInOutline]);
+        if (
+            totalRows === undefined ||
+            !Number.isInteger(totalRows) ||
+            totalRows <= 0 ||
+            !Number.isInteger(exampleRow.rowIndexInOutline) ||
+            exampleRow.rowIndexInOutline < 0 ||
+            exampleRow.rowIndexInOutline >= totalRows ||
+            groupItems.length < totalRows ||
+            groupItems.length % totalRows !== 0
+        ) {
+            return Object.freeze({
+                status: 'ambiguous',
+                items: Object.freeze([]),
+                bindingCount: bindingGroups.size,
+                fixtureMultiplicationFactor: 0,
+                multipliedByFixtures: false,
+                reason:
+                    `Cannot map Examples row #${exampleRow.rowIndexInOutline + 1} positionally ` +
+                    `(${groupItems.length} collected item(s) for ${totalRows ?? 'unknown'} outline rows without parameter metadata). ` +
+                    'Refusing to broaden execution scope.'
+            });
         }
+        const perRow = groupItems.length / totalRows;
+        const start = exampleRow.rowIndexInOutline * perRow;
+        const slice = groupItems.slice(start, start + perRow);
+        if (slice.length !== perRow) {
+            return Object.freeze({
+                status: 'ambiguous',
+                items: Object.freeze([]),
+                bindingCount: bindingGroups.size,
+                fixtureMultiplicationFactor: 0,
+                multipliedByFixtures: false,
+                reason: `Examples row #${exampleRow.rowIndexInOutline + 1} positional slice was incomplete; refusing to broaden scope.`
+            });
+        }
+        matchedBindings++;
+        if (perRow > maxFixtureFactor) {
+            maxFixtureFactor = perRow;
+        }
+        if (perRow > 1) {
+            hasParametrizedFixture = true;
+        }
+        resolvedItems.push(...slice);
     }
 
     if (resolvedItems.length === 0) {

@@ -24,6 +24,7 @@ import {
 import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
 import {
     buildOutlineRowValueKey,
+    exampleParamsMatchOutlineRow,
     inspectPytestUserFilters,
     resolvePytestBddRowItems,
     resolvePytestBddSelectionPlan
@@ -901,5 +902,556 @@ suite('pytest-bdd Exact Selection, Filter Conflicts & Rerun', () => {
         assert.strictEqual(recollectCalls, 2);
         assert.strictEqual(readLog().length, 0, 'Unresolved duplicate row after recollection must NEVER broaden');
         assert.ok(warnings.length > 0);
+    });
+
+    test('matches full Examples schema across intersecting blocks, preserves reversed-column semantics, and rejects malformed or partial metadata', () => {
+        // 1. Intersecting schemas: Examples [a, b] = [X, Y] and Examples [a, c] = [X, Z]
+        const intersectingItems: PytestBddCollectedItem[] = [
+            makeCollectedItem({
+                nodeid: 'tests/test_schema.py::test_item[X-Y]',
+                callspecId: 'X-Y',
+                exampleParams: { a: 'X', b: 'Y' }
+            }),
+            makeCollectedItem({
+                nodeid: 'tests/test_schema.py::test_item[X-Z]',
+                callspecId: 'X-Z',
+                exampleParams: { a: 'X', c: 'Z' }
+            })
+        ];
+
+        const rowAB = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 0,
+            totalDuplicateOccurrences: 1
+        });
+        assert.strictEqual(rowAB.status, 'resolved');
+        assert.strictEqual(rowAB.items.length, 1, 'Row [a,b]=[X,Y] must resolve to a single nodeid');
+        assert.deepStrictEqual(
+            rowAB.items.map(i => i.nodeid),
+            ['tests/test_schema.py::test_item[X-Y]']
+        );
+
+        const rowAC = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a', 'c'],
+            values: ['X', 'Z'],
+            rowIndexInOutline: 1,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 0,
+            totalDuplicateOccurrences: 1
+        });
+        assert.strictEqual(rowAC.status, 'resolved');
+        assert.strictEqual(rowAC.items.length, 1, 'Row [a,c]=[X,Z] must resolve to a single nodeid');
+        assert.deepStrictEqual(
+            rowAC.items.map(i => i.nodeid),
+            ['tests/test_schema.py::test_item[X-Z]']
+        );
+
+        const unionNodeIds = Array.from(new Set([...rowAB.items, ...rowAC.items].map(i => i.nodeid)));
+        assert.strictEqual(unionNodeIds.length, 2);
+        assert.deepStrictEqual(unionNodeIds, [
+            'tests/test_schema.py::test_item[X-Y]',
+            'tests/test_schema.py::test_item[X-Z]'
+        ]);
+
+        // 2. Control table with identical keys in reversed order preserves column->value semantics
+        assert.strictEqual(
+            exampleParamsMatchOutlineRow({ a: 'X', b: 'Y' }, ['b', 'a'], ['Y', 'X']),
+            true,
+            'Same column->value pairs in reversed column order must match'
+        );
+        assert.strictEqual(
+            exampleParamsMatchOutlineRow({ a: 'X', b: 'Y' }, ['b', 'a'], ['X', 'Y']),
+            false,
+            'Swapped values for reversed columns must not match'
+        );
+        assert.strictEqual(
+            buildOutlineRowValueKey(['a', 'b'], ['X', 'Y']),
+            buildOutlineRowValueKey(['b', 'a'], ['Y', 'X']),
+            'Canonical row value key must preserve semantic column->value identity regardless of column order'
+        );
+
+        const reversedControlItems: PytestBddCollectedItem[] = [
+            makeCollectedItem({
+                nodeid: 'tests/test_schema.py::test_rev[X-Y]',
+                callspecId: 'X-Y',
+                exampleParams: { a: 'X', b: 'Y' }
+            }),
+            makeCollectedItem({
+                nodeid: 'tests/test_schema.py::test_rev[Y-X]',
+                callspecId: 'Y-X',
+                exampleParams: { b: 'Y', a: 'X' }
+            })
+        ];
+        const revRow0 = resolvePytestBddRowItems(reversedControlItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 0,
+            totalDuplicateOccurrences: 2
+        });
+        const revRow1 = resolvePytestBddRowItems(reversedControlItems, {
+            columns: ['b', 'a'],
+            values: ['Y', 'X'],
+            rowIndexInOutline: 1,
+            totalOutlineRows: 2,
+            duplicateOccurrenceIndex: 1,
+            totalDuplicateOccurrences: 2
+        });
+        assert.strictEqual(revRow0.status, 'resolved');
+        assert.deepStrictEqual(revRow0.items.map(i => i.nodeid), ['tests/test_schema.py::test_rev[X-Y]']);
+        assert.strictEqual(revRow1.status, 'resolved');
+        assert.deepStrictEqual(revRow1.items.map(i => i.nodeid), ['tests/test_schema.py::test_rev[Y-X]']);
+
+        // 3. Own-property check, missing key, extra key, truncated values, duplicate or incomplete headers
+        assert.strictEqual(
+            exampleParamsMatchOutlineRow({ a: 'X' }, ['a', 'toString'], ['X', Object.prototype.toString.toString()]),
+            false,
+            'Inherited prototype properties must never satisfy exampleParams lookup'
+        );
+        const missingKeyRes = resolvePytestBddRowItems(
+            [makeCollectedItem({ nodeid: 'tests/test_schema.py::test_partial[X]', exampleParams: { a: 'X' } })],
+            { columns: ['a', 'b'], values: ['X', 'Y'], rowIndexInOutline: 0, totalOutlineRows: 1 }
+        );
+        assert.strictEqual(missingKeyRes.status, 'unmatched');
+        assert.deepStrictEqual(missingKeyRes.items, []);
+
+        const truncatedRowRes = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a', 'b'],
+            values: ['X'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(truncatedRowRes.status, 'ambiguous');
+        assert.deepStrictEqual(truncatedRowRes.items, []);
+
+        const extraValRowRes = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(extraValRowRes.status, 'ambiguous');
+        assert.deepStrictEqual(extraValRowRes.items, []);
+
+        const dupHeaderRes = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a', 'a'],
+            values: ['X', 'X'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(dupHeaderRes.status, 'ambiguous');
+        assert.deepStrictEqual(dupHeaderRes.items, []);
+
+        const emptyHeaderRes = resolvePytestBddRowItems(intersectingItems, {
+            columns: ['a', ''],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(emptyHeaderRes.status, 'ambiguous');
+        assert.deepStrictEqual(emptyHeaderRes.items, []);
+
+        const noHeadersRes = resolvePytestBddRowItems(intersectingItems, {
+            columns: [],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(noHeadersRes.status, 'ambiguous');
+        assert.deepStrictEqual(noHeadersRes.items, []);
+
+        // 4. Positional fallback route: exact when totalOutlineRows aligns, ambiguous on missing total/partial metadata/bad index/bad headers
+        const noParamItems: PytestBddCollectedItem[] = [
+            makeCollectedItem({ nodeid: 'tests/test_schema.py::test_pos[0]', exampleParams: undefined }),
+            makeCollectedItem({ nodeid: 'tests/test_schema.py::test_pos[1]', exampleParams: undefined })
+        ];
+        const posOk0 = resolvePytestBddRowItems(noParamItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(posOk0.status, 'resolved');
+        assert.deepStrictEqual(posOk0.items.map(i => i.nodeid), ['tests/test_schema.py::test_pos[0]']);
+
+        const posMissingTotal = resolvePytestBddRowItems(noParamItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0
+        });
+        assert.strictEqual(posMissingTotal.status, 'ambiguous');
+        assert.deepStrictEqual(posMissingTotal.items, []);
+
+        const posOutOfRange = resolvePytestBddRowItems(noParamItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: -1,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(posOutOfRange.status, 'ambiguous');
+        assert.deepStrictEqual(posOutOfRange.items, []);
+
+        const posBadHeader = resolvePytestBddRowItems(noParamItems, {
+            columns: ['a', 'a'],
+            values: ['X', 'X'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(posBadHeader.status, 'ambiguous');
+        assert.deepStrictEqual(posBadHeader.items, []);
+
+        const partialMetadataItems: PytestBddCollectedItem[] = [
+            makeCollectedItem({ nodeid: 'tests/test_schema.py::test_mix[0]', exampleParams: { a: 'X', b: 'Y' } }),
+            makeCollectedItem({ nodeid: 'tests/test_schema.py::test_mix[1]', exampleParams: undefined })
+        ];
+        const partialMetaRes = resolvePytestBddRowItems(partialMetadataItems, {
+            columns: ['a', 'b'],
+            values: ['X', 'Y'],
+            rowIndexInOutline: 0,
+            totalOutlineRows: 2
+        });
+        assert.strictEqual(partialMetaRes.status, 'ambiguous');
+        assert.deepStrictEqual(partialMetaRes.items, []);
+
+        // Tree classifier surfaces explicit unresolved state when row metadata is partial/unmatched
+        const featureCanon = 'file:///proj/features/calc.feature';
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: 'file:///proj',
+            features: [],
+            modules: []
+        });
+        const unresolvedTree = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'example',
+            featureCanonicalUri: featureCanon,
+            projectRootCanonicalUri: 'file:///proj',
+            scenarioName: 'Add values',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph,
+            collectionReport: {
+                collectionId: 'col-partial',
+                projectRootCanonicalUri: 'file:///proj',
+                rootPath: '/proj',
+                exitCode: 0,
+                items: [
+                    makeCollectedItem({
+                        nodeid: 'tests/test_schema.py::test_partial[X]',
+                        featureCanonicalUri: featureCanon,
+                        scenarioName: 'Add values',
+                        scenarioLine: 2,
+                        exampleParams: { a: 'X' }
+                    })
+                ],
+                identityMap: new CollectionIdentityMap('col-partial', 'file:///proj', 'pytest-bdd'),
+                ordinaryPytestItemCount: 0,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                deselectedBddNodeIds: [],
+                collectionErrors: [],
+                unresolvedItemCount: 0,
+                warnings: [],
+                inventory: { frameworkId: 'pytest-bdd', cases: [], warnings: [] },
+                stdout: '',
+                stderr: ''
+            },
+            exampleRow: {
+                columns: ['a', 'b'],
+                values: ['X', 'Y'],
+                rowIndexInOutline: 0,
+                totalOutlineRows: 1
+            }
+        });
+        assert.strictEqual(unresolvedTree.metadata.runnable, false);
+        assert.deepStrictEqual(unresolvedTree.metadata.collectedNodeIds, []);
+        assert.ok(unresolvedTree.description.includes('unresolved'));
+    });
+
+    test('GherkinTestController isolates intersecting Examples schemas across Run, Debug, Rerun, full Outline, and ordinary sentinel', async function () {
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytest-bdd intersecting Examples schema test' })) {
+            return;
+        }
+        this.timeout(60000);
+
+        const root = makeTempDir('gpt-pytest-schema-ctrl-');
+        const rootUri = vscode.Uri.file(root);
+        const rootCanon = canonicalizeResourceUri(rootUri.toString());
+        const invocationsFile = path.join(root, 'invocations.log');
+        const sentinelFile = path.join(root, 'ordinary_sentinel.ran');
+
+        writeFile(root, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+        const featPath = writeFile(
+            root,
+            'features/schema.feature',
+            [
+                'Feature: Intersecting Schemas',
+                '  Scenario Outline: Check item',
+                '    Given item <a>',
+                '',
+                '    Examples: First schema',
+                '      | a | b |',
+                '      | X | Y |',
+                '',
+                '    Examples: Second schema',
+                '      | a | c |',
+                '      | X | Z |',
+                ''
+            ].join('\n')
+        );
+        const featUri = vscode.Uri.file(featPath);
+        const featCanon = canonicalizeResourceUri(featUri.toString());
+
+        // Ordinary non-BDD pytest sentinel that must NEVER run
+        writeFile(
+            root,
+            'tests/test_ordinary_sentinel.py',
+            [
+                'from pathlib import Path',
+                'def test_ordinary_must_not_run():',
+                `    Path(r"${sentinelFile}").write_text("RAN", encoding="utf-8")`,
+                '    assert True',
+                ''
+            ].join('\n')
+        );
+
+        const pyTestPath = writeFile(
+            root,
+            'tests/test_schema.py',
+            [
+                'from pathlib import Path',
+                'from types import SimpleNamespace',
+                'import pytest',
+                'try:',
+                '    from pytest_bdd import scenario  # noqa: F401',
+                'except ImportError:',
+                '    scenario = None',
+                '',
+                `FEATURE = SimpleNamespace(filename=r"${featPath}", name="Intersecting Schemas")`,
+                `LOG = Path(r"${invocationsFile}")`,
+                '',
+                '@pytest.mark.parametrize("_pytest_bdd_example", [{"a": "X", "b": "Y"}, {"a": "X", "c": "Z"}], ids=["X-Y", "X-Z"])',
+                'def test_item(_pytest_bdd_example, request):',
+                '    with LOG.open("a", encoding="utf-8") as fh:',
+                '        fh.write(request.node.nodeid + "\\n")',
+                '    assert _pytest_bdd_example["a"] == "X"',
+                'test_item.__scenario__ = SimpleNamespace(feature=FEATURE, name="Check item", line_number=2)',
+                ''
+            ].join('\n')
+        );
+        const pyTestCanon = canonicalizeResourceUri(vscode.Uri.file(pyTestPath).toString());
+
+        const makeReport = (collectionId: string, partial = false): PytestBddCollectionReport => {
+            const items: PytestBddCollectedItem[] = partial
+                ? [
+                      makeCollectedItem({
+                          nodeid: 'tests/test_schema.py::test_item[X-Y]',
+                          modulePath: pyTestPath,
+                          moduleCanonicalUri: pyTestCanon,
+                          moduleRelPath: 'tests/test_schema.py',
+                          functionName: 'test_item',
+                          featurePath: featPath,
+                          featureCanonicalUri: featCanon,
+                          featureRelPath: 'features/schema.feature',
+                          featureName: 'Intersecting Schemas',
+                          scenarioName: 'Check item',
+                          scenarioLine: 2,
+                          callspecId: 'X-Y',
+                          exampleParams: { a: 'X' }
+                      })
+                  ]
+                : [
+                      makeCollectedItem({
+                          nodeid: 'tests/test_schema.py::test_item[X-Y]',
+                          modulePath: pyTestPath,
+                          moduleCanonicalUri: pyTestCanon,
+                          moduleRelPath: 'tests/test_schema.py',
+                          functionName: 'test_item',
+                          featurePath: featPath,
+                          featureCanonicalUri: featCanon,
+                          featureRelPath: 'features/schema.feature',
+                          featureName: 'Intersecting Schemas',
+                          scenarioName: 'Check item',
+                          scenarioLine: 2,
+                          callspecId: 'X-Y',
+                          exampleParams: { a: 'X', b: 'Y' }
+                      }),
+                      makeCollectedItem({
+                          nodeid: 'tests/test_schema.py::test_item[X-Z]',
+                          modulePath: pyTestPath,
+                          moduleCanonicalUri: pyTestCanon,
+                          moduleRelPath: 'tests/test_schema.py',
+                          functionName: 'test_item',
+                          featurePath: featPath,
+                          featureCanonicalUri: featCanon,
+                          featureRelPath: 'features/schema.feature',
+                          featureName: 'Intersecting Schemas',
+                          scenarioName: 'Check item',
+                          scenarioLine: 2,
+                          callspecId: 'X-Z',
+                          exampleParams: { a: 'X', c: 'Z' }
+                      })
+                  ];
+            return {
+                collectionId,
+                projectRootCanonicalUri: rootCanon,
+                rootPath: root,
+                exitCode: 0,
+                items,
+                identityMap: new CollectionIdentityMap(collectionId, rootCanon, 'pytest-bdd'),
+                ordinaryPytestItemCount: 1,
+                deselectedBddCount: 0,
+                deselectedOrdinaryCount: 0,
+                deselectedBddNodeIds: [],
+                collectionErrors: [],
+                unresolvedItemCount: 0,
+                warnings: [],
+                inventory: { frameworkId: 'pytest-bdd', cases: [], warnings: [] },
+                stdout: '',
+                stderr: ''
+            };
+        };
+
+        const configService = createConfigService();
+        const store = new ExecutionResultStore();
+        disposables.push(store);
+        const editorService = new PytestBddEditorIntelligenceService(configService);
+        disposables.push(editorService);
+
+        const debugCapturedNodeIds: Array<readonly string[] | undefined> = [];
+        const basePytestAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: localProbe.pythonExe,
+            isWorkspaceTrustedOverride: true
+        });
+        const spyPytestAdapter = {
+            id: basePytestAdapter.id,
+            displayName: basePytestAdapter.displayName,
+            frameworkKey: basePytestAdapter.frameworkKey,
+            errorCodeFenceLanguage: basePytestAdapter.errorCodeFenceLanguage,
+            capabilities: { ...basePytestAdapter.capabilities, debugging: true },
+            supportsWorkspace: () => true,
+            runTarget: (ctx: Parameters<typeof basePytestAdapter.runTarget>[0]) =>
+                basePytestAdapter.runTarget(ctx),
+            debugTarget: async (ctx: Parameters<NonNullable<typeof basePytestAdapter.debugTarget>>[0]) => {
+                debugCapturedNodeIds.push(ctx.targetNodeIds);
+                return { exitCode: 0, executionEventsEmitted: 0 };
+            },
+            dispose: () => basePytestAdapter.dispose?.()
+        };
+
+        const adapterRegistry = new ExecutionAdapterRegistry(createBehaveExecutionAdapter(), [spyPytestAdapter]);
+
+        const origShowWarn = vscode.window.showWarningMessage;
+        const origGetWsFolder = vscode.workspace.getWorkspaceFolder;
+        (vscode.window as any).showWarningMessage = () => Promise.resolve(undefined);
+        (vscode.workspace as any).getWorkspaceFolder = () => ({
+            uri: rootUri,
+            name: 'schema-root',
+            index: 0
+        });
+
+        const controller = new GherkinTestController(
+            { subscriptions: [], extensionPath: REPO_ROOT } as unknown as vscode.ExtensionContext,
+            configService,
+            `gherkin-pytest-schema-${Date.now()}`,
+            store,
+            adapterRegistry,
+            editorService
+        );
+        disposables.push({
+            dispose: () => {
+                controller.dispose();
+                (vscode.window as any).showWarningMessage = origShowWarn;
+                (vscode.workspace as any).getWorkspaceFolder = origGetWsFolder;
+            }
+        });
+
+        const readLog = (): string[] =>
+            fs.existsSync(invocationsFile)
+                ? fs
+                      .readFileSync(invocationsFile, 'utf8')
+                      .split(/\r?\n/)
+                      .map(l => l.trim())
+                      .filter(Boolean)
+                : [];
+        const clearLog = () => {
+            if (fs.existsSync(invocationsFile)) {
+                fs.unlinkSync(invocationsFile);
+            }
+        };
+
+        await controller.indexFeatureFile(featUri);
+        await controller.applyPytestBddCollectionReport(rootUri, makeReport('schema-1'));
+
+        // 1. Run row 1 (line 7 -> [a,b]=[X,Y]): ONLY X-Y executes
+        clearLog();
+        const runRow1 = await controller.rerunTarget(featUri, 7);
+        assert.strictEqual(runRow1.executed, true);
+        assert.deepStrictEqual(readLog(), ['tests/test_schema.py::test_item[X-Y]']);
+        assert.strictEqual(fs.existsSync(sentinelFile), false);
+        const row1RunId = store.getLatestRun()!.id;
+
+        // 2. Run row 2 (line 11 -> [a,c]=[X,Z]): ONLY X-Z executes
+        clearLog();
+        const runRow2 = await controller.rerunTarget(featUri, 11);
+        assert.strictEqual(runRow2.executed, true);
+        assert.deepStrictEqual(readLog(), ['tests/test_schema.py::test_item[X-Z]']);
+        assert.strictEqual(fs.existsSync(sentinelFile), false);
+
+        // 3. Rerun row 1 via rerunRun: ONLY X-Y executes
+        clearLog();
+        const rerunRow1 = await controller.rerunRun(row1RunId);
+        assert.strictEqual(rerunRow1.executed, true);
+        assert.deepStrictEqual(readLog(), ['tests/test_schema.py::test_item[X-Y]']);
+        assert.strictEqual(fs.existsSync(sentinelFile), false);
+
+        // 4. Debug row 1 (line 7) and row 2 (line 11): each receives its exact single nodeid
+        const dbgRow1 = await controller.debugTarget(featUri, 7);
+        assert.strictEqual(dbgRow1.executed, true);
+        const dbgRow2 = await controller.debugTarget(featUri, 11);
+        assert.strictEqual(dbgRow2.executed, true);
+        assert.deepStrictEqual(debugCapturedNodeIds, [
+            ['tests/test_schema.py::test_item[X-Y]'],
+            ['tests/test_schema.py::test_item[X-Z]']
+        ]);
+
+        // 5. Full Scenario Outline execution runs both rows, maps each result to its distinct row line, and excludes ordinary sentinel
+        clearLog();
+        const priv = controller as any;
+        const fileItem =
+            priv.controller.items.get(canonicalizeResourceUri(featUri.toString())) ??
+            Array.from(priv.controller.items as Iterable<[string, vscode.TestItem]>)[0]?.[1];
+        assert.ok(fileItem);
+        const outlineItem = priv.findItemByLineRecursive(fileItem, 2) as vscode.TestItem;
+        assert.ok(outlineItem);
+        const fullCts = new vscode.CancellationTokenSource();
+        disposables.push(fullCts);
+        const fullRan = await priv.runHandler(new vscode.TestRunRequest([outlineItem]), fullCts.token, 'run');
+        assert.strictEqual(fullRan, true);
+        assert.deepStrictEqual(readLog().sort(), [
+            'tests/test_schema.py::test_item[X-Y]',
+            'tests/test_schema.py::test_item[X-Z]'
+        ]);
+        const fullRun = store.getLatestRun()!;
+        const passedLines = fullRun.scenarios
+            .filter(s => s.status === 'passed')
+            .map(s => s.line)
+            .filter((l): l is number => typeof l === 'number')
+            .sort((a, b) => a - b);
+        assert.deepStrictEqual(passedLines, [7, 11], 'Each Examples row must receive its own passed result');
+        assert.strictEqual(fs.existsSync(sentinelFile), false);
+
+        // 6. Partial metadata ({a: "X"} missing "b") blocks Run, Debug, and Rerun instead of broadening
+        await controller.applyPytestBddCollectionReport(rootUri, makeReport('schema-partial', true));
+        clearLog();
+        const blockedRun = await controller.rerunTarget(featUri, 7);
+        assert.strictEqual(blockedRun.executed, false);
+        assert.strictEqual(readLog().length, 0);
+        const blockedDebug = await controller.debugTarget(featUri, 7);
+        assert.strictEqual(blockedDebug.executed, false);
+        assert.strictEqual(debugCapturedNodeIds.length, 2, 'Blocked debug must not invoke debugTarget');
     });
 });
