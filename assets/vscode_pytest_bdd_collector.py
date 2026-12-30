@@ -149,10 +149,12 @@ def _lookup_scenario_on_callable(fn: Any, registry: Any) -> Any:
     return None
 
 
-def _extract_bdd_metadata(item: Any, registry: Any) -> Tuple[bool, Any, Optional[Dict[str, str]]]:
+def _extract_bdd_metadata(
+    item: Any, registry: Any
+) -> Tuple[bool, Any, Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
     """
-    Returns `(is_bdd, scenario_obj_or_none, example_params_or_none)`.
-    Ordinary pytest test items return `(False, None, None)`.
+    Returns `(is_bdd, scenario_obj_or_none, example_params_or_none, example_params_truncation_or_none)`.
+    Ordinary pytest test items return `(False, None, None, None)`.
     """
     scenario = getattr(item, "_pytest_bdd_scenario", None)
     if scenario is None:
@@ -167,6 +169,7 @@ def _extract_bdd_metadata(item: Any, registry: Any) -> Tuple[bool, Any, Optional
             scenario = _lookup_scenario_on_callable(getattr(pyfuncitem, "_obj", None), registry)
 
     example_params: Optional[Dict[str, str]] = None
+    example_params_truncation: Optional[Dict[str, Any]] = None
     has_example_marker = False
     callspec = getattr(item, "callspec", None)
     params = getattr(callspec, "params", None) if callspec is not None else None
@@ -174,19 +177,41 @@ def _extract_bdd_metadata(item: Any, registry: Any) -> Tuple[bool, Any, Optional
         has_example_marker = True
         raw_example = params.get("_pytest_bdd_example")
         if isinstance(raw_example, dict):
+            total_columns = len(raw_example)
+            columns_truncated = total_columns > MAX_EXAMPLE_COLUMNS
+            keys_truncated = False
+            truncated_value_columns: List[str] = []
             bounded_example: Dict[str, str] = {}
             for k, v in raw_example.items():
                 if len(bounded_example) >= MAX_EXAMPLE_COLUMNS:
                     break
-                key_str = str(k)[:MAX_TAG_CHARS]
+                key_str_full = str(k)
+                if len(key_str_full) > MAX_TAG_CHARS:
+                    keys_truncated = True
+                    key_str = key_str_full[:MAX_TAG_CHARS]
+                else:
+                    key_str = key_str_full
                 val_str = str(v)
                 if len(val_str) > MAX_EXAMPLE_CELL_CHARS:
                     val_str = val_str[:MAX_EXAMPLE_CELL_CHARS] + "... [truncated]"
+                    truncated_value_columns.append(key_str)
                 bounded_example[key_str] = val_str
             example_params = bounded_example
+            if columns_truncated or keys_truncated or len(truncated_value_columns) > 0:
+                example_params_truncation = {
+                    "truncated": True,
+                    "columnsTruncated": columns_truncated,
+                    "totalColumnCount": total_columns,
+                    "retainedColumnCount": len(bounded_example),
+                    "maxColumns": MAX_EXAMPLE_COLUMNS,
+                    "keysTruncated": keys_truncated,
+                    "valuesTruncated": len(truncated_value_columns) > 0,
+                    "truncatedValueColumns": truncated_value_columns,
+                    "maxCellChars": MAX_EXAMPLE_CELL_CHARS,
+                }
 
     is_bdd = (scenario is not None) or has_example_marker
-    return is_bdd, scenario, example_params
+    return is_bdd, scenario, example_params, example_params_truncation
 
 
 def _resolve_abs_path(raw_path: Any, base_dir: Optional[str]) -> Optional[str]:
@@ -426,7 +451,7 @@ class _GherkinPowerToolsCollectionPlugin:
     def pytest_deselected(self, items: List[Any]) -> None:
         registry = _get_pytest_bdd_registry()
         for item in items:
-            is_bdd, _sc, _ex = _extract_bdd_metadata(item, registry)
+            is_bdd, _sc, _ex, _trunc = _extract_bdd_metadata(item, registry)
             if is_bdd:
                 self.deselected_bdd_count += 1
                 if len(self.deselected_bdd_nodeids) < MAX_DESELECTED_RECORDED:
@@ -441,7 +466,9 @@ class _GherkinPowerToolsCollectionPlugin:
         ordinary_count = 0
 
         for item in items:
-            is_bdd, scenario, example_params = _extract_bdd_metadata(item, registry)
+            is_bdd, scenario, example_params, example_params_truncation = _extract_bdd_metadata(
+                item, registry
+            )
             if not is_bdd:
                 ordinary_count += 1
                 continue
@@ -554,6 +581,8 @@ class _GherkinPowerToolsCollectionPlugin:
                     "callspecId": callspec_id,
                     "exampleIndex": example_index,
                     "exampleParams": example_params,
+                    "exampleParamsTruncated": bool(example_params_truncation is not None),
+                    "exampleParamsTruncation": example_params_truncation,
                     "nonExampleParamNames": non_example_param_names,
                     "dynamicMetadataUnresolved": len(unresolved_reasons) > 0,
                     "unresolvedReasons": unresolved_reasons,

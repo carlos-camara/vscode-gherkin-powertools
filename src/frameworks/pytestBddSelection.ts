@@ -1,4 +1,9 @@
-import type { PytestBddCollectedItem } from './pytestBddCollection';
+import {
+    PYTEST_MAX_EXAMPLE_CELL_CHARS,
+    PYTEST_MAX_EXAMPLE_COLUMNS,
+    PYTEST_TRUNCATED_CELL_SUFFIX,
+    type PytestBddCollectedItem
+} from './pytestBddCollection';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
 /**
@@ -189,6 +194,145 @@ export function exampleParamsMatchOutlineRow(
     return true;
 }
 
+function isItemExampleParamsTruncated(
+    item: PytestBddCollectedItem,
+    exampleRow: PytestBddOutlineRowSelectionInput
+): boolean {
+    if (item.exampleParamsTruncated === true || item.exampleParamsTruncation?.truncated === true) {
+        return true;
+    }
+    if (item.exampleParamsTruncated === false || !item.exampleParams) {
+        return false;
+    }
+    const keys = Object.keys(item.exampleParams);
+    if (
+        keys.length === PYTEST_MAX_EXAMPLE_COLUMNS &&
+        exampleRow.columns.length > PYTEST_MAX_EXAMPLE_COLUMNS &&
+        keys.every(k => exampleRow.columns.includes(k))
+    ) {
+        return true;
+    }
+    return Object.values(item.exampleParams).some(v => v.endsWith(PYTEST_TRUNCATED_CELL_SUFFIX));
+}
+
+function exampleTruncatedParamsConsistentWithRow(
+    item: PytestBddCollectedItem,
+    columns: readonly string[],
+    values: readonly string[]
+): boolean {
+    const params = item.exampleParams;
+    if (!params) {
+        return false;
+    }
+    const trunc = item.exampleParamsTruncation;
+    if (trunc?.totalColumnCount !== undefined && trunc.totalColumnCount !== columns.length) {
+        return false;
+    }
+    const keys = Object.keys(params);
+    const columnsTruncated = Boolean(
+        trunc?.columnsTruncated ||
+            (item.exampleParamsTruncated === undefined &&
+                keys.length === PYTEST_MAX_EXAMPLE_COLUMNS &&
+                columns.length > PYTEST_MAX_EXAMPLE_COLUMNS)
+    );
+    const keysTruncated = Boolean(trunc?.keysTruncated);
+    if (!columnsTruncated && !keysTruncated && keys.length !== columns.length) {
+        return false;
+    }
+
+    const colToIdx = new Map<string, number>();
+    for (let i = 0; i < columns.length; i++) {
+        colToIdx.set(columns[i], i);
+    }
+
+    for (const [k, rawVal] of Object.entries(params)) {
+        let colIdx = colToIdx.get(k);
+        if (colIdx === undefined && keysTruncated) {
+            const prefixMatches: number[] = [];
+            for (let i = 0; i < columns.length; i++) {
+                if (columns[i].startsWith(k)) {
+                    prefixMatches.push(i);
+                }
+            }
+            if (prefixMatches.length !== 1) {
+                return false;
+            }
+            colIdx = prefixMatches[0];
+        }
+        if (colIdx === undefined) {
+            return false;
+        }
+
+        const expectedVal = values[colIdx];
+        const isTruncatedCell = Boolean(
+            trunc?.truncatedValueColumns.includes(k) ||
+                (item.exampleParamsTruncated !== false && rawVal.endsWith(PYTEST_TRUNCATED_CELL_SUFFIX))
+        );
+        if (isTruncatedCell) {
+            const prefix = rawVal.endsWith(PYTEST_TRUNCATED_CELL_SUFFIX)
+                ? rawVal.slice(0, -PYTEST_TRUNCATED_CELL_SUFFIX.length)
+                : rawVal;
+            const maxChars = trunc?.maxCellChars ?? PYTEST_MAX_EXAMPLE_CELL_CHARS;
+            if (expectedVal !== rawVal && !(expectedVal.length > maxChars && expectedVal.startsWith(prefix))) {
+                return false;
+            }
+        } else if (expectedVal !== rawVal) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function describeExampleTruncationReason(
+    truncatedItems: readonly PytestBddCollectedItem[],
+    exampleRow: PytestBddOutlineRowSelectionInput
+): string {
+    const causes: string[] = [];
+    const seen = new Set<string>();
+    const pushCause = (c: string) => {
+        if (!seen.has(c)) {
+            seen.add(c);
+            causes.push(c);
+        }
+    };
+
+    for (const item of truncatedItems) {
+        const trunc = item.exampleParamsTruncation;
+        if (trunc?.columnsTruncated) {
+            const total = trunc.totalColumnCount ?? exampleRow.columns.length;
+            pushCause(`${total} columns exceeded the ${trunc.maxColumns}-column collection limit`);
+        } else if (
+            item.exampleParamsTruncated === undefined &&
+            item.exampleParams &&
+            Object.keys(item.exampleParams).length === PYTEST_MAX_EXAMPLE_COLUMNS &&
+            exampleRow.columns.length > PYTEST_MAX_EXAMPLE_COLUMNS
+        ) {
+            pushCause(
+                `${exampleRow.columns.length} columns exceeded the ${PYTEST_MAX_EXAMPLE_COLUMNS}-column collection limit in a legacy collection report`
+            );
+        }
+        if (trunc?.valuesTruncated) {
+            const colHint =
+                trunc.truncatedValueColumns.length > 0
+                    ? ` in column(s) [${trunc.truncatedValueColumns.slice(0, 3).join(', ')}${trunc.truncatedValueColumns.length > 3 ? ', ...' : ''}]`
+                    : '';
+            pushCause(`cell value(s)${colHint} exceeded the ${trunc.maxCellChars}-character collection limit`);
+        }
+        if (trunc?.keysTruncated) {
+            pushCause('one or more column headers exceeded the collection key length limit');
+        }
+    }
+
+    const detail =
+        causes.length > 0
+            ? causes.join('; ')
+            : 'collected example parameters were truncated by collection size limits';
+    return (
+        `Examples row #${exampleRow.rowIndexInOutline + 1} cannot be matched precisely because ${detail} ` +
+        'and no verifiable exampleIndex is available. Run the parent Scenario Outline or refresh Testing Explorer to recollect.'
+    );
+}
+
 /**
  * Resolves the exact collected pytest items for a single Scenario Outline
  * `Examples:` row, handling:
@@ -266,8 +410,93 @@ export function resolvePytestBddRowItems(
             });
         }
 
-        const valueMatches = groupItems.filter(item =>
-            exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
+        const truncatedItems = groupItems.filter(i => isItemExampleParamsTruncated(i, exampleRow));
+        if (truncatedItems.length > 0) {
+            const allHaveExampleIndex = groupItems.every(i => i.exampleIndex !== undefined);
+            if (allHaveExampleIndex) {
+                if (!Number.isInteger(exampleRow.rowIndexInOutline) || exampleRow.rowIndexInOutline < 0) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row index #${exampleRow.rowIndexInOutline + 1} is invalid for exampleIndex resolution. ` +
+                            'Refresh Testing Explorer to recollect.'
+                    });
+                }
+                const exactByIndex = groupItems.filter(
+                    i => i.exampleIndex === exampleRow.rowIndexInOutline
+                );
+                if (exactByIndex.length === 0) {
+                    continue;
+                }
+                const consistent = exactByIndex.every(item =>
+                    isItemExampleParamsTruncated(item, exampleRow)
+                        ? exampleTruncatedParamsConsistentWithRow(item, exampleRow.columns, exampleRow.values)
+                        : exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
+                );
+                if (!consistent) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row #${exampleRow.rowIndexInOutline + 1} has truncated metadata that disagrees with the feature file. ` +
+                            'Refresh Testing Explorer to recollect before running.'
+                    });
+                }
+                if (
+                    exactByIndex.length > 1 &&
+                    exactByIndex.every(i => i.nonExampleParamNames.length === 0)
+                ) {
+                    return Object.freeze({
+                        status: 'ambiguous',
+                        items: Object.freeze([]),
+                        bindingCount: bindingGroups.size,
+                        fixtureMultiplicationFactor: 0,
+                        multipliedByFixtures: false,
+                        reason:
+                            `Examples row #${exampleRow.rowIndexInOutline + 1} matched ${exactByIndex.length} collected pytest nodeids with identical exampleIndex and no parametrized fixtures. ` +
+                            'Refresh Testing Explorer to recollect before running.'
+                    });
+                }
+                matchedBindings++;
+                if (exactByIndex.length > maxFixtureFactor) {
+                    maxFixtureFactor = exactByIndex.length;
+                }
+                if (
+                    exactByIndex.length > 1 ||
+                    exactByIndex.some(i => i.nonExampleParamNames.length > 0)
+                ) {
+                    hasParametrizedFixture = true;
+                }
+                resolvedItems.push(...exactByIndex);
+                continue;
+            }
+
+            const consistentTruncated = truncatedItems.filter(item =>
+                exampleTruncatedParamsConsistentWithRow(item, exampleRow.columns, exampleRow.values)
+            );
+            if (consistentTruncated.length > 0) {
+                return Object.freeze({
+                    status: 'ambiguous',
+                    items: Object.freeze([]),
+                    bindingCount: bindingGroups.size,
+                    fixtureMultiplicationFactor: 0,
+                    multipliedByFixtures: false,
+                    reason: describeExampleTruncationReason(consistentTruncated, exampleRow)
+                });
+            }
+        }
+
+        const valueMatches = groupItems.filter(
+            item =>
+                !isItemExampleParamsTruncated(item, exampleRow) &&
+                exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
         );
 
         if (valueMatches.length > 0) {
