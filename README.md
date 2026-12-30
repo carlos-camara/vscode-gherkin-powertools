@@ -14,7 +14,7 @@
 <div align="center">
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/badge/VS%20Code%20Marketplace-Install%20Now-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="Install from VS Code Marketplace" /></a>
   <a href="https://open-vsx.org/extension/carloscamara/vscode-gherkin-powertools"><img src="https://img.shields.io/badge/Open%20VSX-Install%20Now-A60EE5?style=flat-square&logo=eclipseide&logoColor=white" alt="Install from Open VSX Registry" /></a>
-  <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://vsmarketplacebadges.dev/version-short/carloscamara.vscode-gherkin-powertools.svg?style=flat-square&color=007ACC" alt="Version" /></a>
+  <a href="https://github.com/carlos-camara/vscode-gherkin-powertools/releases/latest"><img src="https://img.shields.io/github/v/release/carlos-camara/vscode-gherkin-powertools?style=flat-square&label=Version&color=007ACC" alt="Latest Version" /></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=carloscamara.vscode-gherkin-powertools"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcarlos-camara%2Fvscode-gherkin-powertools%2Fbadges%2Fdownloads.json&style=flat-square" alt="Combined Downloads (VS Code Marketplace + Open VSX)" /></a>
   <a href="https://carlos-camara.github.io/vscode-gherkin-powertools/cli.html"><img src="https://img.shields.io/badge/CLI-%40carlos--camara%2Fgherkin--pt-CB3837?style=flat-square&logo=npm&logoColor=white" alt="Standalone CLI (@carlos-camara/gherkin-pt)" /></a>
   <br />
