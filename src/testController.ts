@@ -1800,6 +1800,19 @@ export class GherkinTestController {
      * recollection for those roots and re-resolves every selected item by exact ID.
      * Refuses vanished or unmapped targets rather than broadening execution scope.
      */
+    private resolveProjectRootUri(
+        projectRootCanonicalUri: string | undefined,
+        folder?: vscode.WorkspaceFolder
+    ): vscode.Uri | undefined {
+        if (!projectRootCanonicalUri) {
+            return undefined;
+        }
+        if (folder && ResourceIdentity.areEqual(folder.uri, projectRootCanonicalUri)) {
+            return folder.uri;
+        }
+        return vscode.Uri.parse(projectRootCanonicalUri);
+    }
+
     private async recollectStalePytestBddItems(
         items: readonly vscode.TestItem[],
         token?: vscode.CancellationToken
@@ -1813,7 +1826,11 @@ export class GherkinTestController {
             const rootCanon = canonicalizeResourceUri(meta.projectRootCanonicalUri);
             const needsRecollect = Boolean(meta.stale || this.stalePytestBddRoots.has(rootCanon));
             if (needsRecollect && !staleRootsToCollect.has(rootCanon)) {
-                staleRootsToCollect.set(rootCanon, vscode.Uri.parse(meta.projectRootCanonicalUri));
+                const itemFolder = item.uri ? vscode.workspace.getWorkspaceFolder(item.uri) : undefined;
+                const resolvedRootUri = this.resolveProjectRootUri(meta.projectRootCanonicalUri, itemFolder);
+                if (resolvedRootUri) {
+                    staleRootsToCollect.set(rootCanon, resolvedRootUri);
+                }
             }
         }
 
@@ -2016,9 +2033,7 @@ export class GherkinTestController {
                 typeof this.configService?.getEffectivePytestConfig === 'function'
                     ? this.configService.getEffectivePytestConfig(item.uri)
                     : undefined;
-            const projectRootUri = meta.projectRootCanonicalUri
-                ? vscode.Uri.parse(meta.projectRootCanonicalUri)
-                : undefined;
+            const projectRootUri = this.resolveProjectRootUri(meta.projectRootCanonicalUri, itemFolder);
             const cwd =
                 (projectRootUri?.scheme === 'file' ? projectRootUri.fsPath : undefined) ||
                 effectiveConfig?.resolvedRootDir ||
@@ -2913,9 +2928,10 @@ export class GherkinTestController {
                                 (debugItemMeta?.frameworkId === 'pytest-bdd'
                                     ? debugItemMeta.collectedNodeIds
                                     : undefined);
-                            const debugProjectRootUri = debugItemMeta?.projectRootCanonicalUri
-                                ? vscode.Uri.parse(debugItemMeta.projectRootCanonicalUri)
-                                : undefined;
+                            const debugProjectRootUri = this.resolveProjectRootUri(
+                                debugItemMeta?.projectRootCanonicalUri,
+                                folder
+                            );
                             const debugProjectRootCanonical =
                                 debugItemMeta?.projectRootCanonicalUri ?? batch.projectRootCanonicalUri;
                             // Pre-index executable leaves once for O(1) project-scoped nodeid lookup
@@ -3382,9 +3398,10 @@ export class GherkinTestController {
                                     ...dispMeta
                                 };
                             };
-                            const targetProjectRootUri = itemFwMeta?.projectRootCanonicalUri
-                                ? vscode.Uri.parse(itemFwMeta.projectRootCanonicalUri)
-                                : undefined;
+                            const targetProjectRootUri = this.resolveProjectRootUri(
+                                itemFwMeta?.projectRootCanonicalUri,
+                                folder
+                            );
 
                             const resolvedTargetNodeIds =
                                 exactPytestNodeIdsByItem.get(item) ??
