@@ -1917,4 +1917,200 @@ suite('pytest-bdd Execution Retention, Backpressure & Memory Recovery Test Suite
         assert.strictEqual(fs.existsSync(`${debugChannelPath}.seg1`), false, 'Debug rotated .seg1 must be cleaned up');
         assert.strictEqual(await cleanupChannelSegments(debugChannelPath), 0, 'Zero leftover debug segments');
     });
+
+    test('Ordinary pytest tests beyond maxOrdinaryTrackedIds (15, 16, 17, >5,000, setup error, skip, teardown, cancel) are counted once each', async function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localPytest, { context: 'pytestBddExecutionRetention.ordinaryOverflow', requirePytestBdd: true })) {
+            return;
+        }
+
+        const root = makeTempDir('gpt-ordinary-overflow-', tempDirs);
+        writeFixtureFile(root, 'pytest.ini', '[pytest]\n');
+
+        // 17 ordinary tests covering pass (3 phases), setup error (2 phases), skip (2 phases), and teardown error (3 phases)
+        const testPy = writeFixtureFile(
+            root,
+            'tests/test_ordinary_counts.py',
+            [
+                'import pytest',
+                '',
+                '@pytest.fixture',
+                'def broken_setup():',
+                '    raise RuntimeError("setup boom")',
+                '',
+                '@pytest.fixture',
+                'def broken_teardown():',
+                '    yield',
+                '    raise RuntimeError("teardown boom")',
+                '',
+                '@pytest.mark.parametrize("idx", list(range(14)))',
+                'def test_plain_pass(idx):',
+                '    assert idx >= 0',
+                '',
+                'def test_plain_setup_error(broken_setup):',
+                '    assert True',
+                '',
+                '@pytest.mark.skip(reason="intentional skip")',
+                'def test_plain_skipped():',
+                '    assert True',
+                '',
+                'def test_plain_teardown_error(broken_teardown):',
+                '    assert True',
+                ''
+            ].join('\n')
+        );
+
+        const assetsDir = path.join(REPO_ROOT, 'assets');
+        const pyPath = process.env.PYTHONPATH
+            ? `${assetsDir}${path.delimiter}${process.env.PYTHONPATH}`
+            : assetsDir;
+
+        // 1. Real pytest runs for 15, 16, and 17 ordinary cases with maxOrdinaryTrackedIds=16
+        const filterCases: Array<{ label: string; extraArgs: string[]; expectedCount: number; expectedExit: number }> = [
+            { label: '15-cases', extraArgs: ['-k', 'test_plain_pass or test_plain_skipped'], expectedCount: 15, expectedExit: 0 },
+            { label: '16-cases', extraArgs: ['-k', 'test_plain_pass or test_plain_skipped or test_plain_setup_error'], expectedCount: 16, expectedExit: 1 },
+            { label: '17-cases', extraArgs: [], expectedCount: 17, expectedExit: 1 }
+        ];
+
+        for (const fc of filterCases) {
+            const evFile = path.join(root, `events-${fc.label}.ndjson`);
+            const runRes: cp.SpawnSyncReturns<string> = cp.spawnSync(
+                localPytest.pythonExe!,
+                ['-m', 'pytest', '-q', '-p', 'vscode_pytest_bdd_reporter', ...fc.extraArgs, testPy],
+                {
+                    cwd: root,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: evFile
+                    }
+                }
+            );
+            assert.strictEqual(runRes.status, fc.expectedExit, `${fc.label}: unexpected exit ${runRes.status}\n${runRes.stdout}\n${runRes.stderr}`);
+
+            const norm = new PytestBddEventNormalizer({
+                runId: `ord-${fc.label}`,
+                expectedCaseCount: 0,
+                maxOrdinaryTrackedIds: 16
+            });
+            norm.feedChunk(fs.readFileSync(evFile, 'utf8'));
+            const metrics = norm.getRetentionMetrics();
+            const { summary } = norm.finalizeSession({ exitCode: runRes.status });
+
+            assert.ok(metrics.ordinaryTrackedIds <= 16, `${fc.label}: ordinaryTrackedIds must remain <= 16`);
+            assert.strictEqual(
+                summary.ordinaryItemCount,
+                fc.expectedCount,
+                `${fc.label}: ordinaryItemCount must equal exact ${fc.expectedCount} distinct tests, not phase count`
+            );
+            assert.strictEqual(summary.ordinaryCollectedCount, fc.expectedCount);
+            assert.strictEqual(summary.ordinaryItemCountPartial, false);
+            assert.strictEqual(summary.bddCaseCount, 0);
+            norm.dispose();
+        }
+
+        // 2. Real pytest with -x (stops early after setup error): collected (17) != executed (15)!
+        {
+            const evFile = path.join(root, 'events-stop-early.ndjson');
+            const runRes: cp.SpawnSyncReturns<string> = cp.spawnSync(
+                localPytest.pythonExe!,
+                ['-m', 'pytest', '-q', '-x', '-p', 'vscode_pytest_bdd_reporter', testPy],
+                {
+                    cwd: root,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: evFile
+                    }
+                }
+            );
+            assert.strictEqual(runRes.status, 1);
+            // 14 passing + 1 setup error = 15 executed out of 17 collected (stopped before skipped & teardown_error)
+            const norm = new PytestBddEventNormalizer({
+                runId: 'ord-stop-early',
+                expectedCaseCount: 0
+            });
+            norm.feedChunk(fs.readFileSync(evFile, 'utf8'));
+            const { summary } = norm.finalizeSession({ exitCode: runRes.status });
+            assert.strictEqual(summary.ordinaryItemCount, 15, 'Executed ordinary count must reflect 15 executed tests, not 17 collected');
+            assert.strictEqual(summary.ordinaryCollectedCount, 17, 'Collected ordinary count must remain distinct from executed count');
+            assert.strictEqual(summary.ordinaryItemCountPartial, false);
+            norm.dispose();
+        }
+
+        // 3. Default budget (>5,000 ordinary tests with 3 phases each, setup error, skip, teardown error) stays bounded at 5,000 IDs
+        {
+            const totalOrdinary = 5050;
+            const norm = new PytestBddEventNormalizer({
+                runId: 'ord-5050-default',
+                expectedCaseCount: 0
+            });
+            let seq = 1;
+            norm.processEnvelope(makeEnvelope(seq++, 'session_start', {}));
+            for (let i = 0; i < totalOrdinary; i++) {
+                const nid = `tests/test_scale_ord.py::test_ord_${i}`;
+                if (i === 5010) {
+                    // setup error -> setup + teardown
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'failed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: true }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                } else if (i === 5020) {
+                    // skip -> setup + teardown
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'skipped', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: true }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                } else if (i === 5030) {
+                    // teardown error -> setup + call + teardown
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: true }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'call', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'failed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                } else {
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: true }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'call', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                    norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', isBdd: false, isOrdinary: true, isFirstOrdinaryReport: false }));
+                }
+            }
+            norm.processEnvelope(makeEnvelope(seq++, 'session_finish', {
+                exitStatus: 1,
+                bddItemCount: 0,
+                ordinaryItemCount: totalOrdinary,
+                ordinaryCollectedCount: totalOrdinary,
+                ordinaryExecutedCount: totalOrdinary
+            }));
+            const metrics = norm.getRetentionMetrics();
+            const { summary } = norm.finalizeSession({ exitCode: 1 });
+            assert.strictEqual(metrics.ordinaryTrackedIds, 5000, 'Default ordinary ID set must remain bounded at 5,000');
+            assert.strictEqual(metrics.ordinaryItemCount, totalOrdinary, 'Live metric must count each overflow ordinary test once');
+            assert.strictEqual(summary.ordinaryItemCount, totalOrdinary, 'Final summary must report exact 5,050 ordinary tests');
+            assert.strictEqual(summary.ordinaryCollectedCount, totalOrdinary);
+            assert.strictEqual(summary.ordinaryItemCountPartial, false);
+            norm.dispose();
+        }
+
+        // 4. Cancellation / missing session_finish after overflow reports executed count (18) and flags partial
+        {
+            const norm = new PytestBddEventNormalizer({
+                runId: 'ord-cancel-partial',
+                expectedCaseCount: 0,
+                maxOrdinaryTrackedIds: 16
+            });
+            let seq = 1;
+            norm.processEnvelope(makeEnvelope(seq++, 'session_start', {}));
+            for (let i = 0; i < 18; i++) {
+                const nid = `tests/test_cancel_ord.py::test_c_${i}`;
+                norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', isBdd: false, isOrdinary: true }));
+                norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'call', outcome: 'passed', isBdd: false, isOrdinary: true }));
+                norm.processEnvelope(makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', isBdd: false, isOrdinary: true }));
+            }
+            const { summary } = norm.finalizeSession({ exitCode: null, wasCancelled: true });
+            assert.strictEqual(summary.sessionFinishedSeen, false);
+            assert.strictEqual(summary.ordinaryItemCount, 18, 'Cancelled run with overflow must count 18 distinct executed ordinary tests');
+            assert.strictEqual(summary.ordinaryItemCountPartial, true, 'Missing session_finish after overflow must flag ordinaryItemCountPartial=true');
+            norm.dispose();
+        }
+    });
 });

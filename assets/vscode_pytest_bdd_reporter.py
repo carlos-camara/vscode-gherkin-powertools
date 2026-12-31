@@ -320,6 +320,8 @@ class _GherkinPowerToolsPytestReporter:
         self._session_finished: bool = False
         self._bdd_nodeids: set = set()
         self._ordinary_nodeids: set = set()
+        self._ordinary_unexecuted: set = set()
+        self._ordinary_executed_count: int = 0
         self._collection_error_count: int = 0
         self._scenario_starts: Dict[str, float] = {}
         self._step_counters: Dict[str, int] = {}
@@ -616,6 +618,7 @@ class _GherkinPowerToolsPytestReporter:
                 self._bdd_nodeids.add(nodeid)
             else:
                 self._ordinary_nodeids.add(nodeid)
+                self._ordinary_unexecuted.add(nodeid)
 
     def pytest_deselected(self, items: List[Any]) -> None:
         bdd_sample: List[str] = []
@@ -884,6 +887,14 @@ class _GherkinPowerToolsPytestReporter:
 
         is_bdd = nodeid in self._bdd_nodeids
         is_ordinary = (nodeid in self._ordinary_nodeids) and not is_bdd
+        is_first_ordinary_report: Optional[bool] = None
+        if is_ordinary:
+            if nodeid in self._ordinary_unexecuted:
+                self._ordinary_unexecuted.remove(nodeid)
+                self._ordinary_executed_count += 1
+                is_first_ordinary_report = True
+            else:
+                is_first_ordinary_report = False
         duration_sec = _sanitize_duration(getattr(report, "duration", None))
 
         has_wasxfail = hasattr(report, "wasxfail")
@@ -910,6 +921,8 @@ class _GherkinPowerToolsPytestReporter:
             "isBdd": is_bdd,
             "isOrdinary": is_ordinary,
         }
+        if is_first_ordinary_report is not None:
+            data["isFirstOrdinaryReport"] = is_first_ordinary_report
         if has_wasxfail:
             data["wasxfail"] = wasxfail_val if wasxfail_val is not None else ""
         if strict_xpass:
@@ -937,6 +950,8 @@ class _GherkinPowerToolsPytestReporter:
                 "exitStatus": exit_code,
                 "bddItemCount": len(self._bdd_nodeids),
                 "ordinaryItemCount": len(self._ordinary_nodeids),
+                "ordinaryCollectedCount": len(self._ordinary_nodeids),
+                "ordinaryExecutedCount": self._ordinary_executed_count,
                 "collectionErrorCount": self._collection_error_count,
                 "emittedEventCount": self._seq,
             },
@@ -951,6 +966,8 @@ class _GherkinPowerToolsPytestReporter:
                     "exitStatus": 2 if self._collection_error_count > 0 else 1,
                     "bddItemCount": len(self._bdd_nodeids),
                     "ordinaryItemCount": len(self._ordinary_nodeids),
+                    "ordinaryCollectedCount": len(self._ordinary_nodeids),
+                    "ordinaryExecutedCount": self._ordinary_executed_count,
                     "collectionErrorCount": self._collection_error_count,
                     "emittedEventCount": self._seq,
                     "uncleanShutdown": True,
