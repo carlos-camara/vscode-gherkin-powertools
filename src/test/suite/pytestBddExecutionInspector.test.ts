@@ -1,12 +1,19 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ConfigurationService } from '../../configuration';
-import { buildExecutionFingerprint, computeExecutionCounts, computeFailureClusters } from '../../executionInspector/models';
+import {
+    buildExecutionFingerprint,
+    buildSanitizedExecutionReport,
+    computeExecutionCounts,
+    computeFailureClusters,
+    extractErrorHeadline
+} from '../../executionInspector/models';
 import { createPytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
-import { PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
+import { PYTEST_EVENTS_CHANNEL_ENV, PytestBddEventNormalizer } from '../../executionInspector/pytestBddReporter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
 import { ExecutionInspectorController } from '../../executionInspector/webview/controller';
@@ -784,6 +791,339 @@ suite('pytest-bdd Execution Inspector Integration', () => {
             controller.dispose();
             symbolCache.dispose();
             store.dispose();
+        }
+    });
+
+    test('surfaces meaningful assertion summaries instead of diff pointer guides across fixture failure, --tb=short, cards, clusters, and export', async function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddExecutionInspector.failureSummaries', requirePytestBdd: true })) {
+            return;
+        }
+
+        const assetsDir = path.join(REPO_ROOT, 'assets');
+        const pyPath = process.env.PYTHONPATH
+            ? `${assetsDir}${path.delimiter}${process.env.PYTHONPATH}`
+            : assetsDir;
+        const diffGuideOnlyRe = /^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$/;
+
+        // 1. Official fixture test_deliberate_assertion_failure must surface the real assertion cause, not "?       ^"
+        {
+            const fixtureDir = path.join(REPO_ROOT, 'src', 'test', 'fixtures', 'python-bdd', 'pytest_bdd_project');
+            const outDir = makeTempDir('gherkin-pytest-delib-fail-');
+            const evFile = path.join(outDir, 'events-delib.ndjson');
+            const runRes: cp.SpawnSyncReturns<string> = cp.spawnSync(
+                localProbe.pythonExe!,
+                ['-m', 'pytest', '-q', '-p', 'vscode_pytest_bdd_reporter', '-k', 'test_deliberate_assertion_failure', fixtureDir],
+                {
+                    cwd: fixtureDir,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: evFile
+                    }
+                }
+            );
+            assert.strictEqual(runRes.status, 1, `Expected deliberate failure exit 1, got ${runRes.status}\n${runRes.stdout}\n${runRes.stderr}`);
+
+            const runId = 'delib-fail-run';
+            const store = new ExecutionResultStore();
+            disposables.push(store);
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: 'Deliberate failure fixture run',
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: vscode.Uri.file(fixtureDir).toString(),
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                totalSelected: 1,
+                timestamp: Date.now()
+            });
+
+            const normalizer = new PytestBddEventNormalizer({ runId, expectedCaseCount: 1 });
+            const rawNdjson = fs.readFileSync(evFile, 'utf8');
+            const events = [
+                ...normalizer.feedChunk(rawNdjson),
+                ...normalizer.finalizeSession({ exitCode: runRes.status }).events
+            ];
+            for (const ev of events) {
+                store.applyEvent(ev);
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: Date.now() });
+            store.selectRun(runId);
+
+            const scenarioFinished = events.find(e => e.type === 'scenario_finished');
+            assert.ok(scenarioFinished && scenarioFinished.type === 'scenario_finished' && scenarioFinished.error, 'scenario_finished must carry an error');
+            assert.strictEqual(
+                diffGuideOnlyRe.test(scenarioFinished.error.message.trim()),
+                false,
+                `scenario_finished error message must not be a visual diff pointer, got: ${JSON.stringify(scenarioFinished.error.message)}`
+            );
+            assert.ok(
+                scenarioFinished.error.message.includes("Expected 'carol:999:0::root' but got 'carol:5:0::root'"),
+                `Expected readable assertion cause in scenario_finished.error.message, got: ${scenarioFinished.error.message}`
+            );
+            assert.ok(
+                scenarioFinished.error.stackTrace &&
+                    scenarioFinished.error.stackTrace.includes('carol:999:0::root') &&
+                    scenarioFinished.error.stackTrace.includes('carol:5:0::root'),
+                'Detailed traceback with assertion diff must be preserved'
+            );
+
+            // Must not duplicate step failure and call phase failure
+            const snap = buildInspectorSnapshot(store);
+            assert.ok(snap.selectedRun);
+            assert.strictEqual(snap.selectedRun.counts.failedTotal, 1);
+            assert.strictEqual(snap.selectedRun.failureClusters.length, 1);
+            assert.strictEqual(snap.selectedRun.failureClusters[0].count, 1);
+            const sc = snap.selectedRun.scenarios[0];
+            assert.strictEqual(sc.steps.filter(s => s.status === 'failed' || s.status === 'errored').length, 1, 'Exactly one failing step must be recorded');
+            assert.strictEqual(sc.steps.some(s => s.isHook), false, 'Call phase step failure must not emit a duplicate hook step');
+
+            const exported = buildSanitizedExecutionReport(store.getRun(runId)!);
+            assert.ok(
+                exported.scenarios[0].failureMessage &&
+                    exported.scenarios[0].failureMessage.includes("Expected 'carol:999:0::root'"),
+                `Exported failureMessage must carry the assertion cause, got: ${exported.scenarios[0].failureMessage}`
+            );
+        }
+
+        // 2. Two distinct string diffs sharing the exact same diff pointer ("?       ^"), simple assert, fixture error with secret, across default and --tb=short
+        const root = makeTempDir('gherkin-pytest-failure-modes-');
+        writeFile(root, 'pytest.ini', '[pytest]\n');
+        const featPath = writeFile(
+            root,
+            'features/summaries.feature',
+            [
+                'Feature: Failure Summaries',
+                '  Scenario: Order diff',
+                '    Given order string assertion fails',
+                '  Scenario: Invoice diff',
+                '    Given invoice string assertion fails',
+                '  Scenario: Simple numeric assert',
+                '    Given numeric assertion fails',
+                '  Scenario: Fixture setup exception',
+                '    Given failing setup fixture is used'
+            ].join('\n')
+        );
+        writeFile(
+            root,
+            'tests/test_summaries.py',
+            [
+                'import pytest',
+                'from pytest_bdd import given, scenarios',
+                '',
+                `scenarios(r"${featPath}")`,
+                '',
+                '@pytest.fixture',
+                'def failing_dep():',
+                '    raise RuntimeError("dependency auth failed: Bearer topsecretvalue99999")',
+                '',
+                '@given("order string assertion fails")',
+                'def step_order_diff():',
+                '    assert "order_1_tail" == "order_2_tail"',
+                '',
+                '@given("invoice string assertion fails")',
+                'def step_invoice_diff():',
+                '    assert "invoi_1_tail" == "invoi_2_tail"',
+                '',
+                '@given("numeric assertion fails")',
+                'def step_numeric_assert():',
+                '    count = 1',
+                '    assert count == 2',
+                '',
+                '@given("failing setup fixture is used")',
+                'def step_fixture_fail(failing_dep):',
+                '    assert failing_dep is not None',
+                ''
+            ].join('\n')
+        );
+
+        for (const tbMode of ['auto', 'short'] as const) {
+            const evFile = path.join(root, `events-${tbMode}.ndjson`);
+            const runRes: cp.SpawnSyncReturns<string> = cp.spawnSync(
+                localProbe.pythonExe!,
+                ['-m', 'pytest', '-q', `--tb=${tbMode}`, '-p', 'vscode_pytest_bdd_reporter', root],
+                {
+                    cwd: root,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: evFile
+                    }
+                }
+            );
+            assert.strictEqual(runRes.status, 1, `tb=${tbMode}: expected exit 1, got ${runRes.status}\n${runRes.stdout}\n${runRes.stderr}`);
+
+            const runId = `summary-modes-${tbMode}`;
+            const store = new ExecutionResultStore();
+            disposables.push(store);
+            store.applyEvent({
+                type: 'run_started',
+                runId,
+                name: `Summary modes (${tbMode})`,
+                framework: 'pytest-bdd',
+                mode: 'run',
+                workspaceId: vscode.Uri.file(root).toString(),
+                capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                totalSelected: 4,
+                timestamp: Date.now()
+            });
+
+            const normalizer = new PytestBddEventNormalizer({
+                runId,
+                expectedCaseCount: 4,
+                resolveNodeId: nid => {
+                    const scenarioNameMap: Record<string, string> = {
+                        test_order_diff: 'Order diff',
+                        test_invoice_diff: 'Invoice diff',
+                        test_simple_numeric_assert: 'Simple numeric assert',
+                        test_fixture_setup_exception: 'Fixture setup exception'
+                    };
+                    const fnName = nid.split('::').pop() || nid;
+                    return {
+                        id: nid,
+                        featureId: vscode.Uri.file(featPath).toString(),
+                        featureName: 'Failure Summaries',
+                        featureUri: vscode.Uri.file(featPath).toString(),
+                        scenarioId: nid,
+                        scenarioName: scenarioNameMap[fnName] || fnName,
+                        isOutlineExample: false
+                    };
+                }
+            });
+            const rawNdjson = fs.readFileSync(evFile, 'utf8');
+            const events = [
+                ...normalizer.feedChunk(rawNdjson),
+                ...normalizer.finalizeSession({ exitCode: runRes.status }).events
+            ];
+            for (const ev of events) {
+                store.applyEvent(ev);
+            }
+            store.applyEvent({ type: 'run_finished', runId, timestamp: Date.now() });
+            store.selectRun(runId);
+
+            const rawRun = store.getRun(runId)!;
+            const snap = buildInspectorSnapshot(store);
+            assert.ok(snap.selectedRun);
+            const runView = snap.selectedRun;
+            assert.strictEqual(runView.counts.failedTotal, 4, `tb=${tbMode}: expected 4 failed/errored scenarios`);
+
+            const byName = new Map(runView.scenarios.map(s => [s.scenarioName, s]));
+            const orderSc = byName.get('Order diff')!;
+            const invoiceSc = byName.get('Invoice diff')!;
+            const numericSc = byName.get('Simple numeric assert')!;
+            const fixtureSc = byName.get('Fixture setup exception')!;
+            assert.ok(orderSc && invoiceSc && numericSc && fixtureSc, `tb=${tbMode}: all 4 scenarios must be present`);
+
+            for (const sc of [orderSc, invoiceSc, numericSc, fixtureSc]) {
+                assert.ok(sc.error && sc.error.message, `tb=${tbMode}: ${sc.scenarioName} must have an error message`);
+                assert.strictEqual(
+                    diffGuideOnlyRe.test(sc.error.message.trim()),
+                    false,
+                    `tb=${tbMode}: ${sc.scenarioName} card message must not be a diff pointer, got: ${sc.error.message}`
+                );
+                const headline = extractErrorHeadline(sc.error);
+                assert.strictEqual(
+                    diffGuideOnlyRe.test(headline.trim()),
+                    false,
+                    `tb=${tbMode}: ${sc.scenarioName} headline must not be a diff pointer, got: ${headline}`
+                );
+            }
+
+            assert.ok(orderSc.error!.message.includes('order_1_tail'), `tb=${tbMode}: order diff summary must show order assertion, got: ${orderSc.error!.message}`);
+            assert.ok(invoiceSc.error!.message.includes('invoi_1_tail'), `tb=${tbMode}: invoice diff summary must show invoice assertion, got: ${invoiceSc.error!.message}`);
+            assert.ok(numericSc.error!.message.includes('assert 1 == 2'), `tb=${tbMode}: simple assert summary must show 'assert 1 == 2', got: ${numericSc.error!.message}`);
+            assert.ok(fixtureSc.error!.message.includes('dependency auth failed'), `tb=${tbMode}: fixture error must show cause, got: ${fixtureSc.error!.message}`);
+            assert.strictEqual(fixtureSc.error!.message.includes('topsecretvalue99999'), false, `tb=${tbMode}: fixture error summary must redact Bearer token before sending`);
+            assert.strictEqual((fixtureSc.error!.stackTrace || '').includes('topsecretvalue99999'), false, `tb=${tbMode}: fixture traceback must redact Bearer token`);
+
+            // Two distinct string diffs with identical "?       ^" guide must produce distinct clusters
+            const clusters = computeFailureClusters(rawRun);
+            assert.strictEqual(clusters.length, 4, `tb=${tbMode}: all 4 distinct failures must stay in 4 distinct clusters, got ${clusters.map(c => c.signature).join(' | ')}`);
+            const orderCluster = clusters.find(c => c.scenarioIds.includes(orderSc.id))!;
+            const invoiceCluster = clusters.find(c => c.scenarioIds.includes(invoiceSc.id))!;
+            assert.ok(orderCluster && invoiceCluster);
+            assert.notStrictEqual(orderCluster.id, invoiceCluster.id, `tb=${tbMode}: distinct string diffs with identical diff pointer must not merge`);
+            assert.ok(orderCluster.signature.includes('order_1_tail'), `tb=${tbMode}: order cluster signature must match first readable cause`);
+            assert.ok(invoiceCluster.signature.includes('invoi_1_tail'), `tb=${tbMode}: invoice cluster signature must match first readable cause`);
+
+            // Export must match readable causes and never leak raw diff pointers or secrets
+            const report = buildSanitizedExecutionReport(rawRun);
+            assert.strictEqual(report.failureClusters.length, 4);
+            for (const row of report.scenarios) {
+                assert.ok(row.failureMessage && !diffGuideOnlyRe.test(row.failureMessage.trim()), `tb=${tbMode}: exported failureMessage must be meaningful, got: ${row.failureMessage}`);
+                assert.strictEqual(row.failureMessage.includes('topsecretvalue99999'), false);
+            }
+            const orderRow = report.scenarios.find(r => r.scenarioName === 'Order diff')!;
+            const invoiceRow = report.scenarios.find(r => r.scenarioName === 'Invoice diff')!;
+            assert.ok(orderRow.failureMessage!.includes('order_1_tail'));
+            assert.ok(invoiceRow.failureMessage!.includes('invoi_1_tail'));
+        }
+
+        // 3. Normalizer fallback: legacy/degraded phase_report whose message is "?       ^" recovers readable cause from traceback or failing step
+        {
+            const runId = 'legacy-diff-pointer-fallback';
+            const normalizer = new PytestBddEventNormalizer({ runId, expectedCaseCount: 2 });
+            let seq = 1;
+            const feed = (event: string, data: Record<string, unknown>) =>
+                normalizer.processEnvelope({ schemaVersion: 1, seq: seq++, ts: 1000 + seq, event, data } as any);
+
+            // Case A: step failure + degraded phase_report message "?       ^"
+            const evsA = [
+                ...feed('bdd_scenario_start', { nodeid: 'tests/t.py::test_a', scenarioName: 'A' }),
+                ...feed('bdd_step_end', {
+                    nodeid: 'tests/t.py::test_a',
+                    stepIndex: 0,
+                    keyword: 'Then',
+                    stepText: 'balance matches',
+                    status: 'failed',
+                    error: {
+                        exceptionType: 'AssertionError',
+                        message: "Expected 'a1' but got 'a2'\nassert 'a2' == 'a1'\n  - a1\n  ?  ^\n  + a2\n  ?  ^"
+                    }
+                }),
+                ...feed('phase_report', {
+                    nodeid: 'tests/t.py::test_a',
+                    when: 'call',
+                    outcome: 'failed',
+                    isBdd: true,
+                    error: {
+                        message: '?       ^',
+                        traceback: "E       AssertionError: Expected 'a1' but got 'a2'\nE       assert 'a2' == 'a1'\nE         - a1\nE         ?       ^\nE         + a2\nE         ?       ^"
+                    }
+                }),
+                ...feed('phase_report', { nodeid: 'tests/t.py::test_a', when: 'teardown', outcome: 'passed', isBdd: true })
+            ];
+            const finA = evsA.find(e => e.type === 'scenario_finished');
+            assert.ok(finA && finA.type === 'scenario_finished' && finA.error);
+            assert.strictEqual(diffGuideOnlyRe.test(finA.error.message.trim()), false);
+            assert.ok(finA.error.message.includes("Expected 'a1' but got 'a2'"));
+
+            // Case B: phase_report only (no bdd_step_end) with degraded message "?       ^" recovers from traceback E-lines
+            const evsB = [
+                ...feed('phase_report', {
+                    nodeid: 'tests/t.py::test_b',
+                    when: 'call',
+                    outcome: 'failed',
+                    isBdd: true,
+                    error: {
+                        message: '?       ^',
+                        traceback: "tests/t.py:12: in test_b\n    assert 'b1' == 'b2'\nE       AssertionError: assert 'b1' == 'b2'\nE         - b2\nE         ?       ^\nE         + b1\nE         ?       ^"
+                    }
+                }),
+                ...feed('phase_report', { nodeid: 'tests/t.py::test_b', when: 'teardown', outcome: 'passed', isBdd: true })
+            ];
+            const finB = evsB.find(e => e.type === 'scenario_finished');
+            assert.ok(finB && finB.type === 'scenario_finished' && finB.error);
+            assert.strictEqual(diffGuideOnlyRe.test(finB.error.message.trim()), false);
+            assert.ok(finB.error.message.includes("assert 'b1' == 'b2'"));
         }
     });
 });

@@ -408,15 +408,101 @@ export class PytestBddEventStreamParser {
     }
 }
 
+const VISUAL_DIFF_GUIDE_LINE_RE = /^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$/;
+const PYTEST_E_LINE_RE = /^E(?:\s+(.*))?$/;
+
+function isVisualDiffGuideLine(line: string): boolean {
+    const trimmed = line.trim();
+    return !trimmed || VISUAL_DIFF_GUIDE_LINE_RE.test(trimmed);
+}
+
+function isVisualDiffGuideOnlyText(text: string | undefined): boolean {
+    if (!text) {
+        return true;
+    }
+    const lines = stripAnsi(text).split(/\r?\n/);
+    return lines.every(l => isVisualDiffGuideLine(l));
+}
+
+function pickFirstUsefulSummaryLine(text: string | undefined): string | undefined {
+    if (!text) {
+        return undefined;
+    }
+    for (const raw of stripAnsi(text).split(/\r?\n/)) {
+        const trimmed = raw.trim();
+        if (!isVisualDiffGuideLine(trimmed)) {
+            return trimmed;
+        }
+    }
+    return undefined;
+}
+
+function extractUsefulSummaryFromTraceback(traceback: string | undefined): string | undefined {
+    if (!traceback) {
+        return undefined;
+    }
+    const lines = stripAnsi(traceback).split(/\r?\n/);
+    const eBlocks: string[][] = [];
+    let currentBlock: string[] = [];
+    for (const raw of lines) {
+        const trimmed = raw.trim();
+        const match = PYTEST_E_LINE_RE.exec(trimmed);
+        if (match) {
+            const content = (match[1] ?? '').trim();
+            if (content) {
+                currentBlock.push(content);
+            }
+        } else if (currentBlock.length > 0) {
+            eBlocks.push(currentBlock);
+            currentBlock = [];
+        }
+    }
+    if (currentBlock.length > 0) {
+        eBlocks.push(currentBlock);
+    }
+    for (let i = eBlocks.length - 1; i >= 0; i--) {
+        for (const candidate of eBlocks[i]) {
+            if (!isVisualDiffGuideLine(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines[i].trim();
+        if (!isVisualDiffGuideLine(trimmed) && !/^File\s+"/.test(trimmed) && !/^Traceback\b/i.test(trimmed)) {
+            return trimmed;
+        }
+    }
+    return undefined;
+}
+
+function inferExceptionTypeFromSummary(summary: string): string | undefined {
+    const colonIdx = summary.indexOf(':');
+    if (colonIdx > 0) {
+        const head = summary.slice(0, colonIdx).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(head)) {
+            return head;
+        }
+    }
+    if (/^assert\s+/.test(summary)) {
+        return 'AssertionError';
+    }
+    return undefined;
+}
+
 function sanitizeIncomingError(raw: unknown): ExecutionError | undefined {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         return undefined;
     }
     const obj = raw as Record<string, unknown>;
     const rawMessage = typeof obj.message === 'string' ? obj.message : '';
-    const exceptionType = typeof obj.exceptionType === 'string' ? obj.exceptionType : undefined;
+    const rawExceptionType = typeof obj.exceptionType === 'string' ? obj.exceptionType : undefined;
     const rawTraceback = typeof obj.traceback === 'string' ? obj.traceback : undefined;
-    const message = redactSensitiveFailureText(rawMessage || exceptionType || 'pytest failure');
+    const selectedRawMessage = !isVisualDiffGuideOnlyText(rawMessage)
+        ? rawMessage
+        : (extractUsefulSummaryFromTraceback(rawTraceback) ?? rawExceptionType ?? 'pytest failure');
+    const message = redactSensitiveFailureText(selectedRawMessage || rawExceptionType || 'pytest failure');
+    const exceptionType = rawExceptionType || inferExceptionTypeFromSummary(message);
     const traceback = rawTraceback ? redactSensitiveFailureText(rawTraceback) : undefined;
     const frames = Array.isArray(obj.frames)
         ? obj.frames
@@ -553,6 +639,7 @@ interface NodeCaseTracker {
     reports: PytestPhaseReport[];
     hasBddHookActivity: boolean;
     hadStepFailure: boolean;
+    lastStepFailureError?: ExecutionError;
     stepEventsEmitted: number;
     stepBackpressureWarned: boolean;
 }
@@ -1122,6 +1209,9 @@ export class PytestBddEventNormalizer {
                       ...(implLocation && !rawErr.location ? { location: implLocation } : {})
                   }
                 : undefined;
+            if (isFailingStep && err) {
+                tracker.lastStepFailureError = err;
+            }
 
             out.push({
                 type: 'step_finished',
@@ -1548,9 +1638,38 @@ export class PytestBddEventNormalizer {
             failureOrigin = tracker.hadStepFailure ? 'step' : 'scenario_body';
         }
 
-        const annotatedError: ExecutionError | undefined = outcome.error
+        const baseError = outcome.error;
+        const stepFailureError =
+            failurePhase === 'call' && tracker.hadStepFailure ? tracker.lastStepFailureError : undefined;
+        let resolvedError: ExecutionError | undefined = baseError;
+        if (
+            stepFailureError &&
+            (!baseError || isVisualDiffGuideOnlyText(baseError.message) || baseError.message === 'pytest failure')
+        ) {
+            const stepSummary = pickFirstUsefulSummaryLine(stepFailureError.message);
+            if (stepSummary) {
+                const effType = baseError?.exceptionType ?? stepFailureError.exceptionType;
+                const formattedMsg =
+                    effType && !stepSummary.startsWith(effType)
+                        ? `${effType}: ${stepSummary}`
+                        : stepSummary;
+                resolvedError = {
+                    ...(baseError ?? stepFailureError),
+                    message: formattedMsg,
+                    ...(effType ? { exceptionType: effType } : {}),
+                    ...(baseError?.stackTrace ?? stepFailureError.stackTrace
+                        ? { stackTrace: baseError?.stackTrace ?? stepFailureError.stackTrace }
+                        : {}),
+                    ...(baseError?.location ?? stepFailureError.location
+                        ? { location: baseError?.location ?? stepFailureError.location }
+                        : {})
+                };
+            }
+        }
+
+        const annotatedError: ExecutionError | undefined = resolvedError
             ? {
-                  ...outcome.error,
+                  ...resolvedError,
                   ...(failurePhase ? { phase: failurePhase } : {}),
                   ...(failureOrigin ? { failureOrigin } : {})
               }
@@ -1559,6 +1678,7 @@ export class PytestBddEventNormalizer {
         // Compact finalized tracker immediately so completed scenarios in large runs
         // do not retain duplicate phase reports, resolved descriptors, or tag arrays.
         tracker.reports.length = 0;
+        tracker.lastStepFailureError = undefined;
         tracker.resolved = undefined;
         tracker.tags = undefined;
         tracker.featurePath = undefined;

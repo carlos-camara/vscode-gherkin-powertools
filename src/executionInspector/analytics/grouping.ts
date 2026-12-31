@@ -61,11 +61,19 @@ export function cleanErrorMessageForDisplay(rawMessage: string): string {
     return joined || cleaned;
 }
 
+const VISUAL_DIFF_GUIDE_RE = /^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$/;
+const PYTEST_E_LINE_RE = /^E(?:\s+(.*))?$/;
+
+function isVisualDiffGuideLine(line: string): boolean {
+    const trimmed = line.trim();
+    return !trimmed || VISUAL_DIFF_GUIDE_RE.test(trimmed);
+}
+
 /**
  * Extracts the concise, real error headline from an ExecutionError, skipping
  * runner boilerplate prefixes (`USING RUNNER: ...`, `Step: ...`, Python
- * `Traceback (most recent call last):`, and `File "..."` stack frames) so
- * summaries and clusters show the actual exception.
+ * `Traceback (most recent call last):`, visual diff pointer guides, and
+ * `File "..."` stack frames) so summaries and clusters show the actual exception.
  */
 export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'Execution failed'): string {
     if (!err) {
@@ -81,7 +89,8 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             .split(/\r?\n/)
             .map(l => l.trim())
             .filter(Boolean)
-            .filter(l => !/^Step:\s*/i.test(l) && !/^USING RUNNER:\s*/i.test(l));
+            .filter(l => !/^Step:\s*/i.test(l) && !/^USING RUNNER:\s*/i.test(l))
+            .filter(l => !isVisualDiffGuideLine(l));
         if (lines.length === 0) {
             return undefined;
         }
@@ -113,12 +122,12 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             const tailStart = lastFrameIdx >= 0 ? lastFrameIdx + 1 : 0;
             for (let i = tailStart; i < lines.length; i++) {
                 const line = lines[i];
-                if (/^Traceback \(most recent call last\):/i.test(line) || /^File\s+"/.test(line) || /^[~^]+$/.test(line)) {
+                if (/^Traceback \(most recent call last\):/i.test(line) || /^File\s+"/.test(line) || isVisualDiffGuideLine(line)) {
                     continue;
                 }
                 if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\b\s*(?::|$)|ASSERT FAILED:)/i.test(line)) {
                     const bareHeader = /^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning|Exit)\s*:\s*$/i.test(line);
-                    if (bareHeader && i + 1 < lines.length && !/^[~^]+$/.test(lines[i + 1])) {
+                    if (bareHeader && i + 1 < lines.length && !isVisualDiffGuideLine(lines[i + 1])) {
                         return shortenPathsInErrorLine(`${line} ${lines[i + 1]}`);
                     }
                     return shortenPathsInErrorLine(line);
@@ -126,9 +135,33 @@ export function extractErrorHeadline(err?: ExecutionError, fallback: string = 'E
             }
             for (let i = lines.length - 1; i >= 0; i--) {
                 const line = lines[i];
-                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !/^[~^]+$/.test(line)) {
+                if (!/^Traceback \(most recent call last\):/i.test(line) && !/^File\s+"/.test(line) && !isVisualDiffGuideLine(line)) {
                     return shortenPathsInErrorLine(line);
                 }
+            }
+        }
+        // Pytest traceback blocks use "E   ..." prefixes; pick the first useful line of the last E-block
+        const eBlocks: string[][] = [];
+        let currentEBlock: string[] = [];
+        for (const line of lines) {
+            const match = PYTEST_E_LINE_RE.exec(line);
+            if (match) {
+                const content = (match[1] ?? '').trim();
+                if (content && !isVisualDiffGuideLine(content)) {
+                    currentEBlock.push(content);
+                }
+            } else if (currentEBlock.length > 0) {
+                eBlocks.push(currentEBlock);
+                currentEBlock = [];
+            }
+        }
+        if (currentEBlock.length > 0) {
+            eBlocks.push(currentEBlock);
+        }
+        if (eBlocks.length > 0) {
+            const lastBlock = eBlocks[eBlocks.length - 1];
+            if (lastBlock.length > 0) {
+                return shortenPathsInErrorLine(lastBlock[0]);
             }
         }
         const nonFrame = lines.find(l => !/^File\s+"/.test(l) && !/^at\s+/.test(l) && !/^Traceback\b/i.test(l));
