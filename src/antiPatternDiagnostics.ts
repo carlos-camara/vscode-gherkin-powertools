@@ -306,14 +306,12 @@ export class AntiPatternDiagnosticsManager {
     ): Promise<Map<string, SuppressionEngine>> {
         const engines = new Map<string, SuppressionEngine>();
         await Promise.all(
-            workspaceFolders
-                .filter(folder => folder.uri.scheme === 'file')
-                .map(async folder => {
-                    const key = ResourceIdentity.getCanonicalUriString(folder.uri);
-                    const engine = new SuppressionEngine(folder.uri.fsPath, { deferLoad: true });
-                    await engine.loadAsync();
-                    engines.set(key, engine);
-                })
+            workspaceFolders.map(async folder => {
+                const key = ResourceIdentity.getCanonicalUriString(folder.uri);
+                const engine = new SuppressionEngine(folder.uri, { deferLoad: true });
+                await engine.loadAsync();
+                engines.set(key, engine);
+            })
         );
         return engines;
     }
@@ -440,17 +438,17 @@ export class AntiPatternDiagnosticsManager {
             }
         }
 
-        if (!workspaceFolder || workspaceFolder.uri.scheme !== 'file') {
-            return new SuppressionEngine(undefined, { deferLoad: true });
-        }
-        const root = workspaceFolder.uri.fsPath;
-        if (!root) {
+        if (!workspaceFolder) {
             return new SuppressionEngine(undefined, { deferLoad: true });
         }
         const engineKey = ResourceIdentity.getCanonicalUriString(workspaceFolder.uri);
-        if (!dynamicEngines.has(engineKey)) {
-            dynamicEngines.set(engineKey, new SuppressionEngine(root));
+        if (dynamicEngines.has(engineKey)) {
+            return dynamicEngines.get(engineKey)!;
         }
+        if (workspaceFolder.uri.scheme !== 'file' || !workspaceFolder.uri.fsPath) {
+            return new SuppressionEngine(undefined, { deferLoad: true });
+        }
+        dynamicEngines.set(engineKey, new SuppressionEngine(workspaceFolder.uri));
         return dynamicEngines.get(engineKey)!;
     }
 
