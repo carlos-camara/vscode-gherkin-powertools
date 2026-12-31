@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,9 +9,13 @@ import {
     expandFeatureScenarios,
     expandOutlineRowEffectiveSteps
 } from '../../scenarioExpansion';
-import { buildScenarioOutlineRowPreview } from '../../hover';
+import { expandOutlineStepCombinations } from '../../outlineInterpolation';
+import {
+    GherkinHoverProvider,
+    buildScenarioOutlineRowPreview
+} from '../../hover';
 import { resolveEditorScenarioLine } from '../../activation/commands';
-import { SymbolCache } from '../../cache';
+import { SymbolCache, FeatureCache } from '../../cache';
 import { WorkspaceGraph } from '../../graph';
 import { ImpactAnalyzer } from '../../impactAnalysis';
 import { GherkinTestController } from '../../testController';
@@ -487,6 +492,373 @@ suite('Background & Rule Inheritance Validation Suite', () => {
             );
         } finally {
             store.dispose();
+        }
+    });
+
+    test('Examples row preview reflects pytest-bdd vs Behave 1.2/1.3 interpolation, unknown version, ambiguous ownership, and live reporter/Behave parity', async () => {
+        const repoRoot = path.resolve(__dirname, '../../../');
+        const assetsDir = path.join(repoRoot, 'assets');
+
+        const ruleFeatureText = [
+            'Feature: Row Preview Parity',
+            '  Background:',
+            '    Given item <a>',
+            '',
+            '  Rule: First Rule',
+            '    Background:',
+            '      Given item <b>',
+            '',
+            '    Scenario Outline: Combined <a_title>',
+            '      Given item <a> / <b>',
+            '      And reused <a> and <a>',
+            '      And missing <absent>',
+            '',
+            '      Examples:',
+            '        | a   | b | a_title |',
+            '        | X   | Y | first   |',
+            '        | <b> | Z | nested  |'
+        ].join('\n') + '\n';
+
+        const noRuleFeatureText = [
+            'Feature: Behave Row Preview Parity',
+            '  Background:',
+            '    Given item <a>',
+            '',
+            '  Scenario Outline: Combined <a_title>',
+            '    Given item <a> / <b>',
+            '    And reused <a> and <a>',
+            '    And missing <absent>',
+            '',
+            '    Examples:',
+            '      | a   | b | a_title |',
+            '      | X   | Y | first   |',
+            '      | <b> | Z | nested  |'
+        ].join('\n') + '\n';
+
+        const { document: ruleAst, errors: ruleErrs } = await parseGherkin(ruleFeatureText);
+        assert.strictEqual(ruleErrs.length, 0);
+        const { document: noRuleAst, errors: noRuleErrs } = await parseGherkin(noRuleFeatureText);
+        assert.strictEqual(noRuleErrs.length, 0);
+
+        // 0-based line indices of the two data rows in ruleFeatureText: lines 15 ([X, Y]) and 16 ([<b>, Z])
+        // 0-based line indices in noRuleFeatureText: lines 11 ([X, Y]) and 12 ([<b>, Z])
+
+        // 1. pytest-bdd preview: Feature BG -> Rule BG -> Authored (single-pass substitution, declared vs executed preserved)
+        const pyRow1 = buildScenarioOutlineRowPreview(ruleAst, 15, { framework: 'pytest-bdd' });
+        assert.ok(pyRow1);
+        assert.strictEqual(pyRow1.framework, 'pytest-bdd');
+        assert.strictEqual(pyRow1.backgroundInterpolationMode, 'interpolated');
+        assert.deepStrictEqual(
+            pyRow1.expansion.effectiveSteps.map(s => `${s.origin}:${s.declaredText}=>${s.text}`),
+            [
+                'feature_background:item <a>=>item X',
+                'rule_background:item <b>=>item Y',
+                'scenario:item <a> / <b>=>item X / Y',
+                'scenario:reused <a> and <a>=>reused X and X',
+                'scenario:missing <absent>=>missing <absent>'
+            ]
+        );
+        // Verify section ordering in rendered preview: Feature BG -> Rule BG -> Scenario Steps
+        const featIdx = pyRow1.rendered.indexOf('# Inherited from Feature Background');
+        const ruleIdx = pyRow1.rendered.indexOf('# Inherited from Rule Background (First Rule)');
+        const ownIdx = pyRow1.rendered.indexOf('# Scenario Steps');
+        assert.ok(featIdx !== -1 && ruleIdx > featIdx && ownIdx > ruleIdx, `Expected distinct ordered sections:\n${pyRow1.rendered}`);
+
+        // Row 2 ([<b>, Z]): pytest-bdd single-pass keeps `<b>` literal inside cell substitution!
+        const pyRow2 = buildScenarioOutlineRowPreview(ruleAst, 16, { framework: 'pytest-bdd' });
+        assert.ok(pyRow2);
+        assert.deepStrictEqual(
+            pyRow2.expansion.effectiveSteps.map(s => s.text),
+            ['item <b>', 'item Z', 'item <b> / Z', 'reused <b> and <b>', 'missing <absent>']
+        );
+
+        // 2. Behave 1.2.6 preview: Background literal; Authored sequential per-column (`[<b>, Z]` -> `Z / Z`)
+        const b12Row1 = buildScenarioOutlineRowPreview(noRuleAst, 11, {
+            framework: 'behave',
+            behaveVersion: '1.2.6'
+        });
+        const b12Row2 = buildScenarioOutlineRowPreview(noRuleAst, 12, {
+            framework: 'behave',
+            behaveVersion: '1.2.6'
+        });
+        assert.ok(b12Row1 && b12Row2);
+        assert.strictEqual(b12Row1.backgroundInterpolationMode, 'literal');
+        assert.deepStrictEqual(
+            b12Row1.expansion.effectiveSteps.map(s => s.text),
+            ['item <a>', 'item X / Y', 'reused X and X', 'missing <absent>']
+        );
+        assert.deepStrictEqual(
+            b12Row2.expansion.effectiveSteps.map(s => s.text),
+            ['item <a>', 'item Z / Z', 'reused Z and Z', 'missing <absent>']
+        );
+
+        // 3. Behave 1.3.3 preview: Background AND Authored interpolated sequentially (`[<b>, Z]` -> `Z` and `Z / Z`)
+        const b13Row1 = buildScenarioOutlineRowPreview(noRuleAst, 11, {
+            framework: 'behave',
+            behaveVersion: '1.3.3'
+        });
+        const b13Row2 = buildScenarioOutlineRowPreview(noRuleAst, 12, {
+            framework: 'behave',
+            behaveVersion: '1.3.3'
+        });
+        assert.ok(b13Row1 && b13Row2);
+        assert.strictEqual(b13Row1.backgroundInterpolationMode, 'interpolated');
+        assert.deepStrictEqual(
+            b13Row1.expansion.effectiveSteps.map(s => s.text),
+            ['item X', 'item X / Y', 'reused X and X', 'missing <absent>']
+        );
+        assert.deepStrictEqual(
+            b13Row2.expansion.effectiveSteps.map(s => s.text),
+            ['item Z', 'item Z / Z', 'reused Z and Z', 'missing <absent>']
+        );
+
+        // 4. Behave with unknown version: shows declared source for Background + explicit version note without spawning Python
+        const bUnknown = buildScenarioOutlineRowPreview(noRuleAst, 11, { framework: 'behave' });
+        assert.ok(bUnknown);
+        assert.strictEqual(bUnknown.backgroundInterpolationMode, 'uncertain_behave_version');
+        assert.strictEqual(bUnknown.expansion.featureBackgroundSteps[0].text, 'item <a>');
+        assert.ok(
+            bUnknown.rendered.includes('declared source'),
+            `Expected declared source marker when Behave version is unknown:\n${bUnknown.rendered}`
+        );
+        assert.ok(
+            typeof bUnknown.note === 'string' && /Behave 1\.2|1\.3/i.test(bUnknown.note),
+            `Expected Behave version uncertainty note, got: ${bUnknown.note}`
+        );
+
+        // 5. Ambiguous ownership: keeps declared source without promising runtime equivalence
+        const ambig = buildScenarioOutlineRowPreview(ruleAst, 15, { framework: 'ambiguous' });
+        assert.ok(ambig);
+        assert.strictEqual(ambig.framework, 'ambiguous');
+        assert.strictEqual(ambig.backgroundInterpolationMode, 'ambiguous_framework');
+        assert.deepStrictEqual(
+            ambig.expansion.effectiveSteps.map(s => s.text),
+            ['item <a>', 'item <b>', 'item <a> / <b>', 'reused <a> and <a>', 'missing <absent>']
+        );
+        assert.ok(
+            typeof ambig.note === 'string' && /ambiguous/i.test(ambig.note),
+            `Expected ambiguous ownership disclaimer, got: ${ambig.note}`
+        );
+
+        // 6. Unified Behave static interpolation (`outlineInterpolation.ts`) honors column-order sequential substitution
+        const reversedStepFeature = [
+            'Feature: Column order',
+            '  Scenario Outline: Reversed placeholders',
+            '    Given item <b> / <a>',
+            '    Examples:',
+            '      | a   | b |',
+            '      | <b> | Z |'
+        ].join('\n');
+        const { document: revAst } = await parseGherkin(reversedStepFeature);
+        const revScenario = revAst?.feature?.children?.[0]?.scenario;
+        const staticBehaveExp = expandOutlineStepCombinations('item <b> / <a>', revScenario);
+        assert.strictEqual(staticBehaveExp.uniqueCombinations.length, 1);
+        assert.strictEqual(
+            staticBehaveExp.uniqueCombinations[0].renderedText,
+            'item Z / Z',
+            'Static Behave outline interpolation must match Behave column-order sequential substitution'
+        );
+
+        // 7. GherkinHoverProvider propagates resolved routing to row preview without spawning Python
+        const featurePath = path.join(tmpDir, 'hover_preview.feature');
+        fs.writeFileSync(featurePath, ruleFeatureText, 'utf8');
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(featurePath));
+        const cache = new SymbolCache();
+        const featureCache = new FeatureCache();
+        try {
+            const pytestHoverProvider = new GherkinHoverProvider(cache, featureCache, undefined, {
+                resolveRoutingForUri: async () => ({
+                    decision: 'pytest-bdd',
+                    confidence: 'high',
+                    source: 'config',
+                    snapshot: {} as any
+                })
+            } as any);
+            const hoverPy = await pytestHoverProvider.provideHover(
+                doc,
+                new vscode.Position(16, 10),
+                new vscode.CancellationTokenSource().token
+            );
+            assert.ok(hoverPy, 'Expected hover on pytest-bdd Examples row');
+            const pyMd = (hoverPy!.contents[0] as vscode.MarkdownString).value;
+            assert.ok(pyMd.includes('Given item <b> / Z'), `Expected pytest-bdd single-pass preview in hover:\n${pyMd}`);
+            assert.ok(pyMd.includes('Given item Z'), `Expected interpolated Rule Background in pytest-bdd hover:\n${pyMd}`);
+
+            const ambigHoverProvider = new GherkinHoverProvider(cache, featureCache, undefined, {
+                resolveRoutingForUri: async () => ({
+                    decision: 'ambiguous',
+                    candidateFrameworkIds: ['behave', 'pytest-bdd'],
+                    reasons: ['Both Behave and pytest-bdd evidence present'],
+                    remediation: 'Set explicit framework.',
+                    snapshot: {} as any
+                })
+            } as any);
+            const hoverAmbig = await ambigHoverProvider.provideHover(
+                doc,
+                new vscode.Position(15, 10),
+                new vscode.CancellationTokenSource().token
+            );
+            assert.ok(hoverAmbig, 'Expected hover on ambiguous Examples row');
+            const ambigMd = (hoverAmbig!.contents[0] as vscode.MarkdownString).value;
+            assert.ok(/ambiguous/i.test(ambigMd), `Expected ambiguous disclaimer in hover:\n${ambigMd}`);
+            assert.ok(ambigMd.includes('Given item <a> / <b>'), `Ambiguous hover must not fabricate interpolated steps:\n${ambigMd}`);
+        } finally {
+            cache.dispose();
+            featureCache.dispose();
+        }
+
+        // 8. Live parity against vscode_pytest_bdd_reporter.py `stepText` when pytest-bdd is installed
+        const pyCandidates = [
+            process.env.GHERKIN_PT_PYTEST_BDD_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        const pytestPython = pyCandidates.find(cand => {
+            const p = cp.spawnSync(cand, ['-c', 'import pytest_bdd'], {
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            return p.status === 0;
+        });
+        if (pytestPython) {
+            const pyProj = fs.mkdtempSync(path.join(tmpDir, 'pytest-preview-'));
+            fs.writeFileSync(path.join(pyProj, 'pytest.ini'), '[pytest]\nbdd_features_base_dir = .\n', 'utf8');
+            fs.writeFileSync(path.join(pyProj, 'preview.feature'), ruleFeatureText, 'utf8');
+            fs.writeFileSync(
+                path.join(pyProj, 'test_preview.py'),
+                [
+                    'from pytest_bdd import scenarios, given, parsers',
+                    'scenarios("preview.feature")',
+                    '@given(parsers.re(r"(?P<t>.+)"))',
+                    'def step_any(t):',
+                    '    pass'
+                ].join('\n') + '\n',
+                'utf8'
+            );
+            const eventsFile = path.join(pyProj, 'events.jsonl');
+            const existingPyPath = process.env.PYTHONPATH ? `${assetsDir}${path.delimiter}${process.env.PYTHONPATH}` : assetsDir;
+            const pyRun = cp.spawnSync(
+                pytestPython,
+                ['-m', 'pytest', '-q', '-p', 'vscode_pytest_bdd_reporter'],
+                {
+                    cwd: pyProj,
+                    encoding: 'utf8',
+                    shell: false,
+                    windowsHide: true,
+                    timeout: 30_000,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: existingPyPath,
+                        GHERKIN_POWERTOOLS_PYTEST_EVENTS: eventsFile
+                    }
+                }
+            );
+            assert.strictEqual(pyRun.status, 0, `pytest-bdd reporter run failed:\n${pyRun.stdout}\n${pyRun.stderr}`);
+            const events = fs
+                .readFileSync(eventsFile, 'utf8')
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map(line => JSON.parse(line));
+            const stepEndTextsByNode = new Map<string, string[]>();
+            for (const ev of events) {
+                if (ev.event === 'bdd_step_end') {
+                    const node = String(ev.data?.nodeid ?? ev.data?.nodeId ?? '');
+                    const arr = stepEndTextsByNode.get(node) ?? [];
+                    arr.push(String(ev.data?.stepText ?? ''));
+                    stepEndTextsByNode.set(node, arr);
+                }
+            }
+            const reportedSequences = Array.from(stepEndTextsByNode.values());
+            assert.strictEqual(reportedSequences.length, 2, 'Expected 2 executed pytest-bdd outline rows');
+            assert.deepStrictEqual(
+                reportedSequences[0],
+                pyRow1.expansion.effectiveSteps.map(s => s.text),
+                'Row 1 preview must match live pytest-bdd reporter stepText sequence'
+            );
+            assert.deepStrictEqual(
+                reportedSequences[1],
+                pyRow2.expansion.effectiveSteps.map(s => s.text),
+                'Row 2 preview must match live pytest-bdd reporter stepText sequence'
+            );
+        }
+
+        // 9. Live parity against real Behave (1.2.6 or 1.3.3) when installed
+        const behaveCandidates = [
+            process.env.GHERKIN_PT_BEHAVE_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        let behavePython: string | undefined;
+        let detectedBehaveVer: string | undefined;
+        for (const cand of behaveCandidates) {
+            const p = cp.spawnSync(cand, ['-c', 'import behave; print(behave.__version__)'], {
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            if (p.status === 0 && p.stdout.trim()) {
+                behavePython = cand;
+                detectedBehaveVer = p.stdout.trim();
+                break;
+            }
+        }
+        if (behavePython && detectedBehaveVer) {
+            const bProj = fs.mkdtempSync(path.join(tmpDir, 'behave-preview-'));
+            fs.mkdirSync(path.join(bProj, 'features', 'steps'), { recursive: true });
+            fs.writeFileSync(path.join(bProj, 'features', 'preview.feature'), noRuleFeatureText, 'utf8');
+            const logFile = path.join(bProj, 'behave_steps.jsonl');
+            fs.writeFileSync(
+                path.join(bProj, 'features', 'steps', 'steps.py'),
+                [
+                    'import json, os',
+                    'from behave import given, use_step_matcher',
+                    'use_step_matcher("re")',
+                    '@given(r"(?P<t>.+)")',
+                    'def step_any(context, t):',
+                    `    with open(${JSON.stringify(logFile)}, "a", encoding="utf-8") as fh:`,
+                    '        fh.write(json.dumps({"scenario": context.scenario.name, "step": t}) + "\\n")'
+                ].join('\n') + '\n',
+                'utf8'
+            );
+            const bRun = cp.spawnSync(behavePython, ['-m', 'behave', '--no-capture'], {
+                cwd: bProj,
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                timeout: 30_000,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            assert.strictEqual(bRun.status, 0, `Behave ${detectedBehaveVer} run failed:\n${bRun.stdout}\n${bRun.stderr}`);
+            const rowsByScenario = new Map<string, string[]>();
+            for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean)) {
+                const rec = JSON.parse(line);
+                const arr = rowsByScenario.get(rec.scenario) ?? [];
+                arr.push(rec.step);
+                rowsByScenario.set(rec.scenario, arr);
+            }
+            const behaveSequences = Array.from(rowsByScenario.values());
+            assert.strictEqual(behaveSequences.length, 2, 'Expected 2 executed Behave outline rows');
+            const liveB1 = buildScenarioOutlineRowPreview(noRuleAst, 11, {
+                framework: 'behave',
+                behaveVersion: detectedBehaveVer
+            });
+            const liveB2 = buildScenarioOutlineRowPreview(noRuleAst, 12, {
+                framework: 'behave',
+                behaveVersion: detectedBehaveVer
+            });
+            assert.ok(liveB1 && liveB2);
+            assert.deepStrictEqual(
+                behaveSequences[0],
+                liveB1.expansion.effectiveSteps.map(s => s.text),
+                `Row 1 preview must match live Behave ${detectedBehaveVer} step inputs`
+            );
+            assert.deepStrictEqual(
+                behaveSequences[1],
+                liveB2.expansion.effectiveSteps.map(s => s.text),
+                `Row 2 preview must match live Behave ${detectedBehaveVer} step inputs`
+            );
         }
     });
 });

@@ -147,6 +147,61 @@ function getDefinitionDedupKey(def: OutlineDefinitionLike): string {
 }
 
 /**
+ * Performs Behave's exact column-order sequential placeholder substitution
+ * (`for col, val in zip(columns, values): text = text.replace('<col>', val)`).
+ * Matches both Behave 1.2.x and 1.3.x, including when a cell value itself contains
+ * another column's `<placeholder>` token.
+ */
+export function interpolateBehaveOutlineText(
+    text: string,
+    columns: readonly string[],
+    values: readonly string[]
+): string {
+    if (!text || !text.includes('<') || columns.length === 0) {
+        return text;
+    }
+    let rendered = text;
+    const seen = new Set<string>();
+    for (let i = 0; i < columns.length; i++) {
+        const col = columns[i];
+        if (!col || seen.has(col)) {
+            continue;
+        }
+        seen.add(col);
+        const val = values[i];
+        if (val !== undefined) {
+            rendered = rendered.split(`<${col}>`).join(val);
+        }
+    }
+    return rendered;
+}
+
+/**
+ * Performs `pytest-bdd`'s exact single-pass placeholder substitution: each
+ * `<placeholder>` in the template is replaced once from `columns`/`values`, so a
+ * `<placeholder>` inside a substituted cell value is NOT re-expanded.
+ */
+export function interpolateSinglePassOutlineText(
+    text: string,
+    columns: readonly string[],
+    values: readonly string[]
+): string {
+    if (!text || !text.includes('<') || columns.length === 0) {
+        return text;
+    }
+    const colMap = new Map<string, string>();
+    for (let i = 0; i < columns.length; i++) {
+        const col = columns[i];
+        if (col && !colMap.has(col) && values[i] !== undefined) {
+            colMap.set(col, values[i]);
+        }
+    }
+    return text.replace(/<([^<>\r\n]+)>/g, (raw, name: string) =>
+        colMap.has(name) ? colMap.get(name)! : raw
+    );
+}
+
+/**
  * Expands a Scenario Outline step across all `Examples` blocks and rows, deduplicating
  * identical rendered texts while preserving every row reference, detecting missing
  * placeholders per block/row, and enforcing deterministic work bounds with explicit
@@ -213,9 +268,11 @@ export function expandOutlineStepCombinations(
         }
 
         const headerCells = block.tableHeader?.cells || [];
+        const headerNames: string[] = [];
         const headerIndexByName = new Map<string, number>();
         for (let c = 0; c < headerCells.length; c++) {
             const rawHeader = headerCells[c]?.value;
+            headerNames.push(typeof rawHeader === 'string' ? rawHeader : '');
             if (typeof rawHeader === 'string' && rawHeader.length > 0 && !headerIndexByName.has(rawHeader)) {
                 headerIndexByName.set(rawHeader, c);
             }
@@ -230,18 +287,23 @@ export function expandOutlineStepCombinations(
 
             const row = rows[rowIndex];
             const cells = row?.cells || [];
-            let renderedText = stepText;
-            const missingPlaceholders: string[] = [];
+            const cellValues: string[] = [];
+            for (let c = 0; c < headerNames.length; c++) {
+                const v = cells[c]?.value;
+                cellValues.push(typeof v === 'string' ? v : '');
+            }
 
+            const missingPlaceholders: string[] = [];
             for (const placeholder of placeholders) {
                 const colIdx = headerIndexByName.get(placeholder);
                 const cellVal = colIdx !== undefined ? cells[colIdx]?.value : undefined;
                 if (colIdx === undefined || cellVal === undefined) {
                     missingPlaceholders.push(placeholder);
-                } else {
-                    renderedText = renderedText.split(`<${placeholder}>`).join(cellVal);
                 }
             }
+            // Use Behave's exact column-order sequential substitution so static resolution
+            // agrees with Behave runtime even when a cell value contains another `<placeholder>`.
+            const renderedText = interpolateBehaveOutlineText(stepText, headerNames, cellValues);
 
             const comboKey = `${renderedText}\u0000${missingPlaceholders.join('\u0001')}`;
             const rowRef: OutlineRowReference = {
