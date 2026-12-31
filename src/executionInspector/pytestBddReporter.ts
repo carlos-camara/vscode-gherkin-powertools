@@ -194,6 +194,8 @@ export interface PytestBddNormalizedSessionSummary {
     readonly streamDiagnostics: readonly PytestBddStreamDiagnostic[];
     readonly bddCaseCount: number;
     readonly ordinaryItemCount: number;
+    readonly ordinaryCollectedCount?: number;
+    readonly ordinaryItemCountPartial: boolean;
     readonly deselectedBddCount: number;
     readonly deselectedBddSampleTruncated: boolean;
     readonly deselectedOrdinaryCount: number;
@@ -596,6 +598,9 @@ export class PytestBddEventNormalizer {
     private deselectedBddSampleTruncated = false;
     private deselectedOrdinaryCount = 0;
     private ordinaryOverflowCount = 0;
+    private lastOverflowOrdinaryNodeId?: string;
+    private sessionReportedOrdinaryExecutedCount?: number;
+    private sessionReportedOrdinaryCollectedCount?: number;
     private backpressureDroppedEvents = 0;
     private disposed = false;
 
@@ -698,6 +703,10 @@ export class PytestBddEventNormalizer {
         this.collectionErrors.length = 0;
         this.runtimeUnsupportedModes.length = 0;
         this.ordinaryNodeIds.clear();
+        this.ordinaryOverflowCount = 0;
+        this.lastOverflowOrdinaryNodeId = undefined;
+        this.sessionReportedOrdinaryExecutedCount = undefined;
+        this.sessionReportedOrdinaryCollectedCount = undefined;
         this.deselectedBddNodeIds.clear();
         this.deselectedBddTotalCount = 0;
         this.deselectedBddSampleTruncated = false;
@@ -1159,10 +1168,25 @@ export class PytestBddEventNormalizer {
             );
 
             if (!isTrackedBdd && (isOrdinary || !this.includeOrdinaryPytestItems)) {
+                if (this.ordinaryNodeIds.has(nodeid)) {
+                    return out;
+                }
                 if (this.ordinaryNodeIds.size < this.maxOrdinaryTrackedIds) {
                     this.ordinaryNodeIds.add(nodeid);
-                } else if (!this.ordinaryNodeIds.has(nodeid)) {
+                    return out;
+                }
+                // Bounded overflow path: keep ordinaryNodeIds capped and count each distinct
+                // ordinary test once rather than incrementing across setup/call/teardown phases.
+                if (data.isFirstOrdinaryReport === true) {
+                    if (nodeid !== this.lastOverflowOrdinaryNodeId) {
+                        this.ordinaryOverflowCount++;
+                        this.lastOverflowOrdinaryNodeId = nodeid;
+                    }
+                } else if (data.isFirstOrdinaryReport === false) {
+                    // Subsequent phase of an already-counted ordinary item; do not increment
+                } else if (nodeid !== this.lastOverflowOrdinaryNodeId) {
                     this.ordinaryOverflowCount++;
+                    this.lastOverflowOrdinaryNodeId = nodeid;
                 }
                 return out;
             }
@@ -1238,6 +1262,24 @@ export class PytestBddEventNormalizer {
             }
             if (data.uncleanShutdown === true) {
                 this.uncleanShutdown = true;
+            }
+            if (
+                typeof data.ordinaryExecutedCount === 'number' &&
+                Number.isFinite(data.ordinaryExecutedCount) &&
+                data.ordinaryExecutedCount >= 0
+            ) {
+                this.sessionReportedOrdinaryExecutedCount = Math.floor(data.ordinaryExecutedCount);
+            }
+            const rawCollectedOrd =
+                typeof data.ordinaryCollectedCount === 'number'
+                    ? data.ordinaryCollectedCount
+                    : data.ordinaryItemCount;
+            if (
+                typeof rawCollectedOrd === 'number' &&
+                Number.isFinite(rawCollectedOrd) &&
+                rawCollectedOrd >= 0
+            ) {
+                this.sessionReportedOrdinaryCollectedCount = Math.floor(rawCollectedOrd);
             }
             return out;
         }
@@ -1326,6 +1368,13 @@ export class PytestBddEventNormalizer {
             outcomesRecord[k] = v;
         }
 
+        const liveOrdinaryCount = this.ordinaryNodeIds.size + this.ordinaryOverflowCount;
+        const authoritativeOrdinaryCount =
+            this.sessionFinishedSeen && this.sessionReportedOrdinaryExecutedCount !== undefined
+                ? this.sessionReportedOrdinaryExecutedCount
+                : liveOrdinaryCount;
+        const ordinaryItemCountPartial = this.ordinaryOverflowCount > 0 && !this.sessionFinishedSeen;
+
         const summary: PytestBddNormalizedSessionSummary = Object.freeze({
             ...(this.pytestVersion ? { pytestVersion: this.pytestVersion } : {}),
             ...(this.pytestBddVersion ? { pytestBddVersion: this.pytestBddVersion } : {}),
@@ -1338,7 +1387,11 @@ export class PytestBddEventNormalizer {
             backpressureDroppedEvents: this.backpressureDroppedEvents,
             streamDiagnostics: combinedDiagnostics,
             bddCaseCount: this.finalizedOutcomes.size,
-            ordinaryItemCount: this.ordinaryNodeIds.size + this.ordinaryOverflowCount,
+            ordinaryItemCount: authoritativeOrdinaryCount,
+            ...(this.sessionReportedOrdinaryCollectedCount !== undefined
+                ? { ordinaryCollectedCount: this.sessionReportedOrdinaryCollectedCount }
+                : {}),
+            ordinaryItemCountPartial,
             deselectedBddCount: this.deselectedBddTotalCount,
             deselectedBddSampleTruncated: this.deselectedBddSampleTruncated,
             deselectedOrdinaryCount: this.deselectedOrdinaryCount,
