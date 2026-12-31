@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as vm from 'vm';
 import * as vscode from 'vscode';
 import {
     MAX_PYTEST_EVENT_LINE_BYTES,
@@ -12,6 +13,7 @@ import {
     PytestBddEventStreamParser,
     resolveBundledPytestReporterPath
 } from '../../executionInspector/pytestBddReporter';
+import { BehaveEventNormalizer } from '../../executionInspector/behaveAdapter';
 import {
     PytestBddExecutionAdapter,
     buildPytestDebugConfiguration,
@@ -19,6 +21,8 @@ import {
 } from '../../executionInspector/pytestBddAdapter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { ExecutionResultStore } from '../../executionInspector/store';
+import { getExecutionInspectorScript } from '../../executionInspector/webview/htmlTemplate';
+import { buildInspectorSnapshot } from '../../executionInspector/webview/viewModels';
 import { collectPytestBddScenarios } from '../../frameworks/pytestBddCollection';
 import { resolvePytestBddSelectionPlan } from '../../frameworks/pytestBddSelection';
 import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
@@ -1089,6 +1093,443 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
             const { summary } = norm.finalizeSession({ exitCode: 5 });
             assert.strictEqual(summary.deselectedBddCount, 3, 'Legacy payloads must deduplicate overlapping bddNodeIds across events');
             norm.dispose();
+        }
+    });
+
+    test('Preserves feature_background, rule_background, scenario, and explicit unknown step origins across reporter, normalizer, store, and Timeline HTML', function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddReporter.backgroundStepOrigins', requirePytestBdd: true })) {
+            return;
+        }
+
+        const renderTimelineHtmlForScenario = (store: ExecutionResultStore, runId: string, scenarioId: string): string => {
+            store.selectRun(runId);
+            store.selectScenario(scenarioId, 'timeline');
+            const snapshot = buildInspectorSnapshot(store);
+            const script = getExecutionInspectorScript(snapshot);
+            const elements: Record<string, { innerHTML: string; textContent: string; dataset: Record<string, string>; classList: { toggle: () => void; add: () => void; remove: () => void; contains: () => boolean }; style: Record<string, string>; setAttribute: () => void; removeAttribute: () => void; getAttribute: () => null; querySelectorAll: () => unknown[]; querySelector: () => null; addEventListener: () => void; focus: () => void; scrollTop: number; scrollHeight: number; clientHeight: number }> = {};
+            const getEl = (id: string) => {
+                if (!elements[id]) {
+                    elements[id] = {
+                        innerHTML: '',
+                        textContent: '',
+                        dataset: {},
+                        classList: { toggle: () => {}, add: () => {}, remove: () => {}, contains: () => false },
+                        style: {},
+                        setAttribute: () => {},
+                        removeAttribute: () => {},
+                        getAttribute: () => null,
+                        querySelectorAll: () => [],
+                        querySelector: () => null,
+                        addEventListener: () => {},
+                        focus: () => {},
+                        scrollTop: 0,
+                        scrollHeight: 0,
+                        clientHeight: 0
+                    };
+                }
+                return elements[id];
+            };
+            const sandbox = {
+                acquireVsCodeApi: () => ({ postMessage: () => {}, getState: () => ({}), setState: () => {} }),
+                window: {
+                    innerWidth: 1200,
+                    addEventListener: () => {},
+                    matchMedia: () => ({ matches: false })
+                },
+                document: {
+                    getElementById: (id: string) => getEl(id),
+                    addEventListener: () => {},
+                    querySelector: () => null,
+                    querySelectorAll: () => [],
+                    activeElement: null,
+                    body: getEl('body')
+                },
+                navigator: { clipboard: { writeText: async () => {} } },
+                setTimeout: () => 0,
+                clearTimeout: () => {},
+                setInterval: () => 0,
+                clearInterval: () => {},
+                requestAnimationFrame: (cb: () => void) => cb(),
+                Date,
+                Math,
+                JSON,
+                Array,
+                Object,
+                Map,
+                Set,
+                RegExp,
+                Number,
+                String,
+                Boolean,
+                Error,
+                encodeURIComponent,
+                decodeURIComponent
+            };
+            vm.runInNewContext(script, sandbox, { timeout: 2000 });
+            return elements['ei-main-content']?.innerHTML ?? '';
+        };
+
+        // 1. Real pytest-bdd run: Feature BG line 3, Rule BG line 6, Scenario Outline step line 8 (duplicate text, 2 rows),
+        //    failing step, missing scenario step (no bdd_step_start), second Rule without Background, and missing Feature BG step
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-bg-origins-'));
+        try {
+            fs.writeFileSync(path.join(root, 'pytest.ini'), '[pytest]\n', 'utf8');
+            const featPath = path.join(root, 'features', 'origins.feature');
+            const missingBgFeatPath = path.join(root, 'features', 'missing_bg.feature');
+            fs.mkdirSync(path.dirname(featPath), { recursive: true });
+            // Exact line numbers: 3 = Feature BG, 6 = Rule BG, 8 = Outline step (duplicate text with line 3)
+            fs.writeFileSync(
+                featPath,
+                [
+                    'Feature: Inherited Step Origins',
+                    '  Background:',
+                    '    Given shared step <a>',
+                    '  Rule: Rule With BG',
+                    '    Background:',
+                    '      Given shared step <b>',
+                    '    Scenario Outline: Outline in Rule 1',
+                    '      Given shared step <a>',
+                    '      Examples:',
+                    '        | a  | b  |',
+                    '        | X1 | Y1 |',
+                    '        | X2 | Y2 |',
+                    '    Scenario: Failing step in Rule 1',
+                    '      When failing scenario step runs',
+                    '    Scenario: Missing step in Rule 1',
+                    '      When undefined scenario step runs',
+                    '  Rule: Rule Without BG',
+                    '    Scenario: Plain in Rule 2',
+                    '      Given shared step X1'
+                ].join('\n') + '\n',
+                'utf8'
+            );
+            fs.writeFileSync(
+                missingBgFeatPath,
+                [
+                    'Feature: Missing Feature Background Step',
+                    '  Background:',
+                    '    Given undefined background step',
+                    '  Scenario: Blocked by missing BG',
+                    '    Then never reached'
+                ].join('\n') + '\n',
+                'utf8'
+            );
+            fs.mkdirSync(path.join(root, 'tests'), { recursive: true });
+            fs.writeFileSync(
+                path.join(root, 'tests', 'test_origins.py'),
+                [
+                    'from pytest_bdd import given, parsers, scenarios, then, when',
+                    '',
+                    'scenarios("../features/origins.feature", "../features/missing_bg.feature")',
+                    '',
+                    '@given(parsers.parse("shared step {val}"))',
+                    'def step_shared(val):',
+                    '    assert val != ""',
+                    '',
+                    '@when("failing scenario step runs")',
+                    'def step_fail():',
+                    '    assert False, "intentional step failure"',
+                    '',
+                    '@then("never reached")',
+                    'def step_never():',
+                    '    assert True',
+                    ''
+                ].join('\n'),
+                'utf8'
+            );
+
+            const eventsFile = path.join(root, 'events.ndjson');
+            const pyPath = process.env.PYTHONPATH
+                ? `${ASSETS_DIR}${path.delimiter}${process.env.PYTHONPATH}`
+                : ASSETS_DIR;
+            const runRes: cp.SpawnSyncReturns<string> = cp.spawnSync(
+                localProbe.pythonExe!,
+                ['-m', 'pytest', '-q', '-p', PYTEST_REPORTER_PLUGIN_MODULE, root],
+                {
+                    cwd: root,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: {
+                        ...process.env,
+                        PYTHONDONTWRITEBYTECODE: '1',
+                        PYTHONPATH: pyPath,
+                        [PYTEST_EVENTS_CHANNEL_ENV]: eventsFile
+                    }
+                }
+            );
+            assert.strictEqual(runRes.status, 1, `Expected exit 1 (failing + missing scenarios), got ${runRes.status}\n${runRes.stdout}\n${runRes.stderr}`);
+
+            const rawNdjson = fs.readFileSync(eventsFile, 'utf8');
+            const rawEnvelopes = rawNdjson
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map(line => JSON.parse(line) as { event: string; data: Record<string, unknown> });
+
+            // Verify raw reporter NDJSON for Outline rows (2 rows x 3 steps = 6 bdd_step_start and 6 bdd_step_end)
+            const outlineStarts = rawEnvelopes.filter(
+                e => e.event === 'bdd_step_start' && String(e.data.nodeid || '').includes('test_outline_in_rule_1')
+            );
+            const outlineEnds = rawEnvelopes.filter(
+                e => e.event === 'bdd_step_end' && String(e.data.nodeid || '').includes('test_outline_in_rule_1')
+            );
+            assert.strictEqual(outlineStarts.length, 6, 'Two outline rows must emit 6 bdd_step_start events');
+            assert.strictEqual(outlineEnds.length, 6, 'Two outline rows must emit 6 bdd_step_end events');
+            for (const evList of [outlineStarts, outlineEnds]) {
+                for (const ev of evList) {
+                    const line = ev.data.stepLine;
+                    if (line === 3) {
+                        assert.strictEqual(ev.data.origin, 'feature_background', 'Line 3 must be feature_background');
+                        assert.strictEqual(ev.data.isBackground, true, 'Line 3 must set isBackground=true');
+                    } else if (line === 6) {
+                        assert.strictEqual(ev.data.origin, 'rule_background', 'Line 6 must be rule_background');
+                        assert.strictEqual(ev.data.isBackground, true, 'Line 6 must set isBackground=true');
+                    } else if (line === 8) {
+                        assert.strictEqual(ev.data.origin, 'scenario', 'Line 8 (duplicate text) must be scenario');
+                        assert.strictEqual(ev.data.isBackground, false, 'Line 8 must set isBackground=false');
+                    } else {
+                        assert.fail(`Unexpected outline stepLine: ${String(line)}`);
+                    }
+                }
+            }
+
+            // Verify missing steps (bdd_step_missing without prior bdd_step_start) preserve origin & isBackground
+            const missingScenarioEv = rawEnvelopes.find(
+                e => e.event === 'bdd_step_missing' && String(e.data.nodeid || '').includes('test_missing_step_in_rule_1')
+            );
+            assert.ok(missingScenarioEv, 'Expected bdd_step_missing for undefined scenario step');
+            assert.strictEqual(missingScenarioEv!.data.origin, 'scenario');
+            assert.strictEqual(missingScenarioEv!.data.isBackground, false);
+
+            const missingBgEv = rawEnvelopes.find(
+                e => e.event === 'bdd_step_missing' && String(e.data.nodeid || '').includes('test_blocked_by_missing_bg')
+            );
+            assert.ok(missingBgEv, 'Expected bdd_step_missing for undefined Feature Background step');
+            assert.strictEqual(missingBgEv!.data.origin, 'feature_background');
+            assert.strictEqual(missingBgEv!.data.isBackground, true);
+            const missingBgStarts = rawEnvelopes.filter(
+                e => e.event === 'bdd_step_start' && String(e.data.nodeid || '').includes('test_blocked_by_missing_bg')
+            );
+            assert.strictEqual(missingBgStarts.length, 0, 'Undefined Feature Background step must occur without prior bdd_step_start');
+
+            // Verify failing step event preserves origin & isBackground
+            const failingEndEv = rawEnvelopes.find(
+                e =>
+                    e.event === 'bdd_step_end' &&
+                    String(e.data.nodeid || '').includes('test_failing_step_in_rule_1') &&
+                    e.data.status === 'failed'
+            );
+            assert.ok(failingEndEv, 'Expected failed bdd_step_end');
+            assert.strictEqual(failingEndEv!.data.origin, 'scenario');
+            assert.strictEqual(failingEndEv!.data.isBackground, false);
+
+            // Feed through PytestBddEventNormalizer -> ExecutionResultStore -> Timeline HTML
+            const runId = 'bg-origins-real-run';
+            const store = new ExecutionResultStore();
+            try {
+                store.applyEvent({
+                    type: 'run_started',
+                    runId,
+                    name: 'BG Origins Run',
+                    framework: 'pytest-bdd',
+                    mode: 'run',
+                    workspaceId: vscode.Uri.file(root).toString(),
+                    capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                    totalSelected: 6,
+                    timestamp: Date.now()
+                });
+                const normalizer = new PytestBddEventNormalizer({ runId, expectedCaseCount: 6 });
+                const normalizedEvents = [
+                    ...normalizer.feedChunk(rawNdjson),
+                    ...normalizer.finalizeSession({ exitCode: runRes.status }).events
+                ];
+                for (const ev of normalizedEvents) {
+                    store.applyEvent(ev);
+                }
+                store.applyEvent({ type: 'run_finished', runId, timestamp: Date.now() });
+
+                // Normalizer event check for both outline rows (6 started + 6 finished)
+                const normOutlineStarted = normalizedEvents.filter(
+                    e => e.type === 'step_started' && e.scenarioId.includes('test_outline_in_rule_1')
+                );
+                assert.strictEqual(normOutlineStarted.length, 6);
+                for (const ev of normOutlineStarted) {
+                    if (ev.type === 'step_started') {
+                        const ln = ev.location?.line;
+                        if (ln === 3) {
+                            assert.strictEqual(ev.origin, 'feature_background');
+                            assert.strictEqual(ev.isBackground, true);
+                        } else if (ln === 6) {
+                            assert.strictEqual(ev.origin, 'rule_background');
+                            assert.strictEqual(ev.isBackground, true);
+                        } else if (ln === 8) {
+                            assert.strictEqual(ev.origin, 'scenario');
+                            assert.strictEqual(ev.isBackground, false);
+                        }
+                    }
+                }
+
+                const run = store.getRun(runId)!;
+                const outlineRow1 = run.scenarios.find(s => s.id.includes('test_outline_in_rule_1') && s.id.includes('X1'))!;
+                const outlineRow2 = run.scenarios.find(s => s.id.includes('test_outline_in_rule_1') && s.id.includes('X2'))!;
+                const rule2Plain = run.scenarios.find(s => s.id.includes('test_plain_in_rule_2'))!;
+                const missingBgSc = run.scenarios.find(s => s.id.includes('test_blocked_by_missing_bg'))!;
+                const failingSc = run.scenarios.find(s => s.id.includes('test_failing_step_in_rule_1'))!;
+                assert.ok(outlineRow1 && outlineRow2 && rule2Plain && missingBgSc && failingSc);
+
+                // Both outline rows: lines 3, 6, 8 -> feature_background, rule_background, scenario (even with duplicate text "shared step X1")
+                for (const rowSc of [outlineRow1, outlineRow2]) {
+                    assert.strictEqual(rowSc.steps.length, 3);
+                    assert.strictEqual(rowSc.steps[0].location?.line, 3);
+                    assert.strictEqual(rowSc.steps[0].origin, 'feature_background');
+                    assert.strictEqual(rowSc.steps[0].isBackground, true);
+                    assert.strictEqual(rowSc.steps[1].location?.line, 6);
+                    assert.strictEqual(rowSc.steps[1].origin, 'rule_background');
+                    assert.strictEqual(rowSc.steps[1].isBackground, true);
+                    assert.strictEqual(rowSc.steps[2].location?.line, 8);
+                    assert.strictEqual(rowSc.steps[2].origin, 'scenario');
+                    assert.strictEqual(rowSc.steps[2].isBackground, false);
+                }
+                assert.strictEqual(outlineRow1.steps[0].text, outlineRow1.steps[2].text, 'Control check: duplicate step text between line 3 and line 8');
+
+                // Second Rule without Background: Feature BG + Scenario only, zero rule_background
+                assert.strictEqual(rule2Plain.steps.length, 2);
+                assert.strictEqual(rule2Plain.steps[0].origin, 'feature_background');
+                assert.strictEqual(rule2Plain.steps[0].isBackground, true);
+                assert.strictEqual(rule2Plain.steps[1].origin, 'scenario');
+                assert.strictEqual(rule2Plain.steps[1].isBackground, false);
+
+                // Missing Feature Background step (no prior step_started) in store
+                assert.strictEqual(missingBgSc.steps.length, 1);
+                assert.strictEqual(missingBgSc.steps[0].status, 'errored');
+                assert.strictEqual(missingBgSc.steps[0].origin, 'feature_background');
+                assert.strictEqual(missingBgSc.steps[0].isBackground, true);
+
+                // Failing scenario step in store
+                const failedStep = failingSc.steps.find(s => s.status === 'failed')!;
+                assert.ok(failedStep);
+                assert.strictEqual(failedStep.origin, 'scenario');
+                assert.strictEqual(failedStep.isBackground, false);
+
+                // Verify actual rendered Timeline HTML badges for Outline row 1 and Rule 2 without Background
+                const row1Html = renderTimelineHtmlForScenario(store, runId, outlineRow1.id);
+                assert.ok(row1Html.includes('Inherited from Feature Background') && row1Html.includes('>Feature BG<'), 'Timeline HTML must render Feature BG badge for line 3');
+                assert.ok(row1Html.includes('Inherited from Rule Background') && row1Html.includes('>Rule BG<'), 'Timeline HTML must render Rule BG badge for line 6');
+                const row1Buttons = row1Html.match(/<button type="button" class="waterfall-row[\s\S]*?<\/button>/g) ?? [];
+                assert.strictEqual(row1Buttons.length, 3, 'Outline row 1 Timeline must render 3 step rows');
+                assert.ok(row1Buttons[0].includes('>Feature BG<'));
+                assert.ok(row1Buttons[1].includes('>Rule BG<'));
+                assert.strictEqual(row1Buttons[2].includes('>Feature BG<') || row1Buttons[2].includes('>Rule BG<') || row1Buttons[2].includes('>BG<'), false, 'Line 8 scenario step with duplicate text must not receive a Background badge');
+
+                const rule2Html = renderTimelineHtmlForScenario(store, runId, rule2Plain.id);
+                assert.ok(rule2Html.includes('>Feature BG<'), 'Rule without Background must still render Feature BG badge');
+                assert.strictEqual(rule2Html.includes('>Rule BG<'), false, 'Rule without Background must not render Rule BG badge');
+            } finally {
+                store.dispose();
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+
+        // 2. Missing metadata in Python reporter keeps unknown origin explicit (never forces isBackground=false)
+        {
+            const script = [
+                'import json, os, sys, tempfile',
+                'from types import SimpleNamespace',
+                `sys.path.insert(0, ${JSON.stringify(ASSETS_DIR)})`,
+                'import vscode_pytest_bdd_reporter as rep',
+                'with tempfile.TemporaryDirectory() as td:',
+                '    ev_path = os.path.join(td, "ev.ndjson")',
+                '    r = rep._GherkinPowerToolsPytestReporter(ev_path)',
+                '    r._open_channel()',
+                '    req = SimpleNamespace(node=SimpleNamespace(nodeid="tests/t.py::test_unknown_meta"))',
+                '    feat = SimpleNamespace(filename="f.feature", name="F", background=None, scenarios={})',
+                '    sc = SimpleNamespace(name="S", line_number=None, rule=None)',
+                '    st = SimpleNamespace(name="Given mystery step", keyword="Given", type="given", line_number=None, background=None)',
+                '    r.pytest_bdd_before_step(req, feat, sc, st, lambda: None)',
+                '    r.pytest_bdd_after_step(req, feat, sc, st, lambda: None, {})',
+                '    r._close_channel()',
+                '    lines = [json.loads(ln) for ln in open(ev_path, "r", encoding="utf-8") if ln.strip()]',
+                '    print(json.dumps(lines, ensure_ascii=True))'
+            ].join('\n');
+            const pyRes = cp.spawnSync(localProbe.pythonExe!, ['-B', '-c', script], {
+                encoding: 'utf8',
+                shell: false,
+                env: { ...process.env, PYTHONUTF8: '1' }
+            });
+            assert.strictEqual(pyRes.status, 0, `Python missing-metadata harness failed: ${pyRes.stderr}`);
+            const emitted = JSON.parse(pyRes.stdout.trim()) as Array<{ event: string; data: Record<string, unknown> }>;
+            assert.strictEqual(emitted.length, 2);
+            for (const ev of emitted) {
+                assert.strictEqual(ev.data.origin, 'unknown', `${ev.event} without verifiable line/template metadata must emit origin="unknown"`);
+                assert.strictEqual(ev.data.isBackground, undefined, `${ev.event} without verifiable metadata must not emit definite isBackground=false`);
+            }
+        }
+
+        // 3. Normalizer & store compatibility: explicit unknown, legacy isBackground-only messages, and Behave unchanged
+        {
+            const runId = 'compat-origins-run';
+            const store = new ExecutionResultStore();
+            try {
+                store.applyEvent({
+                    type: 'run_started',
+                    runId,
+                    name: 'Compat Run',
+                    framework: 'pytest-bdd',
+                    mode: 'run',
+                    workspaceId: 'file:///ws',
+                    capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+                    totalSelected: 1,
+                    timestamp: 1000
+                });
+                const norm = new PytestBddEventNormalizer({ runId, expectedCaseCount: 1 });
+                const evs = norm.feedChunk(
+                    JSON.stringify({ schemaVersion: 1, seq: 1, ts: 1001, event: 'bdd_scenario_start', data: { nodeid: 'tests/t.py::test_compat', scenarioName: 'Compat' } }) + '\n' +
+                    // Missing origin & isBackground -> explicit unknown
+                    JSON.stringify({ schemaVersion: 1, seq: 2, ts: 1002, event: 'bdd_step_start', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 0, keyword: 'Given', stepText: 'unknown meta step' } }) + '\n' +
+                    JSON.stringify({ schemaVersion: 1, seq: 3, ts: 1003, event: 'bdd_step_end', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 0, keyword: 'Given', stepText: 'unknown meta step', status: 'passed' } }) + '\n' +
+                    // Legacy message without origin, with isBackground: true -> preserves isBackground=true and renders generic BG badge
+                    JSON.stringify({ schemaVersion: 1, seq: 4, ts: 1004, event: 'bdd_step_start', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 1, keyword: 'Given', stepText: 'legacy bg step', isBackground: true } }) + '\n' +
+                    JSON.stringify({ schemaVersion: 1, seq: 5, ts: 1005, event: 'bdd_step_end', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 1, keyword: 'Given', stepText: 'legacy bg step', status: 'passed' } }) + '\n' +
+                    // Unknown on start upgraded to verified rule_background on end
+                    JSON.stringify({ schemaVersion: 1, seq: 6, ts: 1006, event: 'bdd_step_start', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 2, keyword: 'Given', stepText: 'refined on end', origin: 'unknown' } }) + '\n' +
+                    JSON.stringify({ schemaVersion: 1, seq: 7, ts: 1007, event: 'bdd_step_end', data: { nodeid: 'tests/t.py::test_compat', stepIndex: 2, keyword: 'Given', stepText: 'refined on end', status: 'passed', origin: 'rule_background', isBackground: true } }) + '\n'
+                );
+                for (const ev of evs) {
+                    store.applyEvent(ev);
+                }
+                const sc = store.getRun(runId)!.scenarios[0];
+                assert.strictEqual(sc.steps[0].origin, 'unknown');
+                assert.strictEqual(sc.steps[0].isBackground, undefined);
+                assert.strictEqual(sc.steps[1].isBackground, true);
+                assert.strictEqual(sc.steps[2].origin, 'rule_background');
+                assert.strictEqual(sc.steps[2].isBackground, true);
+
+                const compatHtml = renderTimelineHtmlForScenario(store, runId, sc.id);
+                assert.ok(compatHtml.includes('>BG<') && compatHtml.includes('Inherited from Background'), 'Legacy isBackground=true without origin must render generic BG badge');
+                assert.ok(compatHtml.includes('>Rule BG<'), 'Upgraded rule_background origin on step_finished must render Rule BG badge');
+            } finally {
+                store.dispose();
+            }
+
+            // BehaveEventNormalizer retains its existing feature_background / rule_background / scenario behavior
+            const behaveNorm = new BehaveEventNormalizer('behave-origin-check', 'file:///ws');
+            const resolveBehave = () => undefined;
+            behaveNorm.normalize({ event: 'feature', data: { name: 'F', filename: 'f.feature', line: 1 } }, resolveBehave, 1000);
+            behaveNorm.normalize({ event: 'scenario', data: { name: 'S', line: 7 } }, resolveBehave, 1001);
+            const bEvs = [
+                ...behaveNorm.normalize({ event: 'step_start', data: { name: 'bg1', keyword: 'Given', line: 3, origin: 'feature_background', is_background: true } }, resolveBehave, 1002),
+                ...behaveNorm.normalize({ event: 'step', data: { name: 'bg1', keyword: 'Given', line: 3, status: 'passed', origin: 'feature_background', is_background: true } }, resolveBehave, 1003),
+                ...behaveNorm.normalize({ event: 'step_start', data: { name: 'bg2', keyword: 'Given', line: 6, origin: 'rule_background', is_background: true } }, resolveBehave, 1004),
+                ...behaveNorm.normalize({ event: 'step', data: { name: 'bg2', keyword: 'Given', line: 6, status: 'passed', origin: 'rule_background', is_background: true } }, resolveBehave, 1005),
+                ...behaveNorm.normalize({ event: 'step_start', data: { name: 'own', keyword: 'Given', line: 8, origin: 'scenario', is_background: false } }, resolveBehave, 1006),
+                ...behaveNorm.normalize({ event: 'step', data: { name: 'own', keyword: 'Given', line: 8, status: 'passed', origin: 'scenario', is_background: false } }, resolveBehave, 1007)
+            ];
+            const bFinished = bEvs.filter(e => e.type === 'step_finished');
+            assert.strictEqual(bFinished.length, 3);
+            assert.strictEqual(bFinished[0].type === 'step_finished' ? bFinished[0].origin : undefined, 'feature_background');
+            assert.strictEqual(bFinished[1].type === 'step_finished' ? bFinished[1].origin : undefined, 'rule_background');
+            assert.strictEqual(bFinished[2].type === 'step_finished' ? bFinished[2].origin : undefined, 'scenario');
         }
     });
 });

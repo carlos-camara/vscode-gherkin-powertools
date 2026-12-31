@@ -364,6 +364,117 @@ def _parse_budget_env(env_var: str, default_bytes: int) -> int:
     return max(MIN_CONFIGURABLE_BUDGET_BYTES, parsed)
 
 
+def _positive_int(val: Any) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return None
+
+
+def _collect_step_lines(container: Any) -> set:
+    lines: set = set()
+    if container is None:
+        return lines
+    for s in getattr(container, "steps", None) or []:
+        ln = _positive_int(getattr(s, "line_number", None))
+        if ln is not None:
+            lines.add(ln)
+    return lines
+
+
+def _find_scenario_template(feature: Any, scenario: Any) -> Any:
+    direct = getattr(scenario, "template", None)
+    if direct is not None:
+        return direct
+    sc_map = getattr(feature, "scenarios", None)
+    if not isinstance(sc_map, dict):
+        return None
+    scenario_line = _positive_int(getattr(scenario, "line_number", None))
+    if scenario_line is not None:
+        for candidate in sc_map.values():
+            if _positive_int(getattr(candidate, "line_number", None)) == scenario_line:
+                return candidate
+    sc_name = getattr(scenario, "name", None)
+    if isinstance(sc_name, str) and sc_name in sc_map:
+        return sc_map[sc_name]
+    return None
+
+
+def _resolve_step_origin(feature: Any, scenario: Any, step: Any) -> Tuple[str, Optional[bool]]:
+    """
+    Determine step origin ('feature_background', 'rule_background', 'scenario',
+    or 'unknown') from verifiable template metadata and source line positions.
+    Never infers origin from step text, execution order, or keyword alone.
+    """
+    step_line = _positive_int(getattr(step, "line_number", None))
+    feature_bg = getattr(feature, "background", None)
+    feature_bg_lines = _collect_step_lines(feature_bg)
+
+    tpl = _find_scenario_template(feature, scenario)
+    rule = getattr(scenario, "rule", None)
+    if rule is None and tpl is not None:
+        rule = getattr(tpl, "rule", None)
+    rule_bg = getattr(rule, "background", None) if rule is not None else None
+    rule_bg_lines = _collect_step_lines(rule_bg)
+
+    tpl_own_lines: set = set()
+    if tpl is not None:
+        raw_own = getattr(tpl, "_steps", None)
+        if isinstance(raw_own, (list, tuple)):
+            for s in raw_own:
+                ln = _positive_int(getattr(s, "line_number", None))
+                if ln is not None and ln not in feature_bg_lines and ln not in rule_bg_lines:
+                    tpl_own_lines.add(ln)
+        else:
+            for s in getattr(tpl, "steps", None) or []:
+                if getattr(s, "background", None) is None:
+                    ln = _positive_int(getattr(s, "line_number", None))
+                    if ln is not None and ln not in feature_bg_lines and ln not in rule_bg_lines:
+                        tpl_own_lines.add(ln)
+
+    scenario_line = _positive_int(getattr(scenario, "line_number", None))
+    if scenario_line is None and tpl is not None:
+        scenario_line = _positive_int(getattr(tpl, "line_number", None))
+
+    if step_line is not None:
+        if step_line in feature_bg_lines:
+            return ("feature_background", True)
+        if step_line in rule_bg_lines:
+            return ("rule_background", True)
+        if step_line in tpl_own_lines:
+            return ("scenario", False)
+        if scenario_line is not None and step_line >= scenario_line:
+            return ("scenario", False)
+
+    raw_bg = getattr(step, "background", None)
+    if raw_bg is not None and raw_bg is not False:
+        if feature_bg is not None and raw_bg is feature_bg:
+            return ("feature_background", True)
+        if rule_bg is not None and raw_bg is rule_bg:
+            return ("rule_background", True)
+        raw_bg_line = _positive_int(getattr(raw_bg, "line_number", None))
+        if raw_bg_line is not None:
+            if feature_bg is not None and raw_bg_line == _positive_int(getattr(feature_bg, "line_number", None)):
+                return ("feature_background", True)
+            if rule_bg is not None and raw_bg_line == _positive_int(getattr(rule_bg, "line_number", None)):
+                return ("rule_background", True)
+        if isinstance(raw_bg, bool) and raw_bg is True:
+            if feature_bg is not None and rule_bg is None:
+                return ("feature_background", True)
+            if rule_bg is not None and feature_bg is None:
+                return ("rule_background", True)
+        return ("unknown", True)
+
+    return ("unknown", None)
+
+
+def _step_origin_fields(feature: Any, scenario: Any, step: Any) -> Dict[str, Any]:
+    origin, is_bg = _resolve_step_origin(feature, scenario, step)
+    fields: Dict[str, Any] = {"origin": origin}
+    if is_bg is not None:
+        fields["isBackground"] = is_bg
+    return fields
+
+
 class _GherkinPowerToolsPytestReporter:
     def __init__(self, events_path: str, channel_nonce: Optional[str] = None) -> None:
         self.events_path = events_path
@@ -790,7 +901,7 @@ class _GherkinPowerToolsPytestReporter:
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
-                "isBackground": bool(getattr(step, "background", False)),
+                **_step_origin_fields(feature, scenario, step),
                 "implFile": impl_file,
                 "implLine": impl_line,
                 "implName": impl_name,
@@ -830,6 +941,7 @@ class _GherkinPowerToolsPytestReporter:
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                **_step_origin_fields(feature, scenario, step),
                 "status": "passed",
                 "durationSec": duration_sec,
                 "timingSource": "framework" if duration_sec is not None else "unavailable",
@@ -871,6 +983,7 @@ class _GherkinPowerToolsPytestReporter:
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                **_step_origin_fields(feature, scenario, step),
                 "status": "failed",
                 "durationSec": duration_sec,
                 "timingSource": "framework" if duration_sec is not None else "unavailable",
@@ -898,6 +1011,7 @@ class _GherkinPowerToolsPytestReporter:
                 "keyword": str(getattr(step, "keyword", "") or getattr(step, "type", "") or "").strip()[:64],
                 "stepText": step_text,
                 "stepLine": int(step_line) if isinstance(step_line, int) and step_line > 0 else None,
+                **_step_origin_fields(feature, scenario, step),
                 "durationSec": None,
                 "timingSource": "unavailable",
                 "error": _extract_exception_payload(exception),

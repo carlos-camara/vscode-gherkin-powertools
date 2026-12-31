@@ -77,7 +77,7 @@ export interface ExecutionError {
 export type TimingProvenance = 'framework' | 'observed' | 'estimated' | 'unavailable';
 export type AggregateTimingProvenance = TimingProvenance | 'mixed';
 
-export type StepOrigin = 'feature_background' | 'rule_background' | 'scenario';
+export type StepOrigin = 'feature_background' | 'rule_background' | 'scenario' | 'unknown';
 
 export interface StepExecution {
     id: string;

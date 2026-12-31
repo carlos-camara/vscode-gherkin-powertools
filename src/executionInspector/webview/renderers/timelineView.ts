@@ -419,8 +419,15 @@ export function getTimelineViewScript(): string {
                   const durText = st.status === 'running' && typeof st.startTime === 'number' && Number.isFinite(st.startTime)
                       ? fmtMs(Math.max(0, Date.now() - st.startTime))
                       : ((st.status === 'skipped' || st.status === 'not_executed' || st.status === 'unknown' || st.status === 'cancelled') ? statusLabel(st.status) : fmtPerfMs(st.durationMs));
-                  const bgBadge = st.isBackground
-                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + (st.origin === 'rule_background' ? 'Inherited from Rule Background' : 'Inherited from Feature Background') + '">' + (st.origin === 'rule_background' ? 'Rule BG' : (st.origin === 'feature_background' ? 'Feature BG' : 'BG')) + '</span>'
+                  const showBgBadge = st.origin === 'feature_background' || st.origin === 'rule_background' || st.isBackground === true;
+                  const bgTitle = st.origin === 'rule_background'
+                      ? 'Inherited from Rule Background'
+                      : (st.origin === 'feature_background' ? 'Inherited from Feature Background' : 'Inherited from Background');
+                  const bgLabel = st.origin === 'rule_background'
+                      ? 'Rule BG'
+                      : (st.origin === 'feature_background' ? 'Feature BG' : 'BG');
+                  const bgBadge = showBgBadge
+                      ? '<span class="meta-pill" style="font-size:10px;padding:0 5px;flex-shrink:0;" title="' + bgTitle + '">' + bgLabel + '</span>'
                       : '';
                   return '<button type="button" class="waterfall-row' + (isSel ? ' selected' : '') + '" data-action="select-step" data-step-id="' + escAttr(st.id) + '" data-step-key="' + escAttr(st.id) + '" aria-current="' + (isSel ? 'step' : 'false') + '" tabindex="' + (isSel ? '0' : '-1') + '">' +
                       '<div class="waterfall-step-label" title="' + escAttr(fullPlain) + '"><span class="waterfall-step-text">' + statusSymbol(st.status) + ' ' + renderStepMarkup(st) + '</span>' + bgBadge + (isSlowest ? '<span class="slow-tag">Slowest</span>' : '') + '</div>' +
