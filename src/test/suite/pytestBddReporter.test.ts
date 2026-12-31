@@ -941,12 +941,16 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
             'pad_h = "漢" * 2000',
             'huge_mb = [f"tests/test_huge.py::test_h[{pad_h}-{i}]" for i in range(5)]',
             'results["huge_multibyte_5"] = run_case(huge_mb, 1)',
-            'print(json.dumps(results, ensure_ascii=False))'
+            'print(json.dumps(results, ensure_ascii=True))'
         ].join('\n');
 
         const pyRes = cp.spawnSync(localProbe.pythonExe!, ['-B', '-c', script], {
             encoding: 'utf8',
-            shell: false
+            shell: false,
+            env: {
+                ...process.env,
+                PYTHONUTF8: '1'
+            }
         });
         assert.strictEqual(pyRes.status, 0, `Python boundary harness failed: ${pyRes.stderr}`);
         const cases = JSON.parse(pyRes.stdout.trim()) as Record<string, { lineBytes: number; data: Record<string, unknown> }>;
