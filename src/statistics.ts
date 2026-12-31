@@ -1340,7 +1340,8 @@ export function getDashboardHtml(
             animation: fadeInUp 0.4s var(--gpt-ease) forwards 0.25s;
         }
 
-        .rec-card {
+        .rec-card,
+        .rec-clean-state {
             padding: 24px;
             display: flex;
             flex-direction: column;
@@ -1348,6 +1349,11 @@ export function getDashboardHtml(
             border: 1px solid var(--glass-border);
             border-radius: var(--radius-lg);
             min-width: 0;
+        }
+        .rec-clean-state {
+            text-align: center;
+            grid-column: 1 / -1;
+            padding: 40px;
         }
         .rec-header {
             display: flex;
@@ -1874,18 +1880,8 @@ export function getDashboardHtml(
             }
         }
 
-        // Auto-scroll details elements when they open (honoring prefers-reduced-motion)
-        document.querySelectorAll('details').forEach(detail => {
-            detail.addEventListener('toggle', (e) => {
-                if (detail.open) {
-                    setTimeout(() => {
-                        detail.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                    }, 50);
-                }
-            });
-        });
-
         const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
+        const DASHBOARD_RECOMMENDATION_COUNT = ${recommendations.length};
         function isSafeDashboardUri(rawUri) {
             if (typeof rawUri !== 'string') return false;
             const trimmed = rawUri.trim();
@@ -1923,7 +1919,7 @@ export function getDashboardHtml(
             if (clearSearchBtn) { clearSearchBtn.style.display = query.length > 0 ? 'inline-flex' : 'none'; }
             if (clearAllBtn) { clearAllBtn.style.display = (query.length > 0 || uri.length > 0) ? 'inline-flex' : 'none'; }
 
-            const cards = document.querySelectorAll('.rec-card');
+            const cards = document.querySelectorAll('.rec-card[data-rec-card="true"]');
 
             if (query.length > 0) {
                 document.querySelectorAll('.inner-item').forEach(el => el.style.display = 'flex');
@@ -1967,8 +1963,10 @@ export function getDashboardHtml(
             let visibleCardCount = 0;
 
             cards.forEach(card => {
-                const title = card.querySelector('.rec-title').textContent.toLowerCase();
-                const explanation = card.querySelector('.rec-explanation').textContent.toLowerCase();
+                const titleEl = card.querySelector('.rec-title');
+                const explanationEl = card.querySelector('.rec-explanation');
+                const title = titleEl && typeof titleEl.textContent === 'string' ? titleEl.textContent.toLowerCase() : '';
+                const explanation = explanationEl && typeof explanationEl.textContent === 'string' ? explanationEl.textContent.toLowerCase() : '';
                 const cardSearchMatches = !isTagSearch && (title.includes(query) || explanation.includes(query));
 
                 let hasVisibleItems = false;
@@ -2052,15 +2050,16 @@ export function getDashboardHtml(
                     summaryCount.textContent = totalCardItems.toString();
                 }
 
-                const explanationEl = card.querySelector('.rec-explanation');
                 if (explanationEl) {
                     const originalText = explanationEl.getAttribute('data-original-text');
                     const originalCount = parseInt(explanationEl.getAttribute('data-original-count') || '0', 10);
-                    if (originalCount > 0 && totalCardItems !== originalCount) {
-                        const regex = new RegExp('\\\\b' + originalCount + '\\\\b');
-                        explanationEl.textContent = originalText.replace(regex, totalCardItems.toString());
-                    } else {
-                        explanationEl.textContent = originalText;
+                    if (originalText !== null) {
+                        if (originalCount > 0 && totalCardItems !== originalCount) {
+                            const regex = new RegExp('\\\\b' + originalCount + '\\\\b');
+                            explanationEl.textContent = originalText.replace(regex, totalCardItems.toString());
+                        } else {
+                            explanationEl.textContent = originalText;
+                        }
                     }
                 }
 
@@ -2074,11 +2073,14 @@ export function getDashboardHtml(
             });
 
             const apHeader = document.getElementById('antipatterns-header');
-            if (apHeader && typeof recommendationCount === 'number') {
-                const isAnyFilter = query.length > 0 || uri.length > 0;
+            if (apHeader) {
+                const totalRecommendations = typeof DASHBOARD_RECOMMENDATION_COUNT === 'number'
+                    ? DASHBOARD_RECOMMENDATION_COUNT
+                    : cards.length;
+                const isAnyFilter = totalRecommendations > 0 && (query.length > 0 || uri.length > 0);
                 apHeader.textContent = isAnyFilter
-                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + recommendationCount + ')')
-                    : ('Actionable Anti-patterns (' + recommendationCount + ')');
+                    ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + totalRecommendations + ')')
+                    : ('Actionable Anti-patterns (' + totalRecommendations + ')');
             }
             const emptyFilterEl = document.getElementById('rec-empty-filter-state');
             if (emptyFilterEl) {
@@ -2202,16 +2204,20 @@ export function getDashboardHtml(
         }
 
         function filterByTag(tagName) {
+            const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
+            const actionableCards = document.querySelectorAll('.rec-card[data-rec-card="true"]');
             const input = document.getElementById('search-input');
-            if (input) {
-                const normalizedTag = tagName.startsWith('@') ? tagName : ('@' + tagName);
-                input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
-                applyFilters();
-                persistDashboardViewState();
-                const apHeader = document.getElementById('antipatterns-header');
-                if (apHeader && typeof apHeader.scrollIntoView === 'function') {
-                    apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
-                }
+            if (!input || actionableCards.length === 0) {
+                announceDashboardStatus('No active anti-patterns to filter by ' + normalizedTag);
+                return;
+            }
+            input.value = (input.value.trim().toLowerCase() === normalizedTag.toLowerCase()) ? '' : normalizedTag;
+            applyFilters();
+            persistDashboardViewState();
+            announceDashboardStatus(input.value ? ('Filtered anti-patterns by ' + normalizedTag) : 'Cleared tag filter');
+            const apHeader = document.getElementById('antipatterns-header');
+            if (apHeader && typeof apHeader.scrollIntoView === 'function') {
+                apHeader.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'start' });
             }
         }
         function clearAllDashboardFilters() {
@@ -2222,6 +2228,17 @@ export function getDashboardHtml(
             applyFilters();
             persistDashboardViewState();
             announceDashboardStatus('Cleared all dashboard filters');
+            if (searchInput && typeof searchInput.focus === 'function') {
+                const container = searchInput.closest ? searchInput.closest('.search-container') : null;
+                if (!container || container.style.display !== 'none') {
+                    searchInput.focus();
+                    return;
+                }
+            }
+            const mainEl = document.getElementById('dashboard-main');
+            if (mainEl && typeof mainEl.focus === 'function') {
+                mainEl.focus();
+            }
         }
         function showMoreItems(btn) {
             const container = btn.previousElementSibling;
@@ -2295,8 +2312,12 @@ export function getDashboardHtml(
         }
 
         function filterDashboard(query) { applyFilters(); }
-        // Initial render & CSP-safe delegated event listeners
+        // Initial render & idempotent CSP-safe delegated event listeners
+        let dashboardInitialized = false;
         function initDashboard() {
+            if (dashboardInitialized) return;
+            dashboardInitialized = true;
+
             renderTopTags('');
 
             const searchInput = document.getElementById('search-input');
@@ -2307,6 +2328,36 @@ export function getDashboardHtml(
             if (featureFilter) {
                 featureFilter.addEventListener('change', (e) => filterFeatures(e.target.value));
             }
+
+            document.querySelectorAll('.metric-header').forEach(el => {
+                el.addEventListener('click', function() {
+                    const panel = this.closest('.metric-panel');
+                    if (panel) {
+                        panel.classList.toggle('expanded');
+                        const isExpanded = panel.classList.contains('expanded');
+                        this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                        if (typeof persistDashboardViewState === 'function') {
+                            persistDashboardViewState();
+                        }
+                        if (isExpanded) {
+                            const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
+                            setTimeout(() => {
+                                panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                            }, delay);
+                        }
+                    }
+                });
+            });
+
+            document.querySelectorAll('details').forEach(el => {
+                el.addEventListener('toggle', function() {
+                    if (this.open) {
+                        setTimeout(() => {
+                            this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
+                        }, 50);
+                    }
+                });
+            });
 
             document.addEventListener('keydown', (e) => {
                 if (!searchInput) return;
@@ -2563,7 +2614,7 @@ export function getDashboardHtml(
             const severityToken = sanitizeCssClassToken(rec.severity, 'info');
             const severitySymbol = severityToken === 'error' ? '✗' : (severityToken === 'warning' ? '⚠' : 'ℹ');
             return `
-            <div class="premium-card rec-card" data-type="${escapeHtmlAttribute(type)}">
+            <div class="premium-card rec-card" data-rec-card="true" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
                     <span class="severity-badge severity-${severityToken}" aria-label="Severity: ${escapeHtmlAttribute(String(rec.severity ?? 'info'))}"><span aria-hidden="true">${severitySymbol}</span><span>${escapeHtml(String(rec.severity ?? ''))}</span></span>
@@ -2678,15 +2729,18 @@ export function getDashboardHtml(
         <button type="button" class="filter-reset-btn" data-action="clear-filters">Clear Filters</button>
     </div>
     ` : `
-    <div class="search-container" role="search" style="display: none;">
-        <input type="text" id="search-input" class="spotlight-search" aria-label="Search features, files, or anti-patterns" placeholder="🔍 Search features, files, @tags, or anti-patterns...">
-    </div>
-    <h3 id="antipatterns-header" style="margin-bottom: 20px; font-weight: 500;">Actionable Anti-patterns</h3>
+    <h2 class="section-title" id="antipatterns-header">Actionable Anti-patterns (0)</h2>
     <div class="rec-grid">
-        <div class="rec-card" style="text-align: center; grid-column: 1 / -1; padding: 40px;">
-            <span style="font-size: 32px; display: block; margin-bottom: 16px;">🎉</span>
-            <h3 style="margin: 0;">Amazing!</h3>
-            <p style="color: var(--vscode-descriptionForeground);">Your workspace is perfectly healthy. No anti-patterns found.</p>
+        <div id="rec-clean-state" class="premium-card rec-clean-state" role="status" aria-labelledby="rec-clean-state-heading">
+            ${suppressedCount > 0 ? `
+            <span aria-hidden="true" style="font-size: 32px; display: block; margin-bottom: 16px;">🛡️</span>
+            <h3 id="rec-clean-state-heading" style="margin: 0 0 8px 0;">All anti-patterns suppressed</h3>
+            <p style="color: var(--vscode-descriptionForeground); margin: 0;">No active anti-patterns remain (${suppressedCount} suppressed in .gherkin-pt-suppressions.json).</p>
+            ` : `
+            <span aria-hidden="true" style="font-size: 32px; display: block; margin-bottom: 16px;">🎉</span>
+            <h3 id="rec-clean-state-heading" style="margin: 0 0 8px 0;">Amazing!</h3>
+            <p style="color: var(--vscode-descriptionForeground); margin: 0;">Your workspace is perfectly healthy. No anti-patterns found.</p>
+            `}
         </div>
     </div>
     `}
@@ -2924,36 +2978,6 @@ export function getDashboardHtml(
             window.addEventListener('pagehide', disconnectThemeObserver);
             window.addEventListener('beforeunload', disconnectThemeObserver);
         }
-
-        document.querySelectorAll('.metric-header').forEach(el => {
-            el.addEventListener('click', function() {
-                const panel = this.closest('.metric-panel');
-                if (panel) {
-                    panel.classList.toggle('expanded');
-                    const isExpanded = panel.classList.contains('expanded');
-                    this.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
-                    if (typeof persistDashboardViewState === 'function') {
-                        persistDashboardViewState();
-                    }
-                    if (isExpanded) {
-                        const delay = getDashboardScrollBehavior() === 'auto' ? 0 : 400;
-                        setTimeout(() => {
-                            panel.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                        }, delay);
-                    }
-                }
-            });
-        });
-
-        document.querySelectorAll('details').forEach(el => {
-            el.addEventListener('toggle', function() {
-                if (this.open) {
-                    setTimeout(() => {
-                        this.scrollIntoView({ behavior: getDashboardScrollBehavior(), block: 'nearest' });
-                    }, 50);
-                }
-            });
-        });
 
         filterFeatures('');
         if (typeof restoreDashboardViewState === 'function') {

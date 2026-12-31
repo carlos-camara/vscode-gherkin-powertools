@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as vm from 'vm';
 import * as vscode from 'vscode';
 import {
     calculateHealthMetrics,
@@ -831,5 +832,494 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
         } finally {
             store.dispose();
         }
+    });
+
+    test('Clean Dashboard, all-suppressed state, and refresh transition to real recommendations execute embedded scripts without exceptions', async () => {
+        interface DomNode {
+            tagName: string;
+            attrs: Map<string, string>;
+            style: Record<string, string>;
+            children: DomNode[];
+            text: string;
+            parentElement: DomNode | null;
+            value: string;
+            open: boolean;
+            listeners: Map<string, Array<(ev: any) => void>>;
+            id: string;
+            className: string;
+            classList: {
+                add: (...cls: string[]) => void;
+                remove: (...cls: string[]) => void;
+                toggle: (cls: string) => boolean;
+                contains: (cls: string) => boolean;
+            };
+            getAttribute: (name: string) => string | null;
+            setAttribute: (name: string, val: string) => void;
+            hasAttribute: (name: string) => boolean;
+            appendChild: (child: DomNode) => DomNode;
+            addEventListener: (type: string, cb: (ev: any) => void) => void;
+            dispatchEvent: (ev: any) => boolean;
+            click: () => void;
+            focus: () => void;
+            select: () => void;
+            scrollIntoView: () => void;
+            getBoundingClientRect: () => { top: number; left: number; width: number; height: number };
+            querySelector: (selector: string) => DomNode | null;
+            querySelectorAll: (selector: string) => DomNode[];
+            closest: (selector: string) => DomNode | null;
+            readonly nextElementSibling: DomNode | null;
+            readonly previousElementSibling: DomNode | null;
+            textContent: string;
+        }
+
+        function decodeHtmlEntities(input: string): string {
+            return input
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&amp;/g, '&');
+        }
+
+        function matchesSimpleSelector(el: DomNode, selector: string): boolean {
+            if (el.tagName === '#text' || el.tagName === '#root') return false;
+            const trimmed = selector.trim();
+            if (!trimmed) return false;
+            const attrRegex = /\[([^\]=]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+            let base = trimmed;
+            let m: RegExpExecArray | null;
+            while ((m = attrRegex.exec(trimmed)) !== null) {
+                const attrName = m[1].trim();
+                const expected = m[2] ?? m[3] ?? m[4];
+                if (expected === undefined) {
+                    if (!el.hasAttribute(attrName)) return false;
+                } else if (el.getAttribute(attrName) !== expected) {
+                    return false;
+                }
+            }
+            base = base.replace(attrRegex, '');
+            const idMatch = base.match(/#([A-Za-z0-9_-]+)/);
+            if (idMatch && el.id !== idMatch[1]) return false;
+            base = base.replace(/#[A-Za-z0-9_-]+/g, '');
+            const classes = base.match(/\.([A-Za-z0-9_-]+)/g) || [];
+            for (const c of classes) {
+                if (!el.classList.contains(c.slice(1))) return false;
+            }
+            const tagPart = base.replace(/\.[A-Za-z0-9_-]+/g, '').trim();
+            if (tagPart && tagPart !== '*' && el.tagName.toLowerCase() !== tagPart.toLowerCase()) {
+                return false;
+            }
+            return true;
+        }
+
+        function matchesSelector(el: DomNode, selector: string): boolean {
+            return selector.split(',').some(part => {
+                const tokens = part.trim().split(/\s+/).filter(Boolean);
+                if (tokens.length === 0) return false;
+                if (!matchesSimpleSelector(el, tokens[tokens.length - 1])) return false;
+                let cur = el.parentElement;
+                for (let idx = tokens.length - 2; idx >= 0; idx--) {
+                    let found = false;
+                    while (cur) {
+                        if (matchesSimpleSelector(cur, tokens[idx])) {
+                            found = true;
+                            cur = cur.parentElement;
+                            break;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    if (!found) return false;
+                }
+                return true;
+            });
+        }
+
+        function runDashboardInDom(html: string, initialState?: unknown) {
+            let activeElement: DomNode | null = null;
+            const postedMessages: any[] = [];
+            let savedState: unknown = initialState;
+            const docListeners = new Map<string, Array<(ev: any) => void>>();
+            const winListeners = new Map<string, Array<(ev: any) => void>>();
+
+            const createNode = (tagName: string, attrs = new Map<string, string>(), text = ''): DomNode => {
+                const styleObj: Record<string, string> = {};
+                const rawStyle = attrs.get('style') || '';
+                for (const decl of rawStyle.split(';')) {
+                    const colonIdx = decl.indexOf(':');
+                    if (colonIdx > 0) {
+                        const prop = decl.slice(0, colonIdx).trim().replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+                        styleObj[prop] = decl.slice(colonIdx + 1).trim();
+                    }
+                }
+                const getClasses = () => (attrs.get('class') || '').split(/\s+/).filter(Boolean);
+                const setClasses = (list: string[]) => attrs.set('class', Array.from(new Set(list)).join(' '));
+
+                const node: DomNode = {
+                    tagName: tagName.toUpperCase(),
+                    attrs,
+                    style: styleObj,
+                    children: [],
+                    text,
+                    parentElement: null,
+                    value: attrs.get('value') || '',
+                    open: attrs.has('open'),
+                    listeners: new Map(),
+                    get id() { return attrs.get('id') || ''; },
+                    set id(val: string) { attrs.set('id', val); },
+                    get className() { return attrs.get('class') || ''; },
+                    set className(val: string) { attrs.set('class', val); },
+                    classList: {
+                        add: (...cls: string[]) => setClasses([...getClasses(), ...cls]),
+                        remove: (...cls: string[]) => setClasses(getClasses().filter(c => !cls.includes(c))),
+                        toggle: (cls: string) => {
+                            const cur = getClasses();
+                            if (cur.includes(cls)) {
+                                setClasses(cur.filter(c => c !== cls));
+                                return false;
+                            }
+                            setClasses([...cur, cls]);
+                            return true;
+                        },
+                        contains: (cls: string) => getClasses().includes(cls)
+                    },
+                    getAttribute: (name: string) => (attrs.has(name) ? attrs.get(name)! : null),
+                    setAttribute: (name: string, val: string) => {
+                        attrs.set(name, String(val));
+                        if (name === 'value') node.value = String(val);
+                    },
+                    hasAttribute: (name: string) => attrs.has(name),
+                    appendChild: (child: DomNode) => {
+                        child.parentElement = node;
+                        node.children.push(child);
+                        return child;
+                    },
+                    addEventListener: (type: string, cb: (ev: any) => void) => {
+                        if (!node.listeners.has(type)) node.listeners.set(type, []);
+                        node.listeners.get(type)!.push(cb);
+                    },
+                    dispatchEvent: (ev: any) => {
+                        const eventObj = {
+                            type: ev.type,
+                            target: ev.target ?? node,
+                            currentTarget: node,
+                            key: ev.key,
+                            ctrlKey: Boolean(ev.ctrlKey),
+                            metaKey: Boolean(ev.metaKey),
+                            altKey: Boolean(ev.altKey),
+                            defaultPrevented: false,
+                            preventDefault() { this.defaultPrevented = true; }
+                        };
+                        for (const cb of node.listeners.get(ev.type) || []) {
+                            cb.call(node, eventObj);
+                        }
+                        if (ev.bubbles !== false) {
+                            let ancestor = node.parentElement;
+                            while (ancestor) {
+                                for (const cb of ancestor.listeners.get(ev.type) || []) {
+                                    cb.call(ancestor, eventObj);
+                                }
+                                ancestor = ancestor.parentElement;
+                            }
+                            for (const cb of docListeners.get(ev.type) || []) {
+                                cb.call(mockDocument, eventObj);
+                            }
+                        }
+                        return !eventObj.defaultPrevented;
+                    },
+                    click: () => { node.dispatchEvent({ type: 'click', target: node, bubbles: true }); },
+                    focus: () => { activeElement = node; },
+                    select: () => {},
+                    scrollIntoView: () => {},
+                    getBoundingClientRect: () => ({ top: 0, left: 0, width: 100, height: 24 }),
+                    querySelector: (sel: string) => node.querySelectorAll(sel)[0] ?? null,
+                    querySelectorAll: (sel: string) => {
+                        const found: DomNode[] = [];
+                        const walk = (n: DomNode) => {
+                            for (const child of n.children) {
+                                if (matchesSelector(child, sel)) found.push(child);
+                                walk(child);
+                            }
+                        };
+                        walk(node);
+                        return found;
+                    },
+                    closest: (sel: string) => {
+                        let cur: DomNode | null = node;
+                        while (cur) {
+                            if (matchesSelector(cur, sel)) return cur;
+                            cur = cur.parentElement;
+                        }
+                        return null;
+                    },
+                    get nextElementSibling(): DomNode | null {
+                        if (!node.parentElement) return null;
+                        const siblings = node.parentElement.children.filter(c => c.tagName !== '#TEXT');
+                        const idx = siblings.indexOf(node);
+                        return idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+                    },
+                    get previousElementSibling(): DomNode | null {
+                        if (!node.parentElement) return null;
+                        const siblings = node.parentElement.children.filter(c => c.tagName !== '#TEXT');
+                        const idx = siblings.indexOf(node);
+                        return idx > 0 ? siblings[idx - 1] : null;
+                    },
+                    get textContent(): string {
+                        if (node.tagName === '#TEXT') return node.text;
+                        return node.children.map(c => c.textContent).join('');
+                    },
+                    set textContent(val: string) {
+                        node.children = [];
+                        if (val) {
+                            node.appendChild(createNode('#text', new Map(), String(val)));
+                        }
+                    }
+                };
+                return node;
+            };
+
+            const root = createNode('#root');
+            const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+            const bodyHtml = bodyMatch ? bodyMatch[1] : html;
+            const bodyNode = createNode('body');
+            root.appendChild(bodyNode);
+
+            // Parse body HTML without inline script contents into DOM tree
+            const htmlWithoutScripts = bodyHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+            const voidTags = new Set(['input', 'br', 'hr', 'img', 'meta', 'link', 'path', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr']);
+            const stack: DomNode[] = [bodyNode];
+            const tokenRegex = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)\s*(\/?)>|([^<]+)/g;
+            let token: RegExpExecArray | null;
+            while ((token = tokenRegex.exec(htmlWithoutScripts)) !== null) {
+                const [, closeTag, openTag, rawAttrs, selfClose, textChunk] = token;
+                if (closeTag) {
+                    const target = closeTag.toUpperCase();
+                    for (let i = stack.length - 1; i > 0; i--) {
+                        if (stack[i].tagName === target) {
+                            stack.length = i;
+                            break;
+                        }
+                    }
+                } else if (openTag) {
+                    const attrs = new Map<string, string>();
+                    const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+                    let am: RegExpExecArray | null;
+                    while ((am = attrRe.exec(rawAttrs || '')) !== null) {
+                        const aVal = am[2] ?? am[3] ?? am[4] ?? '';
+                        attrs.set(am[1], decodeHtmlEntities(aVal));
+                    }
+                    const el = createNode(openTag, attrs);
+                    stack[stack.length - 1].appendChild(el);
+                    if (!selfClose && !voidTags.has(openTag.toLowerCase())) {
+                        stack.push(el);
+                    }
+                } else if (textChunk) {
+                    stack[stack.length - 1].appendChild(createNode('#text', new Map(), decodeHtmlEntities(textChunk)));
+                }
+            }
+
+            let readyState: 'loading' | 'complete' = 'loading';
+            const mockDocument = {
+                get readyState() { return readyState; },
+                get activeElement() { return activeElement; },
+                body: bodyNode,
+                documentElement: root,
+                getElementById: (id: string) => root.querySelector(`#${id}`),
+                querySelector: (sel: string) => root.querySelector(sel),
+                querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+                createElement: (tag: string) => createNode(tag),
+                addEventListener: (type: string, cb: (ev: any) => void) => {
+                    if (!docListeners.has(type)) docListeners.set(type, []);
+                    docListeners.get(type)!.push(cb);
+                },
+                dispatchEvent: (ev: any) => {
+                    for (const cb of docListeners.get(ev.type) || []) {
+                        cb.call(mockDocument, ev);
+                    }
+                    return true;
+                }
+            };
+
+            const mockWindow = {
+                addEventListener: (type: string, cb: (ev: any) => void) => {
+                    if (!winListeners.has(type)) winListeners.set(type, []);
+                    winListeners.get(type)!.push(cb);
+                },
+                scrollBy: () => {},
+                matchMedia: () => ({ matches: true })
+            };
+
+            const sandbox: Record<string, any> = {
+                document: mockDocument,
+                window: mockWindow,
+                acquireVsCodeApi: () => ({
+                    postMessage: (msg: unknown) => { postedMessages.push(msg); },
+                    getState: () => savedState,
+                    setState: (next: unknown) => { savedState = next; }
+                }),
+                getComputedStyle: () => ({ getPropertyValue: () => '' }),
+                setTimeout: (fn: () => void) => { fn(); return 0; },
+                clearTimeout: () => {},
+                console
+            };
+
+            const inlineScripts: string[] = [];
+            const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+            let sm: RegExpExecArray | null;
+            while ((sm = scriptRe.exec(html)) !== null) {
+                if (!/\bsrc\s*=/.test(sm[1])) {
+                    inlineScripts.push(sm[2]);
+                }
+            }
+            assert.ok(inlineScripts.length >= 2, 'Expected Dashboard inline head and body scripts');
+
+            const context = vm.createContext(sandbox);
+            for (const scriptBody of inlineScripts) {
+                vm.runInContext(scriptBody, context, { timeout: 2000 });
+            }
+            readyState = 'complete';
+            mockDocument.dispatchEvent({ type: 'DOMContentLoaded' });
+
+            return {
+                document: mockDocument,
+                postedMessages,
+                getSavedState: () => savedState,
+                getActiveElement: () => activeElement,
+                callInitAgain: () => {
+                    if (typeof context.initDashboard === 'function') {
+                        context.initDashboard();
+                    }
+                }
+            };
+        }
+
+        // 1. Clean workspace (0 recommendations, 0 suppressions) inside Extension Host
+        const harness = createMockPanelHarness();
+        const context = createMockContext('1.9.0');
+        const symbolCache = new SymbolCache();
+        let activeGeneration = buildGraphGeneration({
+            featureCount: 1,
+            scenariosPerFeature: 1,
+            stepsPerScenario: 2,
+            tagCount: 1
+        });
+        const fakeGraph = {
+            initialize: async () => {},
+            get currentGeneration() { return activeGeneration; }
+        } as unknown as WorkspaceGraph;
+
+        vscode.window.createWebviewPanel = () => harness.panel;
+        vscode.window.withProgress = async (_opts: any, task: any) =>
+            task({ report: () => {} } as any, { isCancellationRequested: false } as any);
+
+        await showProjectHealthDashboard(context, fakeGraph, symbolCache);
+        const cleanHtml = harness.getLatestHtml();
+
+        // Execute embedded scripts on clean Dashboard -> must initialize with zero exceptions
+        const cleanDom = runDashboardInDom(cleanHtml);
+        assert.strictEqual(cleanDom.document.querySelectorAll('.rec-card').length, 0, 'Clean state must not share actionable .rec-card selector');
+        const cleanStateCard = cleanDom.document.getElementById('rec-clean-state');
+        assert.ok(cleanStateCard, 'Clean Dashboard must render dedicated #rec-clean-state container');
+        assert.strictEqual(cleanDom.document.getElementById('rec-empty-filter-state'), null, 'Clean state must remain distinct from empty filter-match state');
+
+        // Heading hierarchy must follow h1 -> h2 -> h3 without skipping h2
+        const apHeader = cleanDom.document.getElementById('antipatterns-header');
+        assert.ok(apHeader);
+        assert.strictEqual(apHeader.tagName, 'H2', 'Actionable Anti-patterns section header must remain h2 in clean state');
+        assert.strictEqual(apHeader.textContent, 'Actionable Anti-patterns (0)');
+        const cleanHeading = cleanStateCard.querySelector('h3');
+        assert.ok(cleanHeading, 'Clean state card heading must be h3 beneath h2 section heading');
+
+        // Initialization must be idempotent (calling initDashboard twice must not double-fire refresh)
+        cleanDom.callInitAgain();
+        const refreshBtn = cleanDom.document.querySelector('button[data-action="refresh"]');
+        assert.ok(refreshBtn, 'Refresh button must exist on clean Dashboard');
+        refreshBtn.click();
+        const refreshMsgs = cleanDom.postedMessages.filter(m => m.command === 'refresh');
+        assert.strictEqual(refreshMsgs.length, 1, 'Idempotent initDashboard must emit refresh exactly once per click');
+
+        // Navigation links inside Architecture & Size remain operational on clean Dashboard
+        const openLink = cleanDom.document.querySelector('[data-action="open-file"]');
+        assert.ok(openLink, 'Expected source navigation link in clean Dashboard');
+        openLink.click();
+        const openMsgs = cleanDom.postedMessages.filter(m => m.command === 'openFile');
+        assert.strictEqual(openMsgs.length, 1, 'Navigation link must emit openFile once');
+
+        // Clicking a tag in Top Tags on clean Dashboard must stay safe and announce status cleanly
+        const tagBtn = cleanDom.document.querySelector('[data-action="filter-tag"]');
+        assert.ok(tagBtn, 'Expected rendered top tag button');
+        tagBtn.click();
+        assert.strictEqual(apHeader.textContent, 'Actionable Anti-patterns (0)', 'Tag click on clean Dashboard must not fabricate (0 of 0) filter state');
+        const liveRegion = cleanDom.document.getElementById('dashboard-live-region');
+        assert.ok(liveRegion && liveRegion.textContent.length > 0, 'Accessible live region must announce status cleanly');
+
+        // 2. All recommendations suppressed (0 active recommendations, 3 suppressed)
+        const baseCleanMetrics = await calculateHealthMetrics(fakeGraph, symbolCache);
+        const suppressedHtml = getDashboardHtml(baseCleanMetrics, [], '1.9.0', [], 3, {
+            cspSource: 'https://*.vscode-cdn.net',
+            suppressionsUri: 'file:///workspace/project/.gherkin-pt-suppressions.json'
+        });
+        const suppressedDom = runDashboardInDom(suppressedHtml);
+        const suppressedCard = suppressedDom.document.getElementById('rec-clean-state');
+        assert.ok(suppressedCard, 'All-suppressed state must render #rec-clean-state cleanly');
+        assert.ok(
+            suppressedCard.textContent.includes('3 suppressed'),
+            `All-suppressed state must unambiguously indicate suppressed count, got: ${suppressedCard.textContent}`
+        );
+        assert.strictEqual(
+            suppressedCard.textContent.includes('No anti-patterns found.'),
+            false,
+            'All-suppressed state must not claim zero anti-patterns exist'
+        );
+        const suppressedBadgeBtn = suppressedDom.document.querySelector('button.badge-suppressed[data-action="open-file"]');
+        assert.ok(suppressedBadgeBtn, 'Suppressed badge button must be interactive');
+        suppressedBadgeBtn.click();
+        assert.strictEqual(
+            suppressedDom.postedMessages.filter(m => m.command === 'openFile' && m.uri.endsWith('.gherkin-pt-suppressions.json')).length,
+            1,
+            'Clicking suppressed badge must navigate to suppressions file'
+        );
+
+        // 3. Refresh transition from clean Dashboard -> real recommendation (driven by the Refresh button message)
+        activeGeneration = buildGraphGeneration({
+            featureCount: 1,
+            scenariosPerFeature: 1,
+            stepsPerScenario: 2,
+            undefinedEveryNSteps: 2,
+            tagCount: 1
+        });
+        // Simulate VS Code webview structured-clone message delivery to the Extension Host
+        const clonedRefreshMsg = JSON.parse(JSON.stringify(refreshMsgs[0]));
+        const refreshHandled = await handleHealthDashboardMessage(clonedRefreshMsg, {
+            metrics: baseCleanMetrics,
+            symbolCache,
+            isPanelActive: () => true,
+            executeCommand: async (cmd: string) => {
+                assert.strictEqual(cmd, 'gherkinPowerTools.showGherkinHealth');
+                await showProjectHealthDashboard(context, fakeGraph, symbolCache);
+            }
+        });
+        assert.strictEqual(refreshHandled, true, 'Refresh message from clean Dashboard must be accepted');
+        const populatedHtml = harness.getLatestHtml();
+        const populatedDom = runDashboardInDom(populatedHtml);
+
+        const recCards = populatedDom.document.querySelectorAll('.rec-card[data-rec-card="true"]');
+        assert.ok(recCards.length >= 1, 'Refreshed Dashboard must render real actionable recommendation card(s)');
+        assert.strictEqual(populatedDom.document.getElementById('rec-clean-state'), null, 'Populated Dashboard must not render clean-state card');
+
+        // Filter to non-matching query -> shows distinct #rec-empty-filter-state
+        const searchInput = populatedDom.document.getElementById('search-input');
+        assert.ok(searchInput);
+        searchInput.value = 'definitely-no-matching-antipattern-xyz';
+        searchInput.dispatchEvent({ type: 'input', target: searchInput });
+        const emptyFilterEl = populatedDom.document.getElementById('rec-empty-filter-state');
+        assert.ok(emptyFilterEl && emptyFilterEl.style.display !== 'none', 'Non-matching filter must reveal #rec-empty-filter-state');
+
+        // Clicking Clear Filters restores cards and recovers focus to search input
+        const clearBtn = emptyFilterEl.querySelector('[data-action="clear-filters"]');
+        assert.ok(clearBtn);
+        clearBtn.click();
+        assert.strictEqual(emptyFilterEl.style.display, 'none', 'Clear Filters must hide empty-filter banner');
+        assert.strictEqual(recCards[0].style.display, '', 'Clear Filters must restore visible recommendation cards');
+        assert.strictEqual(populatedDom.getActiveElement(), searchInput, 'Focus must recover cleanly to #search-input after clearing filters');
     });
 });
