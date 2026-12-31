@@ -618,6 +618,13 @@ export class ExecutionResultStore implements vscode.Disposable {
                         if (event.timestamp !== undefined && existing.startTime === undefined) {
                             existing.startTime = event.timestamp;
                         }
+                        const wasUnknownOrigin = existing.origin === 'unknown';
+                        if (event.origin && (!existing.origin || (wasUnknownOrigin && event.origin !== 'unknown'))) {
+                            existing.origin = event.origin;
+                        }
+                        if (event.isBackground !== undefined && (existing.isBackground === undefined || wasUnknownOrigin)) {
+                            existing.isBackground = event.isBackground;
+                        }
                     } else if (isTerminalStepStatus(existing.status)) {
                         this.recordLateDiagnostic(run, {
                             timestamp: event.timestamp ?? Date.now(),
@@ -772,10 +779,11 @@ export class ExecutionResultStore implements vscode.Disposable {
                     if (event.implementationPattern) {
                         existing.implementationPattern = event.implementationPattern;
                     }
-                    if (event.origin && !existing.origin) {
+                    const wasUnknownOrigin = existing.origin === 'unknown';
+                    if (event.origin && (!existing.origin || (wasUnknownOrigin && event.origin !== 'unknown'))) {
                         existing.origin = event.origin;
                     }
-                    if (event.isBackground !== undefined && existing.isBackground === undefined) {
+                    if (event.isBackground !== undefined && (existing.isBackground === undefined || wasUnknownOrigin)) {
                         existing.isBackground = event.isBackground;
                     }
                     const sanitizedError = this.boundExecutionError(sanitizeExecutionError(event.error));

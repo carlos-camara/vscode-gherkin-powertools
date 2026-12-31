@@ -13,6 +13,7 @@ import {
     ExecutionOutcomeAnnotation,
     NormalizedExecutionEvent,
     SourceLocationRef,
+    StepOrigin,
     TimingProvenance,
     extractPytestNodeIdDisplayMeta,
     sanitizeExecutionError,
@@ -531,6 +532,28 @@ function sanitizeIncomingError(raw: unknown): ExecutionError | undefined {
               }
             : {})
     });
+}
+
+function resolveIncomingStepOrigin(data: Record<string, unknown>): {
+    readonly origin?: StepOrigin;
+    readonly isBackground?: boolean;
+} {
+    const rawOrigin = typeof data.origin === 'string' ? data.origin.trim() : '';
+    if (rawOrigin === 'feature_background' || rawOrigin === 'rule_background') {
+        return { origin: rawOrigin, isBackground: true };
+    }
+    if (rawOrigin === 'scenario') {
+        return { origin: 'scenario', isBackground: false };
+    }
+    if (rawOrigin === 'unknown') {
+        return typeof data.isBackground === 'boolean'
+            ? { origin: 'unknown', isBackground: data.isBackground }
+            : { origin: 'unknown' };
+    }
+    if (typeof data.isBackground === 'boolean') {
+        return { isBackground: data.isBackground };
+    }
+    return { origin: 'unknown' };
 }
 
 function sanitizeDurationSec(raw: unknown): number | undefined {
@@ -1115,6 +1138,7 @@ export class PytestBddEventNormalizer {
                 locUri && stepLine !== undefined
                     ? { uri: locUri, line: stepLine }
                     : undefined;
+            const stepOrigin = resolveIncomingStepOrigin(data);
             out.push({
                 type: 'step_started',
                 runId: this.runId,
@@ -1125,7 +1149,8 @@ export class PytestBddEventNormalizer {
                 text: stepText,
                 ...(location ? { location } : {}),
                 timestamp: ts,
-                isBackground: Boolean(data.isBackground)
+                ...(stepOrigin.origin ? { origin: stepOrigin.origin } : {}),
+                ...(stepOrigin.isBackground !== undefined ? { isBackground: stepOrigin.isBackground } : {})
             });
             return out;
         }
@@ -1213,6 +1238,7 @@ export class PytestBddEventNormalizer {
                 tracker.lastStepFailureError = err;
             }
 
+            const stepOrigin = resolveIncomingStepOrigin(data);
             out.push({
                 type: 'step_finished',
                 runId: this.runId,
@@ -1228,7 +1254,9 @@ export class PytestBddEventNormalizer {
                 ...(location ? { location } : {}),
                 ...(implLocation ? { implementationLocation: implLocation } : {}),
                 ...(safeImplName ? { implementationName: safeImplName } : {}),
-                ...(err ? { error: err } : {})
+                ...(err ? { error: err } : {}),
+                ...(stepOrigin.origin ? { origin: stepOrigin.origin } : {}),
+                ...(stepOrigin.isBackground !== undefined ? { isBackground: stepOrigin.isBackground } : {})
             });
             return out;
         }
