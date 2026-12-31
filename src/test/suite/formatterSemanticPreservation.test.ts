@@ -1,7 +1,12 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import * as sinon from 'sinon';
 import { GherkinFormattingEditProvider } from '../../formatter';
+import { astRepository } from '../../ast';
 import { ConfigurationService } from '../../configuration';
 import { parseGherkin } from '../../parser';
 import {
@@ -53,6 +58,7 @@ function createProvider(overrides?: Partial<{
     tagsFormat: 'wrap' | 'singleLine';
     tagsSort: 'preserve' | 'alphabetical';
     emptyLinesBetweenScenarios: number;
+    formatterEnabled: boolean;
 }>): GherkinFormattingEditProvider {
     const configService = {
         getConfiguration: () => ({
@@ -67,7 +73,7 @@ function createProvider(overrides?: Partial<{
                 sort: overrides?.tagsSort ?? 'preserve'
             },
             emptyLines: { betweenScenarios: overrides?.emptyLinesBetweenScenarios ?? 1 },
-            formatter: { enabled: true }
+            formatter: { enabled: overrides?.formatterEnabled ?? true }
         })
     } as unknown as ConfigurationService;
     return new GherkinFormattingEditProvider(configService);
@@ -282,5 +288,219 @@ suite('Formatter Semantic Content Preservation Test Suite', () => {
         );
         assert.strictEqual(recoveredEdits.length, 1);
         assert.strictEqual(recoveredEdits[0].newText, 'Feature: Guard\n\n  Scenario: S\n      Given step\n');
+    });
+
+    test('formatDocumentWithResult distinguishes unchanged, changed, disabled, parse_error, semantic_rejected, and cancelled while keeping VS Code API conservative', async () => {
+        const provider = createProvider();
+        const getAstSpy = sandbox.spy(astRepository, 'getAST');
+
+        const cleanDoc = createFakeDoc(
+            'Feature: Clean\n\n  Scenario: Ok\n      Given a step\n',
+            '\n',
+            '/fmt-sem/result-clean.feature'
+        );
+        const unchangedRes = await provider.formatDocumentWithResult(cleanDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
+        assert.strictEqual(unchangedRes.status, 'unchanged');
+        assert.strictEqual(unchangedRes.edits.length, 0);
+        assert.strictEqual(getAstSpy.callCount, 1, 'formatDocumentWithResult must reuse astRepository.getAST once per call');
+
+        const messyDoc = createFakeDoc(
+            'Feature: Messy\nScenario: Bad indent\nGiven a step\n',
+            '\n',
+            '/fmt-sem/result-messy.feature'
+        );
+        const changedRes = await provider.formatDocumentWithResult(messyDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
+        assert.strictEqual(changedRes.status, 'changed');
+        assert.strictEqual(changedRes.edits.length, 1);
+
+        const disabledProvider = createProvider({ formatterEnabled: false });
+        const disabledRes = await disabledProvider.formatDocumentWithResult(messyDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
+        assert.strictEqual(disabledRes.status, 'disabled');
+        assert.strictEqual(disabledRes.edits.length, 0);
+        assert.ok(disabledRes.reason && disabledRes.reason.toLowerCase().includes('disabled'));
+        assert.strictEqual(
+            (await disabledProvider.provideDocumentFormattingEdits(messyDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN)).length,
+            0
+        );
+
+        const unclosedDoc = createFakeDoc(
+            'Feature: Broken\n  Scenario: Unclosed\n    Given payload:\n      """json\n      {"a": 1}',
+            '\n',
+            '/fmt-sem/result-unclosed.feature'
+        );
+        const parseErrRes = await provider.formatDocumentWithResult(unclosedDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
+        assert.strictEqual(parseErrRes.status, 'parse_error');
+        assert.strictEqual(parseErrRes.edits.length, 0);
+        assert.ok(parseErrRes.reason && /parse error/i.test(parseErrRes.reason));
+        assert.strictEqual(
+            (await provider.provideDocumentFormattingEdits(unclosedDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN)).length,
+            0,
+            'VS Code provideDocumentFormattingEdits must stay conservative and return [] on parse errors'
+        );
+
+        const verifyStub = sandbox.stub(provider, 'verifyFormattedDocumentSemantics').resolves({
+            equivalent: false,
+            reason: 'Simulated AST drift'
+        });
+        const semanticRejRes = await provider.formatDocumentWithResult(messyDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN);
+        assert.strictEqual(semanticRejRes.status, 'semantic_rejected');
+        assert.strictEqual(semanticRejRes.edits.length, 0);
+        assert.ok(semanticRejRes.reason && semanticRejRes.reason.includes('Simulated AST drift'));
+        assert.strictEqual(
+            (await provider.provideDocumentFormattingEdits(messyDoc, {} as vscode.FormattingOptions, ACTIVE_TOKEN)).length,
+            0,
+            'VS Code provideDocumentFormattingEdits must stay conservative and return [] on semantic rejection'
+        );
+        verifyStub.restore();
+
+        const cancelledRes = await provider.formatDocumentWithResult(
+            messyDoc,
+            {} as vscode.FormattingOptions,
+            { isCancellationRequested: true } as vscode.CancellationToken
+        );
+        assert.strictEqual(cancelledRes.status, 'cancelled');
+        assert.strictEqual(cancelledRes.edits.length, 0);
+    });
+
+    test('CLI format --check distinguishes clean, reformat-needed, unparseable, disabled, and mixed batches without modifying files', () => {
+        const repoRoot = path.resolve(__dirname, '../../..');
+        const buildScript = path.join(repoRoot, 'scripts', 'build-npm-cli.js');
+        const distCliJs = path.join(repoRoot, 'dist-cli', 'cli.js');
+        const nodeExecutable = process.env.npm_node_execpath || 'node';
+        cp.execFileSync(nodeExecutable, [buildScript], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+        });
+        assert.ok(fs.existsSync(distCliJs), `Expected built CLI bundle at ${distCliJs}`);
+
+        const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-fmt-check-')));
+        const runCliCheck = (args: string[], cwd: string): cp.SpawnSyncReturns<string> =>
+            cp.spawnSync(nodeExecutable, [distCliJs, ...args], {
+                cwd,
+                encoding: 'utf8',
+                shell: false,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+            });
+
+        try {
+            const featuresDir = path.join(tempRoot, 'features');
+            fs.mkdirSync(featuresDir, { recursive: true });
+
+            const cleanContent = [
+                'Feature: Clean formatting',
+                '',
+                '  Scenario: Already aligned',
+                '      Given a valid step',
+                ''
+            ].join('\n');
+            const messyContent = [
+                'Feature: Needs formatting',
+                'Scenario: Tight layout',
+                'Given a step with wrong indentation',
+                ''
+            ].join('\n');
+            const invalidContent = [
+                'Feature: Unclosed DocString',
+                '  Scenario: Broken payload',
+                '    Given a JSON body:',
+                '      """json',
+                '      {"ok": true}'
+            ].join('\n');
+
+            const cleanFile = path.join(featuresDir, 'clean.feature');
+            const messyFile = path.join(featuresDir, 'messy.feature');
+            const invalidFile = path.join(featuresDir, 'invalid.feature');
+
+            fs.writeFileSync(cleanFile, cleanContent, 'utf8');
+            fs.writeFileSync(messyFile, messyContent, 'utf8');
+            fs.writeFileSync(invalidFile, invalidContent, 'utf8');
+
+            const cleanBytesBefore = fs.readFileSync(cleanFile);
+            const messyBytesBefore = fs.readFileSync(messyFile);
+            const invalidBytesBefore = fs.readFileSync(invalidFile);
+
+            // 1. Clean file -> exit 0, untouched bytes
+            const cleanRes = runCliCheck(['format', '--check', 'features/clean.feature'], tempRoot);
+            assert.strictEqual(cleanRes.status, 0, `Clean file should exit 0, got ${cleanRes.status} stderr=${cleanRes.stderr}`);
+            assert.ok(cleanRes.stdout.includes('All files are properly formatted.'), `Expected compliant summary, got: ${cleanRes.stdout}`);
+            assert.strictEqual(Buffer.compare(fs.readFileSync(cleanFile), cleanBytesBefore), 0, 'Clean file bytes must not change');
+
+            // 2. Reformat-needed file -> exit 1, never writes
+            const messyRes = runCliCheck(['format', '--check', 'features/messy.feature'], tempRoot);
+            assert.strictEqual(messyRes.status, 1, `Unformatted file should exit 1, got ${messyRes.status}`);
+            assert.ok(messyRes.stdout.includes('features/messy.feature needs formatting.'), `Expected relative path on stdout, got: ${messyRes.stdout}`);
+            assert.strictEqual(Buffer.compare(fs.readFileSync(messyFile), messyBytesBefore), 0, 'format --check must never modify messy file');
+
+            // 3. Invalid file (unclosed """json DocString) -> non-zero exit 1, relative path + reason on stderr, exact bytes preserved
+            const invalidRes = runCliCheck(['format', '--check', 'features/invalid.feature'], tempRoot);
+            assert.strictEqual(
+                invalidRes.status,
+                1,
+                `Unparseable file must exit 1, got ${invalidRes.status} stdout=${invalidRes.stdout} stderr=${invalidRes.stderr}`
+            );
+            assert.strictEqual(
+                invalidRes.stdout.includes('All files are properly formatted.'),
+                false,
+                `Unparseable file must never be reported as compliant: ${invalidRes.stdout}`
+            );
+            assert.ok(
+                invalidRes.stderr.includes('features/invalid.feature'),
+                `Expected relative path in stderr, got: ${invalidRes.stderr}`
+            );
+            assert.match(
+                invalidRes.stderr,
+                /parse error|unexpected end of file|eof/i,
+                `Expected parse failure reason in stderr, got: ${invalidRes.stderr}`
+            );
+            assert.strictEqual(Buffer.compare(fs.readFileSync(invalidFile), invalidBytesBefore), 0, 'Invalid file bytes must remain intact');
+
+            // 4. Mixed batch (clean + messy + invalid) -> exit 1, differentiates verified/unformatted/skipped/failed, zero writes
+            const mixedRes = runCliCheck(
+                ['format', '--check', 'features/clean.feature', 'features/messy.feature', 'features/invalid.feature'],
+                tempRoot
+            );
+            assert.strictEqual(mixedRes.status, 1, `Mixed batch must exit 1, got ${mixedRes.status}`);
+            assert.ok(mixedRes.stdout.includes('features/messy.feature needs formatting.'), `Expected unformatted file notice: ${mixedRes.stdout}`);
+            assert.ok(mixedRes.stderr.includes('features/invalid.feature'), `Expected invalid file path on stderr: ${mixedRes.stderr}`);
+            assert.ok(mixedRes.stderr.includes('1 verified'), `Expected verified count in summary: ${mixedRes.stderr}`);
+            assert.ok(mixedRes.stderr.includes('1 unformatted'), `Expected unformatted count in summary: ${mixedRes.stderr}`);
+            assert.ok(mixedRes.stderr.includes('0 skipped'), `Expected skipped count in summary: ${mixedRes.stderr}`);
+            assert.ok(mixedRes.stderr.includes('1 failed'), `Expected failed count in summary: ${mixedRes.stderr}`);
+            assert.strictEqual(Buffer.compare(fs.readFileSync(cleanFile), cleanBytesBefore), 0);
+            assert.strictEqual(Buffer.compare(fs.readFileSync(messyFile), messyBytesBefore), 0);
+            assert.strictEqual(Buffer.compare(fs.readFileSync(invalidFile), invalidBytesBefore), 0);
+
+            // 5. Formatter disabled via config -> skipped files are never reported as compliant
+            const disabledRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-fmt-disabled-')));
+            try {
+                fs.mkdirSync(path.join(disabledRoot, 'features'), { recursive: true });
+                fs.writeFileSync(
+                    path.join(disabledRoot, '.gherkin-powertoolsrc.json'),
+                    JSON.stringify({ formatter: { enabled: false } }, null, 2),
+                    'utf8'
+                );
+                const disabledFeature = path.join(disabledRoot, 'features', 'skipped.feature');
+                fs.writeFileSync(disabledFeature, messyContent, 'utf8');
+                const skippedBytesBefore = fs.readFileSync(disabledFeature);
+
+                const disabledRes = runCliCheck(['format', '--check', 'features/skipped.feature'], disabledRoot);
+                assert.strictEqual(disabledRes.status, 0, `Disabled formatter skip should not crash, got ${disabledRes.status} stderr=${disabledRes.stderr}`);
+                assert.strictEqual(
+                    disabledRes.stdout.includes('All files are properly formatted.'),
+                    false,
+                    `Skipped file must never be reported as compliant: ${disabledRes.stdout}`
+                );
+                assert.ok(disabledRes.stderr.includes('features/skipped.feature'), `Expected skipped relative path on stderr: ${disabledRes.stderr}`);
+                assert.ok(disabledRes.stderr.includes('0 verified'), `Expected 0 verified in skipped summary: ${disabledRes.stderr}`);
+                assert.ok(disabledRes.stderr.includes('1 skipped'), `Expected 1 skipped in skipped summary: ${disabledRes.stderr}`);
+                assert.ok(disabledRes.stderr.includes('0 failed'), `Expected 0 failed in skipped summary: ${disabledRes.stderr}`);
+                assert.strictEqual(Buffer.compare(fs.readFileSync(disabledFeature), skippedBytesBefore), 0);
+            } finally {
+                fs.rmSync(disabledRoot, { recursive: true, force: true });
+            }
+        } finally {
+            fs.rmSync(tempRoot, { recursive: true, force: true });
+        }
     });
 });
