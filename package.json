@@ -1206,7 +1206,7 @@
     "minimatch": "^11.0.8",
     "diff": "^8.0.3",
     "brace-expansion": "^5.0.12",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.3"
   },
   "dependencies": {
     "@cucumber/gherkin": "^42.0.1",
