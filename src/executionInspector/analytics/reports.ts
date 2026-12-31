@@ -24,6 +24,7 @@ import {
 } from './statistics';
 import {
     computeFailureClusters,
+    extractErrorHeadline,
     extractSensitiveExampleValues,
     formatRedactedExampleRowSummary,
     redactSensitiveExampleValuesInText,
@@ -321,7 +322,24 @@ export function buildSanitizedExecutionReport(
         const scSensitiveValues = extractSensitiveExampleValues(sc.exampleColumns, sc.exampleValues);
         const redactScenarioField = (raw: string, maxChars: number): string =>
             sanitizeExportText(redactSensitiveExampleValuesInText(raw, scSensitiveValues), maxChars);
-        const failureMsg = sc.error?.message ? redactScenarioField(sc.error.message, 300) : undefined;
+        const failedStep = Array.isArray(sc.steps)
+            ? sc.steps.find(st => st && (st.status === 'failed' || st.status === 'errored'))
+            : undefined;
+        const preferScenarioError =
+            Boolean(sc.error) &&
+            (origin === 'setup' || origin === 'teardown' || origin === 'collection' || !failedStep);
+        const activeError = preferScenarioError ? sc.error : (failedStep?.error || sc.error);
+        const rawFailureMsg = sc.error?.message?.trim() ?? '';
+        const isRawDiffGuideOnly =
+            !rawFailureMsg ||
+            rawFailureMsg.split(/\r?\n/).every(line => {
+                const trimmed = line.trim();
+                return !trimmed || /^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$/.test(trimmed);
+            });
+        const resolvedFailureMsg = !isRawDiffGuideOnly
+            ? rawFailureMsg
+            : (activeError ? extractErrorHeadline(activeError, '') : '');
+        const failureMsg = resolvedFailureMsg ? redactScenarioField(resolvedFailureMsg, 300) : undefined;
         const bucket = classifyScenarioComparisonBucket(sc.id, delta);
         const redactedExampleSummary = formatRedactedExampleRowSummary(
             sc.exampleColumns,

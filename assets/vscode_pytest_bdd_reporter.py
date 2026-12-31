@@ -244,6 +244,27 @@ def _extract_exception_payload(exc: Any) -> Dict[str, Any]:
     return payload
 
 
+_VISUAL_DIFF_GUIDE_RE = re.compile(
+    r"^(?:\?\s*[\^~+\-\s]+|[\^~+\-=?|]+(?:\s+[\^~+\-=?|]+)*)$"
+)
+_PYTEST_E_LINE_RE = re.compile(r"^E(?:\s+(.*))?$")
+
+
+def _is_visual_diff_guide(line: str) -> bool:
+    stripped = (line or "").strip()
+    if not stripped:
+        return True
+    return bool(_VISUAL_DIFF_GUIDE_RE.match(stripped))
+
+
+def _pick_meaningful_summary_line(lines: List[str]) -> str:
+    for raw in lines:
+        stripped = (raw or "").strip()
+        if not _is_visual_diff_guide(stripped):
+            return stripped
+    return ""
+
+
 def _extract_report_error(report: Any) -> Optional[Dict[str, Any]]:
     longrepr = getattr(report, "longrepr", None)
     longreprtext = str(getattr(report, "longreprtext", "") or "").strip()
@@ -253,14 +274,48 @@ def _extract_report_error(report: Any) -> Optional[Dict[str, Any]]:
         return None
 
     short_msg = ""
-    for line in reversed(longreprtext.splitlines()):
-        stripped = line.strip()
-        if stripped.startswith("E   "):
-            short_msg = stripped[4:].strip()
-            break
+
+    # 1. Prefer structured pytest crash metadata (ReprExceptionInfo / ExceptionChainRepr.reprcrash)
+    reprcrash = getattr(longrepr, "reprcrash", None)
+    crash_msg = getattr(reprcrash, "message", None)
+    if isinstance(crash_msg, str) and crash_msg.strip():
+        short_msg = _pick_meaningful_summary_line(crash_msg.splitlines())
+
+    # 2. Fallback to pytest "E   ..." blocks in longreprtext (last E-block, first useful line)
     if not short_msg:
-        non_empty = [ln.strip() for ln in longreprtext.splitlines() if ln.strip()]
-        short_msg = non_empty[-1] if non_empty else longreprtext[:300]
+        e_blocks: List[List[str]] = []
+        current_block: List[str] = []
+        for raw_line in longreprtext.splitlines():
+            stripped = raw_line.strip()
+            m = _PYTEST_E_LINE_RE.match(stripped)
+            if m is not None:
+                content = (m.group(1) or "").strip()
+                if content:
+                    current_block.append(content)
+            else:
+                if current_block:
+                    e_blocks.append(current_block)
+                    current_block = []
+        if current_block:
+            e_blocks.append(current_block)
+        for block in reversed(e_blocks):
+            candidate = _pick_meaningful_summary_line(block)
+            if candidate:
+                short_msg = candidate
+                break
+
+    # 3. Fallback to meaningful non-guide lines in longreprtext
+    if not short_msg:
+        non_guide = [
+            ln.strip()
+            for ln in longreprtext.splitlines()
+            if not _is_visual_diff_guide(ln)
+        ]
+        if non_guide:
+            short_msg = non_guide[-1]
+        else:
+            non_empty = [ln.strip() for ln in longreprtext.splitlines() if ln.strip()]
+            short_msg = non_empty[-1] if non_empty else longreprtext[:300]
 
     msg, msg_trunc = _redact_text(short_msg, MAX_MESSAGE_CHARS)
     tb_text, tb_trunc = _redact_text(longreprtext, MAX_TRACEBACK_CHARS)
@@ -270,6 +325,8 @@ def _extract_report_error(report: Any) -> Optional[Dict[str, Any]]:
         head = msg.split(":", 1)[0].strip()
         if head and head.isidentifier():
             exc_type = head
+    elif msg.startswith("assert "):
+        exc_type = "AssertionError"
 
     err: Dict[str, Any] = {
         "message": msg,
