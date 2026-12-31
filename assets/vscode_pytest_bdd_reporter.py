@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 EVENTS_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_EVENTS"
 CHANNEL_NONCE_ENV_VAR = "GHERKIN_POWERTOOLS_CHANNEL_NONCE"
+DETAIL_BUDGET_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_DETAIL_BYTES"
+SEGMENT_BYTES_ENV_VAR = "GHERKIN_POWERTOOLS_PYTEST_SEGMENT_BYTES"
 SCHEMA_VERSION = 1
 
 MAX_MESSAGE_CHARS = 2000
@@ -50,6 +52,10 @@ MAX_TAGS_COUNT = 100
 MAX_NODEID_CHARS = 4096
 MAX_NODEID_UTF8_BYTES = 8192
 INLINE_NODEID_MAX_CHARS = 512
+DEFAULT_DETAIL_BUDGET_BYTES = 12 * 1024 * 1024
+DEFAULT_MAX_SEGMENT_BYTES = 16 * 1024 * 1024
+MIN_CONFIGURABLE_BUDGET_BYTES = 4096
+MAX_ROTATED_SEGMENTS = 64
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _PEM_BLOCK_RE = re.compile(
@@ -287,6 +293,19 @@ def _extract_skip_reason(report: Any) -> Optional[str]:
     return None
 
 
+def _parse_budget_env(env_var: str, default_bytes: int) -> int:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default_bytes
+    try:
+        parsed = int(raw)
+    except Exception:
+        return default_bytes
+    if parsed <= 0:
+        return 0
+    return max(MIN_CONFIGURABLE_BUDGET_BYTES, parsed)
+
+
 class _GherkinPowerToolsPytestReporter:
     def __init__(self, events_path: str, channel_nonce: Optional[str] = None) -> None:
         self.events_path = events_path
@@ -306,6 +325,17 @@ class _GherkinPowerToolsPytestReporter:
         self._active_step_starts: Dict[str, Tuple[int, float]] = {}
         self._runtime_unsupported_modes: List[Dict[str, str]] = []
         self._node_refs: Dict[str, str] = {}
+        self._detail_budget_bytes: int = _parse_budget_env(
+            DETAIL_BUDGET_ENV_VAR, DEFAULT_DETAIL_BUDGET_BYTES
+        )
+        self._max_segment_bytes: int = _parse_budget_env(
+            SEGMENT_BYTES_ENV_VAR, DEFAULT_MAX_SEGMENT_BYTES
+        )
+        self._total_bytes_written: int = 0
+        self._segment_bytes_written: int = 0
+        self._segment_index: int = 0
+        self._detail_compacted: bool = False
+        self._rotating: bool = False
 
     def _encode_node_identity(self, nodeid: str) -> Dict[str, Any]:
         """
@@ -344,22 +374,56 @@ class _GherkinPowerToolsPytestReporter:
             )
         return {"nodeRef": ref}
 
-    def _open_channel(self) -> None:
-        if self._fh is not None:
-            return
+    def _open_segment_handle(self, target_path: str) -> Optional[Any]:
         try:
-            if os.path.islink(self.events_path):
+            if os.path.islink(target_path):
                 raise OSError(
-                    f"Refusing to open pytest events channel through symbolic link: {self.events_path}"
+                    f"Refusing to open pytest events channel through symbolic link: {target_path}"
                 )
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(self.events_path, flags, 0o600)
-            self._fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd = os.open(target_path, flags, 0o600)
+            return os.fdopen(fd, "w", encoding="utf-8")
         except Exception as exc:
             sys.stderr.write(
                 f"[Gherkin PowerTools] Failed to open pytest events channel: {exc}\n"
             )
-            self._fh = None
+            return None
+
+    def _open_channel(self) -> None:
+        if self._fh is not None:
+            return
+        self._fh = self._open_segment_handle(self.events_path)
+
+    def _rotate_segment(self) -> None:
+        if self._fh is None or self._rotating or self._segment_index >= MAX_ROTATED_SEGMENTS:
+            return
+        next_segment = self._segment_index + 1
+        next_path = f"{self.events_path}.seg{next_segment}"
+        next_fh = self._open_segment_handle(next_path)
+        if next_fh is None:
+            return
+        self._rotating = True
+        try:
+            self._emit(
+                "channel_rotate",
+                {
+                    "segment": self._segment_index,
+                    "nextSegment": next_segment,
+                    "segmentBytes": self._segment_bytes_written,
+                },
+            )
+            old_fh = self._fh
+            self._fh = next_fh
+            self._segment_index = next_segment
+            self._segment_bytes_written = 0
+            if old_fh is not None:
+                try:
+                    old_fh.flush()
+                    old_fh.close()
+                except Exception:
+                    pass
+        finally:
+            self._rotating = False
 
     def _emit(self, event_type: str, data: Dict[str, Any]) -> None:
         if self._fh is None:
@@ -392,12 +456,42 @@ class _GherkinPowerToolsPytestReporter:
                 envelope["data"] = trimmed_data
                 encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
 
-            self._fh.write(encoded + "\n")
+            line = encoded + "\n"
+            line_bytes = len(line.encode("utf-8"))
+            self._fh.write(line)
             self._fh.flush()
+            self._total_bytes_written += line_bytes
+            self._segment_bytes_written += line_bytes
         except Exception as exc:
             sys.stderr.write(
                 f"[Gherkin PowerTools] Failed to write pytest event '{event_type}': {exc}\n"
             )
+            return
+
+        if (
+            self._detail_budget_bytes > 0
+            and not self._detail_compacted
+            and self._total_bytes_written >= self._detail_budget_bytes
+            and event_type not in ("channel_compacted", "channel_rotate", "session_finish")
+        ):
+            self._detail_compacted = True
+            self._emit(
+                "channel_compacted",
+                {
+                    "reason": "detail_budget_exceeded",
+                    "bytesWritten": self._total_bytes_written,
+                    "detailBudgetBytes": self._detail_budget_bytes,
+                },
+            )
+
+        if (
+            self._max_segment_bytes > 0
+            and not self._rotating
+            and self._segment_bytes_written >= self._max_segment_bytes
+            and self._segment_index < MAX_ROTATED_SEGMENTS
+            and event_type not in ("channel_rotate", "session_finish")
+        ):
+            self._rotate_segment()
 
     def _close_channel(self) -> None:
         if self._fh is not None:
@@ -590,6 +684,8 @@ class _GherkinPowerToolsPytestReporter:
         idx = self._step_counters.get(nodeid, 0)
         self._step_counters[nodeid] = idx + 1
         self._active_step_starts[nodeid] = (idx, time.perf_counter())
+        if self._detail_compacted:
+            return
 
         impl_file, impl_line, impl_name = _extract_impl_location(step_func)
         step_line = getattr(step, "line_number", None)
@@ -623,6 +719,8 @@ class _GherkinPowerToolsPytestReporter:
         _ = step_func_args
         nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
         active = self._active_step_starts.pop(nodeid, None)
+        if self._detail_compacted:
+            return
         step_idx = active[0] if active is not None else max(0, self._step_counters.get(nodeid, 1) - 1)
         duration_sec = (
             _sanitize_duration(time.perf_counter() - active[1])
@@ -718,6 +816,10 @@ class _GherkinPowerToolsPytestReporter:
     def pytest_bdd_after_scenario(self, request: Any, feature: Any, scenario: Any) -> None:
         nodeid = str(getattr(getattr(request, "node", None), "nodeid", "") or "")
         start = self._scenario_starts.pop(nodeid, None)
+        self._step_counters.pop(nodeid, None)
+        self._active_step_starts.pop(nodeid, None)
+        if self._detail_compacted:
+            return
         duration_sec = (
             _sanitize_duration(time.perf_counter() - start)
             if start is not None
@@ -786,6 +888,10 @@ class _GherkinPowerToolsPytestReporter:
             data["error"] = error_payload
 
         self._emit("phase_report", data)
+        if when == "teardown":
+            self._scenario_starts.pop(nodeid, None)
+            self._step_counters.pop(nodeid, None)
+            self._active_step_starts.pop(nodeid, None)
 
     def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
         try:
