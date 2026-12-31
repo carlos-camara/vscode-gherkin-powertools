@@ -76,6 +76,8 @@ const ENCODED_TRAVERSAL_RE = /(?:^|[\\/]|%2f|%5c)(?:\.%2e|%2e\.|%2e%2e)(?:[\\/]|
 export type PytestBddReporterEventType =
     | 'session_start'
     | 'node_register'
+    | 'channel_compacted'
+    | 'channel_rotate'
     | 'unsupported_mode'
     | 'collection_error'
     | 'deselected'
@@ -109,7 +111,8 @@ export type PytestBddStreamDiagnosticCode =
     | 'truncated_trailing_line'
     | 'channel_nonce_mismatch'
     | 'invalid_nodeid'
-    | 'backpressure_applied';
+    | 'backpressure_applied'
+    | 'channel_truncated';
 
 export interface PytestBddStreamDiagnostic {
     readonly code: PytestBddStreamDiagnosticCode;
@@ -173,6 +176,7 @@ export interface PytestBddNormalizerRetentionMetrics {
     readonly ordinaryTrackedIds: number;
     readonly ordinaryItemCount: number;
     readonly backpressureDroppedEvents: number;
+    readonly detailSheddingActive: boolean;
     readonly estimatedActiveBytes: number;
     readonly disposed: boolean;
 }
@@ -183,6 +187,7 @@ export interface PytestBddNormalizedSessionSummary {
     readonly sessionExitStatus?: number;
     readonly sessionFinishedSeen: boolean;
     readonly channelNonceValid: boolean;
+    readonly detailSheddingActive: boolean;
     readonly totalRawEvents: number;
     readonly malformedEventCount: number;
     readonly backpressureDroppedEvents: number;
@@ -200,6 +205,8 @@ export interface PytestBddNormalizedSessionSummary {
 const KNOWN_EVENT_TYPES = new Set<string>([
     'session_start',
     'node_register',
+    'channel_compacted',
+    'channel_rotate',
     'unsupported_mode',
     'collection_error',
     'deselected',
@@ -577,7 +584,12 @@ export class PytestBddEventNormalizer {
     private sessionExitStatus?: number;
     private sessionFinishedSeen = false;
     private sessionStartSeen = false;
+    private uncleanShutdown = false;
     private channelNonceValid = true;
+    private detailSheddingActive = false;
+    private channelTruncated = false;
+    private channelTruncatedReason?: string;
+    private pendingSegmentRotation?: number;
     private totalRawEvents = 0;
     private deselectedOrdinaryCount = 0;
     private ordinaryOverflowCount = 0;
@@ -630,9 +642,50 @@ export class PytestBddEventNormalizer {
             ordinaryTrackedIds: this.ordinaryNodeIds.size,
             ordinaryItemCount: this.ordinaryNodeIds.size + this.ordinaryOverflowCount,
             backpressureDroppedEvents: this.backpressureDroppedEvents,
+            detailSheddingActive: this.detailSheddingActive,
             estimatedActiveBytes,
             disposed: this.disposed
         });
+    }
+
+    /**
+     * Switches the normalizer into detail-shedding mode when event channel volume
+     * exceeds the configured detail budget. Drops high-frequency passing step
+     * progress events while ALWAYS preserving failing/missing steps, phase reports,
+     * scenario outcomes, and `session_finish`.
+     */
+    public enterDetailSheddingMode(reason: string): void {
+        if (this.detailSheddingActive) {
+            return;
+        }
+        this.detailSheddingActive = true;
+        this.recordNormalizerDiagnostic('backpressure_applied', this.totalRawEvents, reason);
+    }
+
+    public isDetailSheddingActive(): boolean {
+        return this.detailSheddingActive;
+    }
+
+    /**
+     * Marks the underlying event channel as hard-truncated (for example, when a
+     * runaway safety cap is exceeded or a rotated segment is missing) so session
+     * finalization NEVER produces a false `passed` outcome from `exitCode === 0`.
+     */
+    public markChannelTruncated(reason: string): void {
+        if (!this.channelTruncated) {
+            this.channelTruncated = true;
+            this.channelTruncatedReason = reason;
+            this.recordNormalizerDiagnostic('channel_truncated', this.totalRawEvents, reason);
+        }
+    }
+
+    /**
+     * Consumes the next rotated segment number announced via `channel_rotate`, if any.
+     */
+    public consumePendingSegmentRotation(): number | undefined {
+        const next = this.pendingSegmentRotation;
+        this.pendingSegmentRotation = undefined;
+        return next;
     }
 
     public dispose(): void {
@@ -645,6 +698,7 @@ export class PytestBddEventNormalizer {
         this.deselectedBddNodeIds.clear();
         this.nodeIdByRef.clear();
         this.normalizerDiagnostics.length = 0;
+        this.pendingSegmentRotation = undefined;
         this.parser.flush();
     }
 
@@ -778,6 +832,25 @@ export class PytestBddEventNormalizer {
             return out;
         }
 
+        if (event === 'channel_compacted') {
+            const rawReason = typeof data.reason === 'string'
+                ? sanitizeUntrustedTextField(data.reason, 200)
+                : '';
+            const msg = rawReason
+                ? `pytest-bdd reporter compacted passing step details (${rawReason}); preserving all failures, phase outcomes, and session_finish.`
+                : 'pytest-bdd reporter compacted passing step details after exceeding detail budget; preserving all failures, phase outcomes, and session_finish.';
+            this.enterDetailSheddingMode(msg);
+            return out;
+        }
+
+        if (event === 'channel_rotate') {
+            const nextSeg = data.nextSegment;
+            if (typeof nextSeg === 'number' && Number.isInteger(nextSeg) && nextSeg >= 1 && nextSeg <= 64) {
+                this.pendingSegmentRotation = nextSeg;
+            }
+            return out;
+        }
+
         if (event === 'unsupported_mode') {
             if (Array.isArray(data.modes)) {
                 for (const entry of data.modes) {
@@ -882,6 +955,10 @@ export class PytestBddEventNormalizer {
             const tracker = this.getOrCreateTracker(nodeid);
             tracker.hasBddHookActivity = true;
             out.push(...this.ensureScenarioStarted(tracker, ts));
+            if (this.detailSheddingActive) {
+                this.backpressureDroppedEvents++;
+                return out;
+            }
             if (tracker.stepEventsEmitted >= this.maxStepEventsPerScenario) {
                 this.backpressureDroppedEvents++;
                 if (!tracker.stepBackpressureWarned) {
@@ -978,6 +1055,10 @@ export class PytestBddEventNormalizer {
             const isFailingStep = status === 'failed' || status === 'errored';
             if (isFailingStep) {
                 tracker.hadStepFailure = true;
+            } else if (this.detailSheddingActive) {
+                // Shed non-failing step details when channel-wide detail compaction is active; never drop failures
+                this.backpressureDroppedEvents++;
+                return out;
             } else if (tracker.stepEventsEmitted >= this.maxStepEventsPerScenario) {
                 // Shed passing/skipped step progress beyond per-scenario cap; never drop failing or missing steps
                 this.backpressureDroppedEvents++;
@@ -1124,6 +1205,9 @@ export class PytestBddEventNormalizer {
             if (typeof data.exitStatus === 'number') {
                 this.sessionExitStatus = data.exitStatus;
             }
+            if (data.uncleanShutdown === true) {
+                this.uncleanShutdown = true;
+            }
             return out;
         }
 
@@ -1161,6 +1245,24 @@ export class PytestBddEventNormalizer {
             }
         }
 
+        const parserDiagnostics = this.parser.getDiagnostics();
+        const hasTruncatedTrailingLine = parserDiagnostics.some(d => d.code === 'truncated_trailing_line');
+        const missingSessionFinish = this.sessionStartSeen && !this.sessionFinishedSeen;
+        const streamIncomplete =
+            this.channelTruncated ||
+            missingSessionFinish ||
+            this.uncleanShutdown ||
+            hasTruncatedTrailingLine;
+        const streamIncompleteReason = this.channelTruncated
+            ? (this.channelTruncatedReason || 'pytest-bdd event channel was truncated after exceeding hard transport limits.')
+            : this.uncleanShutdown
+              ? 'pytest-bdd reporter detected an unclean session shutdown before completion.'
+              : hasTruncatedTrailingLine
+                ? 'pytest-bdd event channel ended with a truncated trailing event frame.'
+                : missingSessionFinish
+                  ? 'pytest-bdd event channel ended without a session_finish event; terminal outcomes may be incomplete.'
+                  : undefined;
+
         const caseOutcomesList = Array.from(this.finalizedOutcomes.values());
         const effectiveExitCode = options.exitCode ?? this.sessionExitStatus ?? null;
         const runOutcome = normalizePytestRunOutcome({
@@ -1171,15 +1273,19 @@ export class PytestBddEventNormalizer {
             deselectedCount: this.deselectedBddNodeIds.size,
             wasCancelled: options.wasCancelled,
             wasInterrupted: options.wasInterrupted,
-            processError: options.processError
+            processError: options.processError,
+            streamIncomplete,
+            ...(streamIncompleteReason ? { streamIncompleteReason } : {})
         });
 
-        const parserDiagnostics = this.parser.getDiagnostics();
         const combinedDiagnostics = Object.freeze([
             ...this.normalizerDiagnostics,
             ...parserDiagnostics
         ].slice(0, MAX_PYTEST_STREAM_DIAGNOSTICS));
-        const totalMalformed = this.parser.getDiagnosticCount() + this.normalizerDiagnostics.length;
+        const malformedNormalizerDiagnostics = this.normalizerDiagnostics.filter(
+            d => d.code !== 'backpressure_applied'
+        ).length;
+        const totalMalformed = this.parser.getDiagnosticCount() + malformedNormalizerDiagnostics;
         const effectiveNonceValid =
             this.expectedChannelNonce === undefined
                 ? true
@@ -1195,6 +1301,7 @@ export class PytestBddEventNormalizer {
             ...(this.sessionExitStatus !== undefined ? { sessionExitStatus: this.sessionExitStatus } : {}),
             sessionFinishedSeen: this.sessionFinishedSeen,
             channelNonceValid: effectiveNonceValid,
+            detailSheddingActive: this.detailSheddingActive,
             totalRawEvents: this.totalRawEvents,
             malformedEventCount: totalMalformed,
             backpressureDroppedEvents: this.backpressureDroppedEvents,

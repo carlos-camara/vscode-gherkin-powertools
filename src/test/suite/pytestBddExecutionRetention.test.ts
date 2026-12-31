@@ -1,4 +1,6 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -9,10 +11,17 @@ import { ExecutionResultStore } from '../../executionInspector/store';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import {
+    PYTEST_EVENTS_CHANNEL_ENV,
     PytestBddEventNormalizer,
     PytestBddRawEventEnvelope
 } from '../../executionInspector/pytestBddReporter';
-import { createPytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import {
+    PytestDebugSessionHarness,
+    cleanupChannelSegments,
+    createBoundedNdjsonChannelReader,
+    createPytestBddExecutionAdapter
+} from '../../executionInspector/pytestBddAdapter';
+import { PYTEST_CHANNEL_NONCE_ENV } from '../../pythonRuntime';
 import {
     ExecutionInspectorController,
     InspectorHostMessage,
@@ -1027,5 +1036,885 @@ suite('pytest-bdd Execution Retention, Backpressure & Memory Recovery Test Suite
         assert.strictEqual(finalBudget.retainedActiveEventBytes, 0);
         assert.ok(finalBudget.evictedCompletedRuns >= 1);
         assert.ok(finalBudget.retainedBytes <= finalBudget.maxTotalRetainedBytes);
+    });
+
+    test('Large >16 MiB NDJSON channel preserves all 9,000 terminal case outcomes and session_finish (passing and last-case-failing)', async function () {
+        this.timeout(30000);
+
+        const generateLargeNdjson = (
+            filePath: string,
+            rowCount: number,
+            failLastCase: boolean
+        ): { byteSize: number; lastNodeId: string } => {
+            const fd = fs.openSync(filePath, 'w');
+            let seq = 1;
+            let byteSize = 0;
+            const tsBase = 1_700_000_000_000;
+            const writeLine = (obj: PytestBddRawEventEnvelope) => {
+                const line = JSON.stringify(obj) + '\n';
+                byteSize += Buffer.byteLength(line, 'utf8');
+                fs.writeSync(fd, line, null, 'utf8');
+            };
+            let lastNodeId = '';
+            try {
+                writeLine(makeEnvelope(seq++, 'session_start', {
+                    pytestVersion: '9.2.0',
+                    pytestBddVersion: '9.0.1'
+                }, tsBase));
+
+                for (let i = 0; i < rowCount; i++) {
+                    const item = `parcela-${String(i).padStart(5, '0')}-muestra`;
+                    const nodeid = `tests/test_scale.py::test_scale[${item}]`;
+                    lastNodeId = nodeid;
+                    const isLastFail = failLastCase && i === rowCount - 1;
+
+                    writeLine(makeEnvelope(seq++, 'bdd_scenario_start', {
+                        nodeid,
+                        featurePath: '/workspace/features/scale.feature',
+                        featureName: 'Scale Channel',
+                        scenarioName: 'Process parcel',
+                        scenarioLine: 2,
+                        tags: ['scale', 'batch']
+                    }, tsBase + seq));
+                    writeLine(makeEnvelope(seq++, 'bdd_step_start', {
+                        nodeid,
+                        stepIndex: 0,
+                        keyword: 'Given',
+                        stepText: `item ${item}`,
+                        stepLine: 3,
+                        isBackground: false,
+                        implFile: '/workspace/tests/test_scale.py',
+                        implLine: 10,
+                        implName: 'step_item'
+                    }, tsBase + seq));
+                    if (isLastFail) {
+                        writeLine(makeEnvelope(seq++, 'bdd_step_end', {
+                            nodeid,
+                            stepIndex: 0,
+                            keyword: 'Given',
+                            stepText: `item ${item}`,
+                            stepLine: 3,
+                            status: 'failed',
+                            durationSec: 0.002,
+                            timingSource: 'framework',
+                            implFile: '/workspace/tests/test_scale.py',
+                            implLine: 10,
+                            implName: 'step_item',
+                            error: {
+                                exceptionType: 'AssertionError',
+                                message: `AssertionError: final parcel ${item} rejected`,
+                                traceback: `AssertionError: final parcel ${item} rejected`
+                            }
+                        }, tsBase + seq));
+                    } else {
+                        writeLine(makeEnvelope(seq++, 'bdd_step_end', {
+                            nodeid,
+                            stepIndex: 0,
+                            keyword: 'Given',
+                            stepText: `item ${item}`,
+                            stepLine: 3,
+                            status: 'passed',
+                            durationSec: 0.001,
+                            timingSource: 'framework',
+                            implFile: '/workspace/tests/test_scale.py',
+                            implLine: 10,
+                            implName: 'step_item'
+                        }, tsBase + seq));
+                    }
+                    writeLine(makeEnvelope(seq++, 'bdd_scenario_end', {
+                        nodeid,
+                        scenarioName: 'Process parcel',
+                        durationSec: 0.002,
+                        timingSource: 'framework'
+                    }, tsBase + seq));
+                    writeLine(makeEnvelope(seq++, 'phase_report', {
+                        nodeid,
+                        when: 'setup',
+                        outcome: 'passed',
+                        durationSec: 0.0005,
+                        isBdd: true,
+                        isOrdinary: false
+                    }, tsBase + seq));
+                    writeLine(makeEnvelope(seq++, 'phase_report', {
+                        nodeid,
+                        when: 'call',
+                        outcome: isLastFail ? 'failed' : 'passed',
+                        durationSec: 0.002,
+                        isBdd: true,
+                        isOrdinary: false,
+                        ...(isLastFail
+                            ? {
+                                  error: {
+                                      exceptionType: 'AssertionError',
+                                      message: `AssertionError: final parcel ${item} rejected`
+                                  }
+                              }
+                            : {})
+                    }, tsBase + seq));
+                    writeLine(makeEnvelope(seq++, 'phase_report', {
+                        nodeid,
+                        when: 'teardown',
+                        outcome: 'passed',
+                        durationSec: 0.0005,
+                        isBdd: true,
+                        isOrdinary: false
+                    }, tsBase + seq));
+                }
+
+                writeLine(makeEnvelope(seq++, 'session_finish', {
+                    exitStatus: failLastCase ? 1 : 0,
+                    bddItemCount: rowCount,
+                    ordinaryItemCount: 0,
+                    collectionErrorCount: 0,
+                    emittedEventCount: seq
+                }, tsBase + seq));
+            } finally {
+                fs.closeSync(fd);
+            }
+            return { byteSize, lastNodeId };
+        };
+
+        const tmpDir = makeTempDir('gpt-large-channel-', tempDirs);
+        for (const variant of [
+            { label: 'all-passing', failLastCase: false, expectedExit: 0, expectedStatus: 'passed' as const },
+            { label: 'last-case-failed', failLastCase: true, expectedExit: 1, expectedStatus: 'failed' as const }
+        ]) {
+            const ndjsonPath = path.join(tmpDir, `events-${variant.label}.ndjson`);
+            const { byteSize, lastNodeId } = generateLargeNdjson(ndjsonPath, 9000, variant.failLastCase);
+            assert.ok(
+                byteSize > 16 * 1024 * 1024,
+                `Expected >16 MiB NDJSON fixture for ${variant.label}, got ${byteSize} bytes`
+            );
+
+            // Replay 1: intact full-stream feed
+            const intactNormalizer = new PytestBddEventNormalizer({
+                runId: `intact-${variant.label}`,
+                expectedCaseCount: 9000
+            });
+            const rawContent = fs.readFileSync(ndjsonPath, 'utf8');
+            intactNormalizer.feedChunk(rawContent);
+            const intactFinal = intactNormalizer.finalizeSession({ exitCode: variant.expectedExit });
+
+            // Replay 2: batched incremental channel reader (multiple poll ticks + final drain)
+            const batchedNormalizer = new PytestBddEventNormalizer({
+                runId: `batched-${variant.label}`,
+                expectedCaseCount: 9000
+            });
+            const batchedDiagnostics: Array<{ kind: string; message: string }> = [];
+            let lastFailedStepErrorSeen = false;
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: ndjsonPath,
+                normalizer: batchedNormalizer,
+                forwardEvents: events => {
+                    for (const ev of events) {
+                        if (
+                            ev.type === 'step_finished' &&
+                            ev.scenarioId === lastNodeId &&
+                            ev.status === 'failed' &&
+                            ev.error?.message.includes('final parcel')
+                        ) {
+                            lastFailedStepErrorSeen = true;
+                        }
+                    }
+                },
+                overflowLabel: `pytest-bdd large channel (${variant.label})`,
+                onDiagnostic: diag => {
+                    batchedDiagnostics.push({ kind: diag.kind, message: diag.message });
+                }
+            });
+
+            // Simulate incremental polling ticks before final drain
+            for (let tick = 0; tick < 10; tick++) {
+                await reader.drain(false);
+            }
+            await reader.drain(true);
+
+            const batchedMetrics = batchedNormalizer.getRetentionMetrics();
+            const batchedFinal = batchedNormalizer.finalizeSession({ exitCode: variant.expectedExit });
+
+            const intactIds = Object.keys(intactFinal.summary.caseOutcomesByNodeId).sort();
+            const batchedIds = Object.keys(batchedFinal.summary.caseOutcomesByNodeId).sort();
+
+            assert.strictEqual(intactIds.length, 9000, `${variant.label}: intact replay must see 9,000 cases`);
+            assert.strictEqual(batchedFinal.summary.bddCaseCount, 9000, `${variant.label}: batched reader must preserve all 9,000 cases past 16 MiB`);
+            assert.deepStrictEqual(batchedIds, intactIds, `${variant.label}: batched case IDs must exactly match intact replay`);
+            assert.strictEqual(batchedFinal.summary.sessionFinishedSeen, true, `${variant.label}: session_finish must be preserved`);
+            assert.strictEqual(batchedFinal.summary.runOutcome.runStatus, variant.expectedStatus);
+            assert.strictEqual(batchedFinal.summary.runOutcome.runStatus, intactFinal.summary.runOutcome.runStatus);
+            assert.strictEqual(batchedFinal.summary.runOutcome.missingEvents, false);
+            assert.strictEqual(batchedFinal.summary.malformedEventCount, 0);
+            assert.ok(
+                !batchedDiagnostics.some(d => d.kind === 'truncated_stream'),
+                `${variant.label}: valid >16 MiB stream must not emit truncated_stream`
+            );
+            assert.ok(
+                batchedFinal.summary.backpressureDroppedEvents > 0 &&
+                    batchedFinal.summary.streamDiagnostics.some(d => d.code === 'backpressure_applied'),
+                `${variant.label}: detail shedding past 16 MiB must be explicitly recorded`
+            );
+            assert.strictEqual(batchedMetrics.activeTrackers, 0, 'All finalized trackers must be compacted');
+            assert.ok(
+                batchedMetrics.estimatedActiveBytes < 12 * 1024 * 1024,
+                `Expected bounded normalizer memory (<12 MiB), got ${batchedMetrics.estimatedActiveBytes} bytes`
+            );
+
+            if (variant.failLastCase) {
+                assert.strictEqual(
+                    batchedFinal.summary.caseOutcomesByNodeId[lastNodeId]?.status,
+                    'failed',
+                    'Last case (#9,000) failure must be preserved'
+                );
+                assert.strictEqual(
+                    lastFailedStepErrorSeen,
+                    true,
+                    'Failing step details on last case (#9,000) must survive detail shedding'
+                );
+            }
+
+            intactNormalizer.dispose();
+            batchedNormalizer.dispose();
+        }
+    });
+
+    test('Detail budget boundaries: below, exact at, and above threshold behave deterministically without dropping terminal outcomes', async () => {
+        const tmpDir = makeTempDir('gpt-channel-bounds-', tempDirs);
+
+        const buildStreamLines = (rowCount: number, padLength: number): string => {
+            let seq = 1;
+            const tsBase = 1_700_000_100_000;
+            const lines: string[] = [];
+            lines.push(JSON.stringify(makeEnvelope(seq++, 'session_start', {
+                pytestVersion: '9.2.0',
+                pytestBddVersion: '9.0.1'
+            }, tsBase)));
+            for (let i = 0; i < rowCount; i++) {
+                const nodeid = `tests/test_bounds.py::test_row[${i}]`;
+                const suffix = i === 0 && padLength > 0 ? 'x'.repeat(padLength) : '';
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'bdd_scenario_start', {
+                    nodeid,
+                    featurePath: '/ws/features/bounds.feature',
+                    featureName: 'Bounds',
+                    scenarioName: `Row ${i}`,
+                    scenarioLine: 2,
+                    tags: []
+                }, tsBase + seq)));
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'bdd_step_start', {
+                    nodeid,
+                    stepIndex: 0,
+                    keyword: 'Given',
+                    stepText: `step ${i} ${suffix}`.trim(),
+                    stepLine: 3,
+                    isBackground: false
+                }, tsBase + seq)));
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'bdd_step_end', {
+                    nodeid,
+                    stepIndex: 0,
+                    keyword: 'Given',
+                    stepText: `step ${i}`,
+                    stepLine: 3,
+                    status: 'passed',
+                    durationSec: 0.001
+                }, tsBase + seq)));
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'phase_report', {
+                    nodeid,
+                    when: 'setup',
+                    outcome: 'passed',
+                    durationSec: 0.001,
+                    isBdd: true,
+                    isOrdinary: false
+                }, tsBase + seq)));
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'phase_report', {
+                    nodeid,
+                    when: 'call',
+                    outcome: 'passed',
+                    durationSec: 0.001,
+                    isBdd: true,
+                    isOrdinary: false
+                }, tsBase + seq)));
+                lines.push(JSON.stringify(makeEnvelope(seq++, 'phase_report', {
+                    nodeid,
+                    when: 'teardown',
+                    outcome: 'passed',
+                    durationSec: 0.001,
+                    isBdd: true,
+                    isOrdinary: false
+                }, tsBase + seq)));
+            }
+            lines.push(JSON.stringify(makeEnvelope(seq++, 'session_finish', {
+                exitStatus: 0,
+                bddItemCount: rowCount,
+                ordinaryItemCount: 0,
+                collectionErrorCount: 0,
+                emittedEventCount: seq
+            }, tsBase + seq)));
+            return lines.join('\n') + '\n';
+        };
+
+        const basePayload = buildStreamLines(8, 0);
+        const exactBudget = Buffer.byteLength(basePayload, 'utf8');
+
+        const belowPayload = buildStreamLines(7, 0);
+        assert.ok(Buffer.byteLength(belowPayload, 'utf8') < exactBudget, 'Below fixture must be strictly under budget');
+
+        const abovePayload = buildStreamLines(12, 0);
+        assert.ok(Buffer.byteLength(abovePayload, 'utf8') > exactBudget, 'Above fixture must be strictly over budget');
+
+        for (const tc of [
+            { name: 'below', payload: belowPayload, expectedCases: 7, expectShedding: false },
+            { name: 'exact', payload: basePayload, expectedCases: 8, expectShedding: false },
+            { name: 'above', payload: abovePayload, expectedCases: 12, expectShedding: true }
+        ]) {
+            const p = path.join(tmpDir, `bounds-${tc.name}.ndjson`);
+            fs.writeFileSync(p, tc.payload, 'utf8');
+            const normalizer = new PytestBddEventNormalizer({
+                runId: `bounds-${tc.name}`,
+                expectedCaseCount: tc.expectedCases
+            });
+            let stepEventsSeen = 0;
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: p,
+                normalizer,
+                forwardEvents: evs => {
+                    stepEventsSeen += evs.filter(e => e.type === 'step_started' || e.type === 'step_finished').length;
+                },
+                overflowLabel: `bounds-${tc.name}`,
+                detailBudgetBytes: exactBudget,
+                maxReadChunkBytes: 2048,
+                maxPollBytesPerTick: 2048
+            });
+            await reader.drain(false);
+            await reader.drain(true);
+            const stats = reader.getStats();
+            const final = normalizer.finalizeSession({ exitCode: 0 });
+
+            assert.strictEqual(final.summary.bddCaseCount, tc.expectedCases, `${tc.name}: all cases must complete`);
+            assert.strictEqual(final.summary.sessionFinishedSeen, true, `${tc.name}: session_finish must be preserved`);
+            assert.strictEqual(final.summary.runOutcome.runStatus, 'passed', `${tc.name}: run must pass`);
+            assert.strictEqual(final.summary.runOutcome.missingEvents, false, `${tc.name}: no missing events`);
+            assert.strictEqual(stats.detailCompactionTriggered, tc.expectShedding, `${tc.name}: compaction trigger mismatch`);
+            assert.strictEqual(final.summary.detailSheddingActive, tc.expectShedding, `${tc.name}: normalizer shedding state mismatch`);
+            if (!tc.expectShedding) {
+                assert.strictEqual(final.summary.backpressureDroppedEvents, 0, `${tc.name}: zero step drops at or below budget`);
+                assert.strictEqual(stepEventsSeen, tc.expectedCases * 2, `${tc.name}: all step events preserved`);
+            } else {
+                assert.ok(final.summary.backpressureDroppedEvents > 0, 'above: passing step events past budget must be shed');
+                assert.ok(stepEventsSeen < tc.expectedCases * 2, 'above: fewer passing step events emitted after budget');
+            }
+            normalizer.dispose();
+        }
+    });
+
+    test('Incomplete channel, truncated trailing line, missing rotated segment, and runaway cap never fabricate passed from exitCode 0', async () => {
+        const tmpDir = makeTempDir('gpt-channel-incomplete-', tempDirs);
+        const tsBase = 1_700_000_200_000;
+
+        // 1. Cleanly cut right after case 1 teardown (missing session_finish) with exitCode 0
+        const missingFinishPath = path.join(tmpDir, 'missing-finish.ndjson');
+        fs.writeFileSync(
+            missingFinishPath,
+            [
+                makeEnvelope(1, 'session_start', { pytestVersion: '9.2.0', pytestBddVersion: '9.0.1' }, tsBase),
+                makeEnvelope(2, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 1),
+                makeEnvelope(3, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'call', outcome: 'passed', durationSec: 0.002, isBdd: true }, tsBase + 2),
+                makeEnvelope(4, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 3)
+            ]
+                .map(e => JSON.stringify(e))
+                .join('\n') + '\n',
+            'utf8'
+        );
+        {
+            const normalizer = new PytestBddEventNormalizer({ runId: 'incomplete-no-finish', expectedCaseCount: 0 });
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: missingFinishPath,
+                normalizer,
+                forwardEvents: () => {},
+                overflowLabel: 'incomplete-no-finish'
+            });
+            await reader.drain(true);
+            const final = normalizer.finalizeSession({ exitCode: 0 });
+            assert.strictEqual(final.summary.sessionFinishedSeen, false);
+            assert.strictEqual(final.summary.runOutcome.missingEvents, true, 'Missing session_finish with exit 0 must flag missingEvents');
+            assert.strictEqual(final.summary.runOutcome.runStatus, 'errored', 'Missing session_finish with exit 0 must NEVER be passed');
+            normalizer.dispose();
+        }
+
+        // 2. Partial mid-JSON trailing line at EOF with exitCode 0
+        const partialLinePath = path.join(tmpDir, 'partial-line.ndjson');
+        fs.writeFileSync(
+            partialLinePath,
+            JSON.stringify(makeEnvelope(1, 'session_start', {}, tsBase)) + '\n' +
+            JSON.stringify(makeEnvelope(2, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'call', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 1)) + '\n' +
+            '{"schemaVersion":1,"seq":3,"ts":1700000200002,"event":"phase_report","data":{"nodeid":"tests/test_a.py::test_1","when":"teard',
+            'utf8'
+        );
+        {
+            const normalizer = new PytestBddEventNormalizer({ runId: 'incomplete-partial-line', expectedCaseCount: 1 });
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: partialLinePath,
+                normalizer,
+                forwardEvents: () => {},
+                overflowLabel: 'incomplete-partial-line'
+            });
+            await reader.drain(true);
+            const final = normalizer.finalizeSession({ exitCode: 0 });
+            assert.strictEqual(final.summary.sessionFinishedSeen, false);
+            assert.ok(final.summary.streamDiagnostics.some(d => d.code === 'truncated_trailing_line'));
+            assert.strictEqual(final.summary.runOutcome.missingEvents, true);
+            assert.strictEqual(final.summary.runOutcome.runStatus, 'errored');
+            normalizer.dispose();
+        }
+
+        // 3. Announced rotated segment (.seg1) missing at final drain with exitCode 0
+        const missingSegPath = path.join(tmpDir, 'missing-seg.ndjson');
+        fs.writeFileSync(
+            missingSegPath,
+            [
+                makeEnvelope(1, 'session_start', {}, tsBase),
+                makeEnvelope(2, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 1),
+                makeEnvelope(3, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'call', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 2),
+                makeEnvelope(4, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + 3),
+                makeEnvelope(5, 'channel_rotate', { segment: 0, nextSegment: 1, segmentBytes: 512 }, tsBase + 4)
+            ]
+                .map(e => JSON.stringify(e))
+                .join('\n') + '\n',
+            'utf8'
+        );
+        {
+            const normalizer = new PytestBddEventNormalizer({ runId: 'missing-seg', expectedCaseCount: 2 });
+            const diags: Array<{ kind: string; message: string }> = [];
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: missingSegPath,
+                normalizer,
+                forwardEvents: () => {},
+                overflowLabel: 'missing-seg',
+                onDiagnostic: d => diags.push({ kind: d.kind, message: d.message })
+            });
+            await reader.drain(true);
+            const final = normalizer.finalizeSession({ exitCode: 0 });
+            assert.strictEqual(reader.getStats().channelHardTruncated, true);
+            assert.ok(diags.some(d => d.kind === 'truncated_stream'));
+            assert.strictEqual(final.summary.runOutcome.missingEvents, true);
+            assert.strictEqual(final.summary.runOutcome.runStatus, 'errored');
+            normalizer.dispose();
+        }
+
+        // 4. Hard runaway cap exceeded (simulated via small maxTotalChannelBytes) with exitCode 0
+        const runawayPath = path.join(tmpDir, 'runaway.ndjson');
+        const runawayLines: string[] = [
+            JSON.stringify(makeEnvelope(1, 'session_start', {}, tsBase))
+        ];
+        for (let i = 0; i < 30; i++) {
+            const nid = `tests/test_r.py::test_${i}`;
+            runawayLines.push(JSON.stringify(makeEnvelope(2 + i * 3, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + i)));
+            runawayLines.push(JSON.stringify(makeEnvelope(3 + i * 3, 'phase_report', { nodeid: nid, when: 'call', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + i)));
+            runawayLines.push(JSON.stringify(makeEnvelope(4 + i * 3, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true }, tsBase + i)));
+        }
+        runawayLines.push(JSON.stringify(makeEnvelope(999, 'session_finish', { exitStatus: 0 }, tsBase + 1000)));
+        fs.writeFileSync(runawayPath, runawayLines.join('\n') + '\n', 'utf8');
+        {
+            const normalizer = new PytestBddEventNormalizer({ runId: 'runaway-cap', expectedCaseCount: 30 });
+            const diags: Array<{ kind: string; message: string }> = [];
+            const reader = createBoundedNdjsonChannelReader({
+                filePath: runawayPath,
+                normalizer,
+                forwardEvents: () => {},
+                overflowLabel: 'runaway-cap',
+                detailBudgetBytes: 1024,
+                maxTotalChannelBytes: 2048,
+                maxReadChunkBytes: 1024,
+                onDiagnostic: d => diags.push({ kind: d.kind, message: d.message })
+            });
+            await reader.drain(true);
+            const final = normalizer.finalizeSession({ exitCode: 0 });
+            assert.strictEqual(reader.getStats().channelHardTruncated, true);
+            assert.ok(diags.some(d => d.kind === 'truncated_stream'));
+            assert.strictEqual(final.summary.runOutcome.missingEvents, true);
+            assert.strictEqual(final.summary.runOutcome.runStatus, 'errored', 'Runaway cap cutoff with exit 0 must NEVER fabricate passed');
+            normalizer.dispose();
+        }
+    });
+
+    test('Real Python reporter coordinated segment rotation bounds disk usage, preserves terminal outcomes, and cleans up all segments', async function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localPytest, { context: 'pytestBddExecutionRetention.rotation', requirePytestBdd: true })) {
+            return;
+        }
+
+        const root = makeTempDir('gpt-real-rotate-', tempDirs);
+        writeFixtureFile(root, 'pytest.ini', '[pytest]\n');
+
+        const rowCount = 45;
+        const rows = Array.from({ length: rowCount }, (_, i) => `      | item-${String(i).padStart(3, '0')} |`).join('\n');
+        writeFixtureFile(
+            root,
+            'features/rotate.feature',
+            [
+                'Feature: Rotated Channel',
+                '  Scenario Outline: Stream rotated items',
+                '    Given rotated payload "<item>"',
+                '',
+                '    Examples:',
+                '      | item |',
+                rows,
+                ''
+            ].join('\n')
+        );
+        const testFile = writeFixtureFile(
+            root,
+            'tests/test_rotate.py',
+            [
+                'from pytest_bdd import given, parsers, scenarios',
+                "scenarios('../features/rotate.feature')",
+                "@given(parsers.parse('rotated payload \"{item}\"'))",
+                'def step_payload(item):',
+                "    assert item != 'item-044', 'intentional failure on last row'",
+                ''
+            ].join('\n')
+        );
+
+        const eventsDir = makeTempDir('gpt-real-rotate-events-', tempDirs);
+        const eventsPath = path.join(eventsDir, 'channel.ndjson');
+        const assetsDir = path.join(REPO_ROOT, 'assets');
+        const existingPyPath = process.env.PYTHONPATH || '';
+        const pythonPath = existingPyPath ? `${assetsDir}${path.delimiter}${existingPyPath}` : assetsDir;
+
+        const runRes = cp.spawnSync(
+            localPytest.pythonExe!,
+            ['-m', 'pytest', '-q', '-p', 'vscode_pytest_bdd_reporter', testFile],
+            {
+                cwd: root,
+                encoding: 'utf8',
+                env: {
+                    ...process.env,
+                    PYTHONDONTWRITEBYTECODE: '1',
+                    PYTHONPATH: pythonPath,
+                    [PYTEST_EVENTS_CHANNEL_ENV]: eventsPath,
+                    GHERKIN_POWERTOOLS_PYTEST_DETAIL_BYTES: '4096',
+                    GHERKIN_POWERTOOLS_PYTEST_SEGMENT_BYTES: '8192'
+                }
+            }
+        );
+        assert.strictEqual(runRes.status, 1, `Expected pytest exit 1 (last row fails), stderr=${runRes.stderr}`);
+
+        const createdFiles = fs.readdirSync(eventsDir).filter(f => f.startsWith('channel.ndjson')).sort();
+        const segFiles = createdFiles.filter(f => /\.seg\d+$/.test(f));
+        assert.ok(segFiles.length >= 2, `Expected >=2 rotated segment files from reporter, found: ${JSON.stringify(createdFiles)}`);
+
+        // Measure peak active disk footprint during incremental replay with consumed segment deletion
+        const normalizer = new PytestBddEventNormalizer({
+            runId: 'real-rotated-run',
+            expectedCaseCount: rowCount
+        });
+        let lastRowFailedStepSeen = false;
+        const reader = createBoundedNdjsonChannelReader({
+            filePath: eventsPath,
+            normalizer,
+            forwardEvents: evs => {
+                for (const ev of evs) {
+                    if (ev.type === 'step_finished' && ev.status === 'failed' && ev.error?.message.includes('intentional failure on last row')) {
+                        lastRowFailedStepSeen = true;
+                    }
+                }
+            },
+            overflowLabel: 'real-rotated-channel',
+            maxReadChunkBytes: 4096,
+            maxPollBytesPerTick: 4096,
+            deleteConsumedSegments: true
+        });
+
+        let peakDiskBytes = 0;
+        const measureDiskBytes = () => {
+            let total = 0;
+            for (const f of fs.readdirSync(eventsDir)) {
+                if (f.startsWith('channel.ndjson')) {
+                    total += fs.statSync(path.join(eventsDir, f)).size;
+                }
+            }
+            if (total > peakDiskBytes) {
+                peakDiskBytes = total;
+            }
+        };
+
+        for (let tick = 0; tick < 20; tick++) {
+            await reader.drain(false);
+            measureDiskBytes();
+        }
+        await reader.drain(true);
+
+        const stats = reader.getStats();
+        const final = normalizer.finalizeSession({ exitCode: runRes.status });
+
+        assert.ok(stats.segmentsRead >= 3, `Expected reader to traverse >=3 segments, read=${stats.segmentsRead}`);
+        assert.ok(stats.deletedSegmentCount >= 2, `Expected consumed segments to be deleted incrementally, deleted=${stats.deletedSegmentCount}`);
+        assert.ok(peakDiskBytes > 0, 'Measured peak disk bytes must be positive');
+        assert.strictEqual(final.summary.bddCaseCount, rowCount, 'All 45 rows across rotated segments must be reconciled');
+        assert.strictEqual(final.summary.sessionFinishedSeen, true, 'session_finish in final rotated segment must be seen');
+        assert.strictEqual(final.summary.detailSheddingActive, true, 'Reporter channel_compacted must activate detail shedding');
+        assert.strictEqual(final.summary.runOutcome.runStatus, 'failed');
+        assert.strictEqual(final.summary.runOutcome.missingEvents, false);
+        assert.strictEqual(lastRowFailedStepSeen, true, 'Failing step on last row must survive writer compaction and rotation');
+
+        const lastKey = Object.keys(final.summary.caseOutcomesByNodeId).find(k => k.includes('item-044'));
+        assert.ok(lastKey, 'Expected item-044 nodeid in finalized outcomes');
+        assert.strictEqual(final.summary.caseOutcomesByNodeId[lastKey!].status, 'failed');
+
+        // Cleanup remaining segments and base file; assert zero residual files
+        await reader.cleanupSegments();
+        if (fs.existsSync(eventsPath)) {
+            fs.unlinkSync(eventsPath);
+        }
+        const remaining = fs.readdirSync(eventsDir).filter(f => f.startsWith('channel.ndjson'));
+        assert.deepStrictEqual(remaining, [], 'Zero channel or rotated segment files may remain after cleanup');
+        normalizer.dispose();
+    });
+
+    test('runTarget cancellation and debugTarget >16 MiB / rotated sessions preserve outcomes and clean up all segments', async function () {
+        this.timeout(30000);
+        const root = makeTempDir('gpt-cancel-and-debug-', tempDirs);
+        const featPath = writeFixtureFile(root, 'features/demo.feature', 'Feature: Demo\n  Scenario: S\n    Given ok\n');
+        const configService = {
+            getEffectivePytestConfig: () => undefined
+        } as unknown as ConfigurationService;
+
+        // Part A: runTarget cancellation mid-stream cleans up base file AND rotated .seg* files
+        let capturedCancelChannelPath = '';
+        const cancelSpawn = ((_cmd: string, _args: readonly string[], opts: cp.SpawnOptions) => {
+            const child = new EventEmitter() as cp.ChildProcess;
+            const stdout = new EventEmitter() as NodeJS.ReadableStream;
+            const stderr = new EventEmitter() as NodeJS.ReadableStream;
+            (child as unknown as { stdout: NodeJS.ReadableStream }).stdout = stdout;
+            (child as unknown as { stderr: NodeJS.ReadableStream }).stderr = stderr;
+            (child as unknown as { pid: number }).pid = 999999;
+            (child as unknown as { killed: boolean }).killed = false;
+            child.kill = () => {
+                (child as unknown as { killed: boolean }).killed = true;
+                setTimeout(() => child.emit('close', null, 'SIGTERM'), 10);
+                return true;
+            };
+            const chPath = String(opts?.env?.[PYTEST_EVENTS_CHANNEL_ENV] ?? '');
+            capturedCancelChannelPath = chPath;
+            if (chPath) {
+                fs.writeFileSync(
+                    chPath,
+                    JSON.stringify(makeEnvelope(1, 'session_start', {})) + '\n' +
+                    JSON.stringify(makeEnvelope(2, 'channel_rotate', { segment: 0, nextSegment: 1, segmentBytes: 256 })) + '\n',
+                    'utf8'
+                );
+                fs.writeFileSync(
+                    `${chPath}.seg1`,
+                    JSON.stringify(makeEnvelope(3, 'phase_report', { nodeid: 'tests/test_a.py::test_1', when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true })) + '\n',
+                    'utf8'
+                );
+            }
+            return child;
+        }) as unknown as typeof cp.spawn;
+
+        const cancelAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: process.execPath,
+            isWorkspaceTrustedOverride: true,
+            spawnFn: cancelSpawn
+        });
+        disposables.push(cancelAdapter);
+
+        const cancelCts = new vscode.CancellationTokenSource();
+        disposables.push(cancelCts);
+        setTimeout(() => cancelCts.cancel(), 40);
+
+        const cancelResult = await cancelAdapter.runTarget({
+            runId: 'cancel-rotated-cleanup',
+            targetUri: vscode.Uri.file(featPath),
+            projectRootUri: vscode.Uri.file(root),
+            targetNodeIds: ['tests/test_a.py::test_1'],
+            configService,
+            token: cancelCts.token,
+            resolveScenario: () => undefined,
+            onOutput: () => {},
+            onEvent: () => {}
+        });
+        assert.strictEqual(cancelResult.exitCode, null, 'Cancelled run must settle with null exitCode');
+        assert.ok(capturedCancelChannelPath, 'Expected temp channel path to be provisioned');
+        assert.strictEqual(fs.existsSync(capturedCancelChannelPath), false, 'Base temp channel must be cleaned up after cancellation');
+        assert.strictEqual(fs.existsSync(`${capturedCancelChannelPath}.seg1`), false, 'Rotated .seg1 file must be cleaned up after cancellation');
+
+        // Part B: debugTarget with >16 MiB rotated channel reconciles all cases and cleans up all segments
+        let debugChannelPath = '';
+        const startListeners: Array<(s: vscode.DebugSession) => void> = [];
+        const termListeners: Array<(s: vscode.DebugSession) => void> = [];
+        const debugHarness: PytestDebugSessionHarness = {
+            debuggerType: 'debugpy',
+            startDebugging: async (_folder, cfg) => {
+                const env = (cfg.env ?? {}) as Record<string, string>;
+                debugChannelPath = env[PYTEST_EVENTS_CHANNEL_ENV] ?? '';
+                const nonce = env[PYTEST_CHANNEL_NONCE_ENV] ?? '';
+                const session = {
+                    id: 'dbg-large-1',
+                    type: cfg.type,
+                    name: cfg.name,
+                    workspaceFolder: undefined,
+                    configuration: cfg,
+                    customRequest: async () => undefined,
+                    getDebugProtocolBreakpoint: async () => undefined
+                } as unknown as vscode.DebugSession;
+
+                setTimeout(() => {
+                    for (const fn of startListeners) {
+                        fn(session);
+                    }
+                    // Write >16 MiB across base segment + .seg1 with last case failing
+                    const fd0 = fs.openSync(debugChannelPath, 'w');
+                    let seq = 1;
+                    let writtenBytes = 0;
+                    const ts = 1_700_000_500_000;
+                    const writeFd = (fd: number, envObj: PytestBddRawEventEnvelope) => {
+                        const line = JSON.stringify(envObj) + '\n';
+                        writtenBytes += Buffer.byteLength(line, 'utf8');
+                        fs.writeSync(fd, line, null, 'utf8');
+                    };
+                    try {
+                        writeFd(fd0, makeEnvelope(seq++, 'session_start', {
+                            ...(nonce ? { channelNonce: nonce } : {}),
+                            pytestVersion: '9.2.0',
+                            pytestBddVersion: '9.0.1'
+                        }, ts));
+                        // 8,600 passing rows in segment 0 (>16 MiB)
+                        for (let i = 0; i < 8600; i++) {
+                            const item = `dbg-parcela-${String(i).padStart(5, '0')}-muestra`;
+                            const nid = `tests/test_dbg.py::test_dbg[${item}]`;
+                            writeFd(fd0, makeEnvelope(seq++, 'bdd_scenario_start', {
+                                nodeid: nid,
+                                featurePath: featPath,
+                                featureName: 'Scale Channel Debug',
+                                scenarioName: 'Process debug parcel',
+                                scenarioLine: 2,
+                                tags: ['scale', 'debug']
+                            }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'bdd_step_start', {
+                                nodeid: nid,
+                                stepIndex: 0,
+                                keyword: 'Given',
+                                stepText: `item ${item}`,
+                                stepLine: 3,
+                                isBackground: false,
+                                implFile: '/workspace/tests/test_dbg.py',
+                                implLine: 10,
+                                implName: 'step_debug_item'
+                            }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'bdd_step_end', {
+                                nodeid: nid,
+                                stepIndex: 0,
+                                keyword: 'Given',
+                                stepText: `item ${item}`,
+                                stepLine: 3,
+                                status: 'passed',
+                                durationSec: 0.001,
+                                timingSource: 'framework',
+                                implFile: '/workspace/tests/test_dbg.py',
+                                implLine: 10,
+                                implName: 'step_debug_item'
+                            }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'bdd_scenario_end', {
+                                nodeid: nid,
+                                scenarioName: 'Process debug parcel',
+                                durationSec: 0.002,
+                                timingSource: 'framework'
+                            }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true, isOrdinary: false }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'call', outcome: 'passed', durationSec: 0.001, isBdd: true, isOrdinary: false }, ts + seq));
+                            writeFd(fd0, makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true, isOrdinary: false }, ts + seq));
+                        }
+                        writeFd(fd0, makeEnvelope(seq++, 'channel_rotate', { segment: 0, nextSegment: 1, segmentBytes: writtenBytes }, ts + seq));
+                    } finally {
+                        fs.closeSync(fd0);
+                    }
+
+                    // Write remaining 400 rows (with last row #9,000 failing) + session_finish into .seg1
+                    const fd1 = fs.openSync(`${debugChannelPath}.seg1`, 'w');
+                    try {
+                        for (let i = 8600; i < 9000; i++) {
+                            const item = `dbg-parcela-${String(i).padStart(5, '0')}-muestra`;
+                            const nid = `tests/test_dbg.py::test_dbg[${item}]`;
+                            const isLast = i === 8999;
+                            writeFd(fd1, makeEnvelope(seq++, 'bdd_scenario_start', { nodeid: nid, featurePath: featPath, featureName: 'Scale Channel Debug', scenarioName: 'Process debug parcel', scenarioLine: 2, tags: [] }, ts + seq));
+                            writeFd(fd1, makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'setup', outcome: 'passed', durationSec: 0.001, isBdd: true }, ts + seq));
+                            writeFd(fd1, makeEnvelope(seq++, 'phase_report', {
+                                nodeid: nid,
+                                when: 'call',
+                                outcome: isLast ? 'failed' : 'passed',
+                                durationSec: 0.001,
+                                isBdd: true,
+                                ...(isLast ? { error: { exceptionType: 'AssertionError', message: 'debug last row failed' } } : {})
+                            }, ts + seq));
+                            writeFd(fd1, makeEnvelope(seq++, 'phase_report', { nodeid: nid, when: 'teardown', outcome: 'passed', durationSec: 0.001, isBdd: true }, ts + seq));
+                        }
+                        writeFd(fd1, makeEnvelope(seq++, 'session_finish', { exitStatus: 1, bddItemCount: 9000 }, ts + seq));
+                    } finally {
+                        fs.closeSync(fd1);
+                    }
+                    assert.ok(writtenBytes > 16 * 1024 * 1024, `Expected >16 MiB debug stream, got ${writtenBytes}`);
+
+                    for (const fn of termListeners) {
+                        fn(session);
+                    }
+                }, 20);
+                return true;
+            },
+            stopDebugging: async () => {},
+            onDidStartDebugSession: listener => {
+                startListeners.push(listener);
+                return { dispose: () => {} };
+            },
+            onDidTerminateDebugSession: listener => {
+                termListeners.push(listener);
+                return { dispose: () => {} };
+            }
+        };
+
+        const debugAdapter = createPytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: process.execPath,
+            isWorkspaceTrustedOverride: true,
+            debugHarness
+        });
+        disposables.push(debugAdapter);
+
+        const debugCts = new vscode.CancellationTokenSource();
+        disposables.push(debugCts);
+        let debugScenarioFinishedCount = 0;
+        let debugLastRowFailed = false;
+        const debugDiags: Array<{ kind: string; message: string }> = [];
+
+        const debugRes = await debugAdapter.debugTarget!({
+            runId: 'debug-large-rotated',
+            targetUri: vscode.Uri.file(featPath),
+            projectRootUri: vscode.Uri.file(root),
+            targetNodeIds: ['tests/test_dbg.py::test_dbg[dbg-parcela-00000-muestra]'],
+            configService,
+            token: debugCts.token,
+            resolveScenario: () => undefined,
+            onOutput: () => {},
+            onDiagnostic: d => debugDiags.push({ kind: d.kind, message: d.message }),
+            onEventBatch: evs => {
+                for (const ev of evs) {
+                    if (ev.type === 'scenario_finished') {
+                        debugScenarioFinishedCount++;
+                        if (ev.scenarioId.includes('dbg-parcela-08999-muestra') && ev.status === 'failed') {
+                            debugLastRowFailed = true;
+                        }
+                    }
+                }
+            },
+            onEvent: () => {}
+        });
+
+        assert.strictEqual(debugRes.exitCode, 0, 'Debug target settles cleanly for normal pytest exit 1 (tests_failed)');
+        assert.strictEqual(debugScenarioFinishedCount, 9000, 'Debug target must reconcile all 9,000 scenarios past 16 MiB and across rotated segments');
+        assert.strictEqual(debugLastRowFailed, true, 'Debug target must preserve last row (#9,000) failure');
+        assert.ok(!debugDiags.some(d => d.kind === 'truncated_stream'), 'Debug target must not truncate >16 MiB channel');
+        assert.ok(debugDiags.some(d => d.kind === 'detail_compacted'), 'Debug target must record detail_compacted diagnostic');
+        assert.ok(debugChannelPath, 'Expected debug channel path');
+        assert.strictEqual(fs.existsSync(debugChannelPath), false, 'Debug base channel must be cleaned up');
+        assert.strictEqual(fs.existsSync(`${debugChannelPath}.seg1`), false, 'Debug rotated .seg1 must be cleaned up');
+        assert.strictEqual(await cleanupChannelSegments(debugChannelPath), 0, 'Zero leftover debug segments');
     });
 });
