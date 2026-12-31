@@ -160,7 +160,11 @@ function normalizeGherkinError(e: any): GherkinParseError[] {
         }];
     }
 
-    const name = e.constructor?.name || e.name || 'UnknownError';
+    const name =
+        (typeof e.name === 'string' && e.name && e.name !== 'Error' ? e.name : '') ||
+        e.constructor?.name ||
+        e.name ||
+        'UnknownError';
     
     // Check for e.errors directly instead of class name, since esbuild minification
     // mangles class names (e.g. CompositeParserException -> a).
@@ -168,11 +172,19 @@ function normalizeGherkinError(e: any): GherkinParseError[] {
         return e.errors.flatMap((err: any) => normalizeGherkinError(err));
     }
 
+    const message = e.message || 'Unknown parsing error';
     let source: GherkinParseError['source'] = 'unknown';
-    if (name.includes('Parser') || name.includes('Token') || name.includes('EOF')) {
-        source = 'parser';
-    } else if (name.includes('AstBuilder')) {
+    if (name.includes('AstBuilder')) {
         source = 'ast-builder';
+    } else if (
+        name.includes('Parser') ||
+        name.includes('Token') ||
+        name.includes('EOF') ||
+        name.includes('Language') ||
+        (e.location && typeof e.location === 'object') ||
+        (typeof message === 'string' && /^\(\d+:\d+\):/.test(message))
+    ) {
+        source = 'parser';
     }
 
     let code = 'PARSE_ERROR';
@@ -181,7 +193,6 @@ function normalizeGherkinError(e: any): GherkinParseError[] {
     else if (name === 'NoSuchLanguageException') code = 'NO_SUCH_LANGUAGE';
     else if (name === 'AstBuilderException') code = 'AST_BUILDER_ERROR';
 
-    const message = e.message || 'Unknown parsing error';
     let line = e.location?.line || e.line;
     let column = e.location?.column || e.column;
 
