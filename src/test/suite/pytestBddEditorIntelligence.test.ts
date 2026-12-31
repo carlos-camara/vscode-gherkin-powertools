@@ -1132,4 +1132,101 @@ def step_dup_two(v):
             'Automatic step creation must not generate duplicate step definitions when scope resolution is uncertain'
         );
     });
+
+    test('enforces parse numeric format semantics in Go-to-Definition and Diagnostics without false undefined on unknown modifiers', async () => {
+        const root = makeTempProject('gherkin-pytest-numeric-specs-');
+        writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n');
+        const featurePath = writeFile(
+            root,
+            'features/numeric.feature',
+            [
+                'Feature: Numeric parse specs',
+                '  Scenario: Supported formats and diagnostics',
+                '    Given Float value 1.2',
+                '    And Float value 100',
+                '    When Grouped 1,200',
+                '    And Binary 0b11',
+                '    And HexInt 0xffff',
+                '    Then AltHex 0xffff'
+            ].join('\n') + '\n'
+        );
+        const testPyPath = writeFile(
+            root,
+            'tests/test_numeric.py',
+            [
+                'from pytest_bdd import given, when, then, parsers, scenarios',
+                '',
+                'scenarios("../features/numeric.feature")',
+                '',
+                '@given(parsers.parse("Float value {x:f}"))',
+                'def step_float(x): pass',
+                '',
+                '@when(parsers.parse("Grouped {x:n}"))',
+                'def step_grouped(x): pass',
+                '',
+                '@when(parsers.parse("Binary {x:b}"))',
+                'def step_binary(x): pass',
+                '',
+                '@when(parsers.parse("HexInt {x:d}"))',
+                'def step_hex_int(x): pass',
+                '',
+                '@then(parsers.parse("AltHex {x:#x}"))',
+                'def step_alt_hex(x): pass'
+            ].join('\n') + '\n'
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // Valid numeric steps resolve to their exact Python decorators
+        for (const [lineIdx, expectedDefLine] of [
+            [2, 4],
+            [4, 7],
+            [5, 10],
+            [6, 13]
+        ] as const) {
+            const defResult = await service.provideDefinition(
+                featureDoc,
+                new vscode.Position(lineIdx, 12),
+                routing.snapshot
+            );
+            assert.ok(defResult, `Expected definition at feature line ${lineIdx}`);
+            const locs = Array.isArray(defResult) ? defResult : [defResult];
+            assert.strictEqual(locs.length, 1);
+            const loc = locs[0] as vscode.Location;
+            assert.strictEqual(loc.uri.fsPath, vscode.Uri.file(testPyPath).fsPath);
+            assert.strictEqual(loc.range.start.line, expectedDefLine);
+        }
+
+        // `Float value 100` must NOT resolve to `{x:f}`
+        const invalidFloatDef = await service.provideDefinition(
+            featureDoc,
+            new vscode.Position(3, 12),
+            routing.snapshot
+        );
+        assert.strictEqual(invalidFloatDef, null, '{x:f} must reject integer "100"');
+
+        // Diagnostics: line 3 is undefined-step; line 7 (`{x:#x}`) is unsupported-step-matcher (never undefined-step)
+        const parsed = await parseGherkin(featureDoc.getText());
+        assert.ok(parsed.document);
+        const diags: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routing, diags);
+
+        const undefinedLines = diags.filter(d => d.code === 'undefined-step').map(d => d.range.start.line);
+        assert.deepStrictEqual(undefinedLines, [3], 'Only "Float value 100" should be flagged undefined-step');
+
+        const uncertainDiag = diags.find(d => d.code === 'unsupported-step-matcher');
+        assert.ok(uncertainDiag, 'Unknown modifier {x:#x} must emit unsupported-step-matcher');
+        assert.strictEqual(uncertainDiag.range.start.line, 7);
+    });
 });

@@ -580,7 +580,8 @@ export function analyzePytestBddProjectHealth(
                                 res.uncertainDefinitions.some(
                                     d =>
                                         d.compiled.decorator.parserKind === 'custom' ||
-                                        d.compiled.reason === 'unsupported_regex_feature'
+                                        d.compiled.reason === 'unsupported_regex_feature' ||
+                                        d.compiled.reason === 'unsupported_parse_format'
                                 )
                             ) {
                                 uncertainKind = 'custom_parser';

@@ -933,4 +933,480 @@ def step_safe_re(x):
         assert.strictEqual(matchPytestBddStep(asciiBoundary, 'Testing hello_1').matched, true);
         assert.strictEqual(matchPytestBddStep(asciiBoundary, 'Testing mañana').matched, false);
     });
+
+    test('matches parse and cfparse numeric format specifications differentially across base, sign, grouping, fraction, exponent, and width', () => {
+        const prefix = 'Testing ';
+        const samples = [
+            '100',
+            '-23',
+            '+12',
+            '1,200',
+            '1_200',
+            '1e-2',
+            '1.2',
+            '1.2e-2',
+            '0xffff',
+            '0b11',
+            '0o17',
+            '',
+            '١٢٣',
+            '١٢.٣٤',
+            'nan',
+            '-nan',
+            'inf',
+            '-inf',
+            ' 100',
+            '  12',
+            '12  ',
+            '1',
+            '-1',
+            '1234',
+            '12345',
+            ',',
+            '50%',
+            '***12',
+            '-00012'
+        ] as const;
+
+        interface NumericSpecCase {
+            readonly field: string;
+            readonly expectedMatches: readonly string[];
+        }
+
+        const specCases: readonly NumericSpecCase[] = [
+            {
+                field: '{x}',
+                expectedMatches: samples.filter(s => s.length > 0)
+            },
+            {
+                field: '{x:d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:f}',
+                expectedMatches: ['1.2', '١٢.٣٤', 'nan', '-nan', 'inf', '-inf']
+            },
+            {
+                field: '{x:F}',
+                expectedMatches: ['1.2', '١٢.٣٤', 'nan', '-nan', 'inf', '-inf']
+            },
+            {
+                field: '{x:.0f}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '١٢٣',
+                    'nan',
+                    '-nan',
+                    'inf',
+                    '-inf',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:n}',
+                expectedMatches: ['100', '-23', '+12', '1,200', ' 100', '1', '-1']
+            },
+            {
+                field: '{x:b}',
+                expectedMatches: ['100', '0b11', ' 100', '1', '-1']
+            },
+            {
+                field: '{x:x}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:X}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:o}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0o17',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:g}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '1e-2',
+                    '1.2',
+                    '1.2e-2',
+                    '١٢٣',
+                    '١٢.٣٤',
+                    'nan',
+                    'inf',
+                    '-inf',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:G}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '1e-2',
+                    '1.2',
+                    '1.2e-2',
+                    '١٢٣',
+                    '١٢.٣٤',
+                    'nan',
+                    'inf',
+                    '-inf',
+                    ' 100',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:e}',
+                expectedMatches: ['1.2e-2', 'nan', 'inf', '-inf']
+            },
+            {
+                field: '{x:E}',
+                expectedMatches: ['1.2e-2', 'nan', 'inf', '-inf']
+            },
+            {
+                field: '{x:01d}',
+                expectedMatches: ['1', '-1']
+            },
+            {
+                field: '{x:4d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234'
+                ]
+            },
+            {
+                field: '{x:<4d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '12  ',
+                    '1',
+                    '-1',
+                    '1234'
+                ]
+            },
+            {
+                field: '{x:,d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '1,200',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:_d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '1_200',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:%}',
+                expectedMatches: ['50%']
+            },
+            {
+                field: '{x:*>5d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '***12',
+                    '-00012'
+                ]
+            },
+            {
+                field: '{x:=+6d}',
+                expectedMatches: [
+                    '100',
+                    '-23',
+                    '+12',
+                    '0xffff',
+                    '0b11',
+                    '0o17',
+                    ' 100',
+                    '  12',
+                    '1',
+                    '-1',
+                    '1234',
+                    '12345',
+                    '-00012'
+                ]
+            }
+        ];
+
+        const modes = ['parse', 'cfparse'] as const;
+        const expandedCases = modes.flatMap(mode =>
+            specCases.map(sc => ({
+                mode,
+                field: sc.field,
+                expectedMatches: sc.expectedMatches,
+                pythonSource: `from pytest_bdd import given, parsers\n@given(parsers.${mode}("Testing ${sc.field}"))\ndef s(x): pass\n`,
+                pyParserExpr: `parsers.${mode}("Testing ${sc.field}")`
+            }))
+        );
+
+        const pythonCandidates = [
+            process.env.GHERKIN_PT_PYTEST_BDD_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        const pythonBin = pythonCandidates.find(cand => {
+            const probe = cp.spawnSync(cand, ['-c', 'import pytest_bdd'], {
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            return probe.status === 0;
+        });
+
+        let liveMatrix: boolean[][] | undefined;
+        if (pythonBin) {
+            const pyProbe = cp.spawnSync(
+                pythonBin,
+                [
+                    '-c',
+                    [
+                        'import json, sys',
+                        'from pytest_bdd import parsers',
+                        'payload = json.loads(sys.argv[1])',
+                        'matrix = []',
+                        'for expr in payload["exprs"]:',
+                        '    p = eval(expr, {"parsers": parsers})',
+                        '    matrix.append([bool(p.is_matching(t)) for t in payload["texts"]])',
+                        'print(json.dumps(matrix))'
+                    ].join('\n'),
+                    JSON.stringify({
+                        exprs: expandedCases.map(c => c.pyParserExpr),
+                        texts: samples.map(s => `${prefix}${s}`)
+                    })
+                ],
+                {
+                    encoding: 'utf8',
+                    shell: false,
+                    windowsHide: true,
+                    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+                }
+            );
+            assert.strictEqual(
+                pyProbe.status,
+                0,
+                `Live pytest-bdd numeric differential probe failed: ${pyProbe.stderr}`
+            );
+            liveMatrix = JSON.parse(pyProbe.stdout.trim()) as boolean[][];
+            assert.strictEqual(liveMatrix.length, expandedCases.length);
+        }
+
+        for (let caseIdx = 0; caseIdx < expandedCases.length; caseIdx++) {
+            const c = expandedCases[caseIdx];
+            const compiled = compileModule(c.pythonSource, {
+                allowOutlinePlaceholders: false
+            })[0];
+            assert.ok(
+                compiled && compiled.ok,
+                `Expected ${c.mode} "${c.field}" to compile cleanly, got: ${compiled?.error}`
+            );
+            const expectedSet = new Set(c.expectedMatches);
+
+            for (let sampleIdx = 0; sampleIdx < samples.length; sampleIdx++) {
+                const sample = samples[sampleIdx];
+                const stepText = `${prefix}${sample}`;
+                const actual = matchPytestBddStep(compiled, stepText);
+                const expectedMatched = expectedSet.has(sample);
+
+                assert.strictEqual(
+                    actual.matched,
+                    expectedMatched,
+                    `Oracle mismatch for ${c.mode} "${c.field}" on sample "${sample}"`
+                );
+
+                if (liveMatrix) {
+                    assert.strictEqual(
+                        actual.matched,
+                        liveMatrix[caseIdx][sampleIdx],
+                        `Live pytest-bdd differential mismatch for ${c.mode} "${c.field}" on sample "${sample}"`
+                    );
+                }
+            }
+        }
+    });
+
+    test('preserves outline placeholder behavior, extra_types precedence over built-ins, and uncertain status for unknown modifiers', () => {
+        // 1. Outline placeholders: rejected when allowOutlinePlaceholders=false, accepted when true
+        for (const field of ['{x:f}', '{x:d}', '{x:n}', '{x:b}', '{x:01d}', '{x:4d}']) {
+            const src = `from pytest_bdd import given, parsers\n@given(parsers.parse("Testing ${field}"))\ndef s(x): pass\n`;
+            const strictCompiled = compileModule(src, { allowOutlinePlaceholders: false })[0];
+            const outlineCompiled = compileModule(src, { allowOutlinePlaceholders: true })[0];
+            assert.ok(strictCompiled.ok && outlineCompiled.ok, `Expected ${field} to compile`);
+            assert.strictEqual(
+                matchPytestBddStep(strictCompiled, 'Testing <amount>').matched,
+                false,
+                `Concrete mode must reject unexpanded placeholder for ${field}`
+            );
+            const outlineMatch = matchPytestBddStep(outlineCompiled, 'Testing <amount>');
+            assert.strictEqual(
+                outlineMatch.matched,
+                true,
+                `Outline placeholder mode must accept <amount> for ${field}`
+            );
+            assert.strictEqual(outlineMatch.captures.x, '<amount>');
+        }
+
+        // 2. extra_types takes precedence over built-in numeric types (`d` and `f`) in parse & cfparse
+        for (const mode of ['parse', 'cfparse'] as const) {
+            const overrideSource = [
+                'from pytest_bdd import given, parsers',
+                'def custom_d(text):',
+                '    return text',
+                'custom_d.pattern = r"custom-\\d+"',
+                `@given(parsers.${mode}("Testing {x:d}", extra_types={"d": custom_d}))`,
+                'def step_custom_d(x): pass'
+            ].join('\n');
+            const compiled = compileModule(overrideSource, { allowOutlinePlaceholders: false })[0];
+            assert.ok(compiled.ok, `Expected ${mode} extra_types override for 'd' to compile`);
+            assert.deepStrictEqual(compiled.resolvedExtraTypes, ['d']);
+            assert.strictEqual(matchPytestBddStep(compiled, 'Testing custom-42').matched, true);
+            assert.strictEqual(matchPytestBddStep(compiled, 'Testing -custom-42').matched, true);
+            assert.strictEqual(
+                matchPytestBddStep(compiled, 'Testing 100').matched,
+                false,
+                `extra_types override for 'd' in ${mode} must suppress built-in integer matching`
+            );
+        }
+
+        // 3. Unknown modifiers, unmodeled datetime formats, and out-of-bounds widths return uncertain (never definite mismatch)
+        const uncertainSpecs = [
+            { label: 'unknown alternate-form # modifier', field: '{x:#x}' },
+            { label: 'built-in ISO datetime ti', field: '{x:ti}' },
+            { label: 'built-in strftime datetime %Y-%m-%d', field: '{x:%Y-%m-%d}' },
+            { label: 'excessive width exceeding safety cap', field: '{x:99999d}' }
+        ];
+        for (const item of uncertainSpecs) {
+            const src = `from pytest_bdd import given, parsers\n@given(parsers.parse("Testing ${item.field}"))\ndef s(x): pass\n`;
+            const compiled = compileModule(src, { allowOutlinePlaceholders: false });
+            assert.strictEqual(compiled[0].ok, false, `Expected '${item.label}' not to compile as definite matcher`);
+            assert.strictEqual(compiled[0].status, 'uncertain', `Expected '${item.label}' status='uncertain'`);
+            assert.strictEqual(compiled[0].canMatchUnknownSteps, true);
+
+            const res = resolvePytestBddStep('given', 'Testing 0xffff', compiled);
+            assert.strictEqual(
+                res.status,
+                'uncertain',
+                `Expected '${item.label}' to resolve as 'uncertain', never 'undefined'`
+            );
+        }
+    });
 });

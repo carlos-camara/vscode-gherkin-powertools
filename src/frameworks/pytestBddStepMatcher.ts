@@ -57,6 +57,7 @@ export type PytestBddCompiledReason =
     | 'custom_parser'
     | 'dynamic_expression'
     | 'unsupported_regex_feature'
+    | 'unsupported_parse_format'
     | 'invalid_syntax'
     | 'unsafe_regex'
     | 'unsafe_extra_type';
@@ -165,33 +166,48 @@ export interface PytestBddStepResolution {
 // 1. Built-in Python `parse` specifiers and callable extra_types
 // ---------------------------------------------------------------------------
 
-// Aligned with Python 3 `parse` / `parse_type.cfparse` Unicode semantics (compiled with JS `/u`):
-// - `w` / `W`: Python Unicode `\w+` (`[\p{L}\p{N}_]+`) and `\W+` (`[^\p{L}\p{N}_]+`)
-// - `d` / `n`: ASCII integer digits `[0-9]+` (Python `parse` `{:d}` does not accept non-ASCII Nd)
-// - `D`: Python Unicode `\D+` (`\P{Nd}+`, rejects non-ASCII decimal digits like `١٢٣`)
-// - `f`, `g`, `e`, `F`, `G`, `E`: Python `\d` (`\p{Nd}`) in `parse` float/general patterns
-// - `l`: ASCII letters `[a-zA-Z]+`
-const BUILTIN_PYTEST_PARSE_SPECS: Readonly<Record<string, string>> = {
-    d: '[+-]?[0-9]+',
-    n: '[+-]?[0-9]+',
+// Built-in Python `parse` / `parse_type.cfparse` non-numeric specifiers (compiled with JS `/u`).
+// Numeric specifiers (`d`, `n`, `b`, `o`, `x`, `X`, `f`, `F`, `g`, `G`, `e`, `E`, `%`) are
+// constructed by `buildPytestParseNumericAtom` so base, sign, grouping, fraction, exponent,
+// precision, and width match Python `parse` independently.
+const BUILTIN_PYTEST_PARSE_NON_NUMERIC_SPECS: Readonly<Record<string, string>> = {
     D: '\\P{Nd}+',
-    f: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
-    g: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
-    e: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
-    F: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
-    G: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
-    E: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
     w: '[\\p{L}\\p{N}_]+',
     W: '[^\\p{L}\\p{N}_]+',
     s: '\\s+',
     S: '\\S+',
     l: '[a-zA-Z]+',
-    b: '[01]+',
-    o: '[0-7]+',
-    x: '[0-9a-fA-F]+',
-    X: '[0-9a-fA-F]+',
     c: '.'
 };
+
+const NUMERIC_PYTEST_PARSE_TYPES = new Set([
+    'd',
+    'n',
+    'b',
+    'o',
+    'x',
+    'X',
+    'f',
+    'F',
+    'g',
+    'G',
+    'e',
+    'E',
+    '%'
+]);
+
+const UNMODELED_PYTEST_PARSE_DATETIME_TYPES = new Set([
+    'ti',
+    'tg',
+    'ta',
+    'te',
+    'th',
+    'tc',
+    'tt',
+    'ts'
+]);
+
+const STRFTIME_DIRECTIVE_RE = /%[YymdHMSfAaBbIpjUWcxX%zZ]/;
 
 const BUILTIN_PYTHON_CALLABLE_EXTRA_TYPES: Readonly<Record<string, string>> = {
     int: '[+-]?\\d+',
@@ -201,30 +217,160 @@ const BUILTIN_PYTHON_CALLABLE_EXTRA_TYPES: Readonly<Record<string, string>> = {
     str: '.+?'
 };
 
-function stripParseSpecModifiers(typeSpec: string): string {
-    let i = 0;
-    while (i < typeSpec.length) {
-        const ch = typeSpec[i];
-        if (
-            ch === '<' ||
-            ch === '>' ||
-            ch === '=' ||
-            ch === '^' ||
-            ch === '+' ||
-            ch === '-' ||
-            ch === ' ' ||
-            ch === '0' ||
-            ch === ',' ||
-            ch === '_' ||
-            ch === '.' ||
-            (ch >= '1' && ch <= '9')
-        ) {
-            i++;
-        } else {
-            break;
-        }
+interface ParsedPytestParseFormatSpec {
+    readonly fill?: string;
+    readonly align?: '<' | '>' | '=' | '^';
+    readonly sign?: '+' | '-' | ' ';
+    readonly zero: boolean;
+    readonly width?: string;
+    readonly grouping?: ',' | '_';
+    readonly precision?: string;
+    readonly type: string;
+}
+
+/**
+ * Parses a Python `parse` format specification matching upstream `parse.extract_format`:
+ * `[[fill]align][sign][0][width][grouping][.precision][type]`
+ */
+function parsePytestParseFormatSpec(typeSpec: string): ParsedPytestParseFormatSpec {
+    let rest = typeSpec;
+    let fill: string | undefined;
+    let align: '<' | '>' | '=' | '^' | undefined;
+    let sign: '+' | '-' | ' ' | undefined;
+    let zero = false;
+    let width: string | undefined;
+    let grouping: ',' | '_' | undefined;
+    let precision: string | undefined;
+
+    if (rest.length >= 1 && (rest[0] === '<' || rest[0] === '>' || rest[0] === '=' || rest[0] === '^')) {
+        align = rest[0];
+        rest = rest.slice(1);
+    } else if (
+        rest.length >= 2 &&
+        (rest[1] === '<' || rest[1] === '>' || rest[1] === '=' || rest[1] === '^')
+    ) {
+        fill = rest[0];
+        align = rest[1];
+        rest = rest.slice(2);
     }
-    return typeSpec.slice(i);
+
+    if (rest.startsWith('+') || rest.startsWith('-') || rest.startsWith(' ')) {
+        sign = rest[0] as '+' | '-' | ' ';
+        rest = rest.slice(1);
+    }
+
+    if (rest.startsWith('0')) {
+        zero = true;
+        rest = rest.slice(1);
+    }
+
+    let wEnd = 0;
+    while (wEnd < rest.length && rest[wEnd] >= '0' && rest[wEnd] <= '9') {
+        wEnd++;
+    }
+    if (wEnd > 0) {
+        width = rest.slice(0, wEnd);
+        rest = rest.slice(wEnd);
+    }
+
+    if (rest.startsWith(',') || rest.startsWith('_')) {
+        grouping = rest[0] as ',' | '_';
+        rest = rest.slice(1);
+    }
+
+    if (rest.startsWith('.')) {
+        rest = rest.slice(1);
+        let pEnd = 0;
+        while (pEnd < rest.length && rest[pEnd] >= '0' && rest[pEnd] <= '9') {
+            pEnd++;
+        }
+        precision = rest.slice(0, pEnd);
+        rest = rest.slice(pEnd);
+    }
+
+    return {
+        ...(fill !== undefined ? { fill } : {}),
+        ...(align !== undefined ? { align } : {}),
+        ...(sign !== undefined ? { sign } : {}),
+        zero,
+        ...(width !== undefined ? { width } : {}),
+        ...(grouping !== undefined ? { grouping } : {}),
+        ...(precision !== undefined ? { precision } : {}),
+        type: rest
+    };
+}
+
+function buildGroupedDigitsPattern(
+    digitClass: string,
+    grouping: ',' | '_' | undefined,
+    widthNum: number | undefined
+): string {
+    if (!grouping) {
+        return widthNum !== undefined ? `[${digitClass}]{1,${widthNum}}` : `[${digitClass}]+`;
+    }
+    if (widthNum !== undefined) {
+        // Bounded width with grouping: require at least one actual digit so `int_convert` succeeds
+        return `(?=[${grouping}]*[${digitClass}])[${digitClass}${grouping}]{1,${widthNum}}`;
+    }
+    // Linear-time zero-backtracking form requiring at least one actual digit
+    return `${grouping}*[${digitClass}][${digitClass}${grouping}]*`;
+}
+
+function applyParseNumericSignAndEqFill(
+    body: string,
+    spec: ParsedPytestParseFormatSpec
+): string {
+    let out = body;
+    if (spec.align === '=') {
+        const eqFill = escapeRegexLiteral(spec.fill ?? '0');
+        out = `${eqFill}*${out}`;
+    }
+    return `[-+ ]?${out}`;
+}
+
+function buildPytestParseNumericAtom(
+    spec: ParsedPytestParseFormatSpec,
+    widthNum: number | undefined
+): string {
+    const t = spec.type;
+    if (t === 'd') {
+        const dec = buildGroupedDigitsPattern('0-9', spec.grouping, widthNum);
+        const hex = buildGroupedDigitsPattern('0-9a-fA-F', spec.grouping, widthNum);
+        const bin = buildGroupedDigitsPattern('01', spec.grouping, widthNum);
+        const oct = buildGroupedDigitsPattern('0-7', spec.grouping, widthNum);
+        const rawBody = `[-+ ]?${dec}|[-+ ]?0[xX]${hex}|[-+ ]?0[bB]${bin}|[-+ ]?0[oO]${oct}`;
+        return `(?:${applyParseNumericSignAndEqFill(rawBody, spec)})`;
+    }
+    if (t === 'n') {
+        // `parse` applies `int_convert(10)` which strips non-ASCII digits, so only ASCII [0-9] matches
+        return `(?:${applyParseNumericSignAndEqFill('[0-9]{1,3}(?:[,.][0-9]{3})*', spec)})`;
+    }
+    if (t === 'b') {
+        return `(?:${applyParseNumericSignAndEqFill('(?:0[bB])?[01]+', spec)})`;
+    }
+    if (t === 'o') {
+        return `(?:${applyParseNumericSignAndEqFill('(?:0[oO])?[0-7]+', spec)})`;
+    }
+    if (t === 'x' || t === 'X') {
+        return `(?:${applyParseNumericSignAndEqFill('(?:0[xX])?[0-9a-fA-F]+', spec)})`;
+    }
+    if (t === '%') {
+        return `(?:${applyParseNumericSignAndEqFill('\\p{Nd}+(?:\\.\\p{Nd}+)?%', spec)})`;
+    }
+    if (t === 'f' || t === 'F') {
+        const core =
+            spec.precision === '0'
+                ? '(?:\\p{Nd}+|nan|NAN|inf|INF)'
+                : '(?:\\p{Nd}*\\.\\p{Nd}+|nan|NAN|inf|INF)';
+        return `(?:${applyParseNumericSignAndEqFill(core, spec)})`;
+    }
+    if (t === 'e' || t === 'E') {
+        const rawBody = '\\p{Nd}*\\.\\p{Nd}+[eE][-+]?\\p{Nd}+|nan|NAN|[-+]?inf|[-+]?INF';
+        return `(?:${applyParseNumericSignAndEqFill(rawBody, spec)})`;
+    }
+    // `g` / `G`
+    const rawBody = '\\p{Nd}+(?:\\.\\p{Nd}+)?(?:[eE][-+]?\\p{Nd}+)?|nan|NAN|[-+]?inf|[-+]?INF';
+    return `(?:${applyParseNumericSignAndEqFill(rawBody, spec)})`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,13 +2076,86 @@ export function compilePytestBddStepPattern(
             continue;
         }
 
-        const baseSpec = stripParseSpecModifiers(token.typeSpec);
+        const parsedSpec = parsePytestParseFormatSpec(token.typeSpec);
+        const baseSpec = parsedSpec.type;
+        let widthNum: number | undefined;
+        if (parsedSpec.width !== undefined) {
+            const wVal = parseInt(parsedSpec.width, 10);
+            if (!Number.isFinite(wVal) || wVal < 1 || wVal > SAFE_REGEX_LIMITS.maxFiniteQuantifierBound) {
+                return Object.freeze({
+                    ok: false,
+                    status: 'uncertain',
+                    reason: 'unsupported_parse_format',
+                    error: `Format width '${parsedSpec.width}' in '{${token.name}:${token.typeSpec}}' exceeds static safety bounds.`,
+                    decorator,
+                    parserKind: mode,
+                    caseSensitive,
+                    unboundedWildcardCount: 0,
+                    requiredLiterals: Object.freeze([]),
+                    parameters: Object.freeze(parameters),
+                    groupNameMap: Object.freeze({ ...groupNameMap }),
+                    resolvedExtraTypes: Object.freeze(resolvedExtraTypes),
+                    opaqueExtraTypes: Object.freeze(opaqueExtraTypes),
+                    converters,
+                    canMatchUnknownSteps: true
+                });
+            }
+            widthNum = wVal;
+        }
+
         let atom: string;
         let isWildcard = false;
 
         if (baseSpec === '') {
-            atom = token.cardinality === '+' || token.cardinality === '*' ? '[^,]+?' : '.+?';
-            isWildcard = true;
+            if (parsedSpec.precision !== undefined && parsedSpec.precision !== '') {
+                const pVal = parseInt(parsedSpec.precision, 10);
+                if (!Number.isFinite(pVal) || pVal < 1 || pVal > SAFE_REGEX_LIMITS.maxFiniteQuantifierBound) {
+                    return Object.freeze({
+                        ok: false,
+                        status: 'uncertain',
+                        reason: 'unsupported_parse_format',
+                        error: `Format precision '.${parsedSpec.precision}' in '{${token.name}:${token.typeSpec}}' exceeds static safety bounds.`,
+                        decorator,
+                        parserKind: mode,
+                        caseSensitive,
+                        unboundedWildcardCount: 0,
+                        requiredLiterals: Object.freeze([]),
+                        parameters: Object.freeze(parameters),
+                        groupNameMap: Object.freeze({ ...groupNameMap }),
+                        resolvedExtraTypes: Object.freeze(resolvedExtraTypes),
+                        opaqueExtraTypes: Object.freeze(opaqueExtraTypes),
+                        converters,
+                        canMatchUnknownSteps: true
+                    });
+                }
+                const minLen = widthNum !== undefined ? widthNum : 1;
+                if (minLen > pVal) {
+                    return Object.freeze({
+                        ok: false,
+                        status: 'uncertain',
+                        reason: 'unsupported_parse_format',
+                        error: `Format width/precision '${parsedSpec.width ?? ''}.${parsedSpec.precision}' cannot be evaluated statically.`,
+                        decorator,
+                        parserKind: mode,
+                        caseSensitive,
+                        unboundedWildcardCount: 0,
+                        requiredLiterals: Object.freeze([]),
+                        parameters: Object.freeze(parameters),
+                        groupNameMap: Object.freeze({ ...groupNameMap }),
+                        resolvedExtraTypes: Object.freeze(resolvedExtraTypes),
+                        opaqueExtraTypes: Object.freeze(opaqueExtraTypes),
+                        converters,
+                        canMatchUnknownSteps: true
+                    });
+                }
+                atom = `.{${minLen},${pVal}}?`;
+            } else if (widthNum !== undefined) {
+                atom = `.{${widthNum},}?`;
+                isWildcard = true;
+            } else {
+                atom = token.cardinality === '+' || token.cardinality === '*' ? '[^,]+?' : '.+?';
+                isWildcard = true;
+            }
         } else if (extraTypes.has(baseSpec)) {
             // Explicit `extra_types` takes precedence over built-ins, matching `parse.compile`
             const customDef = extraTypes.get(baseSpec)!;
@@ -2026,7 +2245,9 @@ export function compilePytestBddStepPattern(
                         canMatchUnknownSteps: false
                     });
                 }
-                atom = `(?:${strippedCustom})`;
+                atom = NUMERIC_PYTEST_PARSE_TYPES.has(baseSpec)
+                    ? `(?:${applyParseNumericSignAndEqFill(`(?:${strippedCustom})`, parsedSpec)})`
+                    : `(?:${strippedCustom})`;
                 if (!resolvedExtraTypes.includes(baseSpec)) {
                     resolvedExtraTypes.push(baseSpec);
                 }
@@ -2037,12 +2258,36 @@ export function compilePytestBddStepPattern(
                     opaqueExtraTypes.push(baseSpec);
                 }
             }
-        } else if (Object.prototype.hasOwnProperty.call(BUILTIN_PYTEST_PARSE_SPECS, baseSpec)) {
+        } else if (NUMERIC_PYTEST_PARSE_TYPES.has(baseSpec)) {
+            atom = buildPytestParseNumericAtom(parsedSpec, widthNum);
+        } else if (Object.prototype.hasOwnProperty.call(BUILTIN_PYTEST_PARSE_NON_NUMERIC_SPECS, baseSpec)) {
             if ((token.cardinality === '+' || token.cardinality === '*') && baseSpec === 'S') {
                 atom = '[^\\s,]+';
             } else {
-                atom = BUILTIN_PYTEST_PARSE_SPECS[baseSpec];
+                atom = BUILTIN_PYTEST_PARSE_NON_NUMERIC_SPECS[baseSpec];
             }
+        } else if (
+            UNMODELED_PYTEST_PARSE_DATETIME_TYPES.has(baseSpec) ||
+            (baseSpec.length > 1 && STRFTIME_DIRECTIVE_RE.test(baseSpec)) ||
+            baseSpec.startsWith('#')
+        ) {
+            return Object.freeze({
+                ok: false,
+                status: 'uncertain',
+                reason: 'unsupported_parse_format',
+                error: `Format specification '${token.typeSpec}' is unmodeled or uses an unsupported modifier and cannot be evaluated definitively.`,
+                decorator,
+                parserKind: mode,
+                caseSensitive,
+                unboundedWildcardCount: 0,
+                requiredLiterals: Object.freeze([]),
+                parameters: Object.freeze(parameters),
+                groupNameMap: Object.freeze({ ...groupNameMap }),
+                resolvedExtraTypes: Object.freeze(resolvedExtraTypes),
+                opaqueExtraTypes: Object.freeze(opaqueExtraTypes),
+                converters,
+                canMatchUnknownSteps: true
+            });
         } else {
             // Unregistered / external custom type spec: match permissively and record opacity
             atom = token.cardinality === '+' || token.cardinality === '*' ? '[^,]+?' : '.+?';
@@ -2065,18 +2310,36 @@ export function compilePytestBddStepPattern(
             quantifiedAtom = typedAtom;
         }
 
+        let fieldPattern: string;
         if (token.name) {
             const jsGroup = `__g${groupCounter++}`;
             groupNameMap[jsGroup] = token.name;
-            parts.push(`(?<${jsGroup}>${quantifiedAtom})`);
+            fieldPattern = `(?<${jsGroup}>${quantifiedAtom})`;
             parameters.push({
                 name: token.name,
                 ...(token.typeSpec ? { typeHint: token.typeSpec } : {}),
                 ...(token.cardinality === '?' || token.cardinality === '*' ? { optional: true } : {})
             });
         } else {
-            parts.push(`(?:${quantifiedAtom})`);
+            fieldPattern = `(?:${quantifiedAtom})`;
         }
+
+        // Apply `parse` outer alignment/width padding outside the capture group
+        if (!token.cardinality) {
+            const effectiveAlign = parsedSpec.align ?? (parsedSpec.width ? '>' : undefined);
+            if (effectiveAlign === '<' || effectiveAlign === '>' || effectiveAlign === '^') {
+                const padFill = escapeRegexLiteral(parsedSpec.fill ?? ' ');
+                if (effectiveAlign === '<') {
+                    fieldPattern = `${fieldPattern}${padFill}*`;
+                } else if (effectiveAlign === '>') {
+                    fieldPattern = `${padFill}*${fieldPattern}`;
+                } else {
+                    fieldPattern = `${padFill}*${fieldPattern}${padFill}*`;
+                }
+            }
+        }
+
+        parts.push(fieldPattern);
     }
 
     const regexSource = parts.join('');
