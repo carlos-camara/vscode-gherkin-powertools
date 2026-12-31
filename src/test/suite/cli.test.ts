@@ -3,6 +3,8 @@ import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { validateSarif210Document } from '../../cli/sarif';
+import { ParserInfrastructureError, createAstIdGenerator, parseGherkin } from '../../parser';
 
 suite('CLI Integration Tests', () => {
     const cliPath = path.resolve(__dirname, '../../../dist/cli.js');
@@ -164,5 +166,144 @@ suite('CLI Integration Tests', () => {
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }
+    });
+
+    test('dist-cli honors declared Node >=18.0.0 runtime contract without globalThis.crypto across stats, analyze, format --check, and invalid-feature control', () => {
+        const repoRoot = path.resolve(__dirname, '../../..');
+        const buildScript = path.join(repoRoot, 'scripts', 'build-npm-cli.js');
+        const distCliDir = path.join(repoRoot, 'dist-cli');
+        const fixtureSrc = path.join(repoRoot, 'src', 'test', 'fixtures', 'python-bdd', 'pytest_bdd_project');
+
+        cp.execFileSync(nodeExecutable, [buildScript], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+        });
+
+        const cliPkg = JSON.parse(fs.readFileSync(path.join(distCliDir, 'package.json'), 'utf8'));
+        assert.strictEqual(cliPkg.engines?.node, '>=18.0.0', 'Published CLI package.json must declare engines.node >=18.0.0');
+
+        const tempDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-node18-')));
+        try {
+            const isolatedCli = path.join(tempDir, 'cli.js');
+            const projectCopy = path.join(tempDir, 'pytest_bdd_project');
+            const noGlobalCryptoPreload = path.join(tempDir, 'no_global_crypto.cjs');
+            fs.copyFileSync(path.join(distCliDir, 'cli.js'), isolatedCli);
+            fs.cpSync(fixtureSrc, projectCopy, { recursive: true });
+            // Simulate Node 18.0.0-18.20.8 where globalThis.crypto is undefined without experimental flags
+            fs.writeFileSync(
+                noGlobalCryptoPreload,
+                "Object.defineProperty(globalThis, 'crypto', { get() { throw new ReferenceError('crypto is not defined'); }, configurable: true });\n",
+                'utf8'
+            );
+
+            const runCli = (args: string[], simulateNode18: boolean): cp.SpawnSyncReturns<string> => {
+                const nodeArgs = simulateNode18
+                    ? ['-r', noGlobalCryptoPreload, isolatedCli, ...args]
+                    : [isolatedCli, ...args];
+                return cp.spawnSync(nodeExecutable, nodeArgs, {
+                    cwd: projectCopy,
+                    encoding: 'utf8',
+                    shell: false,
+                    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+                });
+            };
+
+            // Verify both simulated Node 18 (no globalThis.crypto) and current host Node runtime
+            for (const simulateNode18 of [true, false]) {
+                const modeLabel = simulateNode18 ? 'Node18-no-global-crypto' : 'current-node';
+
+                const statsRes = runCli(['stats', '--json'], simulateNode18);
+                assert.strictEqual(statsRes.status, 0, `${modeLabel} stats --json failed: ${statsRes.stderr}`);
+                const stats = JSON.parse(statsRes.stdout);
+                assert.strictEqual(stats.totalFiles, 3, `${modeLabel}: expected 3 files in healthy pytest_bdd_project, got ${stats.totalFiles} (parseErrors=${JSON.stringify(stats.parseErrors)})`);
+                assert.strictEqual(stats.totalFeatures, 3, `${modeLabel}: expected 3 features`);
+                assert.strictEqual(stats.totalScenarios, 13, `${modeLabel}: expected 13 scenarios`);
+                assert.strictEqual(stats.parseErrors.length, 0, `${modeLabel}: healthy fixture must have zero parseErrors, got ${JSON.stringify(stats.parseErrors)}`);
+
+                const sarifRes = runCli(['analyze', '--format', 'sarif', '--fail-on', 'none'], simulateNode18);
+                assert.strictEqual(sarifRes.status, 0, `${modeLabel} analyze --format sarif failed: ${sarifRes.stderr}`);
+                const sarif = JSON.parse(sarifRes.stdout);
+                const sarifValidation = validateSarif210Document(sarif);
+                assert.strictEqual(sarifValidation.valid, true, `${modeLabel} SARIF invalid: ${sarifValidation.errors.join('; ')}`);
+                assert.strictEqual(
+                    sarif.runs[0].results.some((r: { ruleId?: string; message?: { text?: string } }) =>
+                        r.ruleId === 'parse-error' || String(r.message?.text || '').includes('crypto is not defined')
+                    ),
+                    false,
+                    `${modeLabel}: healthy fixture must produce zero parse-error / crypto findings`
+                );
+
+                const formatCheckRes = runCli(['format', '--check'], simulateNode18);
+                assert.ok(
+                    formatCheckRes.status === 0 || formatCheckRes.status === 1,
+                    `${modeLabel}: format --check must exit 0 or 1 without runtime crash, got ${formatCheckRes.status} stderr=${formatCheckRes.stderr}`
+                );
+                assert.strictEqual(
+                    formatCheckRes.stderr.includes('crypto is not defined'),
+                    false,
+                    `${modeLabel}: format --check must never fail with crypto is not defined`
+                );
+            }
+
+            // Control case: add a genuinely invalid Gherkin feature and confirm it is reported as a real user syntax error while the 3 valid features stay intact
+            const brokenFeaturePath = path.join(projectCopy, 'features', 'broken_control.feature');
+            fs.writeFileSync(brokenFeaturePath, 'Given an orphan step without a Feature header\n', 'utf8');
+            const controlStatsRes = runCli(['stats', '--json'], true);
+            assert.strictEqual(controlStatsRes.status, 0, `control stats failed: ${controlStatsRes.stderr}`);
+            const controlStats = JSON.parse(controlStatsRes.stdout);
+            assert.strictEqual(controlStats.totalFiles, 3, 'The 3 valid fixture files must still be counted alongside 1 broken control file');
+            assert.strictEqual(controlStats.totalScenarios, 13, 'The 13 valid scenarios must still be counted');
+            assert.strictEqual(controlStats.parseErrors.length, 1, 'Exactly the 1 invalid control feature must appear in parseErrors');
+            assert.ok(
+                String(controlStats.parseErrors[0].uri).endsWith('broken_control.feature'),
+                `Expected broken_control.feature in parseErrors, got ${controlStats.parseErrors[0].uri}`
+            );
+            assert.strictEqual(
+                controlStats.parseErrors[0].errors[0].source,
+                'parser',
+                `User syntax error must keep parser source, got ${JSON.stringify(controlStats.parseErrors[0].errors[0])}`
+            );
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    test('parseGherkin uses node:crypto UUID generator without mutating globalThis and distinguishes infrastructure failures from user Gherkin syntax errors', async () => {
+        const beforeCryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+        const idGen = createAstIdGenerator();
+        const id1 = idGen();
+        const id2 = idGen();
+        assert.match(id1, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+        assert.notStrictEqual(id1, id2);
+
+        const okParsed = await parseGherkin('Feature: Healthy\n  Scenario: Works\n    Given a step\n');
+        assert.strictEqual(okParsed.errors.length, 0);
+        assert.ok(okParsed.document?.feature);
+
+        // Infrastructure error (e.g., ReferenceError inside ID generator) must reject as ParserInfrastructureError, never masquerade as PARSE_ERROR
+        let caught: unknown;
+        try {
+            await parseGherkin('Feature: Healthy\n  Scenario: Works\n    Given a step\n', {
+                idGenerator: () => {
+                    throw new ReferenceError('crypto is not defined');
+                }
+            });
+        } catch (err) {
+            caught = err;
+        }
+        assert.ok(caught instanceof ParserInfrastructureError, `Expected ParserInfrastructureError, got ${String(caught)}`);
+        assert.strictEqual((caught as ParserInfrastructureError).code, 'PARSER_INFRASTRUCTURE_ERROR');
+        assert.strictEqual((caught as ParserInfrastructureError).source, 'runtime');
+
+        // Real user Gherkin syntax error must still return structured parser error instead of throwing
+        const syntaxParsed = await parseGherkin('Given orphan step without feature\n');
+        assert.ok(syntaxParsed.errors.length > 0);
+        assert.strictEqual(syntaxParsed.errors[0].source, 'parser');
+        assert.notStrictEqual(syntaxParsed.errors[0].code, 'PARSER_INFRASTRUCTURE_ERROR');
+
+        // Verify globalThis.crypto was never mutated
+        const afterCryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+        assert.deepStrictEqual(afterCryptoDescriptor, beforeCryptoDescriptor, 'Parser must never mutate globalThis.crypto');
     });
 });
