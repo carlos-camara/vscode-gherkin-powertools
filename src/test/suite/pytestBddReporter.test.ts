@@ -934,10 +934,12 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
             '    ids = [f"t.py::x[{i}]" for i in range(n)]',
             '    results[f"short_{n}"] = run_case(ids, 2 if n > 0 else 0)',
             '# Long + multibyte UTF-8 nodeids (4-byte emoji + 3-byte CJK + 2-byte Spanish)',
-            'mb_ids = [f"tests/test_mb.py::test_row[東京-mañana-🚀-{"あ" * 120}-{i}]" for i in range(120)]',
+            'pad_a = "あ" * 120',
+            'mb_ids = [f"tests/test_mb.py::test_row[東京-mañana-🚀-{pad_a}-{i}]" for i in range(120)]',
             'results["multibyte_120"] = run_case(mb_ids, 3)',
             '# Single near-max 3,500-char multibyte nodeid (>10 KiB each, 5 items -> >50 KiB if uncapped)',
-            'huge_mb = [f"tests/test_huge.py::test_h[{"漢" * 2000}-{i}]" for i in range(5)]',
+            'pad_h = "漢" * 2000',
+            'huge_mb = [f"tests/test_huge.py::test_h[{pad_h}-{i}]" for i in range(5)]',
             'results["huge_multibyte_5"] = run_case(huge_mb, 1)',
             'print(json.dumps(results, ensure_ascii=False))'
         ].join('\n');
