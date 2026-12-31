@@ -932,6 +932,104 @@ export function getDashboardHtml(
         return [{ uri: f, basename: SourceLocationPresenter.formatShort(parsed) }];
     }).sort((a, b) => a.basename.localeCompare(b.basename));
 
+    // Compact, deduplicated logical index for client-side filtering & bounded DOM pagination.
+    // Keeps totals and search strictly independent of the rendered DOM window without embedding
+    // full raw ProjectHealthMetrics or AntiPattern blobs.
+    const MAX_INDEXED_ITEMS_PER_REC = 5000;
+    const recUriTable: string[] = [];
+    const recBasenameTable: string[] = [];
+    const recUriIndexMap = new Map<string, number>();
+    const internRecUri = (rawUri: string): number => {
+        const existing = recUriIndexMap.get(rawUri);
+        if (existing !== undefined) return existing;
+        const safeUri = isAllowedOpenFileUri(rawUri) ? rawUri : '';
+        const basename = rawUri.split('/').pop() || rawUri;
+        const idx = recUriTable.length;
+        recUriTable.push(safeUri);
+        recBasenameTable.push(basename);
+        recUriIndexMap.set(rawUri, idx);
+        return idx;
+    };
+
+    const recLogicalEntries = recommendations.map((rec, recIdx) => {
+        const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const grouped = new Map<string, typeof rec.affectedItems>();
+            for (const item of rec.affectedItems) {
+                let bucket = grouped.get(item.uri);
+                if (!bucket) {
+                    bucket = [];
+                    grouped.set(item.uri, bucket);
+                }
+                bucket.push(item);
+            }
+            let remainingBudget = MAX_INDEXED_ITEMS_PER_REC;
+            const groups: Array<[number, number, Array<unknown[]>]> = [];
+            for (const [uri, items] of grouped.entries()) {
+                const uriIdx = internRecUri(uri);
+                const sliceCount = Math.min(items.length, remainingBudget);
+                remainingBudget -= sliceCount;
+                const compactItems: Array<unknown[]> = [];
+                for (let j = 0; j < sliceCount; j++) {
+                    const item = items[j];
+                    const itemLine = sanitizeNonNegativeInt(item.line, 0);
+                    const hasDesc = Boolean(item.description);
+                    const hasSubs = Boolean(item.subItems && item.subItems.length > 0);
+                    if (!hasDesc && !hasSubs) {
+                        compactItems.push([itemLine, item.label]);
+                    } else {
+                        const compactSubs = hasSubs
+                            ? item.subItems!.map(sub => [
+                                sanitizeNonNegativeInt(sub.line, 0),
+                                sub.label,
+                                internRecUri(String(sub.uri ?? ''))
+                            ])
+                            : undefined;
+                        compactItems.push(
+                            compactSubs
+                                ? [itemLine, item.label, item.description || '', compactSubs]
+                                : [itemLine, item.label, item.description || '']
+                        );
+                    }
+                }
+                groups.push([uriIdx, items.length, compactItems]);
+            }
+            return {
+                i: recIdx,
+                id: rec.id,
+                t: type,
+                af: rec.id === 'undefined-steps' ? 1 : 0,
+                m: 'items',
+                tc: rec.affectedItems.length,
+                g: groups
+            };
+        }
+        if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            return {
+                i: recIdx,
+                id: rec.id,
+                t: type,
+                af: 0,
+                m: 'files',
+                tc: rec.affectedFiles.length,
+                f: rec.affectedFiles.map(internRecUri)
+            };
+        }
+        return {
+            i: recIdx,
+            id: rec.id,
+            t: type,
+            af: 0,
+            m: 'card',
+            tc: 1
+        };
+    });
+    const logicalRecIndexPayload = {
+        u: recUriTable,
+        b: recBasenameTable,
+        r: recLogicalEntries
+    };
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1882,6 +1980,10 @@ export function getDashboardHtml(
 
         const DASHBOARD_PROTOCOL_VERSION = ${HEALTH_DASHBOARD_PROTOCOL_VERSION};
         const DASHBOARD_RECOMMENDATION_COUNT = ${recommendations.length};
+        const recIndex = ${safeJsonForInlineScript(logicalRecIndexPayload)};
+        const FILE_PAGE_STEP = 10;
+        const ITEM_PAGE_STEP = 10;
+        const cardPagingState = {};
         function isSafeDashboardUri(rawUri) {
             if (typeof rawUri !== 'string') return false;
             const trimmed = rawUri.trim();
@@ -1909,6 +2011,340 @@ export function getDashboardHtml(
             const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : undefined;
             postDashboardMessage({ command: 'autoFix', ruleId, uri, line: safeLine });
         }
+        function createSafeFileLinkElement(uri, line, label) {
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            if (uri && isSafeDashboardUri(uri)) {
+                const a = document.createElement('a');
+                a.className = 'file-link';
+                a.setAttribute('href', '#');
+                a.setAttribute('data-action', 'open-file');
+                a.setAttribute('data-uri', uri);
+                a.setAttribute('data-line', String(safeLine));
+                a.textContent = label;
+                return a;
+            }
+            const span = document.createElement('span');
+            span.className = 'file-link';
+            span.textContent = label;
+            return span;
+        }
+
+        function createOpenFileIconElement(uri, line, opacity) {
+            if (!uri || !isSafeDashboardUri(uri)) return null;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            const a = document.createElement('a');
+            a.setAttribute('href', '#');
+            a.setAttribute('data-action', 'open-file');
+            a.setAttribute('data-uri', uri);
+            a.setAttribute('data-line', String(safeLine));
+            a.setAttribute('title', 'Open file');
+            a.setAttribute('aria-label', 'Open file at line ' + safeLine);
+            a.style.opacity = opacity || '0.7';
+            a.style.textDecoration = 'none';
+            a.style.paddingLeft = '10px';
+            a.style.fontSize = '1.1em';
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '↗';
+            a.appendChild(icon);
+            return a;
+        }
+
+        function createAutoFixIconElement(ruleId, uri, line) {
+            if (!uri || !isSafeDashboardUri(uri)) return null;
+            const safeLine = typeof line === 'number' && Number.isFinite(line) && line >= 0 ? Math.floor(line) : 0;
+            const a = document.createElement('a');
+            a.setAttribute('href', '#');
+            a.setAttribute('data-action', 'auto-fix');
+            a.setAttribute('data-rule-id', ruleId);
+            a.setAttribute('data-uri', uri);
+            a.setAttribute('data-line', String(safeLine));
+            a.setAttribute('title', 'Fix this step automatically');
+            a.setAttribute('aria-label', 'Fix step automatically at line ' + safeLine);
+            a.style.opacity = '0.8';
+            a.style.textDecoration = 'none';
+            a.style.paddingLeft = '10px';
+            a.style.fontSize = '1.25em';
+            const icon = document.createElement('span');
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = '🛠️';
+            a.appendChild(icon);
+            return a;
+        }
+
+        function formatWindowStatusText(totalItems, matchedItems, displayedFiles, totalFiles, isFiltered) {
+            const fileNoun = totalFiles === 1 ? 'file' : 'files';
+            const remainingFiles = Math.max(0, totalFiles - displayedFiles);
+            const suffix = remainingFiles > 0 ? (' (' + remainingFiles + ' more files not shown)') : '';
+            if (isFiltered) {
+                return matchedItems + ' matched of ' + totalItems + ' total | Showing ' + displayedFiles + ' of ' + totalFiles + ' matching ' + fileNoun + suffix;
+            }
+            return totalItems + ' total | Showing ' + displayedFiles + ' of ' + totalFiles + ' ' + fileNoun + suffix;
+        }
+
+        function renderCardItemsWindow(card, model, state, isFiltered) {
+            const container = card.querySelector('[data-items-list="true"]');
+            if (!container) return;
+
+            card.querySelectorAll('[data-static-truncation="true"]').forEach(el => {
+                el.style.display = 'none';
+            });
+
+            const groups = state.matchedGroups || [];
+            const visibleFiles = Math.min(groups.length, state.visibleFiles);
+            container.textContent = '';
+            container.setAttribute('data-visible', String(visibleFiles));
+
+            for (let i = 0; i < visibleFiles; i++) {
+                const group = groups[i];
+                const fileBox = document.createElement('div');
+                fileBox.className = 'filterable-item is-match';
+                fileBox.setAttribute('data-file', group.uri);
+                fileBox.style.marginBottom = '12px';
+                fileBox.style.background = 'rgba(128,128,128,0.04)';
+                fileBox.style.border = '1px solid var(--glass-border)';
+                fileBox.style.borderRadius = '8px';
+                fileBox.style.padding = '12px';
+
+                const headerRow = document.createElement('div');
+                headerRow.style.fontWeight = '600';
+                headerRow.style.marginBottom = '8px';
+                headerRow.style.display = 'flex';
+                headerRow.style.alignItems = 'center';
+                headerRow.style.justifyContent = 'space-between';
+
+                const leftWrap = document.createElement('div');
+                const folderIcon = document.createElement('span');
+                folderIcon.style.opacity = '0.8';
+                folderIcon.style.marginRight = '6px';
+                folderIcon.textContent = '📁';
+                leftWrap.appendChild(folderIcon);
+                leftWrap.appendChild(createSafeFileLinkElement(group.uri, 0, group.basename));
+
+                const countBadge = document.createElement('span');
+                countBadge.className = 'badge';
+                countBadge.textContent = group.matchedCount + ' ' + (group.matchedCount === 1 ? 'item' : 'items');
+
+                headerRow.appendChild(leftWrap);
+                headerRow.appendChild(countBadge);
+                fileBox.appendChild(headerRow);
+
+                const innerContainer = document.createElement('div');
+                innerContainer.className = 'inner-items-container';
+                const desiredInner = state.visibleItemsByUri[group.uri] || ITEM_PAGE_STEP;
+                const visibleInner = Math.min(group.items.length, desiredInner);
+                innerContainer.setAttribute('data-visible', String(visibleInner));
+                innerContainer.style.paddingLeft = '6px';
+                innerContainer.style.display = 'flex';
+                innerContainer.style.flexDirection = 'column';
+                innerContainer.style.gap = '4px';
+
+                for (let j = 0; j < visibleInner; j++) {
+                    const rawItem = group.items[j];
+                    const itemLine = typeof rawItem[0] === 'number' ? rawItem[0] : 0;
+                    const itemLabel = typeof rawItem[1] === 'string' ? rawItem[1] : '';
+                    const itemDesc = typeof rawItem[2] === 'string' ? rawItem[2] : '';
+                    const subItems = Array.isArray(rawItem[3]) ? rawItem[3] : [];
+
+                    const row = document.createElement('div');
+                    row.className = 'inner-item';
+                    row.style.display = 'flex';
+                    row.style.gap = '8px';
+                    row.style.fontSize = '0.92em';
+                    row.style.alignItems = 'flex-start';
+
+                    const lineSpan = document.createElement('span');
+                    lineSpan.style.fontVariantNumeric = 'tabular-nums';
+                    lineSpan.style.minWidth = '34px';
+                    lineSpan.style.flexShrink = '0';
+                    lineSpan.appendChild(createSafeFileLinkElement(group.uri, itemLine, 'L' + itemLine));
+                    row.appendChild(lineSpan);
+
+                    const bodySpan = document.createElement('span');
+                    bodySpan.style.flexGrow = '1';
+                    bodySpan.style.fontFamily = 'var(--vscode-editor-font-family)';
+                    bodySpan.textContent = itemLabel;
+
+                    if (itemDesc || subItems.length > 0) {
+                        const descBox = document.createElement('div');
+                        descBox.style.fontSize = '0.9em';
+                        descBox.style.opacity = '0.8';
+                        descBox.style.marginTop = '6px';
+                        descBox.style.marginBottom = '4px';
+                        descBox.style.paddingLeft = '8px';
+                        descBox.style.borderLeft = '2px solid var(--vscode-focusBorder)';
+                        descBox.style.lineHeight = '1.4';
+                        if (itemDesc) {
+                            const descLines = itemDesc.split('\\n');
+                            descLines.forEach((dl, dlIdx) => {
+                                if (dlIdx > 0) {
+                                    descBox.appendChild(document.createElement('br'));
+                                }
+                                const txt = document.createElement('span');
+                                txt.textContent = dl;
+                                descBox.appendChild(txt);
+                            });
+                        }
+                        if (subItems.length > 0) {
+                            const subList = document.createElement('div');
+                            subList.style.marginTop = '6px';
+                            subList.style.display = 'flex';
+                            subList.style.flexDirection = 'column';
+                            subList.style.gap = '4px';
+                            subItems.forEach(sub => {
+                                const subLine = typeof sub[0] === 'number' ? sub[0] : 0;
+                                const subLabel = typeof sub[1] === 'string' ? sub[1] : '';
+                                const subUriIdx = typeof sub[2] === 'number' ? sub[2] : -1;
+                                const subUri = subUriIdx >= 0 ? (recIndex.u[subUriIdx] || '') : '';
+                                const subBase = subUriIdx >= 0 ? (recIndex.b[subUriIdx] || '') : '';
+
+                                const subRow = document.createElement('div');
+                                subRow.style.display = 'flex';
+                                subRow.style.gap = '8px';
+                                subRow.style.fontSize = '1em';
+                                subRow.style.alignItems = 'center';
+                                subRow.style.width = '100%';
+
+                                const subLineEl = document.createElement('span');
+                                subLineEl.style.color = 'var(--vscode-descriptionForeground)';
+                                subLineEl.style.fontVariantNumeric = 'tabular-nums';
+                                subLineEl.style.opacity = '0.8';
+                                subLineEl.style.minWidth = '30px';
+                                subLineEl.textContent = 'L' + subLine;
+                                subRow.appendChild(subLineEl);
+
+                                const subLabelEl = document.createElement('span');
+                                subLabelEl.style.flexGrow = '1';
+                                subLabelEl.style.fontFamily = 'var(--vscode-editor-font-family)';
+                                subLabelEl.textContent = subBase ? (subLabel + ' (' + subBase + ')') : subLabel;
+                                subRow.appendChild(subLabelEl);
+
+                                const subOpen = createOpenFileIconElement(subUri, subLine, '0.5');
+                                if (subOpen) subRow.appendChild(subOpen);
+                                subList.appendChild(subRow);
+                            });
+                            descBox.appendChild(subList);
+                        }
+                        bodySpan.appendChild(descBox);
+                    }
+                    row.appendChild(bodySpan);
+
+                    if (model.af) {
+                        const fixIcon = createAutoFixIconElement(model.id, group.uri, itemLine);
+                        if (fixIcon) row.appendChild(fixIcon);
+                    }
+                    const openIcon = createOpenFileIconElement(group.uri, itemLine, '0.7');
+                    if (openIcon) row.appendChild(openIcon);
+                    innerContainer.appendChild(row);
+                }
+
+                fileBox.appendChild(innerContainer);
+
+                const remainingInner = group.items.length - visibleInner;
+                if (remainingInner > 0) {
+                    const moreInnerBtn = document.createElement('button');
+                    moreInnerBtn.className = 'load-more-inner-btn';
+                    moreInnerBtn.setAttribute('type', 'button');
+                    moreInnerBtn.setAttribute('data-action', 'show-more-inner');
+                    moreInnerBtn.setAttribute('data-rec-index', String(model.i));
+                    moreInnerBtn.setAttribute('data-file', group.uri);
+                    moreInnerBtn.style.marginTop = '8px';
+                    moreInnerBtn.style.marginLeft = '28px';
+                    moreInnerBtn.style.background = 'transparent';
+                    moreInnerBtn.style.border = '1px solid var(--glass-border)';
+                    moreInnerBtn.style.color = 'var(--vscode-textLink-foreground)';
+                    moreInnerBtn.style.cursor = 'pointer';
+                    moreInnerBtn.style.padding = '4px 10px';
+                    moreInnerBtn.style.borderRadius = '12px';
+                    moreInnerBtn.style.fontSize = '0.85em';
+                    moreInnerBtn.style.fontWeight = '500';
+                    moreInnerBtn.textContent = 'Show more (' + remainingInner + ' remaining)';
+                    fileBox.appendChild(moreInnerBtn);
+                }
+
+                const unindexedInner = Math.max(0, group.matchedCount - group.items.length);
+                if (unindexedInner > 0) {
+                    const note = document.createElement('div');
+                    note.style.marginTop = '8px';
+                    note.style.marginLeft = '28px';
+                    note.style.fontSize = '0.85em';
+                    note.style.opacity = '0.7';
+                    note.style.fontStyle = 'italic';
+                    note.textContent = '...and ' + unindexedInner + ' more items not shown';
+                    fileBox.appendChild(note);
+                }
+
+                container.appendChild(fileBox);
+            }
+
+            const loadMoreBtn = card.querySelector('.load-more-btn');
+            if (loadMoreBtn) {
+                const remainingFiles = groups.length - visibleFiles;
+                if (remainingFiles > 0) {
+                    loadMoreBtn.textContent = 'Show more (' + remainingFiles + ' files remaining)';
+                    loadMoreBtn.style.display = '';
+                } else {
+                    loadMoreBtn.style.display = 'none';
+                }
+            }
+
+            const statusEl = card.querySelector('.rec-window-status');
+            if (statusEl) {
+                statusEl.textContent = formatWindowStatusText(
+                    model.tc,
+                    state.matchedItemTotal,
+                    visibleFiles,
+                    groups.length,
+                    isFiltered
+                );
+            }
+        }
+
+        function renderCardFilesWindow(card, model, state, isFiltered) {
+            const container = card.querySelector('[data-files-list="true"]');
+            if (!container) return;
+
+            card.querySelectorAll('[data-static-truncation="true"]').forEach(el => {
+                el.style.display = 'none';
+            });
+
+            const files = state.matchedFiles || [];
+            const visibleFiles = Math.min(files.length, state.visibleFiles);
+            container.textContent = '';
+            container.setAttribute('data-visible', String(visibleFiles));
+
+            for (let i = 0; i < visibleFiles; i++) {
+                const f = files[i];
+                const li = document.createElement('li');
+                li.className = 'filterable-item is-match';
+                li.setAttribute('data-file', f.uri);
+                li.appendChild(createSafeFileLinkElement(f.uri, 0, f.basename));
+                container.appendChild(li);
+            }
+
+            const loadMoreBtn = card.querySelector('.load-more-btn');
+            if (loadMoreBtn) {
+                const remainingFiles = files.length - visibleFiles;
+                if (remainingFiles > 0) {
+                    loadMoreBtn.textContent = 'Show more (' + remainingFiles + ' remaining)';
+                    loadMoreBtn.style.display = '';
+                } else {
+                    loadMoreBtn.style.display = 'none';
+                }
+            }
+
+            const statusEl = card.querySelector('.rec-window-status');
+            if (statusEl) {
+                statusEl.textContent = formatWindowStatusText(
+                    model.tc,
+                    state.matchedItemTotal,
+                    visibleFiles,
+                    files.length,
+                    isFiltered
+                );
+            }
+        }
+
         function applyFilters() {
             const searchInput = document.getElementById('search-input');
             const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
@@ -1916,31 +2352,11 @@ export function getDashboardHtml(
             const uri = featureFilter ? featureFilter.value : '';
             const clearSearchBtn = document.getElementById('search-clear-btn');
             const clearAllBtn = document.getElementById('clear-all-filters-btn');
+            const isAnyFilterActive = query.length > 0 || uri.length > 0;
             if (clearSearchBtn) { clearSearchBtn.style.display = query.length > 0 ? 'inline-flex' : 'none'; }
-            if (clearAllBtn) { clearAllBtn.style.display = (query.length > 0 || uri.length > 0) ? 'inline-flex' : 'none'; }
+            if (clearAllBtn) { clearAllBtn.style.display = isAnyFilterActive ? 'inline-flex' : 'none'; }
 
             const cards = document.querySelectorAll('.rec-card[data-rec-card="true"]');
-
-            if (query.length > 0) {
-                document.querySelectorAll('.inner-item').forEach(el => el.style.display = 'flex');
-                document.querySelectorAll('.load-more-inner-btn').forEach(el => el.style.display = 'none');
-            } else {
-                document.querySelectorAll('.inner-items-container').forEach(container => {
-                    const innerItems = Array.from(container.querySelectorAll('.inner-item'));
-                    const limit = parseInt(container.getAttribute('data-visible') || '10', 10);
-                    innerItems.forEach((el, idx) => { el.style.display = idx < limit ? 'flex' : 'none'; });
-                    const moreBtn = container.nextElementSibling;
-                    if (moreBtn && moreBtn.classList.contains('load-more-inner-btn')) {
-                        const hidden = innerItems.length - limit;
-                        if (hidden > 0) {
-                            moreBtn.textContent = 'Show more (' + hidden + ' hidden)';
-                            moreBtn.style.display = '';
-                        } else {
-                            moreBtn.style.display = 'none';
-                        }
-                    }
-                });
-            }
 
             let isTagSearch = query.startsWith('@');
             let tagFiles = [];
@@ -1954,11 +2370,10 @@ export function getDashboardHtml(
                         tagFiles.push(...t.files.map(f => f.toLowerCase()));
                     });
                 }
-                renderTopTags(null);
-            } else {
-                renderTopTags(null);
             }
+            renderTopTags(null);
 
+            const filterKey = query + '\\0' + uri;
             const typeCounts = {};
             let visibleCardCount = 0;
 
@@ -1969,105 +2384,158 @@ export function getDashboardHtml(
                 const explanation = explanationEl && typeof explanationEl.textContent === 'string' ? explanationEl.textContent.toLowerCase() : '';
                 const cardSearchMatches = !isTagSearch && (title.includes(query) || explanation.includes(query));
 
-                let hasVisibleItems = false;
-                let totalCardItems = 0;
-                const containers = card.querySelectorAll('[data-visible]');
+                const recIdxAttr = card.getAttribute('data-rec-index');
+                const recIdx = recIdxAttr !== null ? parseInt(recIdxAttr, 10) : -1;
+                const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
 
-                if (containers.length > 0) {
-                    containers.forEach(container => {
-                        if (container.classList.contains('inner-items-container')) { return; }
-                        const items = Array.from(container.querySelectorAll('.filterable-item'));
-                        let matchCount = 0;
-                        let itemTotal = 0;
+                let logicalMatchedItems = 0;
 
-                        items.forEach(item => {
-                            const fileAttr = item.getAttribute('data-file');
-                            const itemText = item.textContent.toLowerCase();
+                if (model && model.m === 'items' && Array.isArray(model.g)) {
+                    const matchedGroups = [];
+                    for (let gi = 0; gi < model.g.length; gi++) {
+                        const grp = model.g[gi];
+                        const uriIdx = grp[0];
+                        const fileTotalCount = grp[1];
+                        const items = grp[2] || [];
+                        const fileUri = recIndex.u[uriIdx] || '';
+                        const fileBase = recIndex.b[uriIdx] || '';
+                        const fileUriLower = fileUri.toLowerCase();
+                        const fileBaseLower = fileBase.toLowerCase();
 
-                            let searchMatches = false;
-                            if (isTagSearch) {
-                                if (fileAttr) {
-                                    searchMatches = tagFiles.some(tf => fileAttr.toLowerCase().includes(tf));
-                                }
-                            } else {
-                                searchMatches = query.length === 0 || cardSearchMatches || itemText.includes(query) || (fileAttr && fileAttr.toLowerCase().includes(query));
+                        const uriMatches = !uri || (fileUri === uri);
+                        if (!uriMatches) continue;
+
+                        if (isTagSearch) {
+                            const tagMatches = fileUriLower.length > 0 && tagFiles.some(tf => fileUriLower.includes(tf));
+                            if (tagMatches) {
+                                matchedGroups.push({
+                                    uri: fileUri,
+                                    basename: fileBase,
+                                    matchedCount: fileTotalCount,
+                                    items
+                                });
+                                logicalMatchedItems += fileTotalCount;
                             }
-
-                            const uriMatches = !uri || (fileAttr === uri);
-
-                            if (searchMatches && uriMatches) {
-                                if (matchCount < 10) {
-                                    item.style.display = '';
-                                } else {
-                                    item.style.display = 'none';
+                        } else if (query.length === 0 || cardSearchMatches || fileUriLower.includes(query) || fileBaseLower.includes(query)) {
+                            matchedGroups.push({
+                                uri: fileUri,
+                                basename: fileBase,
+                                matchedCount: fileTotalCount,
+                                items
+                            });
+                            logicalMatchedItems += fileTotalCount;
+                        } else {
+                            const matchedItems = [];
+                            for (let ii = 0; ii < items.length; ii++) {
+                                const it = items[ii];
+                                const labelLower = typeof it[1] === 'string' ? it[1].toLowerCase() : '';
+                                const descLower = typeof it[2] === 'string' ? it[2].toLowerCase() : '';
+                                let itemMatch = labelLower.includes(query) || descLower.includes(query);
+                                if (!itemMatch && Array.isArray(it[3])) {
+                                    for (let si = 0; si < it[3].length; si++) {
+                                        const sub = it[3][si];
+                                        const subLabelLower = typeof sub[1] === 'string' ? sub[1].toLowerCase() : '';
+                                        const subBaseLower = typeof sub[2] === 'number' ? String(recIndex.b[sub[2]] || '').toLowerCase() : '';
+                                        if (subLabelLower.includes(query) || subBaseLower.includes(query)) {
+                                            itemMatch = true;
+                                            break;
+                                        }
+                                    }
                                 }
-                                item.classList.add('is-match');
-                                matchCount++;
-
-                                const innerItems = item.querySelectorAll('.inner-item');
-                                if (innerItems.length > 0) {
-                                    itemTotal += innerItems.length;
-                                } else {
-                                    itemTotal += 1;
+                                if (itemMatch) {
+                                    matchedItems.push(it);
                                 }
-                            } else {
-                                item.style.display = 'none';
-                                item.classList.remove('is-match');
                             }
-                        });
-
-                        container.setAttribute('data-visible', Math.min(matchCount, 10).toString());
-                        const btn = container.nextElementSibling;
-                        if (btn && btn.classList.contains('load-more-btn')) {
-                            const remaining = matchCount - 10;
-                            if (remaining > 0) {
-                                btn.textContent = 'Show more (' + remaining + ' remaining)';
-                                btn.style.display = '';
-                            } else {
-                                btn.style.display = 'none';
+                            if (matchedItems.length > 0) {
+                                matchedGroups.push({
+                                    uri: fileUri,
+                                    basename: fileBase,
+                                    matchedCount: matchedItems.length,
+                                    items: matchedItems
+                                });
+                                logicalMatchedItems += matchedItems.length;
                             }
                         }
-
-                        if (matchCount > 0) hasVisibleItems = true;
-                        totalCardItems += itemTotal;
-
-                        const details = container.closest('details');
-                        if (details) {
-                            if ((uri || query.length > 0) && matchCount > 0) details.open = true;
-                        }
-                    });
-
-                    card.style.display = hasVisibleItems ? '' : 'none';
-                } else {
-                    card.style.display = (query.length === 0 || cardSearchMatches) ? '' : 'none';
-                    if (card.style.display !== 'none') {
-                        totalCardItems = 1;
                     }
+
+                    const prevState = cardPagingState[recIdx];
+                    const resetPaging = !prevState || prevState.lastFilterKey !== filterKey;
+                    const state = {
+                        lastFilterKey: filterKey,
+                        visibleFiles: resetPaging ? FILE_PAGE_STEP : prevState.visibleFiles,
+                        visibleItemsByUri: resetPaging ? {} : prevState.visibleItemsByUri,
+                        matchedGroups,
+                        matchedItemTotal: logicalMatchedItems,
+                        isFiltered: isAnyFilterActive
+                    };
+                    cardPagingState[recIdx] = state;
+
+                    card.style.display = logicalMatchedItems > 0 ? '' : 'none';
+                    renderCardItemsWindow(card, model, state, isAnyFilterActive);
+
+                    const details = card.querySelector('.rec-affected details');
+                    if (details && isAnyFilterActive && matchedGroups.length > 0) {
+                        details.open = true;
+                    }
+                } else if (model && model.m === 'files' && Array.isArray(model.f)) {
+                    const matchedFiles = [];
+                    for (let fi = 0; fi < model.f.length; fi++) {
+                        const uriIdx = model.f[fi];
+                        const fileUri = recIndex.u[uriIdx] || '';
+                        const fileBase = recIndex.b[uriIdx] || '';
+                        const fileUriLower = fileUri.toLowerCase();
+                        const fileBaseLower = fileBase.toLowerCase();
+
+                        const uriMatches = !uri || (fileUri === uri);
+                        if (!uriMatches) continue;
+
+                        let searchMatches = false;
+                        if (isTagSearch) {
+                            searchMatches = fileUriLower.length > 0 && tagFiles.some(tf => fileUriLower.includes(tf));
+                        } else {
+                            searchMatches = query.length === 0 || cardSearchMatches || fileUriLower.includes(query) || fileBaseLower.includes(query);
+                        }
+                        if (searchMatches) {
+                            matchedFiles.push({ uri: fileUri, basename: fileBase });
+                        }
+                    }
+                    logicalMatchedItems = matchedFiles.length;
+
+                    const prevState = cardPagingState[recIdx];
+                    const resetPaging = !prevState || prevState.lastFilterKey !== filterKey;
+                    const state = {
+                        lastFilterKey: filterKey,
+                        visibleFiles: resetPaging ? FILE_PAGE_STEP : prevState.visibleFiles,
+                        visibleItemsByUri: {},
+                        matchedFiles,
+                        matchedItemTotal: logicalMatchedItems,
+                        isFiltered: isAnyFilterActive
+                    };
+                    cardPagingState[recIdx] = state;
+
+                    card.style.display = logicalMatchedItems > 0 ? '' : 'none';
+                    renderCardFilesWindow(card, model, state, isAnyFilterActive);
+
+                    const details = card.querySelector('.rec-affected details');
+                    if (details && isAnyFilterActive && matchedFiles.length > 0) {
+                        details.open = true;
+                    }
+                } else {
+                    const matches = !uri && (query.length === 0 || cardSearchMatches);
+                    card.style.display = matches ? '' : 'none';
+                    logicalMatchedItems = matches ? (model ? model.tc : 1) : 0;
                 }
 
                 const summaryCount = card.querySelector('.summary-count');
                 if (summaryCount) {
-                    summaryCount.textContent = totalCardItems.toString();
-                }
-
-                if (explanationEl) {
-                    const originalText = explanationEl.getAttribute('data-original-text');
-                    const originalCount = parseInt(explanationEl.getAttribute('data-original-count') || '0', 10);
-                    if (originalText !== null) {
-                        if (originalCount > 0 && totalCardItems !== originalCount) {
-                            const regex = new RegExp('\\\\b' + originalCount + '\\\\b');
-                            explanationEl.textContent = originalText.replace(regex, totalCardItems.toString());
-                        } else {
-                            explanationEl.textContent = originalText;
-                        }
-                    }
+                    summaryCount.textContent = String(logicalMatchedItems);
                 }
 
                 if (card.style.display !== 'none') {
                     visibleCardCount++;
                     const cardType = card.getAttribute('data-type');
                     if (cardType) {
-                        typeCounts[cardType] = (typeCounts[cardType] || 0) + totalCardItems;
+                        typeCounts[cardType] = (typeCounts[cardType] || 0) + logicalMatchedItems;
                     }
                 }
             });
@@ -2077,7 +2545,7 @@ export function getDashboardHtml(
                 const totalRecommendations = typeof DASHBOARD_RECOMMENDATION_COUNT === 'number'
                     ? DASHBOARD_RECOMMENDATION_COUNT
                     : cards.length;
-                const isAnyFilter = totalRecommendations > 0 && (query.length > 0 || uri.length > 0);
+                const isAnyFilter = totalRecommendations > 0 && isAnyFilterActive;
                 apHeader.textContent = isAnyFilter
                     ? ('Actionable Anti-patterns (' + visibleCardCount + ' of ' + totalRecommendations + ')')
                     : ('Actionable Anti-patterns (' + totalRecommendations + ')');
@@ -2092,7 +2560,7 @@ export function getDashboardHtml(
                 const countSpan = badge.querySelector('.badge-count');
                 if (type && countSpan) {
                     const newCount = typeCounts[type] || 0;
-                    countSpan.textContent = newCount;
+                    countSpan.textContent = String(newCount);
                     const isPressed = query.length > 0 && query === type.toLowerCase();
                     badge.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
                     if (newCount === 0 && !isPressed) {
@@ -2241,44 +2709,34 @@ export function getDashboardHtml(
             }
         }
         function showMoreItems(btn) {
-            const container = btn.previousElementSibling;
-            let visible = parseInt(container.getAttribute('data-visible') || '10', 10);
-            const items = Array.from(container.querySelectorAll('.filterable-item.is-match'));
-            const activeItems = items.length > 0 ? items : Array.from(container.querySelectorAll('.filterable-item'));
-
-            const newVisible = visible + 10;
-
-            for (let i = visible; i < newVisible && i < activeItems.length; i++) {
-                activeItems[i].style.display = '';
-            }
-
-            container.setAttribute('data-visible', newVisible.toString());
-
-            const remaining = activeItems.length - newVisible;
-            if (remaining > 0) {
-                btn.textContent = 'Show more (' + remaining + ' remaining)';
-            } else {
-                btn.style.display = 'none';
+            const card = btn && btn.closest ? btn.closest('.rec-card[data-rec-card="true"]') : null;
+            const recIdxAttr = (btn && btn.getAttribute && btn.getAttribute('data-rec-index')) || (card && card.getAttribute('data-rec-index'));
+            const recIdx = recIdxAttr !== null && recIdxAttr !== undefined ? parseInt(recIdxAttr, 10) : -1;
+            const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
+            const state = recIdx >= 0 ? cardPagingState[recIdx] : null;
+            if (card && model && state) {
+                state.visibleFiles += FILE_PAGE_STEP;
+                if (model.m === 'items') {
+                    renderCardItemsWindow(card, model, state, Boolean(state.isFiltered));
+                } else if (model.m === 'files') {
+                    renderCardFilesWindow(card, model, state, Boolean(state.isFiltered));
+                }
+                return;
             }
         }
 
         function showMoreInnerItems(btn) {
-            const container = btn.previousElementSibling;
-            let visible = parseInt(container.getAttribute('data-visible') || '10', 10);
-            const items = Array.from(container.querySelectorAll('.inner-item'));
-
-            const newVisible = visible + 10;
-            for (let i = visible; i < newVisible && i < items.length; i++) {
-                items[i].style.display = 'flex';
-            }
-
-            container.setAttribute('data-visible', newVisible.toString());
-
-            const remaining = items.length - newVisible;
-            if (remaining > 0) {
-                btn.textContent = 'Show more (' + remaining + ' hidden)';
-            } else {
-                btn.style.display = 'none';
+            const card = btn && btn.closest ? btn.closest('.rec-card[data-rec-card="true"]') : null;
+            const recIdxAttr = (btn && btn.getAttribute && btn.getAttribute('data-rec-index')) || (card && card.getAttribute('data-rec-index'));
+            const fileUri = btn && btn.getAttribute ? btn.getAttribute('data-file') : null;
+            const recIdx = recIdxAttr !== null && recIdxAttr !== undefined ? parseInt(recIdxAttr, 10) : -1;
+            const model = recIndex && Array.isArray(recIndex.r) && recIdx >= 0 ? recIndex.r[recIdx] : null;
+            const state = recIdx >= 0 ? cardPagingState[recIdx] : null;
+            if (card && model && state && fileUri !== null && model.m === 'items') {
+                const current = state.visibleItemsByUri[fileUri] || ITEM_PAGE_STEP;
+                state.visibleItemsByUri[fileUri] = current + ITEM_PAGE_STEP;
+                renderCardItemsWindow(card, model, state, Boolean(state.isFiltered));
+                return;
             }
         }
 
@@ -2608,18 +3066,17 @@ export function getDashboardHtml(
     </div>
 
     <div class="rec-grid">
-        ${recommendations.map(rec => {
+        ${recommendations.map((rec, recIdx) => {
             const type = rec.title.includes(':') ? rec.title.split(':')[0].trim() : rec.title;
-            const originalCount = (rec.affectedItems && rec.affectedItems.length) || (rec.affectedFiles && rec.affectedFiles.length) || 1;
             const severityToken = sanitizeCssClassToken(rec.severity, 'info');
             const severitySymbol = severityToken === 'error' ? '✗' : (severityToken === 'warning' ? '⚠' : 'ℹ');
             return `
-            <div class="premium-card rec-card" data-rec-card="true" data-type="${escapeHtmlAttribute(type)}">
+            <div class="premium-card rec-card" data-rec-card="true" data-rec-index="${recIdx}" data-type="${escapeHtmlAttribute(type)}">
                 <div class="rec-header">
                     <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
                     <span class="severity-badge severity-${severityToken}" aria-label="Severity: ${escapeHtmlAttribute(String(rec.severity ?? 'info'))}"><span aria-hidden="true">${severitySymbol}</span><span>${escapeHtml(String(rec.severity ?? ''))}</span></span>
                 </div>
-                <p class="rec-explanation" data-original-text="${escapeHtmlAttribute(rec.explanation)}" data-original-count="${sanitizeNonNegativeInt(originalCount, 1)}">${escapeHtml(rec.explanation)}</p>
+                <p class="rec-explanation">${escapeHtml(rec.explanation)}</p>
                 <div class="rec-fix">
                     <strong>Suggested Fix:</strong> ${escapeHtml(rec.suggestedFix)}
                     ${rec.id === 'undefined-steps' ? `
@@ -2646,7 +3103,8 @@ export function getDashboardHtml(
                             const fileUris = Object.keys(grouped);
                             const renderedFiles = fileUris.slice(0, MAX_FILES);
                             return `
-                            <div data-visible="10" data-items-list="true" style="margin-top: 12px;">
+                            <div class="rec-window-status" style="font-size: 0.85em; opacity: 0.8; margin-top: 8px;">${rec.affectedItems.length} total | Showing ${renderedFiles.length} of ${fileUris.length} ${fileUris.length === 1 ? 'file' : 'files'}${fileUris.length > MAX_FILES ? ` (${fileUris.length - MAX_FILES} more files not shown)` : ''}</div>
+                            <div data-visible="10" data-items-list="true" data-rec-index="${recIdx}" style="margin-top: 12px;">
                                 ${renderedFiles.map((uri, i) => {
                                     const items = grouped[uri];
                                     const renderedItems = items.slice(0, MAX_ITEMS);
@@ -2690,14 +3148,14 @@ export function getDashboardHtml(
                                                 `;
                                             }).join('')}
                                         </div>
-                                        ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
-                                        ${items.length > MAX_ITEMS ? `<div style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
+                                        ${renderedItems.length > 10 ? `<button type="button" class="load-more-inner-btn" data-action="show-more-inner" data-rec-index="${recIdx}" data-file="${escapeHtmlAttribute(uri)}" style="margin-top: 8px; margin-left: 28px; background: transparent; border: 1px solid var(--glass-border); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 4px 10px; border-radius: 12px; font-size: 0.85em; font-weight: 500;">Show more (${renderedItems.length - 10} hidden)</button>` : ''}
+                                        ${items.length > MAX_ITEMS ? `<div data-static-truncation="true" style="margin-top: 8px; margin-left: 28px; font-size: 0.85em; opacity: 0.7; font-style: italic;">...and ${items.length - MAX_ITEMS} more items not shown</div>` : ''}
                                     </div>
                                     `;
                                 }).join('')}
                             </div>
-                            ${renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} files hidden)</button>` : ''}
-                            ${fileUris.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${fileUris.length - MAX_FILES} more files not shown</div>` : ''}
+                            <button type="button" class="load-more-btn" data-action="show-more" data-rec-index="${recIdx}" style="${fileUris.length > 10 ? '' : 'display: none;'}">Show more (${Math.max(0, fileUris.length - 10)} files remaining)</button>
+                            ${fileUris.length > MAX_FILES ? `<div data-static-truncation="true" style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${fileUris.length - MAX_FILES} more files not shown</div>` : ''}
                             `;
                         })()}
                     </details>
@@ -2709,13 +3167,14 @@ export function getDashboardHtml(
                         ${(() => {
                             const MAX_FILES = 30;
                             const renderedFiles = rec.affectedFiles.slice(0, MAX_FILES);
-                            return `<ul data-visible="10" data-files-list="true">` +
+                            return `<div class="rec-window-status" style="font-size: 0.85em; opacity: 0.8; margin-top: 8px;">${rec.affectedFiles.length} total | Showing ${renderedFiles.length} of ${rec.affectedFiles.length} ${rec.affectedFiles.length === 1 ? 'file' : 'files'}${rec.affectedFiles.length > MAX_FILES ? ` (${rec.affectedFiles.length - MAX_FILES} more files not shown)` : ''}</div>` +
+                                `<ul data-visible="10" data-files-list="true" data-rec-index="${recIdx}">` +
                                 renderedFiles.map((uri, i) => `
                                     <li data-file="${escapeHtmlAttribute(uri)}" class="filterable-item" style="${i >= 10 ? 'display: none;' : ''}">${renderLink(uri, 0, uri.split('/').pop() || uri)}</li>
                                 `).join('') +
                                 `</ul>` +
-                                (renderedFiles.length > 10 ? `<button type="button" class="load-more-btn" data-action="show-more">Show more (${renderedFiles.length - 10} hidden)</button>` : '') +
-                                (rec.affectedFiles.length > MAX_FILES ? `<div style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
+                                `<button type="button" class="load-more-btn" data-action="show-more" data-rec-index="${recIdx}" style="${rec.affectedFiles.length > 10 ? '' : 'display: none;'}">Show more (${Math.max(0, rec.affectedFiles.length - 10)} remaining)</button>` +
+                                (rec.affectedFiles.length > MAX_FILES ? `<div data-static-truncation="true" style="margin-top: 12px; font-size: 0.9em; opacity: 0.7; font-style: italic;">...and ${rec.affectedFiles.length - MAX_FILES} more files not shown</div>` : '');
                         })()}
                     </details>
                 </div>` : ''}
