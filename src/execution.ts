@@ -3,6 +3,7 @@ import * as cp from 'child_process';
 import * as crypto from 'crypto';
 import * as path from 'path';
 import * as fs from 'fs';
+import { StringDecoder } from 'string_decoder';
 import { ConfigurationService } from './configuration';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
@@ -929,6 +930,96 @@ export async function resolveBundledBehaveFormatter(
     }
 }
 
+/**
+ * Creates a per-execution incremental UTF-8 JSON-lines file reader that tracks
+ * exact byte offsets and preserves multi-byte UTF-8 decoder state across reads.
+ * Flushes the decoder before final parsing so split characters reconstruct
+ * identically and genuinely incomplete trailing sequences are treated as partial data.
+ */
+export function createIncrementalJsonLineChannelReader(options: {
+    readonly filePath: string;
+    readonly onEvent: (event: any) => void;
+    readonly onPartialTrailingLine?: (rawTrailing: string) => void;
+}): {
+    readonly drain: (isFinalDrain?: boolean) => Promise<void>;
+    readonly waitForPending: () => Promise<void>;
+    readonly getByteOffset: () => number;
+} {
+    let lastByteOffset = 0;
+    let lineBuffer = '';
+    const decoder = new StringDecoder('utf8');
+    let drainQueue: Promise<void> = Promise.resolve();
+
+    const processCompleteLines = () => {
+        const lines = lineBuffer.split(/\r?\n/);
+        lineBuffer = lines.pop() ?? '';
+        for (const rawLine of lines) {
+            const trimmed = rawLine.trim();
+            if (!trimmed) {
+                continue;
+            }
+            try {
+                options.onEvent(JSON.parse(trimmed));
+            } catch {
+                // Ignore malformed lines without breaking subsequent valid records
+            }
+        }
+    };
+
+    const drain = (isFinalDrain: boolean = false): Promise<void> => {
+        drainQueue = drainQueue.then(async () => {
+            try {
+                const stat = await fs.promises.lstat(options.filePath).catch(() => undefined);
+                if (stat && !stat.isSymbolicLink() && stat.isFile() && stat.size > lastByteOffset) {
+                    const bytesToRead = stat.size - lastByteOffset;
+                    const buf = Buffer.allocUnsafe(bytesToRead);
+                    const handle = await fs.promises.open(options.filePath, 'r');
+                    try {
+                        const { bytesRead } = await handle.read(buf, 0, bytesToRead, lastByteOffset);
+                        if (bytesRead > 0) {
+                            lastByteOffset += bytesRead;
+                            lineBuffer += decoder.write(buf.subarray(0, bytesRead));
+                        }
+                    } finally {
+                        await handle.close();
+                    }
+                    processCompleteLines();
+                }
+
+                if (isFinalDrain) {
+                    const tail = decoder.end();
+                    if (tail) {
+                        lineBuffer += tail;
+                    }
+                    processCompleteLines();
+                    const trailing = lineBuffer.trim();
+                    lineBuffer = '';
+                    if (trailing) {
+                        if (trailing.includes('\uFFFD')) {
+                            options.onPartialTrailingLine?.(trailing);
+                        } else {
+                            try {
+                                options.onEvent(JSON.parse(trailing));
+                            } catch {
+                                options.onPartialTrailingLine?.(trailing);
+                            }
+                        }
+                    }
+                }
+            } catch {
+                // Temp file may not exist yet or was cleaned up
+            }
+        }, () => undefined);
+        return drainQueue;
+    };
+
+    return {
+        drain,
+        waitForPending: () => drainQueue.catch(() => undefined),
+        getByteOffset: () => lastByteOffset
+    };
+}
+
 export async function debugBehave(
     uri: vscode.Uri,
     line: number | undefined,
@@ -1131,56 +1222,19 @@ export async function debugBehave(
             let startTimeout: ReturnType<typeof setTimeout> | undefined;
             let fallbackTimeout: ReturnType<typeof setTimeout> | undefined;
             let pollInterval: ReturnType<typeof setInterval> | undefined;
-            let lastByteOffset = 0;
-            let lineBuffer = '';
             let cancelDisposable: vscode.Disposable | undefined;
 
-            let inFlightDrain: Promise<void> | undefined;
+            const debugChannelReader =
+                eventsTempFile && onEvent
+                    ? createIncrementalJsonLineChannelReader({
+                          filePath: eventsTempFile.filePath,
+                          onEvent
+                      })
+                    : undefined;
 
-            const drainEvents = async (): Promise<void> => {
-                if (!eventsTempFile || !onEvent || cleanedUp) { return; }
-                if (inFlightDrain) {
-                    return inFlightDrain;
-                }
-                const targetPath = eventsTempFile.filePath;
-                const task = (async () => {
-                    try {
-                        const stat = await fs.promises.stat(targetPath);
-                        if (stat.size <= lastByteOffset) { return; }
-                        const bytesToRead = stat.size - lastByteOffset;
-                        const buf = Buffer.alloc(bytesToRead);
-                        const handle = await fs.promises.open(targetPath, 'r');
-                        try {
-                            const { bytesRead } = await handle.read(buf, 0, bytesToRead, lastByteOffset);
-                            lastByteOffset += bytesRead;
-                            lineBuffer += buf.toString('utf8', 0, bytesRead);
-                        } finally {
-                            await handle.close();
-                        }
-
-                        const lines = lineBuffer.split(/\r?\n/);
-                        lineBuffer = lines.pop() ?? '';
-                        for (const rawLine of lines) {
-                            const trimmed = rawLine.trim();
-                            if (!trimmed) { continue; }
-                            try {
-                                onEvent(JSON.parse(trimmed));
-                            } catch {
-                                // Ignore partial or malformed lines
-                            }
-                        }
-                    } catch {
-                        // Temp file may not exist yet or was cleaned up
-                    }
-                })();
-                inFlightDrain = task;
-                try {
-                    await task;
-                } finally {
-                    if (inFlightDrain === task) {
-                        inFlightDrain = undefined;
-                    }
-                }
+            const drainEvents = async (isFinalDrain: boolean = false): Promise<void> => {
+                if (!debugChannelReader || cleanedUp) { return; }
+                await debugChannelReader.drain(isFinalDrain);
             };
 
             let cleanupPromise: Promise<void> | undefined;
@@ -1192,9 +1246,9 @@ export async function debugBehave(
                 cleanupPromise = (async () => {
                     if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
                     if (flushEvents) {
-                        await drainEvents();
-                    } else if (inFlightDrain) {
-                        await inFlightDrain.catch(() => {});
+                        await drainEvents(true);
+                    } else if (debugChannelReader) {
+                        await debugChannelReader.waitForPending();
                     }
                     cleanedUp = true;
                     const tempToRemove = eventsTempFile;

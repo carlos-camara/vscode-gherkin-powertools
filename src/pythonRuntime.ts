@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { probeFilesystemCaseSensitivity } from './utils/uriCanonicalizer';
 import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
@@ -1116,6 +1117,8 @@ export async function runManagedPythonProcess(
     options.reservation?.bind(child);
 
     return await new Promise<ManagedPythonProcessResult>((resolve) => {
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
         let stdoutBuffer = '';
         let stderrBuffer = '';
         let settled = false;
@@ -1148,7 +1151,7 @@ export async function runManagedPythonProcess(
             if (settled) {
                 return;
             }
-            stdoutBuffer += typeof data === 'string' ? data : data.toString('utf8');
+            stdoutBuffer += typeof data === 'string' ? data : stdoutDecoder.write(data);
             let newlineIndex: number;
             while (!settled && (newlineIndex = stdoutBuffer.indexOf('\n')) !== -1) {
                 const outLine = stdoutBuffer.substring(0, newlineIndex + 1);
@@ -1166,7 +1169,7 @@ export async function runManagedPythonProcess(
             if (settled) {
                 return;
             }
-            stderrBuffer += typeof data === 'string' ? data : data.toString('utf8');
+            stderrBuffer += typeof data === 'string' ? data : stderrDecoder.write(data);
             let newlineIndex: number;
             while (!settled && (newlineIndex = stderrBuffer.indexOf('\n')) !== -1) {
                 const errLine = stderrBuffer.substring(0, newlineIndex + 1);
@@ -1210,6 +1213,14 @@ export async function runManagedPythonProcess(
                 return;
             }
             if (!options.token.isCancellationRequested) {
+                const stdoutTail = stdoutDecoder.end();
+                if (stdoutTail) {
+                    stdoutBuffer += stdoutTail;
+                }
+                const stderrTail = stderrDecoder.end();
+                if (stderrTail) {
+                    stderrBuffer += stderrTail;
+                }
                 if (stdoutBuffer.length > 0) {
                     emitStdoutLine(stdoutBuffer, true);
                     stdoutBuffer = '';
