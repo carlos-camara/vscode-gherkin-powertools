@@ -13,6 +13,7 @@ import {
 import { ProjectHealthMetrics, WorkspaceFrameworkHealthSummary, WorkspaceFrameworkUncertainty } from './healthMetricsTypes';
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { ResourceIdentity } from './utils/resourceIdentity';
+import { resolveWorkspaceRootForUri } from './utils/workspaceScope';
 import { getUriBaseName, NavigationProbeResult, probeNavigationTarget } from './utils/sourceNavigation';
 import { getWorkspaceTrustMessage, isWorkspaceTrusted, promptWorkspaceTrustWarning } from './utils/workspaceTrust';
 import { StepAnalyzer } from './stepAnalyzer';
@@ -368,6 +369,139 @@ export async function resolveBundledChartJsUri(
     return webview.asWebviewUri(chartUri).toString();
 }
 
+function filterDashboardAntiPatternsByOwner(
+    antiPatterns: AntiPattern[],
+    matchesOwner: (uriString: string) => boolean,
+    includeProjectWide: boolean
+): AntiPattern[] {
+    const filtered: AntiPattern[] = [];
+    for (const pattern of antiPatterns) {
+        if (pattern.affectedItems && pattern.affectedItems.length > 0) {
+            const ownedItems = pattern.affectedItems.filter(item => item.uri && matchesOwner(item.uri));
+            if (ownedItems.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedItems: ownedItems,
+                    affectedFiles: Array.from(new Set(ownedItems.map(i => i.uri)))
+                });
+            }
+        } else if (pattern.affectedFiles && pattern.affectedFiles.length > 0) {
+            const ownedFiles = pattern.affectedFiles.filter(uri => matchesOwner(uri));
+            if (ownedFiles.length > 0) {
+                filtered.push({
+                    ...pattern,
+                    affectedFiles: ownedFiles
+                });
+            }
+        } else if (includeProjectWide) {
+            filtered.push({ ...pattern });
+        }
+    }
+    return filtered;
+}
+
+function applySuppressionEngineToRecommendations(
+    recommendations: AntiPattern[],
+    suppressionEngine: SuppressionEngine
+): AntiPattern[] {
+    const active: AntiPattern[] = [];
+    for (const rec of recommendations) {
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const remainingItems = rec.affectedItems.filter(item =>
+                !suppressionEngine.isSuppressed(rec.id, item.uri, item.scopeType, item.scopeValue)
+            );
+            if (remainingItems.length > 0) {
+                active.push({
+                    ...rec,
+                    affectedItems: remainingItems,
+                    affectedFiles: Array.from(new Set(remainingItems.map(i => i.uri)))
+                });
+            }
+        } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            const remainingFiles = rec.affectedFiles.filter(uri =>
+                !suppressionEngine.isSuppressed(rec.id, uri)
+            );
+            if (remainingFiles.length > 0) {
+                active.push({
+                    ...rec,
+                    affectedFiles: remainingFiles
+                });
+            }
+        } else {
+            active.push({ ...rec });
+        }
+    }
+    return active;
+}
+
+function mergeCanonicalScopedRecommendations(scoped: AntiPattern[]): AntiPattern[] {
+    const mergedByKey = new Map<string, AntiPattern>();
+    for (const rec of scoped) {
+        const key = `${rec.id}::${rec.severity}`;
+        const existing = mergedByKey.get(key);
+        if (!existing) {
+            mergedByKey.set(key, {
+                ...rec,
+                affectedItems: rec.affectedItems ? [...rec.affectedItems] : undefined,
+                affectedFiles: rec.affectedFiles ? [...rec.affectedFiles] : []
+            });
+            continue;
+        }
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            const combined = [...(existing.affectedItems ?? []), ...rec.affectedItems];
+            const seen = new Set<string>();
+            const deduped: NonNullable<AntiPattern['affectedItems']> = [];
+            for (const item of combined) {
+                const itemKey = `${ResourceIdentity.getCanonicalUriString(item.uri)}::${item.line ?? 0}::${item.label}`;
+                if (!seen.has(itemKey)) {
+                    seen.add(itemKey);
+                    deduped.push(item);
+                }
+            }
+            existing.affectedItems = deduped;
+            existing.affectedFiles = Array.from(new Set(deduped.map(i => i.uri)));
+        } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            const seen = new Set<string>();
+            const dedupedFiles: string[] = [];
+            for (const fileUri of [...existing.affectedFiles, ...rec.affectedFiles]) {
+                const canon = ResourceIdentity.getCanonicalUriString(fileUri);
+                if (!seen.has(canon)) {
+                    seen.add(canon);
+                    dedupedFiles.push(fileUri);
+                }
+            }
+            existing.affectedFiles = dedupedFiles;
+        }
+    }
+
+    const result = Array.from(mergedByKey.values());
+    for (const rec of result) {
+        if (rec.affectedItems && rec.affectedItems.length > 0) {
+            rec.affectedItems.sort((a, b) => {
+                const ua = ResourceIdentity.getCanonicalUriString(a.uri);
+                const ub = ResourceIdentity.getCanonicalUriString(b.uri);
+                if (ua !== ub) return ua.localeCompare(ub);
+                const la = a.line ?? 0;
+                const lb = b.line ?? 0;
+                if (la !== lb) return la - lb;
+                return a.label.localeCompare(b.label);
+            });
+        }
+        if (rec.affectedFiles && rec.affectedFiles.length > 0) {
+            rec.affectedFiles.sort((a, b) =>
+                ResourceIdentity.getCanonicalUriString(a).localeCompare(ResourceIdentity.getCanonicalUriString(b))
+            );
+        }
+    }
+    return result;
+}
+
+export interface DashboardSuppressionLink {
+    readonly folderName: string;
+    readonly uri: string;
+    readonly count: number;
+}
+
 export async function showProjectHealthDashboard(
     context: vscode.ExtensionContext,
     graph: WorkspaceGraph,
@@ -406,51 +540,162 @@ export async function showProjectHealthDashboard(
     const requestId = ++currentDashboardRenderRequestId;
     const isPanelActive = () => !currentPanelDisposed && currentPanel === panel;
     const isCurrentRequest = () => isPanelActive() && requestId === currentDashboardRenderRequestId;
+    const initialFolders = [...(vscode.workspace.workspaceFolders ?? [])];
 
     panel.webview.html = getLoadingHtml();
 
     try {
-        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri } = await vscode.window.withProgress({
+        const { metrics, recommendations, snapshots, suppressedCount, suppressionsUri, suppressionsLinks } = await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: "Calculating Gherkin Health & Anti-patterns",
             cancellable: false
         }, async () => {
             await graph.initialize();
             const metrics = await calculateHealthMetrics(graph, symbolCache, { pytestBddEditor });
-            const workspaceFolders = vscode.workspace.workspaceFolders;
-            const workspaceUri = workspaceFolders && workspaceFolders.length > 0 ? workspaceFolders[0].uri : undefined;
+            const liveFolders = [...(vscode.workspace.workspaceFolders ?? [])];
+            const removedRoots = initialFolders.filter(
+                initial => !liveFolders.some(live => ResourceIdentity.areEqual(live.uri, initial.uri))
+            );
+            const isUnderRemovedRoot = (uriStr: string): boolean => {
+                if (removedRoots.length === 0) return false;
+                try {
+                    const parsed = vscode.Uri.parse(uriStr);
+                    return removedRoots.some(r => ResourceIdentity.isUriUnderRoot(parsed, r.uri));
+                } catch {
+                    return false;
+                }
+            };
+
+            const sortedFolders = [...liveFolders].sort((a, b) =>
+                ResourceIdentity.getCanonicalUriString(a.uri).localeCompare(ResourceIdentity.getCanonicalUriString(b.uri))
+            );
 
             const engine = new AntiPatternEngine();
-            const ruleConfig = resolveDashboardRules(configService, workspaceUri);
-            const recommendations = engine.generateAntiPatterns(graph, metrics, { rules: ruleConfig });
+            let activeRecommendations: AntiPattern[] = [];
+            let suppressedCount = 0;
+            const suppressionsLinks: DashboardSuppressionLink[] = [];
 
-            const suppressionEngine = new SuppressionEngine(workspaceUri, { deferLoad: true });
-            await suppressionEngine.loadAsync();
-            const suppressedCount = suppressionEngine.getSuppressedCount();
-
-            // Filter out suppressed recommendations from the dashboard view
-            const activeRecommendations = recommendations.filter(rec => {
-                if (rec.affectedItems && rec.affectedItems.length > 0) {
-                    rec.affectedItems = rec.affectedItems.filter(item =>
-                        !suppressionEngine.isSuppressed(rec.id, item.uri, item.scopeType, item.scopeValue)
-                    );
-                    return rec.affectedItems.length > 0;
-                } else if (rec.affectedFiles && rec.affectedFiles.length > 0) {
-                    rec.affectedFiles = rec.affectedFiles.filter(uri =>
-                        !suppressionEngine.isSuppressed(rec.id, uri)
-                    );
-                    return rec.affectedFiles.length > 0;
+            if (sortedFolders.length <= 1) {
+                const scopeFolder = sortedFolders[0];
+                const scopeUri = scopeFolder?.uri;
+                const ruleConfig = resolveDashboardRules(configService, scopeUri);
+                const profile = vscode.workspace.getConfiguration('gherkinPowerTools', scopeUri).get<string>('profile', 'default');
+                let generated = engine.generateAntiPatterns(graph, metrics, { profile: profile as any, rules: ruleConfig });
+                if (removedRoots.length > 0) {
+                    generated = filterDashboardAntiPatternsByOwner(generated, uriStr => !isUnderRemovedRoot(uriStr), true);
                 }
-                return true;
-            });
 
+                const suppressionEngine = new SuppressionEngine(scopeUri, { deferLoad: true });
+                await suppressionEngine.loadAsync();
+                suppressedCount = suppressionEngine.getSuppressedCount();
+                if (scopeFolder && suppressedCount > 0) {
+                    suppressionsLinks.push({
+                        folderName: scopeFolder.name,
+                        uri: vscode.Uri.joinPath(scopeFolder.uri, '.gherkin-pt-suppressions.json').toString(),
+                        count: suppressedCount
+                    });
+                }
+
+                activeRecommendations = applySuppressionEngineToRecommendations(generated, suppressionEngine);
+            } else {
+                // Multi-root workspace: evaluate each folder with its own effective rules, profile,
+                // and suppression store (supporting both local and remote URIs), then merge canonically
+                // so folder ordering [A, B] vs [B, A] never changes findings, suppressions, or counts.
+                const scopedPatterns: AntiPattern[] = [];
+                let includedProjectWide = false;
+
+                const preloadedEngines = new Map<string, SuppressionEngine>();
+                await Promise.all(
+                    sortedFolders.map(async folder => {
+                        const key = ResourceIdentity.getCanonicalUriString(folder.uri);
+                        const suppEngine = new SuppressionEngine(folder.uri, { deferLoad: true });
+                        await suppEngine.loadAsync();
+                        preloadedEngines.set(key, suppEngine);
+                    })
+                );
+
+                for (const folder of sortedFolders) {
+                    const folderKey = ResourceIdentity.getCanonicalUriString(folder.uri);
+                    const folderSuppEngine = preloadedEngines.get(folderKey) ?? new SuppressionEngine(folder.uri, { deferLoad: true });
+                    const folderSuppressed = folderSuppEngine.getSuppressedCount();
+                    suppressedCount += folderSuppressed;
+                    if (folderSuppressed > 0) {
+                        suppressionsLinks.push({
+                            folderName: folder.name,
+                            uri: vscode.Uri.joinPath(folder.uri, '.gherkin-pt-suppressions.json').toString(),
+                            count: folderSuppressed
+                        });
+                    }
+
+                    const folderAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns', folder.uri);
+                    if (!folderAntiPatternsCfg.get<boolean>('enabled', true)) {
+                        continue;
+                    }
+                    const folderRules = resolveDashboardRules(configService, folder.uri);
+                    const folderProfile = vscode.workspace.getConfiguration('gherkinPowerTools', folder.uri).get<string>('profile', 'default');
+                    const generated = engine.generateAntiPatterns(graph, metrics, {
+                        profile: folderProfile as any,
+                        rules: folderRules
+                    });
+                    const owned = filterDashboardAntiPatternsByOwner(
+                        generated,
+                        uriStr => {
+                            if (isUnderRemovedRoot(uriStr)) return false;
+                            try {
+                                const owner = resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr), liveFolders);
+                                return owner !== undefined && ResourceIdentity.areEqual(owner, folder.uri);
+                            } catch {
+                                return false;
+                            }
+                        },
+                        !includedProjectWide
+                    );
+                    if (!includedProjectWide && owned.some(p => (!p.affectedItems || p.affectedItems.length === 0) && (!p.affectedFiles || p.affectedFiles.length === 0))) {
+                        includedProjectWide = true;
+                    }
+                    scopedPatterns.push(...applySuppressionEngineToRecommendations(owned, folderSuppEngine));
+                }
+
+                // Preserve standalone/unowned documents outside any workspace folder (excluding removed roots)
+                const globalAntiPatternsCfg = vscode.workspace.getConfiguration('gherkinPowerTools.antiPatterns');
+                if (globalAntiPatternsCfg.get<boolean>('enabled', true)) {
+                    const globalRules = resolveDashboardRules(configService, undefined);
+                    const globalProfile = vscode.workspace.getConfiguration('gherkinPowerTools').get<string>('profile', 'default');
+                    const generated = engine.generateAntiPatterns(graph, metrics, {
+                        profile: globalProfile as any,
+                        rules: globalRules
+                    });
+                    const unowned = filterDashboardAntiPatternsByOwner(
+                        generated,
+                        uriStr => {
+                            if (isUnderRemovedRoot(uriStr)) return false;
+                            try {
+                                return resolveWorkspaceRootForUri(vscode.Uri.parse(uriStr), liveFolders) === undefined;
+                            } catch {
+                                return false;
+                            }
+                        },
+                        !includedProjectWide
+                    );
+                    scopedPatterns.push(...unowned);
+                }
+
+                activeRecommendations = mergeCanonicalScopedRecommendations(scopedPatterns);
+            }
+
+            const finalLiveFolders = [...(vscode.workspace.workspaceFolders ?? [])];
             const history = new MetricsHistory(context);
-            const snapshots = await history.addSnapshotAsync(metrics, workspaceUri);
-            const suppressionsUri = workspaceUri
-                ? vscode.Uri.joinPath(workspaceUri, '.gherkin-pt-suppressions.json').toString()
-                : undefined;
+            const snapshots = await history.addAggregateSnapshotAsync(
+                metrics,
+                finalLiveFolders.map(f => f.uri)
+            );
+            const suppressionsUri = suppressionsLinks.length === 1
+                ? suppressionsLinks[0].uri
+                : (finalLiveFolders.length === 1
+                    ? vscode.Uri.joinPath(finalLiveFolders[0].uri, '.gherkin-pt-suppressions.json').toString()
+                    : undefined);
 
-            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri };
+            return { metrics, recommendations: activeRecommendations, snapshots, suppressedCount, suppressionsUri, suppressionsLinks };
         });
 
         if (!isCurrentRequest()) {
@@ -466,6 +711,7 @@ export async function showProjectHealthDashboard(
             chartJsSrc,
             cspSource,
             suppressionsUri,
+            suppressionsLinks,
             workspaceSignature,
             initialViewState
         });
@@ -850,6 +1096,7 @@ export interface DashboardRenderOptions {
     nonce?: string;
     workspaceSignature?: string;
     suppressionsUri?: string;
+    suppressionsLinks?: readonly DashboardSuppressionLink[];
     initialViewState?: PersistedHealthDashboardViewState;
 }
 
@@ -2907,9 +3154,16 @@ export function getDashboardHtml(
                 ? `<span class="badge badge-suppressed" tabindex="0" role="status" style="cursor: help;" title="${escapeHtmlAttribute(`Static analysis is partial (${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s))`)}" aria-label="${escapeHtmlAttribute(`Partial static analysis: ${metrics.frameworkSummary.uncertainties.length} uncertainty notice(s), ${metrics.frameworkSummary.uncertainStepCount} uncertain step(s)`)}">Partial Static Analysis (${sanitizeNonNegativeInt(metrics.frameworkSummary.uncertainties.length)})</span>`
                 : ''}
             ${suppressedCount > 0
-                ? (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
-                    ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
-                    : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`)
+                ? (options?.suppressionsLinks && options.suppressionsLinks.length > 1
+                    ? options.suppressionsLinks
+                        .filter(link => link.count > 0)
+                        .map(link => isAllowedOpenFileUri(link.uri)
+                            ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(link.uri)}" data-line="0" title="${escapeHtmlAttribute(`Open ${link.folderName}/.gherkin-pt-suppressions.json`)}">🛡️ ${escapeHtml(link.folderName)}: ${sanitizeNonNegativeInt(link.count, 0)} Suppressed</button>`
+                            : `<span class="badge badge-suppressed" style="cursor: help;" title="${escapeHtmlAttribute(`See ${link.folderName}/.gherkin-pt-suppressions.json for details`)}">🛡️ ${escapeHtml(link.folderName)}: ${sanitizeNonNegativeInt(link.count, 0)} Suppressed</span>`)
+                        .join('')
+                    : (options?.suppressionsUri && isAllowedOpenFileUri(options.suppressionsUri)
+                        ? `<button type="button" class="badge badge-suppressed" data-action="open-file" data-uri="${escapeHtmlAttribute(options.suppressionsUri)}" data-line="0" title="Open .gherkin-pt-suppressions.json">🛡️ ${suppressedCount} Suppressed</button>`
+                        : `<span class="badge badge-suppressed" style="cursor: help;" title="See .gherkin-pt-suppressions.json for details">🛡️ ${suppressedCount} Suppressed</span>`))
                 : ''}
             <button type="button" data-action="refresh" class="refresh-btn" title="Refresh Dashboard" aria-label="Refresh Dashboard">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

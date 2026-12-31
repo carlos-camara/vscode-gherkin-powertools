@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -132,6 +133,28 @@ export class MetricsHistory {
         return `${MetricsHistory.STATE_KEY}:${ResourceIdentity.getCanonicalUriString(rootUri)}`;
     }
 
+    /**
+     * Computes a deterministic, folder-order-independent storage key for multi-root
+     * aggregate snapshots so aggregate metrics never overwrite an individual root's
+     * branch history. Falls back to the standard single-root key when 0 or 1 root is given.
+     */
+    public getAggregateStorageKey(folderUris: readonly vscode.Uri[]): string {
+        const canonicalSet = new Set<string>();
+        for (const uri of folderUris) {
+            const rootUri = resolveWorkspaceRootForUri(uri) ?? uri;
+            canonicalSet.add(ResourceIdentity.getCanonicalUriString(rootUri));
+        }
+        const sorted = Array.from(canonicalSet).sort();
+        if (sorted.length === 0) {
+            return MetricsHistory.STATE_KEY;
+        }
+        if (sorted.length === 1) {
+            return `${MetricsHistory.STATE_KEY}:${sorted[0]}`;
+        }
+        const digest = crypto.createHash('sha256').update(sorted.join('\n')).digest('hex').slice(0, 16);
+        return `${MetricsHistory.STATE_KEY}:aggregate:${digest}`;
+    }
+
     private getCurrentBranch(folderUri?: vscode.Uri): string {
         if (folderUri) {
             const rootUri = resolveWorkspaceRootForUri(folderUri) ?? folderUri;
@@ -171,8 +194,8 @@ export class MetricsHistory {
         return vscode.workspace.name || 'default';
     }
 
-    public getHistoryStorage(folderUri?: vscode.Uri): HistorySchemaV1 {
-        const storageKey = this.getStorageKey(folderUri);
+    public getHistoryStorage(folderUri?: vscode.Uri, storageKeyOverride?: string): HistorySchemaV1 {
+        const storageKey = storageKeyOverride ?? this.getStorageKey(folderUri);
         try {
             const raw = this.context.workspaceState.get<any>(storageKey);
             if (!raw) {
@@ -248,11 +271,12 @@ export class MetricsHistory {
     private applySnapshotForBranch(
         metrics: ProjectHealthMetrics,
         branch: string,
-        folderUri?: vscode.Uri
+        folderUri?: vscode.Uri,
+        storageKeyOverride?: string
     ): VersionedSnapshot[] {
         const config = vscode.workspace.getConfiguration('gherkinPowerTools', folderUri);
-        const storageKey = this.getStorageKey(folderUri);
-        const history = this.getHistoryStorage(folderUri);
+        const storageKey = storageKeyOverride ?? this.getStorageKey(folderUri);
+        const history = this.getHistoryStorage(folderUri, storageKey);
 
         if (!history.branches[branch]) {
             history.branches[branch] = [];
@@ -329,6 +353,53 @@ export class MetricsHistory {
 
         const branch = await this.getCurrentBranchAsync(folderUri);
         return this.applySnapshotForBranch(metrics, branch, folderUri);
+    }
+
+    /**
+     * Records a snapshot for an explicit workspace folder set. For 0 or 1 root, delegates
+     * to `addSnapshotAsync` so single-root history stays unchanged. For 2+ roots, writes
+     * to a dedicated order-independent aggregate key keyed by sorted canonical root branches
+     * so aggregate metrics never pollute any individual root's branch history.
+     */
+    public async addAggregateSnapshotAsync(
+        metrics: ProjectHealthMetrics,
+        folderUris: readonly vscode.Uri[]
+    ): Promise<VersionedSnapshot[]> {
+        const byCanonical = new Map<string, vscode.Uri>();
+        for (const uri of folderUris) {
+            const rootUri = resolveWorkspaceRootForUri(uri) ?? uri;
+            const canon = ResourceIdentity.getCanonicalUriString(rootUri);
+            if (!byCanonical.has(canon)) {
+                byCanonical.set(canon, rootUri);
+            }
+        }
+        const sortedEntries = Array.from(byCanonical.entries()).sort(([a], [b]) => a.localeCompare(b));
+        if (sortedEntries.length === 0) {
+            return this.addSnapshotAsync(metrics, undefined);
+        }
+        if (sortedEntries.length === 1) {
+            return this.addSnapshotAsync(metrics, sortedEntries[0][1]);
+        }
+
+        const storageKey = this.getAggregateStorageKey(sortedEntries.map(([, u]) => u));
+        const config = vscode.workspace.getConfiguration('gherkinPowerTools');
+        const enabled = config.get<boolean>('analytics.historicalTrends.enabled', true);
+
+        const branchParts = await Promise.all(
+            sortedEntries.map(async ([, rootUri]) => {
+                const name = this.getWorkspaceName(rootUri);
+                const branch = await this.getCurrentBranchAsync(rootUri);
+                return `${name}@${branch}`;
+            })
+        );
+        const compositeBranch = branchParts.join('+');
+
+        if (!enabled) {
+            const history = this.getHistoryStorage(undefined, storageKey);
+            return history.branches[compositeBranch] || [];
+        }
+
+        return this.applySnapshotForBranch(metrics, compositeBranch, undefined, storageKey);
     }
 
     private saveStorage(history: HistorySchemaV1, maxStorageBytes: number, storageKey: string = MetricsHistory.STATE_KEY) {
