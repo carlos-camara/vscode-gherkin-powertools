@@ -190,11 +190,35 @@ export interface PytestBddImpactAnalysisResult {
     readonly staticCompleteness: PytestBddStaticCompleteness;
 }
 
+export interface PytestBddStepRowInput {
+    readonly columns?: readonly string[];
+    readonly values: readonly string[];
+    readonly line?: number;
+}
+
+export interface PytestBddExpandedStepCandidate {
+    readonly text: string;
+    readonly rowLines: readonly number[];
+    readonly hasMissingPlaceholder: boolean;
+}
+
+export interface PytestBddStepExpansionResult {
+    readonly candidates: readonly PytestBddExpandedStepCandidate[];
+    readonly isParameterized: boolean;
+    readonly wasBounded: boolean;
+    readonly totalRowCount: number;
+    readonly evaluatedRowCount: number;
+}
+
 function expandStepPlaceholdersDetailed(
     text: string,
     columns: readonly string[],
     values: readonly string[]
-): { readonly rendered: string; readonly hasMissingPlaceholder: boolean } {
+): {
+    readonly rendered: string;
+    readonly hasMissingPlaceholder: boolean;
+    readonly anySubstituted: boolean;
+} {
     const colMap = new Map<string, string>();
     for (let i = 0; i < columns.length && i < values.length; i++) {
         const col = columns[i];
@@ -203,14 +227,100 @@ function expandStepPlaceholdersDetailed(
         }
     }
     let hasMissingPlaceholder = false;
-    const rendered = text.replace(/<([^<>]+)>/g, (full, name: string) => {
+    let anySubstituted = false;
+    const rendered = text.replace(/<([^<>\r\n]+)>/g, (full, name: string) => {
         if (colMap.has(name)) {
+            anySubstituted = true;
             return colMap.get(name)!;
         }
-        hasMissingPlaceholder = true;
+        const looksLikeMarkupOrUri =
+            name.startsWith('/') ||
+            name.endsWith('/') ||
+            name.includes('://') ||
+            name.includes('=') ||
+            name.includes(',') ||
+            name.includes(';') ||
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(name);
+        if (!looksLikeMarkupOrUri) {
+            hasMissingPlaceholder = true;
+        }
         return full;
     });
-    return { rendered, hasMissingPlaceholder };
+    return { rendered, hasMissingPlaceholder, anySubstituted };
+}
+
+/**
+ * Expands Gherkin `<placeholder>` tokens for a single step within a consuming scenario
+ * using `pytest-bdd` 8.x/9.x semantics:
+ * - For both Background steps (`Feature` and `Rule`) and Scenario Outline steps, rows of
+ *   the consuming Scenario Outline substitute matching `<column>` placeholders.
+ * - For Background steps, placeholders whose names do not appear in the consuming row's
+ *   Examples header (such as `<not_expanded>`) remain literal rather than becoming
+ *   missing-placeholder errors.
+ * - Normal (non-Outline) scenarios evaluate inherited Background steps literally.
+ * - Work is bounded by `maxRows` (default 100) and records `wasBounded` explicitly.
+ */
+export function expandPytestBddStepForScenario(options: {
+    readonly stepText: string;
+    readonly isBackground: boolean;
+    readonly isOutline: boolean;
+    readonly defaultColumns?: readonly string[];
+    readonly rows: readonly PytestBddStepRowInput[];
+    readonly maxRows?: number;
+}): PytestBddStepExpansionResult {
+    const { stepText, isBackground, isOutline, rows } = options;
+    const defaultColumns = options.defaultColumns ?? [];
+    const totalRowCount = rows.length;
+
+    if (!isOutline || totalRowCount === 0 || !stepText.includes('<')) {
+        return {
+            candidates: [{ text: stepText, rowLines: [], hasMissingPlaceholder: false }],
+            isParameterized: false,
+            wasBounded: false,
+            totalRowCount,
+            evaluatedRowCount: 0
+        };
+    }
+
+    const limit = options.maxRows ?? MAX_OUTLINE_ROWS_EVALUATED;
+    const wasBounded = totalRowCount > limit;
+    const rowsToEval = wasBounded ? rows.slice(0, limit) : rows;
+    const byKey = new Map<
+        string,
+        { text: string; rowLines: number[]; hasMissingPlaceholder: boolean }
+    >();
+    let anySubstituted = false;
+
+    for (const row of rowsToEval) {
+        const cols = row.columns && row.columns.length > 0 ? row.columns : defaultColumns;
+        const expanded = expandStepPlaceholdersDetailed(stepText, cols, row.values);
+        if (expanded.anySubstituted) {
+            anySubstituted = true;
+        }
+        // In pytest-bdd, Background steps keep unreferenced `<placeholder>` tokens literally
+        const effectiveMissing = isBackground ? false : expanded.hasMissingPlaceholder;
+        const key = `${effectiveMissing ? 'M:' : 'R:'}${expanded.rendered}`;
+        let entry = byKey.get(key);
+        if (!entry) {
+            entry = {
+                text: expanded.rendered,
+                rowLines: [],
+                hasMissingPlaceholder: effectiveMissing
+            };
+            byKey.set(key, entry);
+        }
+        if (row.line !== undefined) {
+            entry.rowLines.push(row.line);
+        }
+    }
+
+    return {
+        candidates: Array.from(byKey.values()),
+        isParameterized: isBackground ? anySubstituted : true,
+        wasBounded,
+        totalRowCount,
+        evaluatedRowCount: rowsToEval.length
+    };
 }
 
 function makeStepKey(def: PytestBddScopedStepDefinition): string {
@@ -527,32 +637,31 @@ export function analyzePytestBddProjectHealth(
 
             for (const st of sc.steps) {
                 const stKey = `${st.uri}:${st.line}`;
+                const expansion = expandPytestBddStepForScenario({
+                    stepText: st.text,
+                    isBackground: st.isBackground,
+                    isOutline: sc.isOutline,
+                    defaultColumns: sc.exampleColumns,
+                    rows: sc.exampleRows,
+                    maxRows: MAX_OUTLINE_ROWS_EVALUATED
+                });
+                if (expansion.wasBounded) {
+                    addUncertainty({
+                        kind: 'bounded_outline_expansion',
+                        uri: st.uri,
+                        line: st.line,
+                        message: `Scenario Outline step expansion bounded to ${expansion.evaluatedRowCount}/${expansion.totalRowCount} rows.`
+                    });
+                }
+
                 const uniqueCandidateTexts = new Set<string>();
                 let hasMissingPlaceholderRow = false;
-                if (!st.isBackground && sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<')) {
-                    const rowsToEval = sc.exampleRows.slice(0, MAX_OUTLINE_ROWS_EVALUATED);
-                    if (sc.exampleRows.length > MAX_OUTLINE_ROWS_EVALUATED) {
-                        addUncertainty({
-                            kind: 'bounded_outline_expansion',
-                            uri: st.uri,
-                            line: st.line,
-                            message: `Scenario Outline step expansion bounded to ${MAX_OUTLINE_ROWS_EVALUATED}/${sc.exampleRows.length} rows.`
-                        });
+                for (const cand of expansion.candidates) {
+                    if (cand.hasMissingPlaceholder) {
+                        hasMissingPlaceholderRow = true;
+                    } else {
+                        uniqueCandidateTexts.add(cand.text);
                     }
-                    for (const row of rowsToEval) {
-                        const expanded = expandStepPlaceholdersDetailed(
-                            st.text,
-                            row.columns && row.columns.length > 0 ? row.columns : sc.exampleColumns,
-                            row.values
-                        );
-                        if (expanded.hasMissingPlaceholder) {
-                            hasMissingPlaceholderRow = true;
-                        } else {
-                            uniqueCandidateTexts.add(expanded.rendered);
-                        }
-                    }
-                } else {
-                    uniqueCandidateTexts.add(st.text);
                 }
 
                 let anyMatched = false;
@@ -616,16 +725,22 @@ export function analyzePytestBddProjectHealth(
                     }
                 } else if (anyMatched) {
                     matchedStepCount++;
-                    undefinedStepsByKey.delete(stKey);
                 }
             }
         }
     }
 
     const unusedStepDefs: PytestBddScopedStepDefinition[] = [];
-    // Only report unused step definitions when static binding graph has no dynamic bindings
-    // or unbound features that could legitimately consume them at runtime.
-    if (bindingGraph.dynamicBindings.length === 0 && unboundFeatureUris.length === 0) {
+    // Only report unused step definitions when static analysis has no dynamic bindings,
+    // unbound features, or bounded outline expansions that could consume definitions at runtime.
+    const hasBoundedOutlineExpansion = Array.from(uncertaintiesMap.values()).some(
+        u => u.kind === 'bounded_outline_expansion'
+    );
+    if (
+        bindingGraph.dynamicBindings.length === 0 &&
+        unboundFeatureUris.length === 0 &&
+        !hasBoundedOutlineExpansion
+    ) {
         for (const [key, def] of allStaticDefs.entries()) {
             if (!matchedDefKeys.has(key)) {
                 unusedStepDefs.push(def);
@@ -1080,42 +1195,29 @@ export function analyzePytestBddFileImpact(
         // (d) Any step in the scenario resolves to an impacted step definition
         if (impactedStepDefKeys.size > 0 || fixtureImpactedStepDefKeys.size > 0) {
             for (const st of sc.steps) {
-                const isParameterizedOutlineStep =
-                    !st.isBackground && sc.isOutline && sc.exampleRows.length > 0 && st.text.includes('<');
-                const renderedToRowLines = new Map<string, Set<number>>();
-                if (isParameterizedOutlineStep) {
-                    const rowsToEval = sc.exampleRows.slice(0, MAX_OUTLINE_ROWS_EVALUATED);
-                    if (sc.exampleRows.length > MAX_OUTLINE_ROWS_EVALUATED) {
-                        addUncertainty({
-                            kind: 'bounded_outline_expansion',
-                            uri: st.uri,
-                            line: st.line,
-                            message: `Scenario Outline impact expansion bounded to ${MAX_OUTLINE_ROWS_EVALUATED}/${sc.exampleRows.length} rows.`
-                        });
-                    }
-                    for (const row of rowsToEval) {
-                        const expanded = expandStepPlaceholdersDetailed(
-                            st.text,
-                            row.columns && row.columns.length > 0 ? row.columns : sc.exampleColumns,
-                            row.values
-                        );
-                        if (expanded.hasMissingPlaceholder) {
-                            continue;
-                        }
-                        let rowLines = renderedToRowLines.get(expanded.rendered);
-                        if (!rowLines) {
-                            rowLines = new Set<number>();
-                            renderedToRowLines.set(expanded.rendered, rowLines);
-                        }
-                        rowLines.add(row.line);
-                    }
-                } else {
-                    renderedToRowLines.set(st.text, new Set<number>());
+                const expansion = expandPytestBddStepForScenario({
+                    stepText: st.text,
+                    isBackground: st.isBackground,
+                    isOutline: sc.isOutline,
+                    defaultColumns: sc.exampleColumns,
+                    rows: sc.exampleRows,
+                    maxRows: MAX_OUTLINE_ROWS_EVALUATED
+                });
+                if (expansion.wasBounded) {
+                    addUncertainty({
+                        kind: 'bounded_outline_expansion',
+                        uri: st.uri,
+                        line: st.line,
+                        message: `Scenario Outline impact expansion bounded to ${expansion.evaluatedRowCount}/${expansion.totalRowCount} rows.`
+                    });
                 }
 
-                for (const [rendered, rowLines] of renderedToRowLines.entries()) {
-                    const res = resolveStepInScope(scope, st.effectiveKeyword, rendered);
-                    const rowFilter = isParameterizedOutlineStep ? rowLines : undefined;
+                for (const cand of expansion.candidates) {
+                    if (cand.hasMissingPlaceholder) {
+                        continue;
+                    }
+                    const res = resolveStepInScope(scope, st.effectiveKeyword, cand.text);
+                    const rowFilter = expansion.isParameterized ? new Set<number>(cand.rowLines) : undefined;
                     if (res.status === 'resolved' && res.winner) {
                         const defKey = makeStepKey(res.winner.definition);
                         const directHit = impactedStepDefKeys.has(defKey);

@@ -639,4 +639,349 @@ def step_unsafe_big():
         assert.strictEqual(health.uncertainSteps[0].step.text, 'Complex token');
         assert.strictEqual(health.staticCompleteness, 'partial');
     });
+
+    test('resolves Feature and Rule Background outline placeholders across CLI SARIF, pytest parity, sibling Rules, shared plain Scenarios, and bounded expansion', async () => {
+        // 1. Live pytest vs CLI SARIF parity on exact Feature Background + Rule Background + Outline case
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pytest-bg-sarif-'));
+        tempDirs.push(tempRoot);
+
+        fs.writeFileSync(
+            path.join(tempRoot, 'pytest.ini'),
+            '[pytest]\nbdd_features_base_dir = .\n',
+            'utf8'
+        );
+        fs.writeFileSync(
+            path.join(tempRoot, 'a.feature'),
+            [
+                'Feature: Background Outline Parity',
+                '  Background:',
+                '    Given item <a>',
+                '',
+                '  Rule: First rule',
+                '    Background:',
+                '      Given item <b>',
+                '',
+                '    Scenario Outline: Combined items',
+                '      Given item <a> / <b>',
+                '',
+                '      Examples:',
+                '        | a | b |',
+                '        | X | Y |'
+            ].join('\n') + '\n',
+            'utf8'
+        );
+        const fullPySource = [
+            'from pytest_bdd import scenarios, given',
+            '',
+            'scenarios("a.feature")',
+            '',
+            '@given("item X")',
+            'def step_item_x():',
+            '    pass',
+            '',
+            '@given("item Y")',
+            'def step_item_y():',
+            '    pass',
+            '',
+            '@given("item X / Y")',
+            'def step_item_xy():',
+            '    pass'
+        ].join('\n') + '\n';
+        fs.writeFileSync(path.join(tempRoot, 'test_a.py'), fullPySource, 'utf8');
+
+        // Run live python -m pytest -q when pytest-bdd is installed
+        const pythonCandidates = [
+            process.env.GHERKIN_PT_PYTEST_BDD_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        const pythonBin = pythonCandidates.find(cand => {
+            const probe = cp.spawnSync(cand, ['-c', 'import pytest_bdd'], {
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            return probe.status === 0;
+        });
+
+        if (pythonBin) {
+            const pyRun = cp.spawnSync(pythonBin, ['-m', 'pytest', '-q'], {
+                cwd: tempRoot,
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                timeout: 30_000,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            assert.strictEqual(
+                pyRun.status,
+                0,
+                `Expected real pytest-bdd run to pass on Feature/Rule Background outline interpolation.\nSTDOUT:\n${pyRun.stdout}\nSTDERR:\n${pyRun.stderr}`
+            );
+        }
+
+        // Run CLI analyze --format sarif --fail-on error from temp folder
+        const sarifPass = runCli(['analyze', '--format', 'sarif', '--fail-on', 'error'], tempRoot);
+        assert.strictEqual(
+            sarifPass.status,
+            0,
+            `Expected CLI SARIF exit 0 for valid Background outline project.\nSTDOUT:\n${sarifPass.stdout}\nSTDERR:\n${sarifPass.stderr}`
+        );
+        const sarifDocPass = JSON.parse(sarifPass.stdout);
+        assert.strictEqual(validateSarif210Document(sarifDocPass).valid, true);
+        const passResults: Array<{ ruleId?: string }> = sarifDocPass.runs?.[0]?.results ?? [];
+        assert.strictEqual(
+            passResults.filter(r => r.ruleId === 'undefined-steps').length,
+            0,
+            `Expected 0 undefined-steps in valid SARIF, got: ${JSON.stringify(passResults)}`
+        );
+        assert.strictEqual(
+            passResults.filter(r => r.ruleId === 'unused-steps').length,
+            0,
+            `Expected 0 unused-steps in valid SARIF, got: ${JSON.stringify(passResults)}`
+        );
+
+        // Removing ONLY `@given("item Y")` must detect the unresolved Rule Background usage
+        const missingYPySource = [
+            'from pytest_bdd import scenarios, given',
+            '',
+            'scenarios("a.feature")',
+            '',
+            '@given("item X")',
+            'def step_item_x():',
+            '    pass',
+            '',
+            '@given("item X / Y")',
+            'def step_item_xy():',
+            '    pass'
+        ].join('\n') + '\n';
+        fs.writeFileSync(path.join(tempRoot, 'test_a.py'), missingYPySource, 'utf8');
+
+        const sarifMissingY = runCli(['analyze', '--format', 'sarif', '--fail-on', 'error'], tempRoot);
+        assert.strictEqual(
+            sarifMissingY.status,
+            1,
+            `Expected CLI SARIF exit 1 after removing item Y.\nSTDOUT:\n${sarifMissingY.stdout}`
+        );
+        const sarifDocMissingY = JSON.parse(sarifMissingY.stdout);
+        const missingYResults: Array<{
+            ruleId?: string;
+            locations?: Array<{ physicalLocation?: { region?: { startLine?: number } } }>;
+        }> = sarifDocMissingY.runs?.[0]?.results ?? [];
+        assert.ok(
+            missingYResults.some(
+                r =>
+                    r.ruleId === 'undefined-steps' &&
+                    r.locations?.[0]?.physicalLocation?.region?.startLine === 7
+            ),
+            `Expected undefined-steps finding for Rule Background line 7 ('item <b>'), got: ${JSON.stringify(missingYResults)}`
+        );
+
+        // 2. Sibling Rules with different tables + shared normal Scenario + literal <not_expanded> + Impact Analysis
+        const siblingFeatureUri = 'file:///ws/features/sibling_bg.feature';
+        const siblingPyUri = 'file:///ws/tests/test_sibling_bg.py';
+        const siblingFeatureSource = [
+            'Feature: Sibling Rules and Shared Background',
+            '  Background:',
+            '    Given shared <a>',
+            '    And literal <not_expanded> step',
+            '',
+            '  Scenario: Plain scenario sharing Background',
+            '    Then plain outcome',
+            '',
+            '  Rule: Rule Alpha',
+            '    Background:',
+            '      Given alpha <b>',
+            '',
+            '    Scenario Outline: Outline Alpha',
+            '      Then alpha result <a>-<b>',
+            '',
+            '      Examples:',
+            '        | a | b |',
+            '        | X | Y |',
+            '',
+            '  Rule: Rule Beta',
+            '    Background:',
+            '      Given beta <c>',
+            '',
+            '    Scenario Outline: Outline Beta',
+            '      Then beta result <a>-<c>',
+            '',
+            '      Examples:',
+            '        | a | c |',
+            '        | P | Q |'
+        ].join('\n');
+        const siblingPySource = [
+            'from pytest_bdd import scenarios, given, then',
+            'scenarios("../features/sibling_bg.feature")',
+            '@given("shared <a>")',
+            'def g_shared_literal(): pass',
+            '@given("literal <not_expanded> step")',
+            'def g_not_expanded(): pass',
+            '@then("plain outcome")',
+            'def t_plain(): pass',
+            '@given("shared X")',
+            'def g_shared_x(): pass',
+            '@given("alpha Y")',
+            'def g_alpha_y(): pass',
+            '@then("alpha result X-Y")',
+            'def t_alpha_xy(): pass',
+            '@given("shared P")',
+            'def g_shared_p(): pass',
+            '@given("beta Q")',
+            'def g_beta_q(): pass',
+            '@then("beta result P-Q")',
+            'def t_beta_pq(): pass'
+        ].join('\n');
+
+        const parsedSibling = await parseGherkin(siblingFeatureSource);
+        assert.ok(parsedSibling.document);
+        const siblingIds = extractFeatureIdentitiesFromGherkinDocument(siblingFeatureUri, parsedSibling.document);
+        const siblingAnalyzed = extractAnalyzedFeatureFromGherkinDocument(siblingFeatureUri, parsedSibling.document);
+        assert.ok(siblingAnalyzed);
+        const siblingModules = [
+            { uri: siblingPyUri, relativePath: 'tests/test_sibling_bg.py', source: siblingPySource }
+        ];
+        const siblingBinding = buildPytestBddBindingGraph({
+            projectRootUri: 'file:///ws',
+            features: [{ uri: siblingFeatureUri, relativePath: 'features/sibling_bg.feature', scenarios: siblingIds }],
+            modules: siblingModules,
+            configFiles: []
+        });
+        const siblingVis = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules: siblingModules
+        });
+        const siblingFx = buildPytestBddFixtureIntelligenceIndex(
+            siblingVis,
+            new Map([[siblingPyUri, siblingPySource]])
+        );
+        const siblingHealth = analyzePytestBddProjectHealth({
+            projectRootCanonicalUri: 'file:///ws',
+            bindingGraph: siblingBinding,
+            visibilityIndex: siblingVis,
+            fixtureIndex: siblingFx,
+            features: [siblingAnalyzed]
+        });
+        assert.strictEqual(
+            siblingHealth.undefinedSteps.length,
+            0,
+            `Expected 0 undefined steps across sibling Rules + shared plain Scenario, got: ${siblingHealth.undefinedSteps.map(s => s.text).join(', ')}`
+        );
+        assert.strictEqual(
+            siblingHealth.unusedStepDefs.length,
+            0,
+            `Expected 0 unused step defs across sibling Rules + shared plain Scenario, got: ${siblingHealth.unusedStepDefs.map(d => d.compiled.decorator.pattern).join(', ')}`
+        );
+        assert.strictEqual(siblingHealth.staticCompleteness, 'complete');
+
+        // Removing `shared <a>` (used ONLY by plain Scenario) must still be reported undefined even though Outline Alpha/Beta match `shared X`/`shared P`
+        const siblingMissingPlainPy = siblingPySource.replace('@given("shared <a>")\ndef g_shared_literal(): pass\n', '');
+        const siblingMissingModules = [
+            { uri: siblingPyUri, relativePath: 'tests/test_sibling_bg.py', source: siblingMissingPlainPy }
+        ];
+        const siblingMissingVis = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules: siblingMissingModules
+        });
+        const siblingMissingHealth = analyzePytestBddProjectHealth({
+            projectRootCanonicalUri: 'file:///ws',
+            bindingGraph: buildPytestBddBindingGraph({
+                projectRootUri: 'file:///ws',
+                features: [{ uri: siblingFeatureUri, relativePath: 'features/sibling_bg.feature', scenarios: siblingIds }],
+                modules: siblingMissingModules,
+                configFiles: []
+            }),
+            visibilityIndex: siblingMissingVis,
+            fixtureIndex: buildPytestBddFixtureIntelligenceIndex(
+                siblingMissingVis,
+                new Map([[siblingPyUri, siblingMissingPlainPy]])
+            ),
+            features: [siblingAnalyzed]
+        });
+        assert.ok(
+            siblingMissingHealth.undefinedSteps.some(s => s.text === 'shared <a>'),
+            'Missing literal Background definition required by plain Scenario must not be masked by matching Outlines'
+        );
+
+        // Impact analysis: changing test_sibling_bg.py propagates through Rule Background interpolation
+        const siblingImpact = analyzePytestBddFileImpact(
+            {
+                projectRootCanonicalUri: 'file:///ws',
+                bindingGraph: siblingBinding,
+                visibilityIndex: siblingVis,
+                fixtureIndex: siblingFx,
+                features: [siblingAnalyzed]
+            },
+            [siblingPyUri]
+        );
+        assert.ok(
+            siblingImpact.affectedCases.some(c => c.scenarioName === 'Outline Alpha' && c.viaBackground),
+            'Impact analysis must trace Rule Background outline interpolation viaBackground'
+        );
+
+        // 3. Over-limit Examples rows (> 100): partial expansion must suppress unusedStepDefs recommendations
+        const hugeRows = Array.from({ length: 105 }, (_, i) => `      | item-${i} |`).join('\n');
+        const boundedFeatureUri = 'file:///ws/features/bounded_bg.feature';
+        const boundedPyUri = 'file:///ws/tests/test_bounded_bg.py';
+        const boundedFeatureSource = [
+            'Feature: Bounded Background Outline',
+            '  Background:',
+            '    Given setup <val>',
+            '',
+            '  Scenario Outline: Many rows',
+            '    Then verify <val>',
+            '',
+            '    Examples:',
+            '      | val |',
+            hugeRows
+        ].join('\n');
+        const boundedPySource = [
+            'from pytest_bdd import scenarios, given, then, parsers',
+            'scenarios("../features/bounded_bg.feature")',
+            '@given(parsers.parse("setup {val}"))',
+            'def g_setup(val): pass',
+            '@then(parsers.parse("verify {val}"))',
+            'def t_verify(val): pass',
+            '@given("setup item-104")',
+            'def g_setup_tail_row(): pass'
+        ].join('\n');
+        const parsedBounded = await parseGherkin(boundedFeatureSource);
+        assert.ok(parsedBounded.document);
+        const boundedIds = extractFeatureIdentitiesFromGherkinDocument(boundedFeatureUri, parsedBounded.document);
+        const boundedAnalyzed = extractAnalyzedFeatureFromGherkinDocument(boundedFeatureUri, parsedBounded.document);
+        assert.ok(boundedAnalyzed);
+        const boundedModules = [
+            { uri: boundedPyUri, relativePath: 'tests/test_bounded_bg.py', source: boundedPySource }
+        ];
+        const boundedVis = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules: boundedModules
+        });
+        const boundedHealth = analyzePytestBddProjectHealth({
+            projectRootCanonicalUri: 'file:///ws',
+            bindingGraph: buildPytestBddBindingGraph({
+                projectRootUri: 'file:///ws',
+                features: [{ uri: boundedFeatureUri, relativePath: 'features/bounded_bg.feature', scenarios: boundedIds }],
+                modules: boundedModules,
+                configFiles: []
+            }),
+            visibilityIndex: boundedVis,
+            fixtureIndex: buildPytestBddFixtureIntelligenceIndex(
+                boundedVis,
+                new Map([[boundedPyUri, boundedPySource]])
+            ),
+            features: [boundedAnalyzed]
+        });
+        assert.strictEqual(boundedHealth.staticCompleteness, 'partial');
+        assert.ok(
+            boundedHealth.uncertainties.some(u => u.kind === 'bounded_outline_expansion'),
+            'Over-limit Background outline rows must record bounded_outline_expansion uncertainty'
+        );
+        assert.strictEqual(
+            boundedHealth.unusedStepDefs.length,
+            0,
+            'Partial outline expansion must suppress unusedStepDefs deletion recommendations'
+        );
+    });
 });
