@@ -965,6 +965,57 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
         });
     }
 
+    function scanScriptElements(html: string): { htmlWithoutScripts: string; inlineScripts: string[] } {
+        const lower = html.toLowerCase();
+        const inlineScripts: string[] = [];
+        const chunks: string[] = [];
+        let cursor = 0;
+
+        while (cursor < html.length) {
+            const openIdx = lower.indexOf('<script', cursor);
+            if (openIdx === -1) {
+                chunks.push(html.slice(cursor));
+                break;
+            }
+            const afterOpen = lower[openIdx + 7];
+            if (afterOpen && !/[\s/>]/.test(afterOpen)) {
+                chunks.push(html.slice(cursor, openIdx + 7));
+                cursor = openIdx + 7;
+                continue;
+            }
+            chunks.push(html.slice(cursor, openIdx));
+            const openEnd = html.indexOf('>', openIdx + 7);
+            if (openEnd === -1) {
+                break;
+            }
+            const openAttrs = html.slice(openIdx + 7, openEnd);
+            const contentStart = openEnd + 1;
+
+            let closeIdx = lower.indexOf('</script', contentStart);
+            let closeEnd = -1;
+            while (closeIdx !== -1) {
+                const afterClose = lower[closeIdx + 8];
+                if (!afterClose || /[\s>]/.test(afterClose)) {
+                    closeEnd = html.indexOf('>', closeIdx + 8);
+                    break;
+                }
+                closeIdx = lower.indexOf('</script', closeIdx + 8);
+            }
+            if (closeIdx === -1 || closeEnd === -1) {
+                break;
+            }
+            if (!/\bsrc\s*=/.test(openAttrs)) {
+                inlineScripts.push(html.slice(contentStart, closeIdx));
+            }
+            cursor = closeEnd + 1;
+        }
+
+        return {
+            htmlWithoutScripts: chunks.join(''),
+            inlineScripts
+        };
+    }
+
     function runDashboardInDom(html: string, initialState?: unknown) {
         let activeElement: DomNode | null = null;
         const postedMessages: any[] = [];
@@ -1115,7 +1166,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
         root.appendChild(bodyNode);
 
         // Parse body HTML without inline script contents into DOM tree
-        const htmlWithoutScripts = bodyHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+        const { htmlWithoutScripts } = scanScriptElements(bodyHtml);
         const voidTags = new Set(['input', 'br', 'hr', 'img', 'meta', 'link', 'path', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr']);
         const stack: DomNode[] = [bodyNode];
         const tokenRegex = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)\s*(\/?)>|([^<]+)/g;
@@ -1193,14 +1244,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
             console
         };
 
-        const inlineScripts: string[] = [];
-        const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-        let sm: RegExpExecArray | null;
-        while ((sm = scriptRe.exec(html)) !== null) {
-            if (!/\bsrc\s*=/.test(sm[1])) {
-                inlineScripts.push(sm[2]);
-            }
-        }
+        const { inlineScripts } = scanScriptElements(html);
         assert.ok(inlineScripts.length >= 2, 'Expected Dashboard inline head and body scripts');
 
         const context = vm.createContext(sandbox);
@@ -1499,7 +1543,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
                 affectedItems: bItems
             }], '1.9.0', [], 0, { cspSource: 'https://*.vscode-cdn.net' });
 
-            const bBodyHtml = bHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+            const bBodyHtml = scanScriptElements(bHtml).htmlWithoutScripts;
             assert.strictEqual(
                 bBodyHtml.includes('more files not shown'),
                 fileCount > 30,
@@ -1537,7 +1581,7 @@ suite('Health Dashboard Regression Scenarios Suite', () => {
                 affectedItems: dItems
             }], '1.9.0', [], 0, { cspSource: 'https://*.vscode-cdn.net' });
 
-            const dBodyHtml = dHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+            const dBodyHtml = scanScriptElements(dHtml).htmlWithoutScripts;
             assert.strictEqual(
                 dBodyHtml.includes('more items not shown'),
                 itemCount > 50,
