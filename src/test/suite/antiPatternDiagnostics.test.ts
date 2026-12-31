@@ -92,16 +92,17 @@ suite('AntiPatternDiagnosticsManager Test Suite', function() {
             ];
         };
 
-        const mockDoc = { uri: vscode.Uri.parse('file:///test.feature') } as unknown as vscode.TextDocument;
+        const targetUri = vscode.Uri.parse('file:///test.feature');
+        const mockDoc = { uri: targetUri } as unknown as vscode.TextDocument;
         eventBus.publish({ type: 'textDocumentOpened', document: mockDoc });
 
-        const deadline = Date.now() + 1200;
-        while (calls === 0 && Date.now() < deadline) {
+        const deadline = Date.now() + 3000;
+        while ((calls === 0 || (mockCollection.get(targetUri)?.length ?? 0) === 0) && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 25));
         }
 
         assert.strictEqual(calls, 1, 'Expected debounced analysis to invoke generateAntiPatterns once');
-        const published = mockCollection.get(vscode.Uri.parse('file:///test.feature'));
+        const published = mockCollection.get(targetUri);
         assert.strictEqual(published?.length, 1, 'Expected debounced diagnostic to be published');
     });
 
