@@ -79,6 +79,7 @@ module.exports = defineConfig([
       'out/test/suite/generatedStepDefinitionsValidation.test.js',
       'out/test/suite/toolchainMatrix.test.js',
       'out/test/suite/pytestBddReadiness.test.js',
+      'out/test/suite/pytestBddStepMatcher.test.js',
       'out/test/suite/pytestBddCollection.test.js',
       'out/test/suite/pytestBddExecutionAdapter.test.js',
       'out/test/suite/pytestBddSelectionAndRerun.test.js',

@@ -1015,4 +1015,121 @@ def step_dup_two(v):
         );
         assert.strictEqual(docStringRefs, null, 'Find References inside a DocString must return null');
     });
+
+    test('resolves Unicode word/digit steps in Definition, Hover, Diagnostics, and blocks auto-creation on uncertain regexes', async () => {
+        const root = makeTempProject('gherkin-pytest-unicode-classes-');
+        writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n');
+        const featurePath = writeFile(
+            root,
+            'features/unicode_steps.feature',
+            [
+                'Feature: Unicode step classes',
+                '  Scenario: Unicode matching and uncertainty',
+                '    Given Testing mañana',
+                '    And Testing 東京',
+                '    When Number ١٢٣',
+                '    Then Symbols ---',
+                '    And Decomposed e\u0301'
+            ].join('\n') + '\n'
+        );
+        const testPyPath = writeFile(
+            root,
+            'tests/test_unicode_steps.py',
+            [
+                'import re',
+                'from pytest_bdd import given, when, then, parsers, scenarios',
+                '',
+                'scenarios("../features/unicode_steps.feature")',
+                '',
+                '@given(parsers.re(r"Testing (?P<word>\\w+)"))',
+                'def step_word(word):',
+                '    pass',
+                '',
+                '@when(parsers.re(r"Number (?P<num>\\d+)"))',
+                'def step_digits(num):',
+                '    pass',
+                '',
+                '@then(parsers.parse("Symbols {sym:W}"))',
+                'def step_non_word(sym):',
+                '    pass',
+                '',
+                '@then(parsers.re(r"Decomposed (?P<val>[^\\W_]+)"))',
+                'def step_uncertain_negated(val):',
+                '    pass'
+            ].join('\n') + '\n'
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // 1. Go-to-Definition resolves Spanish, Japanese, Arabic-Indic digits, and non-word symbols
+        for (const [lineIdx, expectedDefLine] of [
+            [2, 5],
+            [3, 5],
+            [4, 9],
+            [5, 13]
+        ] as const) {
+            const defResult = await service.provideDefinition(
+                featureDoc,
+                new vscode.Position(lineIdx, 12),
+                routing.snapshot
+            );
+            assert.ok(defResult, `Expected definition at feature line ${lineIdx}`);
+            const locs = Array.isArray(defResult) ? defResult : [defResult];
+            assert.strictEqual(locs.length, 1);
+            const loc = locs[0] as vscode.Location;
+            assert.strictEqual(loc.uri.fsPath, vscode.Uri.file(testPyPath).fsPath);
+            assert.strictEqual(loc.range.start.line, expectedDefLine);
+        }
+
+        // 2. Hover resolves Unicode steps and reports Uncertain on untranslatable negated \\W class
+        const hoverJp = await service.provideHover(featureDoc, new vscode.Position(3, 12), routing.snapshot);
+        assert.ok(hoverJp, 'Expected hover on Japanese step');
+        assert.ok((hoverJp.contents[0] as vscode.MarkdownString).value.includes('step_word'));
+
+        const hoverUncertain = await service.provideHover(featureDoc, new vscode.Position(6, 12), routing.snapshot);
+        assert.ok(hoverUncertain, 'Expected hover on uncertain step');
+        assert.ok(
+            (hoverUncertain.contents[0] as vscode.MarkdownString).value.includes('Uncertain'),
+            'Untranslatable regex must surface Uncertain hover'
+        );
+
+        // 3. Diagnostics: zero undefined-step errors; untranslatable regex emits unsupported-step-matcher (Info)
+        const parsed = await parseGherkin(featureDoc.getText());
+        assert.ok(parsed.document);
+        const diags: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routing, diags);
+
+        assert.strictEqual(
+            diags.some(d => d.code === 'undefined-step'),
+            false,
+            `Expected zero undefined-step diagnostics, got: ${diags.map(d => `${d.code}:${d.message}`).join('; ')}`
+        );
+        const uncertainDiag = diags.find(d => d.code === 'unsupported-step-matcher');
+        assert.ok(uncertainDiag, 'Expected unsupported-step-matcher diagnostic on untranslatable negated \\W step');
+        assert.strictEqual(uncertainDiag.range.start.line, 6);
+
+        // 4. Automatic step generation must skip steps whose visible scope is uncertain
+        const testCanonical = Object.keys(routing.snapshot.visibilityIndex.modulesByUri)[0];
+        const editPlan = service.buildStepGenerationWorkspaceEdit({
+            steps: [{ stepText: 'Decomposed e\u0301', semanticType: 'then' }],
+            targetModuleCanonicalUri: testCanonical,
+            targetModuleRelativePath: 'tests/test_unicode_steps.py'
+        });
+        assert.strictEqual(
+            editPlan,
+            undefined,
+            'Automatic step creation must not generate duplicate step definitions when scope resolution is uncertain'
+        );
+    });
 });

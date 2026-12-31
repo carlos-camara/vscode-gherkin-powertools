@@ -56,6 +56,7 @@ export type PytestBddCompiledStatus = 'compiled' | 'uncertain' | 'invalid';
 export type PytestBddCompiledReason =
     | 'custom_parser'
     | 'dynamic_expression'
+    | 'unsupported_regex_feature'
     | 'invalid_syntax'
     | 'unsafe_regex'
     | 'unsafe_extra_type';
@@ -164,18 +165,24 @@ export interface PytestBddStepResolution {
 // 1. Built-in Python `parse` specifiers and callable extra_types
 // ---------------------------------------------------------------------------
 
+// Aligned with Python 3 `parse` / `parse_type.cfparse` Unicode semantics (compiled with JS `/u`):
+// - `w` / `W`: Python Unicode `\w+` (`[\p{L}\p{N}_]+`) and `\W+` (`[^\p{L}\p{N}_]+`)
+// - `d` / `n`: ASCII integer digits `[0-9]+` (Python `parse` `{:d}` does not accept non-ASCII Nd)
+// - `D`: Python Unicode `\D+` (`\P{Nd}+`, rejects non-ASCII decimal digits like `١٢٣`)
+// - `f`, `g`, `e`, `F`, `G`, `E`: Python `\d` (`\p{Nd}`) in `parse` float/general patterns
+// - `l`: ASCII letters `[a-zA-Z]+`
 const BUILTIN_PYTEST_PARSE_SPECS: Readonly<Record<string, string>> = {
-    d: '[+-]?\\d+',
-    n: '[+-]?\\d+',
-    D: '\\D+',
-    f: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    g: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    e: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    F: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    G: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    E: '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?',
-    w: '\\w+',
-    W: '\\W+',
+    d: '[+-]?[0-9]+',
+    n: '[+-]?[0-9]+',
+    D: '\\P{Nd}+',
+    f: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    g: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    e: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    F: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    G: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    E: '[+-]?(?:\\p{Nd}+(?:\\.\\p{Nd}*)?|\\.\\p{Nd}+)(?:[eE][+-]?\\p{Nd}+)?',
+    w: '[\\p{L}\\p{N}_]+',
+    W: '[^\\p{L}\\p{N}_]+',
     s: '\\s+',
     S: '\\S+',
     l: '[a-zA-Z]+',
@@ -847,6 +854,7 @@ export function tokenizePytestBddParsePattern(
 
 interface TranslatedPythonRegex {
     readonly ok: boolean;
+    readonly uncertain?: boolean;
     readonly source?: string;
     readonly flags?: string;
     readonly namedGroups: readonly string[];
@@ -854,110 +862,698 @@ interface TranslatedPythonRegex {
     readonly error?: string;
 }
 
-/**
- * Translates a Python `re` pattern into a JS-compatible RegExp source in strict O(N) time:
- * - Extracts leading inline flags (`(?i)`, `(?m)`, `(?s)`, `(?a)`, `(?u)`).
- * - Converts `(?P<name>...)` into uniquely named JS capture groups `(?<__gN>...)` mapped
- *   back to `name` in `groupNameMap` (matching `re.Match.groupdict()`).
- * - Converts Python named backreferences `(?P=name)` into `\k<__gN>`.
- * - Ignores `(?P<...>)` inside character classes `[...]` and backslash escapes.
- */
-function translatePythonRegexToJs(rawPattern: string, initialFlags: string): TranslatedPythonRegex {
-    let pattern = rawPattern;
-    let flags = initialFlags;
+const UNICODE_WORD_CLASS_INNER = '\\p{L}\\p{N}_';
+const UNICODE_WORD_CLASS = `[${UNICODE_WORD_CLASS_INNER}]`;
+const UNICODE_NON_WORD_CLASS = `[^${UNICODE_WORD_CLASS_INNER}]`;
+const ASCII_WORD_CLASS_INNER = 'A-Za-z0-9_';
+const ASCII_WORD_CLASS = `[${ASCII_WORD_CLASS_INNER}]`;
+const ASCII_NON_WORD_CLASS = `[^${ASCII_WORD_CLASS_INNER}]`;
+const ASCII_DIGIT_CLASS_INNER = '0-9';
+const ASCII_DIGIT_CLASS = `[${ASCII_DIGIT_CLASS_INNER}]`;
+const ASCII_NON_DIGIT_CLASS = `[^${ASCII_DIGIT_CLASS_INNER}]`;
+const ASCII_SPACE_CLASS_INNER = ' \\t\\n\\r\\f\\v';
+const ASCII_SPACE_CLASS = `[${ASCII_SPACE_CLASS_INNER}]`;
+const ASCII_NON_SPACE_CLASS = `[^${ASCII_SPACE_CLASS_INNER}]`;
 
-    // Strip leading Python inline flags like `(?i)`, `(?im)`
-    if (pattern.startsWith('(?')) {
-        let idx = 2;
-        while (idx < pattern.length) {
-            const c = pattern[idx];
-            if (c === 'i' || c === 'm' || c === 's' || c === 'a' || c === 'u' || c === 'L') {
-                idx++;
-            } else {
-                break;
-            }
+const JS_UNICODE_SYNTAX_ESCAPES = new Set('^$\\.*+?()[]{}|/');
+const JS_UNICODE_CLASS_SYNTAX_ESCAPES = new Set('^$\\.*+?()[]{}|/-');
+
+function isAsciiLetter(ch: string): boolean {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function isAsciiDigit(ch: string): boolean {
+    return ch >= '0' && ch <= '9';
+}
+
+function isAsciiPunctuation(ch: string): boolean {
+    const code = ch.charCodeAt(0);
+    return (
+        (code >= 33 && code <= 47) ||
+        (code >= 58 && code <= 64) ||
+        (code >= 91 && code <= 96) ||
+        (code >= 123 && code <= 126)
+    );
+}
+
+interface TranslatedCharClassResult {
+    readonly ok: boolean;
+    readonly uncertain?: boolean;
+    readonly replacement?: string;
+    readonly nextIndex: number;
+    readonly error?: string;
+}
+
+interface ParsedCharClassElement {
+    readonly kind: 'normal' | 'shorthand' | 'neg_W' | 'neg_D' | 'neg_S';
+    readonly raw: string;
+}
+
+function translatePythonCharClass(
+    pattern: string,
+    openBracketIndex: number,
+    asciiMode: boolean
+): TranslatedCharClassResult {
+    let i = openBracketIndex + 1;
+    let negated = false;
+    if (i < pattern.length && pattern[i] === '^') {
+        negated = true;
+        i++;
+    }
+
+    const elements: ParsedCharClassElement[] = [];
+    let closed = false;
+    let isFirst = true;
+
+    while (i < pattern.length) {
+        const ch = pattern[i];
+        if (ch === ']' && !isFirst) {
+            closed = true;
+            break;
         }
-        if (idx > 2 && idx < pattern.length && pattern[idx] === ')') {
-            const pyFlags = pattern.slice(2, idx);
-            if (pyFlags.includes('i') && !flags.includes('i')) {
-                flags += 'i';
+        isFirst = false;
+
+        if (ch === ']') {
+            // Leading literal `]` right after `[` or `[^`
+            elements.push({ kind: 'normal', raw: '\\]' });
+            i++;
+            continue;
+        }
+
+        if (ch === '\\') {
+            if (i + 1 >= pattern.length) {
+                return {
+                    ok: false,
+                    nextIndex: i,
+                    error: 'Trailing backslash inside character class.'
+                };
             }
-            if (pyFlags.includes('m') && !flags.includes('m')) {
-                flags += 'm';
+            const next = pattern[i + 1];
+            if (next === 'w') {
+                elements.push({
+                    kind: 'shorthand',
+                    raw: asciiMode ? ASCII_WORD_CLASS_INNER : UNICODE_WORD_CLASS_INNER
+                });
+                i += 2;
+                continue;
             }
-            if (pyFlags.includes('s') && !flags.includes('s')) {
-                flags += 's';
+            if (next === 'W') {
+                elements.push({ kind: 'neg_W', raw: '' });
+                i += 2;
+                continue;
             }
-            pattern = pattern.slice(idx + 1);
+            if (next === 'd') {
+                elements.push({
+                    kind: 'shorthand',
+                    raw: asciiMode ? ASCII_DIGIT_CLASS_INNER : '\\p{Nd}'
+                });
+                i += 2;
+                continue;
+            }
+            if (next === 'D') {
+                if (asciiMode) {
+                    elements.push({ kind: 'neg_D', raw: '' });
+                } else {
+                    // `\P{Nd}` is an exact single Unicode property atom valid in both `[...]` and `[^...]`
+                    elements.push({ kind: 'shorthand', raw: '\\P{Nd}' });
+                }
+                i += 2;
+                continue;
+            }
+            if (next === 's') {
+                elements.push({
+                    kind: 'shorthand',
+                    raw: asciiMode ? ASCII_SPACE_CLASS_INNER : '\\s'
+                });
+                i += 2;
+                continue;
+            }
+            if (next === 'S') {
+                if (asciiMode) {
+                    elements.push({ kind: 'neg_S', raw: '' });
+                } else {
+                    elements.push({ kind: 'shorthand', raw: '\\S' });
+                }
+                i += 2;
+                continue;
+            }
+            if (next === 'a') {
+                elements.push({ kind: 'normal', raw: '\\x07' });
+                i += 2;
+                continue;
+            }
+            if (next === 'b' || next === 't' || next === 'n' || next === 'r' || next === 'f' || next === 'v') {
+                elements.push({ kind: 'normal', raw: `\\${next}` });
+                i += 2;
+                continue;
+            }
+            if (next === '0') {
+                if (i + 2 < pattern.length && isAsciiDigit(pattern[i + 2])) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        nextIndex: i,
+                        error: 'Octal escape inside Python character class cannot be translated faithfully.'
+                    };
+                }
+                elements.push({ kind: 'normal', raw: '\\0' });
+                i += 2;
+                continue;
+            }
+            if (next === 'x') {
+                const hex = pattern.slice(i + 2, i + 4);
+                if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+                    return { ok: false, nextIndex: i, error: 'Invalid \\x escape in character class.' };
+                }
+                elements.push({ kind: 'normal', raw: `\\x${hex}` });
+                i += 4;
+                continue;
+            }
+            if (next === 'u') {
+                const hex = pattern.slice(i + 2, i + 6);
+                if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                    return { ok: false, nextIndex: i, error: 'Invalid \\u escape in character class.' };
+                }
+                elements.push({ kind: 'normal', raw: `\\u${hex}` });
+                i += 6;
+                continue;
+            }
+            if (next === 'U') {
+                const hex = pattern.slice(i + 2, i + 10);
+                if (!/^[0-9a-fA-F]{8}$/.test(hex)) {
+                    return { ok: false, nextIndex: i, error: 'Invalid \\U escape in character class.' };
+                }
+                const cpVal = parseInt(hex, 16);
+                if (cpVal > 0x10ffff) {
+                    return { ok: false, nextIndex: i, error: 'Out-of-range \\U escape in character class.' };
+                }
+                elements.push({ kind: 'normal', raw: `\\u{${cpVal.toString(16)}}` });
+                i += 10;
+                continue;
+            }
+            if (next === 'N' || (next >= '1' && next <= '7')) {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    nextIndex: i,
+                    error: `Python character class escape '\\${next}' cannot be translated faithfully.`
+                };
+            }
+            if (JS_UNICODE_CLASS_SYNTAX_ESCAPES.has(next)) {
+                elements.push({ kind: 'normal', raw: `\\${next}` });
+                i += 2;
+                continue;
+            }
+            if (isAsciiPunctuation(next)) {
+                // Non-syntax ASCII punctuation identity escape (valid in Python, invalid under JS `/u`)
+                elements.push({ kind: 'normal', raw: next });
+                i += 2;
+                continue;
+            }
+            if (isAsciiLetter(next)) {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    nextIndex: i,
+                    error: `Unsupported Python escape '\\${next}' inside character class.`
+                };
+            }
+            elements.push({ kind: 'normal', raw: next });
+            i += 2;
+            continue;
+        }
+
+        if (ch === '-') {
+            elements.push({ kind: 'normal', raw: '-' });
+            i++;
+            continue;
+        }
+
+        elements.push({ kind: 'normal', raw: ch });
+        i++;
+    }
+
+    if (!closed) {
+        return {
+            ok: false,
+            nextIndex: i,
+            error: 'Unclosed character class in regex pattern.'
+        };
+    }
+
+    const negShortKinds = new Set<'neg_W' | 'neg_D' | 'neg_S'>();
+    const normalOrShorthand: ParsedCharClassElement[] = [];
+    for (const el of elements) {
+        if (el.kind === 'neg_W' || el.kind === 'neg_D' || el.kind === 'neg_S') {
+            negShortKinds.add(el.kind);
+        } else {
+            normalOrShorthand.push(el);
         }
     }
 
+    // Escape `-` when adjacent to a shorthand class so JS `/u` treats it literally like Python `re`
+    const serializeElements = (list: readonly ParsedCharClassElement[]): string => {
+        let buf = '';
+        for (let idx = 0; idx < list.length; idx++) {
+            const cur = list[idx];
+            if (cur.raw === '-') {
+                const prev = idx > 0 ? list[idx - 1] : undefined;
+                const next = idx + 1 < list.length ? list[idx + 1] : undefined;
+                if (prev?.kind === 'shorthand' || next?.kind === 'shorthand') {
+                    buf += '\\-';
+                    continue;
+                }
+            }
+            buf += cur.raw;
+        }
+        return buf;
+    };
+
+    if (negShortKinds.size === 0) {
+        const inner = serializeElements(normalOrShorthand);
+        return {
+            ok: true,
+            replacement: `${negated ? '[^' : '['}${inner}]`,
+            nextIndex: i
+        };
+    }
+
+    // Negated class containing `\W` (or ASCII `\D`/`\S`)
+    if (negated) {
+        if (normalOrShorthand.length === 0 && negShortKinds.size === 1) {
+            if (negShortKinds.has('neg_W')) {
+                return {
+                    ok: true,
+                    replacement: asciiMode ? ASCII_WORD_CLASS : UNICODE_WORD_CLASS,
+                    nextIndex: i
+                };
+            }
+            if (negShortKinds.has('neg_D')) {
+                return {
+                    ok: true,
+                    replacement: ASCII_DIGIT_CLASS,
+                    nextIndex: i
+                };
+            }
+            if (negShortKinds.has('neg_S')) {
+                return {
+                    ok: true,
+                    replacement: ASCII_SPACE_CLASS,
+                    nextIndex: i
+                };
+            }
+        }
+        return {
+            ok: false,
+            uncertain: true,
+            nextIndex: i,
+            error: 'Negated character class combining a negated shorthand (\\W/\\D/\\S) with additional elements cannot be translated faithfully to JavaScript RegExp.'
+        };
+    }
+
+    // Positive class `[...]` containing `\W` (or ASCII `\D`/`\S`)
+    const alternatives: string[] = [];
+    if (negShortKinds.has('neg_W')) {
+        alternatives.push(asciiMode ? ASCII_NON_WORD_CLASS : UNICODE_NON_WORD_CLASS);
+    }
+    if (negShortKinds.has('neg_D')) {
+        alternatives.push(ASCII_NON_DIGIT_CLASS);
+    }
+    if (negShortKinds.has('neg_S')) {
+        alternatives.push(ASCII_NON_SPACE_CLASS);
+    }
+    if (normalOrShorthand.length > 0) {
+        const remainingRaw = serializeElements(normalOrShorthand).replace(/^-/, '\\-');
+        alternatives.push(`[${remainingRaw}]`);
+    }
+
+    return {
+        ok: true,
+        replacement: alternatives.length === 1 ? alternatives[0] : `(?:${alternatives.join('|')})`,
+        nextIndex: i
+    };
+}
+
+/**
+ * Translates a Python 3 `re` pattern into a JS `/u`-compatible RegExp source in strict O(N) time:
+ * - Preserves Python 3 Unicode semantics by default (`\w`, `\W`, `\d`, `\D` inside and outside
+ *   positive/negated character classes) and respects explicit ASCII mode (`re.ASCII`/`re.A`,
+ *   leading `(?a)`, and scoped `(?a:...)` / `(?u:...)` / `(?-a:...)`).
+ * - Normalizes Python identity escapes of non-syntax ASCII punctuation so JS `/u` does not reject
+ *   valid Python patterns.
+ * - Converts `(?P<name>...)` into uniquely named JS capture groups `(?<__gN>...)` mapped back to
+ *   `name` in `groupNameMap`, and converts `(?P=name)` into `\k<__gN>`.
+ * - Returns explicit `{ ok: false, uncertain: true }` whenever a Python regex construct or flag
+ *   cannot be translated faithfully (e.g. `re.VERBOSE`, `re.LOCALE`, `[^\W_]`, Unicode `\b`/`\B`,
+ *   scoped `(?i:...)`, atomic/conditional groups) so callers mark resolution `uncertain` instead
+ *   of producing false `undefined` diagnostics.
+ */
+function translatePythonRegexToJs(rawPattern: string, initialFlags: string): TranslatedPythonRegex {
+    let pattern = rawPattern;
+    let jsFlags = '';
+    if (initialFlags.includes('i')) {
+        jsFlags += 'i';
+    }
+    if (initialFlags.includes('m')) {
+        jsFlags += 'm';
+    }
+    if (initialFlags.includes('s')) {
+        jsFlags += 's';
+    }
+    let globalAsciiMode = initialFlags.includes('a');
+    let globalUnicodeMode = initialFlags.includes('u');
+
+    if (globalAsciiMode && globalUnicodeMode) {
+        return {
+            ok: false,
+            namedGroups: [],
+            groupNameMap: Object.freeze({}),
+            error: 'ASCII and UNICODE regex flags are mutually exclusive.'
+        };
+    }
+
+    // Parse leading global inline flags such as `(?i)`, `(?a)`, `(?im)`
+    const leadingGlobalFlags = /^\(\?([a-zA-Z]+)\)/.exec(pattern);
+    if (leadingGlobalFlags) {
+        const pyFlags = leadingGlobalFlags[1];
+        for (const c of pyFlags) {
+            if (c === 'i') {
+                if (!jsFlags.includes('i')) {
+                    jsFlags += 'i';
+                }
+            } else if (c === 'm') {
+                if (!jsFlags.includes('m')) {
+                    jsFlags += 'm';
+                }
+            } else if (c === 's') {
+                if (!jsFlags.includes('s')) {
+                    jsFlags += 's';
+                }
+            } else if (c === 'a') {
+                globalAsciiMode = true;
+            } else if (c === 'u') {
+                globalUnicodeMode = true;
+            } else if (c === 'x' || c === 'L') {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: `Python regex inline flag '(?${c})' cannot be evaluated faithfully statically.`
+                };
+            } else {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: `Unsupported Python regex inline flag '(?${pyFlags})'.`
+                };
+            }
+        }
+        if (globalAsciiMode && globalUnicodeMode) {
+            return {
+                ok: false,
+                namedGroups: [],
+                groupNameMap: Object.freeze({}),
+                error: 'ASCII and UNICODE regex flags are mutually exclusive.'
+            };
+        }
+        pattern = pattern.slice(leadingGlobalFlags[0].length);
+    }
+
+    if (!jsFlags.includes('u')) {
+        jsFlags += 'u';
+    }
+
     let out = '';
-    let inCharClass = false;
     let groupCounter = 0;
     const namedGroups: string[] = [];
     const groupNameMap: Record<string, string> = Object.create(null);
     const pythonToJsGroup = new Map<string, string>();
+    const groupStack: Array<{ readonly asciiMode: boolean }> = [];
+
+    const currentAsciiMode = (): boolean =>
+        groupStack.length > 0 ? groupStack[groupStack.length - 1].asciiMode : globalAsciiMode;
 
     for (let i = 0; i < pattern.length; i++) {
         const ch = pattern[i];
+        const asciiMode = currentAsciiMode();
+
         if (ch === '\\') {
-            if (i + 1 < pattern.length) {
-                const next = pattern[i + 1];
-                // Python `\A` (start of string) and `\Z` (end of string)
-                if (!inCharClass && next === 'A') {
-                    out += '^';
-                    i++;
-                    continue;
-                }
-                if (!inCharClass && next === 'Z') {
-                    out += '$';
-                    i++;
-                    continue;
-                }
-                out += ch + next;
+            if (i + 1 >= pattern.length) {
+                return {
+                    ok: false,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: `Trailing backslash in regex pattern: "${rawPattern}"`
+                };
+            }
+            const next = pattern[i + 1];
+            if (next === 'w') {
+                out += asciiMode ? ASCII_WORD_CLASS : UNICODE_WORD_CLASS;
                 i++;
                 continue;
             }
-            out += ch;
-            continue;
-        }
-
-        if (inCharClass) {
-            if (ch === ']') {
-                inCharClass = false;
+            if (next === 'W') {
+                out += asciiMode ? ASCII_NON_WORD_CLASS : UNICODE_NON_WORD_CLASS;
+                i++;
+                continue;
             }
-            out += ch;
+            if (next === 'd') {
+                out += asciiMode ? ASCII_DIGIT_CLASS : '\\p{Nd}';
+                i++;
+                continue;
+            }
+            if (next === 'D') {
+                out += asciiMode ? ASCII_NON_DIGIT_CLASS : '\\P{Nd}';
+                i++;
+                continue;
+            }
+            if (next === 's') {
+                out += asciiMode ? ASCII_SPACE_CLASS : '\\s';
+                i++;
+                continue;
+            }
+            if (next === 'S') {
+                out += asciiMode ? ASCII_NON_SPACE_CLASS : '\\S';
+                i++;
+                continue;
+            }
+            if (next === 'b' || next === 'B') {
+                if (!asciiMode) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Python Unicode word boundary '\\${next}' differs from JavaScript ASCII '\\${next}' and cannot be translated faithfully.`
+                    };
+                }
+                out += `\\${next}`;
+                i++;
+                continue;
+            }
+            if (next === 'A') {
+                if (jsFlags.includes('m')) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: "Python '\\A' combined with MULTILINE flag differs from JavaScript '^'."
+                    };
+                }
+                out += '^';
+                i++;
+                continue;
+            }
+            if (next === 'Z') {
+                if (jsFlags.includes('m')) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: "Python '\\Z' combined with MULTILINE flag differs from JavaScript '$'."
+                    };
+                }
+                out += '$';
+                i++;
+                continue;
+            }
+            if (next === 'a') {
+                out += '\\x07';
+                i++;
+                continue;
+            }
+            if (next === 't' || next === 'n' || next === 'r' || next === 'f' || next === 'v') {
+                out += `\\${next}`;
+                i++;
+                continue;
+            }
+            if (next === '0') {
+                if (i + 2 < pattern.length && isAsciiDigit(pattern[i + 2])) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: 'Octal escape in Python regex cannot be translated faithfully.'
+                    };
+                }
+                out += '\\0';
+                i++;
+                continue;
+            }
+            if (next >= '1' && next <= '9') {
+                let end = i + 2;
+                while (end < pattern.length && isAsciiDigit(pattern[end])) {
+                    end++;
+                }
+                const digits = pattern.slice(i + 1, end);
+                if (digits.length >= 3) {
+                    return {
+                        ok: false,
+                        uncertain: true,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Python octal escape '\\${digits}' cannot be translated faithfully.`
+                    };
+                }
+                out += `\\${digits}`;
+                i = end - 1;
+                continue;
+            }
+            if (next === 'x') {
+                const hex = pattern.slice(i + 2, i + 4);
+                if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Invalid \\x escape in regex pattern: "${rawPattern}"`
+                    };
+                }
+                out += `\\x${hex}`;
+                i += 3;
+                continue;
+            }
+            if (next === 'u') {
+                const hex = pattern.slice(i + 2, i + 6);
+                if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Invalid \\u escape in regex pattern: "${rawPattern}"`
+                    };
+                }
+                out += `\\u${hex}`;
+                i += 5;
+                continue;
+            }
+            if (next === 'U') {
+                const hex = pattern.slice(i + 2, i + 10);
+                if (!/^[0-9a-fA-F]{8}$/.test(hex)) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Invalid \\U escape in regex pattern: "${rawPattern}"`
+                    };
+                }
+                const cpVal = parseInt(hex, 16);
+                if (cpVal > 0x10ffff) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Out-of-range \\U escape in regex pattern: "${rawPattern}"`
+                    };
+                }
+                out += `\\u{${cpVal.toString(16)}}`;
+                i += 9;
+                continue;
+            }
+            if (next === 'N') {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: "Python named Unicode escape '\\N{...}' cannot be translated faithfully."
+                };
+            }
+            if (JS_UNICODE_SYNTAX_ESCAPES.has(next)) {
+                out += `\\${next}`;
+                i++;
+                continue;
+            }
+            if (isAsciiPunctuation(next)) {
+                // Identity escape of non-syntax punctuation (valid in Python, SyntaxError under JS `/u`)
+                out += next;
+                i++;
+                continue;
+            }
+            if (isAsciiLetter(next)) {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: `Unsupported Python regex escape '\\${next}'.`
+                };
+            }
+            out += next;
+            i++;
             continue;
         }
 
         if (ch === '[') {
-            inCharClass = true;
-            out += ch;
+            const cls = translatePythonCharClass(pattern, i, asciiMode);
+            if (!cls.ok || cls.replacement === undefined) {
+                return {
+                    ok: false,
+                    ...(cls.uncertain ? { uncertain: true } : {}),
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: cls.error ?? `Invalid character class in regex pattern: "${rawPattern}"`
+                };
+            }
+            out += cls.replacement;
+            i = cls.nextIndex;
             continue;
         }
 
-        if (ch === '(' && pattern.startsWith('(?P<', i)) {
-            const closeAngle = pattern.indexOf('>', i + 4);
-            if (closeAngle === -1) {
-                return {
-                    ok: false,
-                    namedGroups: [],
-                    groupNameMap: Object.freeze({}),
-                    error: `Unclosed named capture group '(?P<' in regex pattern: "${rawPattern}"`
-                };
+        if (ch === '(') {
+            // Python inline comment `(?#...)`
+            if (pattern.startsWith('(?#', i)) {
+                const closeParen = pattern.indexOf(')', i + 3);
+                if (closeParen === -1) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Unclosed inline comment '(?#' in regex pattern: "${rawPattern}"`
+                    };
+                }
+                i = closeParen;
+                continue;
             }
-            const pyName = pattern.slice(i + 4, closeAngle);
-            if (!pyName || !isIdentStart(pyName[0])) {
-                return {
-                    ok: false,
-                    namedGroups: [],
-                    groupNameMap: Object.freeze({}),
-                    error: `Invalid named capture group '${pyName}' in regex pattern.`
-                };
-            }
-            for (let k = 1; k < pyName.length; k++) {
-                if (!isIdentPart(pyName[k])) {
+
+            if (pattern.startsWith('(?P<', i)) {
+                const closeAngle = pattern.indexOf('>', i + 4);
+                if (closeAngle === -1) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Unclosed named capture group '(?P<' in regex pattern: "${rawPattern}"`
+                    };
+                }
+                const pyName = pattern.slice(i + 4, closeAngle);
+                if (!pyName || !isIdentStart(pyName[0])) {
                     return {
                         ok: false,
                         namedGroups: [],
@@ -965,46 +1561,130 @@ function translatePythonRegexToJs(rawPattern: string, initialFlags: string): Tra
                         error: `Invalid named capture group '${pyName}' in regex pattern.`
                     };
                 }
+                for (let k = 1; k < pyName.length; k++) {
+                    if (!isIdentPart(pyName[k])) {
+                        return {
+                            ok: false,
+                            namedGroups: [],
+                            groupNameMap: Object.freeze({}),
+                            error: `Invalid named capture group '${pyName}' in regex pattern.`
+                        };
+                    }
+                }
+                if (pythonToJsGroup.has(pyName)) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Redefinition of group name '${pyName}' in regex pattern.`
+                    };
+                }
+                const jsName = `__g${groupCounter++}`;
+                pythonToJsGroup.set(pyName, jsName);
+                groupNameMap[jsName] = pyName;
+                namedGroups.push(pyName);
+                groupStack.push({ asciiMode });
+                out += `(?<${jsName}>`;
+                i = closeAngle;
+                continue;
             }
-            if (pythonToJsGroup.has(pyName)) {
+
+            if (pattern.startsWith('(?P=', i)) {
+                const closeParen = pattern.indexOf(')', i + 4);
+                if (closeParen === -1) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Unclosed named backreference '(?P=' in regex pattern: "${rawPattern}"`
+                    };
+                }
+                const pyName = pattern.slice(i + 4, closeParen);
+                const jsName = pythonToJsGroup.get(pyName);
+                if (!jsName) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: `Unknown group name '${pyName}' referenced by '(?P=${pyName})'.`
+                    };
+                }
+                out += `\\k<${jsName}>`;
+                i = closeParen;
+                continue;
+            }
+
+            // Atomic `(?>...)` or conditional `(?(...)...)` Python groups
+            if (pattern.startsWith('(?>', i) || pattern.startsWith('(?(', i)) {
                 return {
                     ok: false,
+                    uncertain: true,
                     namedGroups: [],
                     groupNameMap: Object.freeze({}),
-                    error: `Redefinition of group name '${pyName}' in regex pattern.`
+                    error: 'Python atomic or conditional regex group cannot be translated faithfully.'
                 };
             }
-            const jsName = `__g${groupCounter++}`;
-            pythonToJsGroup.set(pyName, jsName);
-            groupNameMap[jsName] = pyName;
-            namedGroups.push(pyName);
-            out += `(?<${jsName}>`;
-            i = closeAngle;
+
+            // Scoped inline flags `(?a:...)`, `(?u:...)`, `(?-a:...)`, or unsupported `(?i:...)`
+            const scopedFlagMatch = /^\(\?([a-zA-Z]*)(?:-([a-zA-Z]+))?:/.exec(pattern.slice(i));
+            if (scopedFlagMatch && (scopedFlagMatch[1].length > 0 || (scopedFlagMatch[2]?.length ?? 0) > 0)) {
+                const addFlags = scopedFlagMatch[1];
+                const removeFlags = scopedFlagMatch[2] ?? '';
+                const allScoped = addFlags + removeFlags;
+                for (const c of allScoped) {
+                    if (c !== 'a' && c !== 'u') {
+                        return {
+                            ok: false,
+                            uncertain: true,
+                            namedGroups: [],
+                            groupNameMap: Object.freeze({}),
+                            error: `Scoped Python regex flag '${scopedFlagMatch[0]}' cannot be translated faithfully.`
+                        };
+                    }
+                }
+                if (addFlags.includes('a') && addFlags.includes('u')) {
+                    return {
+                        ok: false,
+                        namedGroups: [],
+                        groupNameMap: Object.freeze({}),
+                        error: 'ASCII and UNICODE regex flags are mutually exclusive.'
+                    };
+                }
+                let nextAscii = asciiMode;
+                if (addFlags.includes('a')) {
+                    nextAscii = true;
+                } else if (addFlags.includes('u') || removeFlags.includes('a')) {
+                    nextAscii = false;
+                }
+                groupStack.push({ asciiMode: nextAscii });
+                out += '(?:';
+                i += scopedFlagMatch[0].length - 1;
+                continue;
+            }
+
+            // Mid-pattern global inline flags like `foo(?i)bar`
+            const midGlobalFlagMatch = /^\(\?([a-zA-Z]+)\)/.exec(pattern.slice(i));
+            if (midGlobalFlagMatch) {
+                return {
+                    ok: false,
+                    uncertain: true,
+                    namedGroups: [],
+                    groupNameMap: Object.freeze({}),
+                    error: `Mid-pattern Python inline flag '${midGlobalFlagMatch[0]}' cannot be translated faithfully.`
+                };
+            }
+
+            // Standard groups: `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!`, or capturing `(`
+            groupStack.push({ asciiMode });
+            out += ch;
             continue;
         }
 
-        if (ch === '(' && pattern.startsWith('(?P=', i)) {
-            const closeParen = pattern.indexOf(')', i + 4);
-            if (closeParen === -1) {
-                return {
-                    ok: false,
-                    namedGroups: [],
-                    groupNameMap: Object.freeze({}),
-                    error: `Unclosed named backreference '(?P=' in regex pattern: "${rawPattern}"`
-                };
+        if (ch === ')') {
+            if (groupStack.length > 0) {
+                groupStack.pop();
             }
-            const pyName = pattern.slice(i + 4, closeParen);
-            const jsName = pythonToJsGroup.get(pyName);
-            if (!jsName) {
-                return {
-                    ok: false,
-                    namedGroups: [],
-                    groupNameMap: Object.freeze({}),
-                    error: `Unknown group name '${pyName}' referenced by '(?P=${pyName})'.`
-                };
-            }
-            out += `\\k<${jsName}>`;
-            i = closeParen;
+            out += ch;
             continue;
         }
 
@@ -1014,7 +1694,7 @@ function translatePythonRegexToJs(rawPattern: string, initialFlags: string): Tra
     return {
         ok: true,
         source: out,
-        flags,
+        flags: jsFlags,
         namedGroups: Object.freeze(namedGroups),
         groupNameMap: Object.freeze({ ...groupNameMap })
     };
@@ -1099,8 +1779,49 @@ export function compilePytestBddStepPattern(
 
     // 4. `parsers.re`: Python `re.fullmatch` semantics + strict ReDoS validation
     if (decorator.parserKind === 're') {
+        if (decorator.hasUnsupportedReFlags) {
+            return Object.freeze({
+                ok: false,
+                status: 'uncertain',
+                reason: 'unsupported_regex_feature',
+                error: `Unsupported or dynamic Python regex flags (${decorator.rawReFlags ?? 'flags'}) cannot be evaluated faithfully statically.`,
+                decorator,
+                parserKind: 're',
+                caseSensitive: !(decorator.reFlags ?? '').includes('i'),
+                unboundedWildcardCount: 0,
+                requiredLiterals: Object.freeze([]),
+                parameters: Object.freeze([]),
+                groupNameMap: Object.freeze({}),
+                resolvedExtraTypes: Object.freeze([]),
+                opaqueExtraTypes: Object.freeze([]),
+                converters,
+                canMatchUnknownSteps: true
+            });
+        }
+
         const translated = translatePythonRegexToJs(decorator.pattern, decorator.reFlags ?? '');
         if (!translated.ok || translated.source === undefined) {
+            if (translated.uncertain) {
+                return Object.freeze({
+                    ok: false,
+                    status: 'uncertain',
+                    reason: 'unsupported_regex_feature',
+                    error:
+                        translated.error ??
+                        'Python regular expression feature cannot be translated faithfully to JavaScript RegExp.',
+                    decorator,
+                    parserKind: 're',
+                    caseSensitive: !(decorator.reFlags ?? '').includes('i'),
+                    unboundedWildcardCount: 0,
+                    requiredLiterals: Object.freeze([]),
+                    parameters: Object.freeze([]),
+                    groupNameMap: Object.freeze({}),
+                    resolvedExtraTypes: Object.freeze([]),
+                    opaqueExtraTypes: Object.freeze([]),
+                    converters,
+                    canMatchUnknownSteps: true
+                });
+            }
             return Object.freeze({
                 ok: false,
                 status: 'invalid',
@@ -1171,7 +1892,7 @@ export function compilePytestBddStepPattern(
     // 5. `parsers.parse` and `parsers.cfparse`
     const mode: 'parse' | 'cfparse' = decorator.parserKind === 'cfparse' ? 'cfparse' : 'parse';
     const caseSensitive = decorator.caseSensitive === true;
-    const flags = caseSensitive ? '' : 'i';
+    const flags = caseSensitive ? 'u' : 'iu';
     const tokenized = tokenizePytestBddParsePattern(decorator.pattern, mode);
 
     if (!tokenized.ok) {
@@ -1241,6 +1962,25 @@ export function compilePytestBddStepPattern(
             if (customDef.pattern) {
                 const translatedCustom = translatePythonRegexToJs(customDef.pattern, '');
                 if (!translatedCustom.ok || !translatedCustom.source) {
+                    if (translatedCustom.uncertain) {
+                        return Object.freeze({
+                            ok: false,
+                            status: 'uncertain',
+                            reason: 'unsupported_regex_feature',
+                            error: `Extra type '${baseSpec}' uses a Python regex feature that cannot be evaluated faithfully statically: ${translatedCustom.error ?? 'unsupported'}`,
+                            decorator,
+                            parserKind: mode,
+                            caseSensitive,
+                            unboundedWildcardCount: 0,
+                            requiredLiterals: Object.freeze([]),
+                            parameters: Object.freeze(parameters),
+                            groupNameMap: Object.freeze({ ...groupNameMap }),
+                            resolvedExtraTypes: Object.freeze(resolvedExtraTypes),
+                            opaqueExtraTypes: Object.freeze(opaqueExtraTypes),
+                            converters,
+                            canMatchUnknownSteps: true
+                        });
+                    }
                     return Object.freeze({
                         ok: false,
                         status: 'invalid',
