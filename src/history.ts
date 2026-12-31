@@ -119,6 +119,56 @@ interface HistorySchemaV1 {
     };
 }
 
+function hasOwnBranch(
+    branches: Record<string, VersionedSnapshot[]>,
+    branch: string
+): boolean {
+    return Object.prototype.hasOwnProperty.call(branches, branch);
+}
+
+function setOwnBranch(
+    branches: Record<string, VersionedSnapshot[]>,
+    branch: string,
+    series: VersionedSnapshot[]
+): void {
+    Object.defineProperty(branches, branch, {
+        value: series,
+        writable: true,
+        enumerable: true,
+        configurable: true
+    });
+}
+
+function isValidVersionedSnapshot(value: unknown): value is VersionedSnapshot {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return false;
+    }
+    const candidate = value as Record<string, unknown>;
+    return (
+        typeof candidate.timestamp === 'string' &&
+        typeof candidate.health === 'number' &&
+        Number.isFinite(candidate.health) &&
+        typeof candidate.maintainability === 'number' &&
+        Number.isFinite(candidate.maintainability) &&
+        typeof candidate.complexity === 'number' &&
+        Number.isFinite(candidate.complexity) &&
+        typeof candidate.techDebtTotal === 'number' &&
+        Number.isFinite(candidate.techDebtTotal) &&
+        typeof candidate.metricsAlgorithmVersion === 'string'
+    );
+}
+
+function getOwnBranchSnapshots(
+    branches: Record<string, VersionedSnapshot[]>,
+    branch: string
+): VersionedSnapshot[] {
+    if (!hasOwnBranch(branches, branch)) {
+        return [];
+    }
+    const series = branches[branch];
+    return Array.isArray(series) ? series : [];
+}
+
 export class MetricsHistory {
     private static readonly STATE_KEY = 'gherkinPowerTools.historicalSnapshots';
     private static readonly CURRENT_ALGORITHM_VERSION = '1.1.0';
@@ -207,14 +257,29 @@ export class MetricsHistory {
                 return this.migrateFromV0(raw, folderUri);
             }
 
-            // If it has a valid schemaVersion 1 structure, use it safely
+            // If it has a valid schemaVersion 1 structure, validate each branch series individually
+            // so one corrupted branch never invalidates sibling branches and inherited Object.prototype
+            // keys are never mistaken for stored branch series.
             if (
                 raw.schemaVersion === 1 &&
                 raw.branches &&
                 typeof raw.branches === 'object' &&
                 !Array.isArray(raw.branches)
             ) {
-                return raw as HistorySchemaV1;
+                const normalizedBranches: { [branchName: string]: VersionedSnapshot[] } = {};
+                for (const [branchName, rawSeries] of Object.entries(raw.branches as Record<string, unknown>)) {
+                    if (!Array.isArray(rawSeries)) {
+                        // Recover only the corrupted series while preserving all sibling branches
+                        continue;
+                    }
+                    const validSeries = rawSeries.filter(isValidVersionedSnapshot);
+                    setOwnBranch(normalizedBranches, branchName, validSeries);
+                }
+                return {
+                    schemaVersion: 1,
+                    workspaceName: typeof raw.workspaceName === 'string' ? raw.workspaceName : this.getWorkspaceName(folderUri),
+                    branches: normalizedBranches
+                };
             }
 
             // Unrecognized schema
@@ -238,7 +303,7 @@ export class MetricsHistory {
         const schema = this.createEmptySchema(folderUri);
         const branch = this.getCurrentBranch(folderUri);
 
-        schema.branches[branch] = oldSnapshots
+        const migrated = oldSnapshots
             .filter(s => s && typeof s === 'object' && !Array.isArray(s))
             .map(s => ({
                 timestamp: typeof s.timestamp === 'string' ? s.timestamp : new Date().toISOString(),
@@ -248,6 +313,7 @@ export class MetricsHistory {
                 techDebtTotal: typeof s.techDebtTotal === 'number' && Number.isFinite(s.techDebtTotal) ? s.techDebtTotal : 0,
                 metricsAlgorithmVersion: '1.0.0' // Explicitly mark old ones
             }));
+        setOwnBranch(schema.branches, branch, migrated);
 
         return schema;
     }
@@ -259,13 +325,13 @@ export class MetricsHistory {
     public getSnapshots(branch?: string, folderUri?: vscode.Uri): VersionedSnapshot[] {
         const history = this.getHistoryStorage(folderUri);
         const targetBranch = branch || this.getCurrentBranch(folderUri);
-        return history.branches[targetBranch] || [];
+        return getOwnBranchSnapshots(history.branches, targetBranch);
     }
 
     public async getSnapshotsAsync(branch?: string, folderUri?: vscode.Uri): Promise<VersionedSnapshot[]> {
         const history = this.getHistoryStorage(folderUri);
         const targetBranch = branch || await this.getCurrentBranchAsync(folderUri);
-        return history.branches[targetBranch] || [];
+        return getOwnBranchSnapshots(history.branches, targetBranch);
     }
 
     private applySnapshotForBranch(
@@ -278,11 +344,11 @@ export class MetricsHistory {
         const storageKey = storageKeyOverride ?? this.getStorageKey(folderUri);
         const history = this.getHistoryStorage(folderUri, storageKey);
 
-        if (!history.branches[branch]) {
-            history.branches[branch] = [];
+        let snapshots = getOwnBranchSnapshots(history.branches, branch);
+        if (!hasOwnBranch(history.branches, branch) || !Array.isArray(history.branches[branch])) {
+            snapshots = [];
+            setOwnBranch(history.branches, branch, snapshots);
         }
-
-        const snapshots = history.branches[branch];
         const retention = config.get<number>('analytics.historicalTrends.retentionSnapshots', 30);
         const maxStorageBytes = config.get<number>('analytics.historicalTrends.maxStorageBytes', 500000);
 
@@ -396,7 +462,7 @@ export class MetricsHistory {
 
         if (!enabled) {
             const history = this.getHistoryStorage(undefined, storageKey);
-            return history.branches[compositeBranch] || [];
+            return getOwnBranchSnapshots(history.branches, compositeBranch);
         }
 
         return this.applySnapshotForBranch(metrics, compositeBranch, undefined, storageKey);
@@ -411,19 +477,20 @@ export class MetricsHistory {
             let oldestTime = new Date('9999-12-31').getTime();
 
             for (const [branch, snaps] of Object.entries(history.branches)) {
-                if (snaps.length > 0) {
-                    const time = new Date(snaps[0].timestamp).getTime();
+                if (Array.isArray(snaps) && snaps.length > 0) {
+                    const parsedTime = new Date(snaps[0].timestamp).getTime();
+                    const time = Number.isFinite(parsedTime) ? parsedTime : 0;
                     if (time < oldestTime) {
                         oldestTime = time;
                         oldestBranch = branch;
                     }
                 } else {
-                    // Empty branch bucket, delete it
+                    // Empty or invalid branch bucket, delete it
                     delete history.branches[branch];
                 }
             }
 
-            if (oldestBranch) {
+            if (oldestBranch && hasOwnBranch(history.branches, oldestBranch) && Array.isArray(history.branches[oldestBranch])) {
                 history.branches[oldestBranch].shift();
             } else {
                 // If we get here, it means we can't trim anymore (shouldn't happen unless schema overhead is huge)
