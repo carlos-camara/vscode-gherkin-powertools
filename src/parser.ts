@@ -1,3 +1,4 @@
+import * as nodeCrypto from 'crypto';
 import type { GherkinDocument } from '@cucumber/messages';
 
 import { metricsLogger } from './metrics';
@@ -5,10 +6,10 @@ import { performance } from 'perf_hooks';
 
 import { logger } from './logger';
 
-interface GherkinParseError {
+export interface GherkinParseError {
     code: string;
     message: string;
-    source: 'parser' | 'ast-builder' | 'module-loader' | 'unknown';
+    source: 'parser' | 'ast-builder' | 'module-loader' | 'runtime' | 'unknown';
     severity: 'error' | 'warning';
     recoverable: boolean;
     line?: number;
@@ -23,9 +24,70 @@ export interface ParseResult {
     isPartial: boolean;
 }
 
+export interface ParseGherkinOptions {
+    readonly idGenerator?: () => string;
+}
+
+/**
+ * Raised when parsing fails due to a host runtime or infrastructure defect
+ * (such as a missing runtime primitive or broken ID generator) rather than
+ * invalid Gherkin syntax authored by the user.
+ */
+export class ParserInfrastructureError extends Error {
+    public readonly code = 'PARSER_INFRASTRUCTURE_ERROR';
+    public readonly source = 'runtime' as const;
+    public readonly cause?: unknown;
+
+    constructor(message: string, cause?: unknown) {
+        super(message);
+        this.name = 'ParserInfrastructureError';
+        this.cause = cause;
+    }
+}
+
+/**
+ * Creates a Node.js >=18.0.0 compatible UUID generator backed by `node:crypto`
+ * without relying on `globalThis.crypto` (which is unavailable by default in
+ * Node 18) and without mutating any global runtime objects.
+ */
+export function createAstIdGenerator(): () => string {
+    return () => nodeCrypto.randomUUID();
+}
+
+export function isParserInfrastructureError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') {
+        return false;
+    }
+    if (err instanceof ParserInfrastructureError) {
+        return true;
+    }
+    const rec = err as {
+        errors?: unknown;
+        location?: unknown;
+        code?: unknown;
+        name?: unknown;
+    };
+    // Composite or located Gherkin parser exceptions belong to user Gherkin syntax
+    if (Array.isArray(rec.errors) || (rec.location && typeof rec.location === 'object')) {
+        return false;
+    }
+    if (
+        err instanceof ReferenceError ||
+        err instanceof TypeError ||
+        err instanceof RangeError ||
+        err instanceof EvalError ||
+        err instanceof URIError
+    ) {
+        return true;
+    }
+    if (typeof rec.code === 'string' && (rec.code.startsWith('ERR_') || rec.code === 'MODULE_NOT_FOUND')) {
+        return true;
+    }
+    return false;
+}
+
 type CucumberModules = {
     gherkin: typeof import('@cucumber/gherkin');
-    messages: typeof import('@cucumber/messages');
 };
 
 let cucumberModulesPromise: Promise<CucumberModules> | null = null;
@@ -39,8 +101,7 @@ async function getCucumberModules(): Promise<CucumberModules> {
             try {
                 // When bundled for production, esbuild correctly resolves require() and converts ESM to CJS
                 const gherkin = require('@cucumber/gherkin');
-                const messages = require('@cucumber/messages');
-                return { gherkin, messages };
+                return { gherkin };
             } catch (e: any) {
                 // During local tests (tsc output), require() throws ERR_REQUIRE_ESM for these packages.
                 // Fallback to native Node.js dynamic import.
@@ -49,8 +110,7 @@ async function getCucumberModules(): Promise<CucumberModules> {
                         // lint-allow: no-eval (preserve native ESM import() under CommonJS tsc output)
                         const dynamicImport = new Function('specifier', 'return import(specifier)');
                         const gherkin = await dynamicImport('@cucumber/gherkin');
-                        const messages = await dynamicImport('@cucumber/messages');
-                        return { gherkin, messages };
+                        return { gherkin };
                     } catch (esmError: any) {
                         throw esmError;
                     }
@@ -83,6 +143,18 @@ function normalizeGherkinError(e: any): GherkinParseError[] {
             code: 'MODULE_LOAD_ERROR',
             message: e.message || 'Failed to load Gherkin parsing modules',
             source: 'module-loader',
+            severity: 'error',
+            recoverable: false
+        }];
+    }
+
+    if (isParserInfrastructureError(e)) {
+        const name = e.name || e.constructor?.name || 'Error';
+        const rawMsg = typeof e.message === 'string' && e.message.trim() ? e.message.trim() : 'Unexpected parser runtime failure';
+        return [{
+            code: 'PARSER_INFRASTRUCTURE_ERROR',
+            message: `Parser runtime error (${name}): ${rawMsg}`,
+            source: 'runtime',
             severity: 'error',
             recoverable: false
         }];
@@ -133,11 +205,11 @@ function normalizeGherkinError(e: any): GherkinParseError[] {
     }];
 }
 
-export async function parseGherkin(text: string): Promise<ParseResult> {
-    const { gherkin, messages } = await getCucumberModules();
+export async function parseGherkin(text: string, options?: ParseGherkinOptions): Promise<ParseResult> {
+    const { gherkin } = await getCucumberModules();
     
     // Create fresh instances to prevent sharing mutable state across concurrent requests
-    const uuidFn = messages.IdGenerator.uuid();
+    const uuidFn = options?.idGenerator ?? createAstIdGenerator();
     const builder = new gherkin.AstBuilder(uuidFn);
     const matcher = new gherkin.GherkinClassicTokenMatcher();
     const parser = new gherkin.Parser(builder, matcher);
@@ -157,7 +229,19 @@ export async function parseGherkin(text: string): Promise<ParseResult> {
         astEnd = performance.now();
     } catch (e: unknown) {
         astEnd = performance.now();
-        
+
+        if (isParserInfrastructureError(e)) {
+            const infraErr =
+                e instanceof ParserInfrastructureError
+                    ? e
+                    : new ParserInfrastructureError(
+                          `Gherkin parser runtime failure (${e instanceof Error ? e.name : 'Error'}): ${e instanceof Error ? e.message : String(e)}`,
+                          e
+                      );
+            logger.error(`[Parser] Infrastructure failure while parsing Gherkin: ${infraErr.message}`, e);
+            throw infraErr;
+        }
+
         errors = normalizeGherkinError(e);
 
         // Ensure we retrieve the partial AST if it was built

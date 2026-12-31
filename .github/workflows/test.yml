@@ -285,3 +285,81 @@ jobs:
           check_name: "Python BDD Minimum Matrix (${{ matrix.os }})"
           comment_mode: off
           check_run: true
+
+  cli-node18-compat:
+    name: CLI Node 18 Compatibility (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: 🔍 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Setup and Build
+        uses: ./.github/actions/setup-build
+
+      - name: 📦 Build Standalone CLI Package
+        shell: bash
+        run: npm run build:cli
+
+      - name: 🟢 Switch to Node.js 18 (Minimum Advertised CLI Runtime)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6.3.0
+        with:
+          node-version: '18'
+
+      - name: 🧪 Validate Standalone CLI on Real Node 18 Runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -v
+          node -e '
+            const assert = require("assert");
+            const cp = require("child_process");
+            const fs = require("fs");
+            const os = require("os");
+            const path = require("path");
+
+            assert.ok(process.versions.node.startsWith("18."), `Expected Node 18.x, got ${process.versions.node}`);
+            const cliPkg = JSON.parse(fs.readFileSync(path.resolve("dist-cli/package.json"), "utf8"));
+            assert.strictEqual(cliPkg.engines.node, ">=18.0.0");
+
+            const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cli-node18-")));
+            try {
+              const cliBin = path.join(tmp, "cli.js");
+              const projDir = path.join(tmp, "pytest_bdd_project");
+              fs.copyFileSync(path.resolve("dist-cli/cli.js"), cliBin);
+              fs.cpSync(path.resolve("src/test/fixtures/python-bdd/pytest_bdd_project"), projDir, { recursive: true });
+
+              const statsRes = cp.spawnSync(process.execPath, [cliBin, "stats", "--json"], { cwd: projDir, encoding: "utf8" });
+              assert.strictEqual(statsRes.status, 0, statsRes.stderr);
+              const stats = JSON.parse(statsRes.stdout);
+              assert.strictEqual(stats.totalFiles, 3);
+              assert.strictEqual(stats.totalFeatures, 3);
+              assert.strictEqual(stats.totalScenarios, 13);
+              assert.strictEqual(stats.parseErrors.length, 0);
+
+              const sarifRes = cp.spawnSync(process.execPath, [cliBin, "analyze", "--format", "sarif", "--fail-on", "none"], { cwd: projDir, encoding: "utf8" });
+              assert.strictEqual(sarifRes.status, 0, sarifRes.stderr);
+              const sarif = JSON.parse(sarifRes.stdout);
+              assert.strictEqual(sarif.version, "2.1.0");
+              assert.strictEqual(sarif.runs[0].results.some(r => r.ruleId === "parse-error"), false);
+
+              const fmtRes = cp.spawnSync(process.execPath, [cliBin, "format", "--check"], { cwd: projDir, encoding: "utf8" });
+              assert.ok(fmtRes.status === 0 || fmtRes.status === 1, fmtRes.stderr);
+
+              fs.writeFileSync(path.join(projDir, "features/broken_control.feature"), "Given orphan step\n", "utf8");
+              const ctrlRes = cp.spawnSync(process.execPath, [cliBin, "stats", "--json"], { cwd: projDir, encoding: "utf8" });
+              assert.strictEqual(ctrlRes.status, 0, ctrlRes.stderr);
+              const ctrl = JSON.parse(ctrlRes.stdout);
+              assert.strictEqual(ctrl.totalFiles, 3);
+              assert.strictEqual(ctrl.totalScenarios, 13);
+              assert.strictEqual(ctrl.parseErrors.length, 1);
+              assert.strictEqual(ctrl.parseErrors[0].errors[0].source, "parser");
+              console.log(`Node ${process.versions.node} CLI compatibility verified cleanly.`);
+            } finally {
+              fs.rmSync(tmp, { recursive: true, force: true });
+            }
+          '

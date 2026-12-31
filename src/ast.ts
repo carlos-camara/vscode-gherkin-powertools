@@ -131,7 +131,18 @@ class AstRepository {
         // Evict old entries if cache grows beyond soft memory budget
         this.evictIfNecessary();
 
-        const result = await promise;
+        let result: ParseResult;
+        try {
+            result = await promise;
+        } catch (err) {
+            const current = this.cache.get(uriStr);
+            if (current && current.generation === gen) {
+                this.currentCacheBytes = Math.max(0, this.currentCacheBytes - current.sizeBytes);
+                this.cache.delete(uriStr);
+                metricsLogger.updateCacheMemory(this.currentCacheBytes);
+            }
+            throw err;
+        }
         // If invalidated or superseded during async parse, ensure stale entry does not linger
         if (this.uriGenerations.get(canonicalKey) !== gen) {
             const current = this.cache.get(uriStr);

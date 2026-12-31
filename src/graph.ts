@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { WorkspaceEventBus } from './eventBus';
 import { astRepository } from './ast';
+import { ParserInfrastructureError } from './parser';
 import { featureDiscoveryService } from './featureDiscovery';
 import {
     SymbolCache,
@@ -671,6 +672,9 @@ export class WorkspaceGraph {
                     });
                     await this.applyFeatureFileToTx(tx, uriStr, content, parseResult);
                 } catch (err) {
+                    if (err instanceof ParserInfrastructureError) {
+                        throw err;
+                    }
                     logger.error(`WorkspaceGraph: Error indexing feature file ${uriStr}`, err);
                 }
                 if (++processedCount % 15 === 0) {
