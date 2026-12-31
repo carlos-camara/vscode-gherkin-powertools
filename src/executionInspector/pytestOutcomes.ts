@@ -186,6 +186,8 @@ export interface PytestRunOutcomeInput {
     readonly wasCancelled?: boolean;
     readonly wasInterrupted?: boolean;
     readonly processError?: ExecutionError;
+    readonly streamIncomplete?: boolean;
+    readonly streamIncompleteReason?: string;
 }
 
 export interface NormalizedPytestRunOutcome {
@@ -740,6 +742,7 @@ export function normalizePytestRunOutcome(
     const activeCases = input.cases.filter(c => !c.isDeselected);
     const hasCaseFailure = activeCases.some(c => isFailureStatus(c.status));
     const hasMissingCaseEvents = activeCases.some(c => c.hasMissingEvents || c.status === 'unknown');
+    const hasIncompleteStream = Boolean(input.streamIncomplete);
     const expectedPositive = Math.max(0, Math.floor(input.expectedCaseCount));
     const zeroReportedForExpected = expectedPositive > 0 && activeCases.length === 0 && deselectedCount < expectedPositive;
 
@@ -782,7 +785,7 @@ export function normalizePytestRunOutcome(
                     ? 'internal_error'
                     : 'unexpected_exit',
             noTestsCollected: false,
-            missingEvents: zeroReportedForExpected || hasMissingCaseEvents,
+            missingEvents: zeroReportedForExpected || hasMissingCaseEvents || hasIncompleteStream,
             hasCollectionErrors,
             deselectedCount,
             summaryMessage: input.processError.message,
@@ -828,7 +831,7 @@ export function normalizePytestRunOutcome(
             exitCode: input.exitCode,
             exitCodeCategory: 'internal_error',
             noTestsCollected: false,
-            missingEvents: zeroReportedForExpected || hasMissingCaseEvents,
+            missingEvents: zeroReportedForExpected || hasMissingCaseEvents || hasIncompleteStream,
             hasCollectionErrors: false,
             deselectedCount,
             summaryMessage: msg,
@@ -843,7 +846,7 @@ export function normalizePytestRunOutcome(
             exitCode: input.exitCode,
             exitCodeCategory: 'usage_error',
             noTestsCollected: false,
-            missingEvents: zeroReportedForExpected || hasMissingCaseEvents,
+            missingEvents: zeroReportedForExpected || hasMissingCaseEvents || hasIncompleteStream,
             hasCollectionErrors: false,
             deselectedCount,
             summaryMessage: msg,
@@ -871,19 +874,24 @@ export function normalizePytestRunOutcome(
             exitCode: input.exitCode,
             exitCodeCategory: 'tests_failed',
             noTestsCollected: false,
-            missingEvents: hasMissingCaseEvents,
+            missingEvents: hasMissingCaseEvents || hasIncompleteStream,
             hasCollectionErrors: false,
             deselectedCount,
-            summaryMessage: 'One or more pytest scenarios failed or errored (exit code 1).'
+            summaryMessage: hasIncompleteStream
+                ? (input.streamIncompleteReason || 'One or more pytest scenarios failed, and the event channel ended before session_finish.')
+                : 'One or more pytest scenarios failed or errored (exit code 1).'
         });
     }
 
     if (input.exitCode === PYTEST_EXIT_CODE.OK) {
-        // Strict anti-false-pass guard: exit code 0 with missing events or recorded failures is NEVER passed
-        if (zeroReportedForExpected || hasMissingCaseEvents) {
+        // Strict anti-false-pass guard: exit code 0 with missing events, incomplete stream, or recorded failures is NEVER passed
+        if (zeroReportedForExpected || hasMissingCaseEvents || hasIncompleteStream) {
             const msg = zeroReportedForExpected
                 ? `pytest exited with code 0 without reporting any of the ${expectedPositive} selected scenario(s).`
-                : 'pytest exited with code 0, but one or more scenarios had incomplete/missing lifecycle events.';
+                : hasMissingCaseEvents
+                    ? 'pytest exited with code 0, but one or more scenarios had incomplete/missing lifecycle events.'
+                    : (input.streamIncompleteReason ||
+                        'pytest exited with code 0, but the event channel ended before reporting session_finish.');
             return Object.freeze({
                 runStatus: 'errored',
                 exitCode: input.exitCode,
@@ -928,7 +936,7 @@ export function normalizePytestRunOutcome(
         exitCode: input.exitCode,
         exitCodeCategory: 'unexpected_exit',
         noTestsCollected: false,
-        missingEvents: zeroReportedForExpected || hasMissingCaseEvents,
+        missingEvents: zeroReportedForExpected || hasMissingCaseEvents || hasIncompleteStream,
         hasCollectionErrors: false,
         deselectedCount,
         summaryMessage: msg,

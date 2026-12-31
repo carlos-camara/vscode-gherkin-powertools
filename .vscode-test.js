@@ -84,6 +84,7 @@ module.exports = defineConfig([
       'out/test/suite/backgroundRuleInheritance.test.js',
       'out/test/suite/pytestBddCollection.test.js',
       'out/test/suite/pytestBddExecutionAdapter.test.js',
+      'out/test/suite/pytestBddExecutionRetention.test.js',
       'out/test/suite/pytestBddSelectionAndRerun.test.js',
       'out/test/suite/pytestBddTestExplorer.test.js',
       'out/test/suite/crossPlatformRegression.test.js',

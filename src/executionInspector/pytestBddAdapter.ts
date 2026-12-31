@@ -2,6 +2,7 @@ import * as cp from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import * as vscode from 'vscode';
 import type { ConfigurationService } from '../configuration';
 import { tryReserveExecution } from '../execution';
@@ -72,9 +73,11 @@ import { evaluatePytestExecutionMode } from '../frameworks/pytestExecutionModeGu
 const DEFAULT_EXECUTION_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_DEBUG_FALLBACK_TIMEOUT_MS = 10 * 60 * 1000;
 const EVENT_CHANNEL_POLL_MS = 100;
-const MAX_POLL_BYTES_PER_TICK = 256 * 1024;
-const MAX_CHANNEL_READ_CHUNK_BYTES = 256 * 1024;
-const MAX_TOTAL_CHANNEL_BYTES = 16 * 1024 * 1024;
+export const MAX_POLL_BYTES_PER_TICK = 256 * 1024;
+export const MAX_CHANNEL_READ_CHUNK_BYTES = 256 * 1024;
+export const DEFAULT_CHANNEL_DETAIL_BUDGET_BYTES = 16 * 1024 * 1024;
+export const MAX_TOTAL_CHANNEL_BYTES = 256 * 1024 * 1024;
+const MAX_CHANNEL_ROTATED_SEGMENTS = 64;
 const MAX_OUTPUT_BATCH_CHARS = 16 * 1024;
 const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 
@@ -350,74 +353,266 @@ function createPytestNodeIdResolver(context: ExecutionRunContext) {
 }
 
 /**
- * Creates a serialized, byte-bounded NDJSON file channel reader shared between
- * `runTarget` and `debugTarget` so final drains always await in-flight ticks
- * and oversized untrusted streams truncate cleanly instead of exhausting memory.
+ * Best-effort cleanup of rotated channel segment files (`<baseFilePath>.seg<N>`)
+ * located alongside `baseFilePath`. Never follows symbolic links.
  */
-function createBoundedNdjsonChannelReader(options: {
+export async function cleanupChannelSegments(baseFilePath: string): Promise<number> {
+    const dir = path.dirname(baseFilePath);
+    const baseName = path.basename(baseFilePath);
+    const prefix = `${baseName}.seg`;
+    let deleted = 0;
+    try {
+        const entries = await fs.promises.readdir(dir);
+        for (const entry of entries) {
+            if (!entry.startsWith(prefix)) {
+                continue;
+            }
+            const suffix = entry.slice(prefix.length);
+            if (!/^\d+$/.test(suffix)) {
+                continue;
+            }
+            const segPath = path.join(dir, entry);
+            const stat = await fs.promises.lstat(segPath).catch(() => undefined);
+            if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+                continue;
+            }
+            await fs.promises.unlink(segPath).catch(() => undefined);
+            deleted++;
+        }
+    } catch {
+        // Ignore directory cleanup errors
+    }
+    return deleted;
+}
+
+export interface BoundedNdjsonChannelReaderStats {
+    readonly totalBytesRead: number;
+    readonly segmentsRead: number;
+    readonly deletedSegmentCount: number;
+    readonly detailCompactionTriggered: boolean;
+    readonly channelHardTruncated: boolean;
+}
+
+/**
+ * Creates a serialized, byte-bounded NDJSON file channel reader shared between
+ * `runTarget` and `debugTarget`.
+ *
+ * Separates three distinct budgets so large suites (>16 MiB) never lose terminal
+ * outcomes or `session_finish`:
+ * 1. Per-read & per-tick I/O budget (`maxReadChunkBytes` / `maxPollBytesPerTick`,
+ *    default 256 KiB) keeps Event Loop latency and active read buffers O(1).
+ * 2. Detail budget (`detailBudgetBytes`, default 16 MiB) switches the normalizer
+ *    into passing-step detail-shedding mode while continuing to read every
+ *    authoritative failure, phase report, and `session_finish`.
+ * 3. Temporary disk storage rotation (`channel_rotate` -> `<filePath>.seg<N>`)
+ *    traverses sealed segments and optionally unlinks consumed segments once
+ *    drained, while `maxTotalChannelBytes` (default 256 MiB) remains a hard
+ *    runaway safety fuse that explicitly marks `missingEvents` if exceeded.
+ */
+export function createBoundedNdjsonChannelReader(options: {
     readonly filePath: string;
     readonly normalizer: PytestBddEventNormalizer;
     readonly forwardEvents: (events: readonly NormalizedExecutionEvent[]) => void;
     readonly overflowLabel: string;
     readonly onDiagnostic?: ExecutionRunContext['onDiagnostic'];
+    readonly maxReadChunkBytes?: number;
+    readonly maxPollBytesPerTick?: number;
+    readonly detailBudgetBytes?: number;
+    readonly maxTotalChannelBytes?: number;
+    readonly deleteConsumedSegments?: boolean;
 }): {
     readonly drain: (isFinalDrain?: boolean) => Promise<void>;
     readonly waitForPending: () => Promise<void>;
+    readonly cleanupSegments: () => Promise<number>;
+    readonly getStats: () => BoundedNdjsonChannelReaderStats;
 } {
-    let readOffset = 0;
-    let channelOverflowed = false;
+    const maxReadChunkBytes = Math.max(1024, options.maxReadChunkBytes ?? MAX_CHANNEL_READ_CHUNK_BYTES);
+    const maxPollBytesPerTick = Math.max(1024, options.maxPollBytesPerTick ?? MAX_POLL_BYTES_PER_TICK);
+    const detailBudgetBytes = Math.max(0, options.detailBudgetBytes ?? DEFAULT_CHANNEL_DETAIL_BUDGET_BYTES);
+    const maxTotalChannelBytes = Math.max(1024, options.maxTotalChannelBytes ?? MAX_TOTAL_CHANNEL_BYTES);
+    const deleteConsumedSegments = Boolean(options.deleteConsumedSegments);
+
+    let currentSegment = 0;
+    let currentFilePath = options.filePath;
+    let currentSegmentOffset = 0;
+    let totalBytesRead = 0;
+    let segmentsRead = 1;
+    let deletedSegmentCount = 0;
+    let detailCompactionTriggered = false;
+    let channelHardTruncated = false;
+    let pendingNextSegment: number | undefined;
+    let decoder = new StringDecoder('utf8');
     let drainQueue: Promise<void> = Promise.resolve();
+
+    const triggerDetailCompactionIfNeeded = () => {
+        if (detailCompactionTriggered || detailBudgetBytes <= 0) {
+            return;
+        }
+        detailCompactionTriggered = true;
+        const msg =
+            `${options.overflowLabel} exceeded ${detailBudgetBytes}-byte detail budget; ` +
+            'shedding non-failing step progress details while continuing to read all failures, phase outcomes, and session_finish.';
+        options.normalizer.enterDetailSheddingMode(msg);
+        options.onDiagnostic?.({
+            kind: 'detail_compacted',
+            message: msg,
+            priority: 'output'
+        });
+    };
+
+    const feedDecodedText = (text: string) => {
+        if (!text) {
+            return;
+        }
+        options.forwardEvents(options.normalizer.feedChunk(text));
+        const nextSeg = options.normalizer.consumePendingSegmentRotation();
+        if (
+            nextSeg !== undefined &&
+            nextSeg === currentSegment + 1 &&
+            nextSeg <= MAX_CHANNEL_ROTATED_SEGMENTS
+        ) {
+            pendingNextSegment = nextSeg;
+        }
+    };
+
+    const unlinkRegularFileSafe = async (targetPath: string): Promise<boolean> => {
+        const stat = await fs.promises.lstat(targetPath).catch(() => undefined);
+        if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+            return false;
+        }
+        try {
+            await fs.promises.unlink(targetPath);
+            return true;
+        } catch {
+            return false;
+        }
+    };
 
     const drain = (isFinalDrain: boolean = false): Promise<void> => {
         drainQueue = drainQueue.then(async () => {
-            if (channelOverflowed) {
+            if (channelHardTruncated) {
                 return;
             }
             try {
-                const stat = await fs.promises.lstat(options.filePath).catch(() => undefined);
-                if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size <= readOffset) {
-                    return;
-                }
-                const fh = await fs.promises.open(options.filePath, 'r');
-                try {
-                    let bytesReadThisCall = 0;
-                    while (readOffset < stat.size) {
-                        const remainingBudget = MAX_TOTAL_CHANNEL_BYTES - readOffset;
-                        if (remainingBudget <= 0) {
-                            channelOverflowed = true;
-                            options.onDiagnostic?.({
-                                kind: 'truncated_stream',
-                                message: `${options.overflowLabel} exceeded ${MAX_TOTAL_CHANNEL_BYTES}-byte safety limit and was truncated.`,
-                                priority: 'stream'
-                            });
-                            break;
+                let bytesReadThisCall = 0;
+                while (!channelHardTruncated) {
+                    const stat = await fs.promises.lstat(currentFilePath).catch(() => undefined);
+                    if (stat && !stat.isSymbolicLink() && stat.isFile() && stat.size > currentSegmentOffset) {
+                        const fh = await fs.promises.open(currentFilePath, 'r');
+                        try {
+                            while (currentSegmentOffset < stat.size) {
+                                const remainingHardBudget = maxTotalChannelBytes - totalBytesRead;
+                                if (remainingHardBudget <= 0) {
+                                    channelHardTruncated = true;
+                                    const msg = `${options.overflowLabel} exceeded ${maxTotalChannelBytes}-byte hard safety limit and was truncated.`;
+                                    options.normalizer.markChannelTruncated(msg);
+                                    options.onDiagnostic?.({
+                                        kind: 'truncated_stream',
+                                        message: msg,
+                                        priority: 'stream'
+                                    });
+                                    break;
+                                }
+                                if (!isFinalDrain && bytesReadThisCall >= maxPollBytesPerTick) {
+                                    break;
+                                }
+                                if (
+                                    detailBudgetBytes > 0 &&
+                                    !detailCompactionTriggered &&
+                                    totalBytesRead >= detailBudgetBytes
+                                ) {
+                                    triggerDetailCompactionIfNeeded();
+                                }
+                                const tickCap = isFinalDrain
+                                    ? maxReadChunkBytes
+                                    : Math.min(maxReadChunkBytes, maxPollBytesPerTick - bytesReadThisCall);
+                                let bytesToRead = Math.min(
+                                    stat.size - currentSegmentOffset,
+                                    tickCap,
+                                    remainingHardBudget
+                                );
+                                // Align chunk boundary precisely to detailBudgetBytes so files at or below the exact
+                                // detail threshold never trigger detail shedding, while the first byte beyond it does.
+                                if (
+                                    detailBudgetBytes > 0 &&
+                                    !detailCompactionTriggered &&
+                                    totalBytesRead < detailBudgetBytes &&
+                                    totalBytesRead + bytesToRead > detailBudgetBytes
+                                ) {
+                                    bytesToRead = detailBudgetBytes - totalBytesRead;
+                                }
+                                if (bytesToRead <= 0) {
+                                    break;
+                                }
+                                const buf = Buffer.allocUnsafe(bytesToRead);
+                                const { bytesRead } = await fh.read(buf, 0, bytesToRead, currentSegmentOffset);
+                                if (bytesRead <= 0) {
+                                    break;
+                                }
+                                currentSegmentOffset += bytesRead;
+                                totalBytesRead += bytesRead;
+                                bytesReadThisCall += bytesRead;
+                                feedDecodedText(decoder.write(buf.subarray(0, bytesRead)));
+                            }
+                        } finally {
+                            await fh.close();
                         }
-                        if (!isFinalDrain && bytesReadThisCall >= MAX_POLL_BYTES_PER_TICK) {
-                            break;
-                        }
-                        const tickCap = isFinalDrain
-                            ? MAX_CHANNEL_READ_CHUNK_BYTES
-                            : Math.min(MAX_CHANNEL_READ_CHUNK_BYTES, MAX_POLL_BYTES_PER_TICK - bytesReadThisCall);
-                        const bytesToRead = Math.min(
-                            stat.size - readOffset,
-                            tickCap,
-                            remainingBudget
-                        );
-                        if (bytesToRead <= 0) {
-                            break;
-                        }
-                        const buf = Buffer.alloc(bytesToRead);
-                        const { bytesRead } = await fh.read(buf, 0, bytesToRead, readOffset);
-                        if (bytesRead <= 0) {
-                            break;
-                        }
-                        readOffset += bytesRead;
-                        bytesReadThisCall += bytesRead;
-                        const chunk = buf.subarray(0, bytesRead).toString('utf8');
-                        options.forwardEvents(options.normalizer.feedChunk(chunk));
                     }
-                } finally {
-                    await fh.close();
+
+                    if (channelHardTruncated) {
+                        break;
+                    }
+
+                    // If we drained to EOF of the current segment and a rotation was announced, transition now.
+                    const atCurrentEof = !stat || !stat.isFile() || currentSegmentOffset >= stat.size;
+                    if (pendingNextSegment !== undefined && atCurrentEof) {
+                        const tail = decoder.end();
+                        if (tail) {
+                            feedDecodedText(tail);
+                        }
+                        const nextSegmentPath = `${options.filePath}.seg${pendingNextSegment}`;
+                        const nextStat = await fs.promises.lstat(nextSegmentPath).catch(() => undefined);
+                        if (!nextStat || nextStat.isSymbolicLink() || !nextStat.isFile()) {
+                            if (isFinalDrain) {
+                                channelHardTruncated = true;
+                                const msg = `${options.overflowLabel} announced rotated segment ${pendingNextSegment}, which is missing or unreadable.`;
+                                options.normalizer.markChannelTruncated(msg);
+                                options.onDiagnostic?.({
+                                    kind: 'truncated_stream',
+                                    message: msg,
+                                    priority: 'stream'
+                                });
+                            }
+                            break;
+                        }
+                        const previousFilePath = currentFilePath;
+                        currentSegment = pendingNextSegment;
+                        currentFilePath = nextSegmentPath;
+                        currentSegmentOffset = 0;
+                        pendingNextSegment = undefined;
+                        segmentsRead++;
+                        decoder = new StringDecoder('utf8');
+                        if (deleteConsumedSegments) {
+                            if (await unlinkRegularFileSafe(previousFilePath)) {
+                                deletedSegmentCount++;
+                            }
+                        }
+                        if (!isFinalDrain && bytesReadThisCall >= maxPollBytesPerTick) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if (isFinalDrain) {
+                        const tail = decoder.end();
+                        if (tail) {
+                            feedDecodedText(tail);
+                            if (pendingNextSegment !== undefined) {
+                                continue;
+                            }
+                        }
+                    }
+                    break;
                 }
             } catch {
                 // Ignore transient read errors while channel file is being created/flushed
@@ -428,7 +623,16 @@ function createBoundedNdjsonChannelReader(options: {
 
     return {
         drain,
-        waitForPending: () => drainQueue.catch(() => undefined)
+        waitForPending: () => drainQueue.catch(() => undefined),
+        cleanupSegments: () => cleanupChannelSegments(options.filePath),
+        getStats: () =>
+            Object.freeze({
+                totalBytesRead,
+                segmentsRead,
+                deletedSegmentCount,
+                detailCompactionTriggered,
+                channelHardTruncated
+            })
     };
 }
 
@@ -800,14 +1004,18 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Dispo
             reportActiveOverhead();
         };
 
-        // Incremental serialized, bounded reader for dedicated NDJSON channel so final drain
-        // always waits for any in-flight poll tick and untrusted oversized output cannot OOM.
-        const { drain: drainEventsChannel } = createBoundedNdjsonChannelReader({
+        // Incremental serialized, bounded reader for dedicated NDJSON channel with coordinated
+        // segment rotation cleanup so large suites preserve all terminal outcomes and session_finish.
+        const {
+            drain: drainEventsChannel,
+            cleanupSegments: cleanupRunSegments
+        } = createBoundedNdjsonChannelReader({
             filePath: runTempEvents.filePath,
             normalizer,
             forwardEvents,
             overflowLabel: 'pytest-bdd event channel',
-            onDiagnostic: context.onDiagnostic
+            onDiagnostic: context.onDiagnostic,
+            deleteConsumedSegments: true
         });
 
         const pollTimer = setInterval(() => {
@@ -1059,6 +1267,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Dispo
             flushOutputBatch();
             normalizer.dispose();
             context.onActiveOverheadBytes?.(0);
+            await cleanupRunSegments().catch(() => {
+                // Best-effort cleanup of rotated channel segments
+            });
             await runTempEvents.cleanup().catch(() => {
                 // Best-effort cleanup of temp events channel
             });
@@ -1066,6 +1277,9 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Dispo
         } finally {
             ownedReservation?.release();
             if (tempEvents) {
+                await cleanupChannelSegments(tempEvents.filePath).catch(() => {
+                    // Best-effort cleanup of rotated segments if setup failed before inner try
+                });
                 await tempEvents.cleanup().catch(() => {
                     // Best-effort cleanup if setup failed before inner try
                 });
@@ -1420,13 +1634,15 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Dispo
 
         const {
             drain: drainEventsChannel,
-            waitForPending: waitForPendingDebugDrain
+            waitForPending: waitForPendingDebugDrain,
+            cleanupSegments: cleanupDebugSegments
         } = createBoundedNdjsonChannelReader({
             filePath: activeTempEvents.filePath,
             normalizer,
             forwardEvents,
             overflowLabel: 'pytest-bdd debug event channel',
-            onDiagnostic: context.onDiagnostic
+            onDiagnostic: context.onDiagnostic,
+            deleteConsumedSegments: true
         });
 
         const harness: PytestDebugSessionHarness = this.options.debugHarness ?? {
@@ -1576,6 +1792,7 @@ export class PytestBddExecutionAdapter implements ExecutionAdapter, vscode.Dispo
                     normalizer.dispose();
                     context.onActiveOverheadBytes?.(0);
                     debugReservation.release();
+                    await cleanupDebugSegments().catch(() => {});
                     await activeTempEvents.cleanup().catch(() => {});
 
                     if (!settled) {
