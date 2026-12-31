@@ -206,10 +206,18 @@ suite('Async Filesystem & Non-Blocking Probe Hardening Suite', () => {
         (vscode.workspace as any).getWorkspaceFolder = () => slowFolder;
 
         let slowStatCalls = 0;
+        let releaseSlowStat: (() => void) | undefined;
+        let markSlowStatStarted: (() => void) | undefined;
+        const slowStatStarted = new Promise<void>(resolve => {
+            markSlowStatStarted = resolve;
+        });
         setAsyncFsAdapterForTesting({
             stat: async (p: string) => {
                 slowStatCalls++;
-                await new Promise(r => setTimeout(r, 35));
+                markSlowStatStarted?.();
+                await new Promise<void>(done => {
+                    releaseSlowStat = done;
+                });
                 if (p === slowVenv) {
                     return { isDirectory: () => false, size: 128, mtimeMs: Date.now() };
                 }
@@ -220,20 +228,31 @@ suite('Async Filesystem & Non-Blocking Probe Hardening Suite', () => {
         });
 
         let timerTicksDuringProbe = 0;
-        const ticker = setInterval(() => { timerTicksDuringProbe++; }, 5);
+        let ticker: NodeJS.Timeout | undefined;
         try {
-            const results = await Promise.all([
+            const pendingResults = Promise.all([
                 resolveBehaveExecutionDetails(slowFeature, undefined, makeMockConfigService()),
                 resolveBehaveExecutionDetails(slowFeature, undefined, makeMockConfigService()),
                 resolveBehaveExecutionDetails(slowFeature, undefined, makeMockConfigService()),
                 resolveBehaveExecutionDetails(slowFeature, undefined, makeMockConfigService())
             ]);
+            await slowStatStarted;
+            ticker = setInterval(() => {
+                timerTicksDuringProbe++;
+                if (timerTicksDuringProbe >= 2) {
+                    releaseSlowStat?.();
+                }
+            }, 5);
+            const results = await pendingResults;
             for (const r of results) {
                 assert.strictEqual(r?.executable, slowVenv);
                 assert.strictEqual(r?.source, 'localVenv');
             }
         } finally {
-            clearInterval(ticker);
+            if (ticker) {
+                clearInterval(ticker);
+            }
+            releaseSlowStat?.();
         }
 
         assert.strictEqual(slowStatCalls, 1, `Concurrent probes on slow FS must coalesce to 1 call, got ${slowStatCalls}`);
