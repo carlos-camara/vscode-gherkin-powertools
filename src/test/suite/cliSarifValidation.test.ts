@@ -436,9 +436,10 @@ suite('CLI Commands, Exit Codes & SARIF 2.1.0 Validation Suite', () => {
         assert.ok(syntaxFinding, 'Expected syntax-errors finding in SARIF');
         assert.strictEqual(syntaxFinding.locations[0].physicalLocation.region.startLine, 5);
 
-        // 5. Formatting a broken-syntax .feature leaves the original file intact (no partial corruption)
+        // 5. Formatting a broken-syntax .feature reports the parse error with exit 1 and leaves the original file intact (no partial corruption)
         const fmtBroken = runCli(['format', 'features/broken.feature'], ws);
-        assert.strictEqual(fmtBroken.status, 0);
+        assert.strictEqual(fmtBroken.status, 1, `Expected exit 1 when formatting unparseable file, got ${fmtBroken.status}`);
+        assert.ok(fmtBroken.stderr.includes('features/broken.feature'), `Expected relative path on stderr: ${fmtBroken.stderr}`);
         assert.strictEqual(fs.readFileSync(brokenFeature, 'utf8'), brokenContent);
 
         // 6. Missing format target exits 1 and creates zero files

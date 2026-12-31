@@ -331,7 +331,7 @@ program.command('stats')
 program.command('format')
     .description('Format feature files')
     .argument('[files...]', 'Specific files to format. If empty, formats all features in workspace.')
-    .option('--check', 'Only check if files are formatted, do not write changes (returns exit code 1 if unformatted)')
+    .option('--check', 'Only check if files are formatted, do not write changes (returns exit code 1 if any file needs formatting or cannot be verified)')
     .action(async (files: string[], options) => {
         try {
             const workspaceRoot = process.cwd();
@@ -367,44 +367,93 @@ program.command('format')
 
             await writeStdoutLine(`[Info] Formatting ${targetFiles.length} file(s)...`);
 
+            let verifiedCount = 0;
             let unformattedCount = 0;
+            let formattedCount = 0;
+            let skippedCount = 0;
+            let failedCount = 0;
             const tokenSource = new vscode.CancellationTokenSource();
 
             for (const uri of targetFiles) {
+                const relPath = toSafeReportArtifactPath(uri.fsPath, workspaceRoot);
                 const doc = await vscode.workspace.openTextDocument(uri);
-                const edits = await formatter.provideDocumentFormattingEdits(doc as any, {} as any, tokenSource.token);
+                const result = await formatter.formatDocumentWithResult(doc as any, {} as any, tokenSource.token);
 
-                if (edits && edits.length > 0) {
-                    if (checkOnly) {
-                        await writeStdoutLine(`[Check] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)} needs formatting.`);
-                        unformattedCount++;
-                    } else {
-                        const newText = edits[0].newText;
-                        let preservedMode = 0o644;
-                        try {
-                            const existingStat = fs.lstatSync(uri.fsPath);
-                            if (typeof existingStat.mode === 'number' && (existingStat.mode & 0o777) !== 0) {
-                                preservedMode = existingStat.mode & 0o777;
+                switch (result.status) {
+                    case 'unchanged':
+                        verifiedCount++;
+                        break;
+                    case 'changed':
+                        if (checkOnly) {
+                            await writeStdoutLine(`[Check] ${relPath} needs formatting.`);
+                            unformattedCount++;
+                        } else if (result.edits.length > 0) {
+                            const newText = result.edits[0].newText;
+                            let preservedMode = 0o644;
+                            try {
+                                const existingStat = fs.lstatSync(uri.fsPath);
+                                if (typeof existingStat.mode === 'number' && (existingStat.mode & 0o777) !== 0) {
+                                    preservedMode = existingStat.mode & 0o777;
+                                }
+                            } catch {
+                                preservedMode = 0o644;
                             }
-                        } catch {
-                            preservedMode = 0o644;
+                            writeFileAtomically(uri.fsPath, newText, fs, preservedMode);
+                            await writeStdoutLine(`[Formatted] ${relPath}`);
+                            formattedCount++;
                         }
-                        writeFileAtomically(uri.fsPath, newText, fs, preservedMode);
-                        await writeStdoutLine(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
+                        break;
+                    case 'disabled':
+                        skippedCount++;
+                        await writeStderrLine(`[Skipped] ${relPath}: ${sanitizeCliText(result.reason || 'Formatter is disabled by configuration.')}`);
+                        break;
+                    case 'parse_error':
+                    case 'semantic_rejected':
+                    case 'cancelled': {
+                        failedCount++;
+                        const fallbackReason =
+                            result.status === 'parse_error'
+                                ? 'Failed to parse Gherkin syntax.'
+                                : result.status === 'semantic_rejected'
+                                    ? 'Semantic verification rejected formatting changes.'
+                                    : 'Formatting was cancelled.';
+                        await writeStderrLine(`[Error] ${relPath}: ${sanitizeCliText(result.reason || fallbackReason)}`);
+                        break;
                     }
                 }
             }
 
             if (checkOnly) {
-                if (unformattedCount > 0) {
-                    await writeStderrLine(`\n[Error] ${unformattedCount} file(s) are not formatted properly.`);
+                if (unformattedCount > 0 || failedCount > 0) {
+                    await writeStderrLine(
+                        `\n[Error] Format check failed: ${verifiedCount} verified, ${unformattedCount} unformatted, ${skippedCount} skipped, ${failedCount} failed.`
+                    );
                     desiredExitCode = 1;
+                } else if (skippedCount > 0) {
+                    await writeStderrLine(
+                        `\n[Warning] Format check completed with skipped files: ${verifiedCount} verified, 0 unformatted, ${skippedCount} skipped, 0 failed (skipped files were not verified).`
+                    );
+                    desiredExitCode = 0;
                 } else {
-                    await writeStdoutLine('\n[Ok] All files are properly formatted.');
+                    await writeStdoutLine(
+                        `\n[Ok] All files are properly formatted. (${verifiedCount} verified, 0 skipped, 0 failed)`
+                    );
                     desiredExitCode = 0;
                 }
+            } else if (failedCount > 0) {
+                await writeStderrLine(
+                    `\n[Error] Formatting finished with errors: ${formattedCount} formatted, ${verifiedCount} unchanged, ${skippedCount} skipped, ${failedCount} failed.`
+                );
+                desiredExitCode = 1;
+            } else if (skippedCount > 0) {
+                await writeStderrLine(
+                    `\n[Warning] Formatting completed with skipped files: ${formattedCount} formatted, ${verifiedCount} unchanged, ${skippedCount} skipped, 0 failed.`
+                );
+                desiredExitCode = 0;
             } else {
-                await writeStdoutLine('\n[Ok] Formatting complete.');
+                await writeStdoutLine(
+                    `\n[Ok] Formatting complete. (${formattedCount} formatted, ${verifiedCount} unchanged, 0 skipped, 0 failed)`
+                );
                 desiredExitCode = 0;
             }
         } catch (e: unknown) {

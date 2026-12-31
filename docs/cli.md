@@ -89,9 +89,11 @@ npx @carlos-camara/gherkin-pt format
 # Format specific files
 npx @carlos-camara/gherkin-pt format features/login.feature features/checkout.feature
 
-# CI check mode (exits with code 1 if any file needs formatting, without writing)
+# CI check mode (exits with code 1 if any file needs formatting or cannot be verified, without writing)
 npx @carlos-camara/gherkin-pt format --check
 ```
+
+When a file cannot be verified (for example, due to a Gherkin parse error or a semantic verification guard rejection), the CLI leaves the file untouched, prints the relative path and failure reason to `stderr`, and exits with code `1`. Files skipped because `formatter.enabled` is set to `false` are reported as skipped on `stderr` rather than as compliant.
 
 ---
 
@@ -124,8 +126,8 @@ npx @carlos-camara/gherkin-pt stats --json --output reports/bdd_metrics.json
 
 | Exit Code | Meaning |
 | :--- | :--- |
-| `0` | Success (`--help`, `--version`, no findings meeting `--fail-on`, empty workspace, or all files already formatted under `format --check`). |
-| `1` | Quality gate failure (findings met/exceeded `--fail-on`, `format --check` detected unformatted files) or runtime I/O/permission error (`ENOENT`, `EACCES`/`EPERM`). |
+| `0` | Success (`--help`, `--version`, no findings meeting `--fail-on`, empty workspace, or all verified files already formatted under `format --check` with zero failures). |
+| `1` | Quality gate failure (findings met/exceeded `--fail-on`, `format --check` detected unformatted files, or `format` / `format --check` could not verify one or more files due to parse errors or semantic verification rejection) or runtime I/O/permission error (`ENOENT`, `EACCES`/`EPERM`). |
 | `2` | Invalid CLI usage or security validation failure (unknown command or option, missing option argument, invalid `--format`/`--fail-on`, conflicting flags, path traversal, symlink target, non-`.feature` file, or existing `--output` without `--force`). |
 
 ---

@@ -19,6 +19,25 @@ export interface FormatterOptions {
     emptyLinesBetweenScenarios: number;
 }
 
+export type FormatDocumentOutcomeStatus =
+    | 'unchanged'
+    | 'changed'
+    | 'disabled'
+    | 'parse_error'
+    | 'semantic_rejected'
+    | 'cancelled';
+
+export interface FormatDocumentResult {
+    readonly status: FormatDocumentOutcomeStatus;
+    readonly edits: vscode.TextEdit[];
+    readonly reason?: string;
+}
+
+type InternalFormatOutcome =
+    | { readonly kind: 'ok'; readonly lines: FormattedLine[]; readonly map: Map<number, NodeInfo>; readonly document: GherkinDocument }
+    | { readonly kind: 'parse_error'; readonly reason: string }
+    | { readonly kind: 'cancelled' };
+
 interface NodeInfo {
     type: 'Feature' | 'Rule' | 'Scenario' | 'Background' | 'Step' | 'Examples' | 'TableRow' | 'DocString' | 'FormattedTags' | 'Skip' | 'Comment';
     indent: number;
@@ -59,42 +78,75 @@ export class GherkinFormattingEditProvider
         };
     }
 
-    public async provideDocumentFormattingEdits(
+    public async formatDocumentWithResult(
         document: vscode.TextDocument,
         _options: vscode.FormattingOptions,
         token: vscode.CancellationToken
-    ): Promise<vscode.TextEdit[]> {
+    ): Promise<FormatDocumentResult> {
         const config = this.configService.getConfiguration(document.uri);
         if (config.formatter?.enabled === false) {
-            return [];
+            return {
+                status: 'disabled',
+                edits: [],
+                reason: 'Formatter is disabled by configuration.'
+            };
         }
+        if (token.isCancellationRequested) {
+            return {
+                status: 'cancelled',
+                edits: [],
+                reason: 'Formatting was cancelled.'
+            };
+        }
+
         const options = this.getOptions(document.uri);
         const text = document.getText();
         const hasBom = text.startsWith('\uFEFF');
         const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
         const hasFinalNewline = text.endsWith('\n');
 
-        const internalResult = await this.formatGherkinInternal(document, options, token);
-        if (internalResult === null || token.isCancellationRequested) return [];
+        const internalOutcome = await this.formatGherkinInternal(document, options, token);
+        if (internalOutcome.kind === 'cancelled' || token.isCancellationRequested) {
+            return {
+                status: 'cancelled',
+                edits: [],
+                reason: 'Formatting was cancelled.'
+            };
+        }
+        if (internalOutcome.kind === 'parse_error') {
+            return {
+                status: 'parse_error',
+                edits: [],
+                reason: internalOutcome.reason
+            };
+        }
 
-        const formattedText = internalResult.lines.map(l => l.text).join(eol);
+        const formattedText = internalOutcome.lines.map(l => l.text).join(eol);
         const withFinalNewline = hasFinalNewline && !formattedText.endsWith(eol) ? formattedText + eol : formattedText;
         const finalText = hasBom && !withFinalNewline.startsWith('\uFEFF') ? '\uFEFF' + withFinalNewline : withFinalNewline;
 
         if (finalText === text) {
-            return []; // Idempotent check
+            return {
+                status: 'unchanged',
+                edits: []
+            };
         }
 
         // Semantic safety guard: verify formatted output parses cleanly and preserves
         // exact Gherkin AST semantics before returning any document edit.
         const semanticCheck = await this.verifyFormattedDocumentSemantics(
-            internalResult.document,
+            internalOutcome.document,
             finalText,
             options
         );
         if (!semanticCheck.equivalent) {
-            logger.warn(`Formatter aborted non-destructively to preserve Gherkin semantics: ${semanticCheck.reason}`);
-            return [];
+            const detail = semanticCheck.reason || 'Formatted output did not preserve Gherkin AST semantics.';
+            logger.warn(`Formatter aborted non-destructively to preserve Gherkin semantics: ${detail}`);
+            return {
+                status: 'semantic_rejected',
+                edits: [],
+                reason: `Semantic verification failed: ${detail}`
+            };
         }
 
         const lastLine = document.lineAt(document.lineCount - 1);
@@ -102,7 +154,19 @@ export class GherkinFormattingEditProvider
         const end = new vscode.Position(document.lineCount - 1, lastLine.text.length);
         const range = new vscode.Range(start, end);
 
-        return [vscode.TextEdit.replace(range, finalText)];
+        return {
+            status: 'changed',
+            edits: [vscode.TextEdit.replace(range, finalText)]
+        };
+    }
+
+    public async provideDocumentFormattingEdits(
+        document: vscode.TextDocument,
+        options: vscode.FormattingOptions,
+        token: vscode.CancellationToken
+    ): Promise<vscode.TextEdit[]> {
+        const result = await this.formatDocumentWithResult(document, options, token);
+        return result.status === 'changed' ? result.edits : [];
     }
 
     /**
@@ -142,10 +206,10 @@ export class GherkinFormattingEditProvider
         const options = this.getOptions(document.uri);
         const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
 
-        const internalResult = await this.formatGherkinInternal(document, options, token);
-        if (internalResult === null || token.isCancellationRequested) return [];
+        const internalOutcome = await this.formatGherkinInternal(document, options, token);
+        if (internalOutcome.kind !== 'ok' || token.isCancellationRequested) return [];
 
-        const { lines: formattedLines, map: astMap } = internalResult;
+        const { lines: formattedLines, map: astMap } = internalOutcome;
 
         if (document.lineCount === 0) {
             return [];
@@ -230,7 +294,7 @@ export class GherkinFormattingEditProvider
         ];
         const candidateText = candidateLines.join(eol);
         const semanticCheck = await this.verifyFormattedDocumentSemantics(
-            internalResult.document,
+            internalOutcome.document,
             candidateText,
             options
         );
@@ -426,19 +490,30 @@ export class GherkinFormattingEditProvider
 
     public async formatGherkin(document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string }, options: FormatterOptions, token: vscode.CancellationToken): Promise<FormattedLine[] | null> {
         const result = await this.formatGherkinInternal(document, options, token);
-        return result ? result.lines : null;
+        return result.kind === 'ok' ? result.lines : null;
     }
 
     private async formatGherkinInternal(
         document: vscode.TextDocument | { uri: vscode.Uri, version: number, getText(): string },
         options: FormatterOptions,
         token: vscode.CancellationToken
-    ): Promise<{ lines: FormattedLine[], map: Map<number, NodeInfo>, document: GherkinDocument } | null> {
+    ): Promise<InternalFormatOutcome> {
+        if (token.isCancellationRequested) {
+            return { kind: 'cancelled' };
+        }
         const text = document.getText();
         const { document: gherkinDocument, errors } = await astRepository.getAST(document);
 
         if (!gherkinDocument || errors.length > 0) {
-            return null;
+            const firstError = errors[0];
+            let reason = 'Parse error: failed to produce a valid Gherkin AST.';
+            if (firstError) {
+                const hasLinePrefix = /^\(\d+:\d+\):/.test(firstError.message);
+                reason = firstError.line !== undefined && !hasLinePrefix
+                    ? `Parse error at line ${firstError.line}: ${firstError.message}`
+                    : `Parse error: ${firstError.message}`;
+            }
+            return { kind: 'parse_error', reason };
         }
 
         const lines = text.split(/\r?\n/);
@@ -453,7 +528,7 @@ export class GherkinFormattingEditProvider
         let droppedBlankLineNums: number[] = [];
 
         for (let i = 0; i < lines.length; i++) {
-            if (token.isCancellationRequested) return null;
+            if (token.isCancellationRequested) return { kind: 'cancelled' };
 
             const lineNum = i + 1;
             const rawLine = lines[i];
@@ -573,7 +648,7 @@ export class GherkinFormattingEditProvider
             out.pop();
         }
 
-        return { lines: out, map: astMap, document: gherkinDocument };
+        return { kind: 'ok', lines: out, map: astMap, document: gherkinDocument };
     }
 
 
