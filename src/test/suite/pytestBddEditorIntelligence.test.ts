@@ -1229,4 +1229,154 @@ def step_dup_two(v):
         assert.ok(uncertainDiag, 'Unknown modifier {x:#x} must emit unsupported-step-matcher');
         assert.strictEqual(uncertainDiag.range.start.line, 7);
     });
+
+    test('interpolates Feature and Rule Background placeholders across Diagnostics, Definition, and Hover while preserving consumer scopes', async () => {
+        const root = makeTempProject('gherkin-pytest-bg-editor-');
+        writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\nbdd_features_base_dir = "features"\n');
+        const featurePath = writeFile(
+            root,
+            'features/bg_outline.feature',
+            [
+                'Feature: Background editor intelligence',
+                '  Background:',
+                '    Given item <a>',
+                '    And literal <not_expanded> step',
+                '',
+                '  Scenario: Plain scenario',
+                '    Then plain done',
+                '',
+                '  Rule: First rule',
+                '    Background:',
+                '      Given item <b>',
+                '',
+                '    Scenario Outline: First outline',
+                '      Given item <a> / <b>',
+                '',
+                '      Examples:',
+                '        | a | b |',
+                '        | X | Y |',
+                '',
+                '  Rule: Second rule',
+                '    Background:',
+                '      Given item <c>',
+                '',
+                '    Scenario Outline: Second outline',
+                '      Given item <a> / <c>',
+                '',
+                '      Examples:',
+                '        | a | c |',
+                '        | P | Q |'
+            ].join('\n') + '\n'
+        );
+        const testPyPath = writeFile(
+            root,
+            'tests/test_bg_outline.py',
+            [
+                'from pytest_bdd import scenarios, given, then',
+                '',
+                'scenarios("../features/bg_outline.feature")',
+                '',
+                '@given("item <a>")',
+                'def g_a_lit(): pass',
+                '',
+                '@given("literal <not_expanded> step")',
+                'def g_not_exp(): pass',
+                '',
+                '@then("plain done")',
+                'def t_plain(): pass',
+                '',
+                '@given("item X")',
+                'def g_x(): pass',
+                '',
+                '@given("item Y")',
+                'def g_y(): pass',
+                '',
+                '@given("item X / Y")',
+                'def g_xy(): pass',
+                '',
+                '@given("item P")',
+                'def g_p(): pass',
+                '',
+                '@given("item Q")',
+                'def g_q(): pass',
+                '',
+                '@given("item P / Q")',
+                'def g_pq(): pass'
+            ].join('\n') + '\n'
+        );
+
+        const service = new PytestBddEditorIntelligenceService();
+        disposables.push(service);
+        const rootUri = vscode.Uri.file(root);
+        const featureDoc = openFixtureDoc(featurePath, 'feature');
+
+        const routing = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routing.decision, 'pytest-bdd');
+        if (routing.decision !== 'pytest-bdd') {
+            return;
+        }
+
+        // 1. Zero undefined-step diagnostics when all Background + Outline definitions exist
+        const parsed = await parseGherkin(featureDoc.getText());
+        assert.ok(parsed.document);
+        const diags: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routing, diags);
+        assert.strictEqual(
+            diags.filter(d => d.code === 'undefined-step').length,
+            0,
+            `Expected zero undefined-step diagnostics, got: ${diags.map(d => `${d.code}@${d.range.start.line}:${d.message}`).join('; ')}`
+        );
+
+        // 2. Go-to-Definition on Feature Background `Given item <a>` (line 2) resolves all 3 consumer definitions (g_a_lit, g_x, g_p)
+        const featureBgDefs = await service.provideDefinition(
+            featureDoc,
+            new vscode.Position(2, 10),
+            routing.snapshot
+        );
+        assert.ok(featureBgDefs && featureBgDefs.length === 3, `Expected 3 definitions for Feature Background 'item <a>', got ${featureBgDefs?.length}`);
+        assert.deepStrictEqual(
+            featureBgDefs.map(l => l.range.start.line).sort((a, b) => a - b),
+            [4, 13, 22]
+        );
+
+        // 3. Go-to-Definition on Rule 1 Background `Given item <b>` (line 10) resolves ONLY g_y (line 16)
+        const rule1BgDefs = await service.provideDefinition(
+            featureDoc,
+            new vscode.Position(10, 12),
+            routing.snapshot
+        );
+        assert.ok(rule1BgDefs && rule1BgDefs.length === 1);
+        assert.strictEqual(rule1BgDefs[0].uri.fsPath, vscode.Uri.file(testPyPath).fsPath);
+        assert.strictEqual(rule1BgDefs[0].range.start.line, 16);
+
+        // 4. Hover on Rule 1 Background `Given item <b>` shows g_y
+        const rule1Hover = await service.provideHover(
+            featureDoc,
+            new vscode.Position(10, 12),
+            routing.snapshot
+        );
+        assert.ok(rule1Hover);
+        assert.ok((rule1Hover.contents[0] as vscode.MarkdownString).value.includes('g_y'));
+
+        // 5. Removing `@given("item Y")` causes an undefined-step diagnostic specifically on Rule 1 Background line 10
+        const updatedPy = fs
+            .readFileSync(testPyPath, 'utf8')
+            .replace('@given("item Y")\ndef g_y(): pass\n', '');
+        fs.writeFileSync(testPyPath, updatedPy, 'utf8');
+        service.invalidateProject(routing.snapshot.projectRootCanonicalUri);
+
+        const routingAfter = await service.resolveRoutingForUri(featureDoc.uri, undefined, {
+            overrideRootUri: rootUri
+        });
+        assert.strictEqual(routingAfter.decision, 'pytest-bdd');
+        if (routingAfter.decision !== 'pytest-bdd') {
+            return;
+        }
+        const diagsAfter: vscode.Diagnostic[] = [];
+        await service.provideStepDiagnostics(featureDoc, parsed.document, routingAfter, diagsAfter);
+        const undefLines = diagsAfter.filter(d => d.code === 'undefined-step').map(d => d.range.start.line);
+        assert.deepStrictEqual(undefLines, [10], 'Removing item Y must flag Rule 1 Background line 10');
+    });
 });

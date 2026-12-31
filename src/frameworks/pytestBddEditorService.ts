@@ -91,6 +91,7 @@ import {
     preparePytestBddStepRename,
     resolvePytestBddGenerationDestination
 } from './pytestBddRefactoring';
+import { expandPytestBddStepForScenario } from './pytestBddWorkspaceAnalytics';
 
 /**
  * Shared VS Code editor intelligence coordinator for `pytest-bdd` workspaces.
@@ -294,6 +295,13 @@ export interface PytestBddOutlineRowInfo {
     readonly line?: number;
 }
 
+export interface PytestBddBackgroundConsumerContext {
+    readonly scopes: readonly PytestBddModuleVisibilityScope[];
+    readonly bindings: readonly PytestBddResolvedScenarioBinding[];
+    readonly isOutline: boolean;
+    readonly outlineRows: readonly PytestBddOutlineRowInfo[];
+}
+
 export interface PytestBddFeatureLineContext {
     readonly bindingState: 'bound' | 'unbound' | 'dynamic_possible';
     readonly featureRelativePath: string;
@@ -304,6 +312,7 @@ export interface PytestBddFeatureLineContext {
     readonly isOnScenarioHeader: boolean;
     readonly isInBackground: boolean;
     readonly outlineRows?: readonly PytestBddOutlineRowInfo[];
+    readonly backgroundConsumers?: readonly PytestBddBackgroundConsumerContext[];
     readonly bindings: readonly PytestBddResolvedScenarioBinding[];
     readonly scopes: readonly PytestBddModuleVisibilityScope[];
 }
@@ -686,40 +695,6 @@ export function buildPytestBddQuickFixStub(
     });
 }
 
-function expandStepTextForRowDetailed(
-    stepText: string,
-    columns: readonly string[],
-    values: readonly string[]
-): { readonly text: string; readonly hasMissingPlaceholder: boolean } {
-    const valueByCol = new Map<string, string>();
-    for (let i = 0; i < columns.length && i < values.length; i++) {
-        const col = columns[i];
-        if (col) {
-            valueByCol.set(col, values[i]);
-        }
-    }
-    let hasMissingPlaceholder = false;
-    const text = stepText.replace(/<([^<>\r\n]+)>/g, (raw, name: string) => {
-        const val = valueByCol.get(name);
-        if (val === undefined) {
-            const looksLikeMarkupOrUri =
-                name.startsWith('/') ||
-                name.endsWith('/') ||
-                name.includes('://') ||
-                name.includes('=') ||
-                name.includes(',') ||
-                name.includes(';') ||
-                /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(name);
-            if (!looksLikeMarkupOrUri) {
-                hasMissingPlaceholder = true;
-            }
-            return raw;
-        }
-        return val;
-    });
-    return { text, hasMissingPlaceholder };
-}
-
 function extractScenarioOutlineRows(
     scenarioNode: any,
     maxRows: number = MAX_OUTLINE_ROWS_PER_STEP
@@ -752,27 +727,21 @@ function extractScenarioOutlineRows(
 function buildStepEvaluationCandidates(
     stepText: string,
     isBackground: boolean,
-    outlineRows: readonly PytestBddOutlineRowInfo[]
+    outlineRows: readonly PytestBddOutlineRowInfo[],
+    isOutline: boolean = outlineRows.length > 0
 ): readonly { readonly text: string; readonly rowLine?: number; readonly hasMissingPlaceholder: boolean }[] {
-    if (isBackground || !stepText.includes('<') || outlineRows.length === 0) {
-        return [{ text: stepText, hasMissingPlaceholder: false }];
-    }
-    const candidates: Array<{ text: string; rowLine?: number; hasMissingPlaceholder: boolean }> = [];
-    const seen = new Set<string>();
-    for (const row of outlineRows) {
-        const expanded = expandStepTextForRowDetailed(stepText, row.columns, row.values);
-        const key = `${expanded.hasMissingPlaceholder ? 'M:' : 'R:'}${expanded.text}`;
-        if (seen.has(key)) {
-            continue;
-        }
-        seen.add(key);
-        candidates.push({
-            text: expanded.text,
-            rowLine: row.line,
-            hasMissingPlaceholder: expanded.hasMissingPlaceholder
-        });
-    }
-    return candidates;
+    const expanded = expandPytestBddStepForScenario({
+        stepText,
+        isBackground,
+        isOutline,
+        rows: outlineRows,
+        maxRows: MAX_OUTLINE_ROWS_PER_STEP
+    });
+    return expanded.candidates.map(c => ({
+        text: c.text,
+        ...(c.rowLines.length > 0 ? { rowLine: c.rowLines[0] } : {}),
+        hasMissingPlaceholder: c.hasMissingPlaceholder
+    }));
 }
 
 export class PytestBddEditorIntelligenceService implements vscode.Disposable {
@@ -1629,8 +1598,21 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         let isInBackground = false;
         const scenariosByRuleKey = new Map<
             string,
-            Array<{ readonly name: string; readonly ordinal: number; readonly ruleName?: string; readonly ruleOrdinal?: number }>
+            Array<{
+                readonly name: string;
+                readonly ordinal: number;
+                readonly ruleName?: string;
+                readonly ruleOrdinal?: number;
+                readonly scenarioNode?: any;
+            }>
         >();
+        const allFeatureScenarios: Array<{
+            readonly name: string;
+            readonly ordinal: number;
+            readonly ruleName?: string;
+            readonly ruleOrdinal?: number;
+            readonly scenarioNode?: any;
+        }> = [];
 
         if (docAst?.feature?.children) {
             const scenarioOrdinalByScope = new Map<string, number>();
@@ -1660,10 +1642,12 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     ...(ruleName !== undefined ? { ruleName, ruleOrdinal: ruleOrd } : {}),
                     scenarioNode: sc
                 });
+                const scEntry = { name, ordinal: ord, ruleName, ruleOrdinal: ruleOrd, scenarioNode: sc };
+                allFeatureScenarios.push(scEntry);
                 if (ruleName !== undefined) {
                     const ruleKey = JSON.stringify([ruleName, ruleOrd]);
                     const list = scenariosByRuleKey.get(ruleKey) ?? [];
-                    list.push({ name, ordinal: ord, ruleName, ruleOrdinal: ruleOrd });
+                    list.push(scEntry);
                     scenariosByRuleKey.set(ruleKey, list);
                 }
             };
@@ -1725,6 +1709,60 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         }
 
         let bindings: readonly PytestBddResolvedScenarioBinding[] = [];
+        let backgroundConsumers: PytestBddBackgroundConsumerContext[] | undefined;
+
+        const buildBackgroundConsumers = (
+            targetScenarios: ReadonlyArray<{
+                readonly name: string;
+                readonly ordinal: number;
+                readonly ruleName?: string;
+                readonly ruleOrdinal?: number;
+                readonly scenarioNode?: any;
+            }>
+        ): {
+            readonly mergedBindings: readonly PytestBddResolvedScenarioBinding[];
+            readonly consumers: PytestBddBackgroundConsumerContext[];
+        } => {
+            const seenBindingKeys = new Set<string>();
+            const mergedBindings: PytestBddResolvedScenarioBinding[] = [];
+            const consumers: PytestBddBackgroundConsumerContext[] = [];
+            for (const sc of targetScenarios) {
+                const scBindings = getScenarioBindings(
+                    snapshot.bindingGraph,
+                    canonical,
+                    sc.name,
+                    sc.ordinal,
+                    undefined,
+                    sc.ruleName !== undefined
+                        ? { ruleName: sc.ruleName, ruleOrdinal: sc.ruleOrdinal }
+                        : undefined
+                );
+                if (scBindings.length === 0) {
+                    continue;
+                }
+                for (const b of scBindings) {
+                    const bKey = `${b.moduleCanonicalUri}:${b.navigationRange.startLine}:${b.navigationRange.startCol}`;
+                    if (!seenBindingKeys.has(bKey)) {
+                        seenBindingKeys.add(bKey);
+                        mergedBindings.push(b);
+                    }
+                }
+                const scScopes = Array.from(new Set(scBindings.map(b => b.moduleCanonicalUri))).map(modUri =>
+                    this.getCachedModuleScope(snapshot.visibilityIndex, modUri)
+                );
+                const extracted = sc.scenarioNode
+                    ? extractScenarioOutlineRows(sc.scenarioNode, MAX_OUTLINE_ROWS_PER_STEP)
+                    : { rows: [], totalRowCount: 0 };
+                consumers.push({
+                    scopes: Object.freeze(scScopes),
+                    bindings: Object.freeze(scBindings),
+                    isOutline: Boolean(sc.scenarioNode?.examples && sc.scenarioNode.examples.length > 0),
+                    outlineRows: Object.freeze(extracted.rows)
+                });
+            }
+            return { mergedBindings, consumers };
+        };
+
         if (activeScenarioName !== undefined) {
             bindings = getScenarioBindings(
                 snapshot.bindingGraph,
@@ -1739,28 +1777,13 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         } else if (isInBackground && activeRuleName !== undefined) {
             const ruleKey = JSON.stringify([activeRuleName, activeRuleOrdinal ?? 0]);
             const ruleScenarios = scenariosByRuleKey.get(ruleKey) ?? [];
-            const seenBindingKeys = new Set<string>();
-            const ruleBindings: PytestBddResolvedScenarioBinding[] = [];
-            for (const sc of ruleScenarios) {
-                const scBindings = getScenarioBindings(
-                    snapshot.bindingGraph,
-                    canonical,
-                    sc.name,
-                    sc.ordinal,
-                    undefined,
-                    { ruleName: sc.ruleName, ruleOrdinal: sc.ruleOrdinal }
-                );
-                for (const b of scBindings) {
-                    const bKey = `${b.moduleCanonicalUri}:${b.navigationRange.startLine}:${b.navigationRange.startCol}`;
-                    if (!seenBindingKeys.has(bKey)) {
-                        seenBindingKeys.add(bKey);
-                        ruleBindings.push(b);
-                    }
-                }
-            }
-            bindings = ruleBindings;
-        } else if (isInBackground && featureState) {
-            bindings = featureState.bindings;
+            const built = buildBackgroundConsumers(ruleScenarios);
+            bindings = built.mergedBindings;
+            backgroundConsumers = built.consumers;
+        } else if (isInBackground) {
+            const built = buildBackgroundConsumers(allFeatureScenarios);
+            bindings = built.mergedBindings.length > 0 ? built.mergedBindings : (featureState?.bindings ?? []);
+            backgroundConsumers = built.consumers;
         } else if (featureState) {
             bindings = featureState.bindings;
         }
@@ -1787,6 +1810,9 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             isOnScenarioHeader,
             isInBackground,
             ...(activeOutlineRows ? { outlineRows: Object.freeze(activeOutlineRows) } : {}),
+            ...(backgroundConsumers && backgroundConsumers.length > 0
+                ? { backgroundConsumers: Object.freeze(backgroundConsumers) }
+                : {}),
             bindings: Object.freeze(bindings),
             scopes: Object.freeze(scopes)
         });
@@ -2075,18 +2101,41 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             return new vscode.Hover(md, stepRange);
         }
 
-        const hoverCandidates = buildStepEvaluationCandidates(
-            stepText,
-            lineCtx.isInBackground,
-            lineCtx.outlineRows ?? []
-        );
-        const evalTexts = hoverCandidates
-            .filter(c => !c.hasMissingPlaceholder)
-            .map(c => c.text);
-        const effectiveHoverTexts = evalTexts.length > 0 ? evalTexts : [stepText];
-        const resolutions = lineCtx.scopes.flatMap(scope =>
-            effectiveHoverTexts.map(candidateText => resolveStepInScope(scope, effKw, candidateText))
-        );
+        const resolutions: PytestBddScopedStepResolution[] = [];
+        if (lineCtx.isInBackground && lineCtx.backgroundConsumers && lineCtx.backgroundConsumers.length > 0) {
+            for (const consumer of lineCtx.backgroundConsumers) {
+                const consumerCandidates = buildStepEvaluationCandidates(
+                    stepText,
+                    true,
+                    consumer.outlineRows,
+                    consumer.isOutline
+                );
+                const consumerTexts = consumerCandidates
+                    .filter(c => !c.hasMissingPlaceholder)
+                    .map(c => c.text);
+                const effectiveConsumerTexts = consumerTexts.length > 0 ? consumerTexts : [stepText];
+                for (const scope of consumer.scopes) {
+                    for (const candidateText of effectiveConsumerTexts) {
+                        resolutions.push(resolveStepInScope(scope, effKw, candidateText));
+                    }
+                }
+            }
+        } else {
+            const hoverCandidates = buildStepEvaluationCandidates(
+                stepText,
+                lineCtx.isInBackground,
+                lineCtx.outlineRows ?? []
+            );
+            const evalTexts = hoverCandidates
+                .filter(c => !c.hasMissingPlaceholder)
+                .map(c => c.text);
+            const effectiveHoverTexts = evalTexts.length > 0 ? evalTexts : [stepText];
+            for (const scope of lineCtx.scopes) {
+                for (const candidateText of effectiveHoverTexts) {
+                    resolutions.push(resolveStepInScope(scope, effKw, candidateText));
+                }
+            }
+        }
         const resolvedMatches = resolutions.flatMap(r => r.matches);
         const shadowedMatches = resolutions.flatMap(r => r.shadowedMatches);
         const isAmbiguous = resolutions.some(r => r.status === 'ambiguous');
@@ -2228,35 +2277,55 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const effKw: 'given' | 'when' | 'then' =
             semanticType === 'when' || semanticType === 'then' ? semanticType : 'given';
 
-        const defCandidates = buildStepEvaluationCandidates(
-            stepText,
-            lineCtx.isInBackground,
-            lineCtx.outlineRows ?? []
-        );
-        const evalDefTexts = defCandidates
-            .filter(c => !c.hasMissingPlaceholder)
-            .map(c => c.text);
-        const effectiveDefTexts = evalDefTexts.length > 0 ? evalDefTexts : [stepText];
-
         const locations: vscode.Location[] = [];
         const seen = new Set<string>();
 
-        for (const scope of lineCtx.scopes) {
-            for (const candidateText of effectiveDefTexts) {
-                const res = resolveStepInScope(scope, effKw, candidateText);
-                for (const m of res.matches) {
-                    const dec = m.definition.compiled.decorator;
-                    const key = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
-                    if (seen.has(key)) {
-                        continue;
+        const collectMatches = (
+            targetScopes: readonly PytestBddModuleVisibilityScope[],
+            texts: readonly string[]
+        ) => {
+            for (const scope of targetScopes) {
+                for (const candidateText of texts) {
+                    const res = resolveStepInScope(scope, effKw, candidateText);
+                    for (const m of res.matches) {
+                        const dec = m.definition.compiled.decorator;
+                        const key = `${m.definition.sourceModuleCanonicalUri}:${dec.decoratorRange.startLine}:${dec.decoratorRange.startCol}`;
+                        if (seen.has(key)) {
+                            continue;
+                        }
+                        seen.add(key);
+                        const modUri =
+                            snapshot.moduleUriByCanonicalUri.get(m.definition.sourceModuleCanonicalUri) ??
+                            vscode.Uri.parse(m.definition.sourceModuleCanonicalUri);
+                        locations.push(new vscode.Location(modUri, spanToVsCodeRange(dec.decoratorRange)));
                     }
-                    seen.add(key);
-                    const modUri =
-                        snapshot.moduleUriByCanonicalUri.get(m.definition.sourceModuleCanonicalUri) ??
-                        vscode.Uri.parse(m.definition.sourceModuleCanonicalUri);
-                    locations.push(new vscode.Location(modUri, spanToVsCodeRange(dec.decoratorRange)));
                 }
             }
+        };
+
+        if (lineCtx.isInBackground && lineCtx.backgroundConsumers && lineCtx.backgroundConsumers.length > 0) {
+            for (const consumer of lineCtx.backgroundConsumers) {
+                const consumerCandidates = buildStepEvaluationCandidates(
+                    stepText,
+                    true,
+                    consumer.outlineRows,
+                    consumer.isOutline
+                );
+                const consumerTexts = consumerCandidates
+                    .filter(c => !c.hasMissingPlaceholder)
+                    .map(c => c.text);
+                collectMatches(consumer.scopes, consumerTexts.length > 0 ? consumerTexts : [stepText]);
+            }
+        } else {
+            const defCandidates = buildStepEvaluationCandidates(
+                stepText,
+                lineCtx.isInBackground,
+                lineCtx.outlineRows ?? []
+            );
+            const evalDefTexts = defCandidates
+                .filter(c => !c.hasMissingPlaceholder)
+                .map(c => c.text);
+            collectMatches(lineCtx.scopes, evalDefTexts.length > 0 ? evalDefTexts : [stepText]);
         }
 
         return locations.length > 0 ? locations : null;
@@ -2925,7 +2994,8 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
             scopes: readonly PytestBddModuleVisibilityScope[],
             bindings: readonly PytestBddResolvedScenarioBinding[],
             scenarioNode?: any,
-            scenarioMeta?: { readonly name: string; readonly ordinal: number }
+            scenarioMeta?: { readonly name: string; readonly ordinal: number },
+            backgroundConsumers?: readonly PytestBddBackgroundConsumerContext[]
         ) => {
             const effSteps = resolveEffectiveGherkinStepKeywords(
                 rawSteps.map(s => ({ keyword: s.keyword, text: s.text, keywordType: s.keywordType }))
@@ -2990,8 +3060,38 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 const lineText = document.lineAt(line0).text;
                 const range = resolveLineTokenRange(lineText, line0, stepText, step.location.column);
 
-                // Determine texts to evaluate: deduplicated expanded outline rows if `<placeholder>` + Examples exist, else raw stepText
-                const textsToCheck = buildStepEvaluationCandidates(stepText, isBackground, outlineRows);
+                // Build per-consumer evaluation entries so shared Backgrounds evaluate each
+                // consuming scenario's interpolated texts strictly within that consumer's scopes.
+                const evalEntries: Array<{
+                    readonly targetScopes: readonly PytestBddModuleVisibilityScope[];
+                    readonly candidates: readonly {
+                        readonly text: string;
+                        readonly rowLine?: number;
+                        readonly hasMissingPlaceholder: boolean;
+                    }[];
+                }> =
+                    isBackground && backgroundConsumers && backgroundConsumers.length > 0
+                        ? backgroundConsumers.map(consumer => ({
+                              targetScopes: consumer.scopes,
+                              candidates: buildStepEvaluationCandidates(
+                                  stepText,
+                                  true,
+                                  consumer.outlineRows,
+                                  consumer.isOutline
+                              )
+                          }))
+                        : [
+                              {
+                                  targetScopes: scopes,
+                                  candidates: buildStepEvaluationCandidates(
+                                      stepText,
+                                      isBackground,
+                                      outlineRows,
+                                      Boolean(scenarioNode?.examples && scenarioNode.examples.length > 0)
+                                  )
+                              }
+                          ];
+                const totalCandidateCount = evalEntries.reduce((acc, e) => acc + e.candidates.length, 0);
 
                 let resolvedCount = 0;
                 let ambiguousCount = 0;
@@ -3001,50 +3101,56 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 let firstAmbiguousRes: PytestBddScopedStepResolution | undefined;
                 let firstUncertainRes: PytestBddScopedStepResolution | undefined;
                 let firstInvalidConverterMsg: string | undefined;
-                let firstUndefinedSample: { text: string; rowLine?: number } | undefined;
+                let firstUndefinedSample: {
+                    text: string;
+                    rowLine?: number;
+                    targetScopes?: readonly PytestBddModuleVisibilityScope[];
+                } | undefined;
                 let firstMissingPlaceholderRowLine: number | undefined;
 
-                for (const candidate of textsToCheck) {
-                    if (candidate.hasMissingPlaceholder) {
-                        missingPlaceholderCount++;
-                        if (firstMissingPlaceholderRowLine === undefined) {
-                            firstMissingPlaceholderRowLine = candidate.rowLine;
+                for (const entry of evalEntries) {
+                    for (const candidate of entry.candidates) {
+                        if (candidate.hasMissingPlaceholder) {
+                            missingPlaceholderCount++;
+                            if (firstMissingPlaceholderRowLine === undefined) {
+                                firstMissingPlaceholderRowLine = candidate.rowLine;
+                            }
+                            if (!firstUndefinedSample) {
+                                firstUndefinedSample = { ...candidate, targetScopes: entry.targetScopes };
+                            }
+                            continue;
                         }
-                        if (!firstUndefinedSample) {
-                            firstUndefinedSample = candidate;
-                        }
-                        continue;
-                    }
 
-                    // Evaluate across bound module scopes (typically 1)
-                    const scopeResList = scopes.map(sc =>
-                        resolveStepInScope(sc, eff.effectiveKeyword, candidate.text)
-                    );
-                    const anyAmbiguous = scopeResList.find(r => r.status === 'ambiguous');
-                    const anyUncertain = scopeResList.find(r => r.status === 'uncertain');
-                    const anyUndefined = scopeResList.find(r => r.status === 'undefined');
+                        // Evaluate strictly within this consumer's bound module scopes
+                        const scopeResList = entry.targetScopes.map(sc =>
+                            resolveStepInScope(sc, eff.effectiveKeyword, candidate.text)
+                        );
+                        const anyAmbiguous = scopeResList.find(r => r.status === 'ambiguous');
+                        const anyUncertain = scopeResList.find(r => r.status === 'uncertain');
+                        const anyUndefined = scopeResList.find(r => r.status === 'undefined');
 
-                    if (anyAmbiguous) {
-                        ambiguousCount++;
-                        if (!firstAmbiguousRes) {
-                            firstAmbiguousRes = anyAmbiguous;
-                        }
-                    } else if (anyUncertain) {
-                        uncertainCount++;
-                        if (!firstUncertainRes) {
-                            firstUncertainRes = anyUncertain;
-                        }
-                    } else if (anyUndefined) {
-                        undefinedCount++;
-                        if (!firstUndefinedSample) {
-                            firstUndefinedSample = candidate;
-                        }
-                    } else {
-                        resolvedCount++;
-                        for (const sr of scopeResList) {
-                            const badConv = sr.winner?.converterChecks.find(c => c.status === 'invalid_value');
-                            if (badConv && !firstInvalidConverterMsg) {
-                                firstInvalidConverterMsg = badConv.message;
+                        if (anyAmbiguous) {
+                            ambiguousCount++;
+                            if (!firstAmbiguousRes) {
+                                firstAmbiguousRes = anyAmbiguous;
+                            }
+                        } else if (anyUncertain) {
+                            uncertainCount++;
+                            if (!firstUncertainRes) {
+                                firstUncertainRes = anyUncertain;
+                            }
+                        } else if (anyUndefined) {
+                            undefinedCount++;
+                            if (!firstUndefinedSample) {
+                                firstUndefinedSample = { ...candidate, targetScopes: entry.targetScopes };
+                            }
+                        } else {
+                            resolvedCount++;
+                            for (const sr of scopeResList) {
+                                const badConv = sr.winner?.converterChecks.find(c => c.status === 'invalid_value');
+                                if (badConv && !firstInvalidConverterMsg) {
+                                    firstInvalidConverterMsg = badConv.message;
+                                }
                             }
                         }
                     }
@@ -3072,9 +3178,10 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     ).filter(k => k !== eff.effectiveKeyword);
                     const matchingOtherTypes: Array<'given' | 'when' | 'then'> = [];
                     const sampleText = firstUndefinedSample?.text ?? stepText;
+                    const sampleScopes = firstUndefinedSample?.targetScopes ?? scopes;
                     if (missingPlaceholderCount === 0) {
                         for (const okw of otherKeywords) {
-                            const matchedOther = scopes.some(sc => {
+                            const matchedOther = sampleScopes.some(sc => {
                                 const r = resolveStepInScope(sc, okw, sampleText);
                                 return r.status === 'resolved' || r.status === 'ambiguous';
                             });
@@ -3088,7 +3195,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     const rowSuffix =
                         missingPlaceholderCount > 0 && firstMissingPlaceholderRowLine !== undefined
                             ? ` (missing Examples column placeholder for row at line ${firstMissingPlaceholderRowLine})`
-                            : undefinedCount > 0 && firstUndefinedSample?.rowLine !== undefined && textsToCheck.length > 1
+                            : undefinedCount > 0 && firstUndefinedSample?.rowLine !== undefined && totalCandidateCount > 1
                               ? ` (e.g. Examples row at line ${firstUndefinedSample.rowLine})`
                               : '';
                     const msg =
@@ -3159,12 +3266,17 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
         const featureScopes = featureState.boundModuleUris.map(getScope);
         const scenarioOrdByScope = new Map<string, number>();
         const ruleOrdByName = new Map<string, number>();
+        const featureBackgrounds: any[] = [];
+        const featureConsumers: PytestBddBackgroundConsumerContext[] = [];
 
         const visitScenario = (
             sc: any,
             ruleName: string | undefined,
             ruleOrd: number
-        ): readonly PytestBddResolvedScenarioBinding[] => {
+        ): {
+            readonly bindings: readonly PytestBddResolvedScenarioBinding[];
+            readonly consumer?: PytestBddBackgroundConsumerContext;
+        } => {
             const name = String(sc.name ?? '').trim();
             const ordKey = JSON.stringify([ruleName ?? '', ruleOrd, name]);
             const ord = scenarioOrdByScope.get(ordKey) ?? 0;
@@ -3194,12 +3306,20 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     diag.source = 'Gherkin Definition';
                     diagnostics.push(diag);
                 }
-                return [];
+                return { bindings: [] };
             }
 
             const scScopes = Array.from(new Set(scBindings.map(b => b.moduleCanonicalUri))).map(getScope);
             evaluateStepsInScopes(sc.steps ?? [], scScopes, scBindings, sc, { name, ordinal: ord });
-            return scBindings;
+            const extracted = extractScenarioOutlineRows(sc, MAX_OUTLINE_ROWS_PER_STEP);
+            const consumer: PytestBddBackgroundConsumerContext = {
+                scopes: Object.freeze(scScopes),
+                bindings: Object.freeze(scBindings),
+                isOutline: Boolean(sc.examples && sc.examples.length > 0),
+                outlineRows: Object.freeze(extracted.rows)
+            };
+            featureConsumers.push(consumer);
+            return { bindings: scBindings, consumer };
         };
 
         for (const child of gherkinDocument.feature.children ?? []) {
@@ -3207,7 +3327,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 return;
             }
             if (child.background) {
-                evaluateStepsInScopes(child.background.steps ?? [], featureScopes, featureState.bindings);
+                featureBackgrounds.push(child.background);
             } else if (child.scenario) {
                 visitScenario(child.scenario, undefined, 0);
             } else if (child.rule) {
@@ -3216,6 +3336,7 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                 ruleOrdByName.set(rName, rOrd + 1);
                 const ruleBackgrounds: any[] = [];
                 const ruleBindings: PytestBddResolvedScenarioBinding[] = [];
+                const ruleConsumers: PytestBddBackgroundConsumerContext[] = [];
                 const seenRuleBindingKeys = new Set<string>();
                 for (const rc of child.rule.children ?? []) {
                     if (isStale?.()) {
@@ -3224,8 +3345,11 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                     if (rc.background) {
                         ruleBackgrounds.push(rc.background);
                     } else if (rc.scenario) {
-                        const scBindings = visitScenario(rc.scenario, rName || undefined, rOrd);
-                        for (const b of scBindings) {
+                        const visited = visitScenario(rc.scenario, rName || undefined, rOrd);
+                        if (visited.consumer) {
+                            ruleConsumers.push(visited.consumer);
+                        }
+                        for (const b of visited.bindings) {
                             const bKey = `${b.moduleCanonicalUri}:${b.navigationRange.startLine}:${b.navigationRange.startCol}`;
                             if (!seenRuleBindingKeys.has(bKey)) {
                                 seenRuleBindingKeys.add(bKey);
@@ -3240,10 +3364,31 @@ export class PytestBddEditorIntelligenceService implements vscode.Disposable {
                         if (isStale?.()) {
                             return;
                         }
-                        evaluateStepsInScopes(bg.steps ?? [], ruleScopes, ruleBindings);
+                        evaluateStepsInScopes(
+                            bg.steps ?? [],
+                            ruleScopes,
+                            ruleBindings,
+                            undefined,
+                            undefined,
+                            ruleConsumers
+                        );
                     }
                 }
             }
+        }
+
+        for (const bg of featureBackgrounds) {
+            if (isStale?.()) {
+                return;
+            }
+            evaluateStepsInScopes(
+                bg.steps ?? [],
+                featureScopes,
+                featureState.bindings,
+                undefined,
+                undefined,
+                featureConsumers
+            );
         }
     }
 
