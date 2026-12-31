@@ -87,6 +87,7 @@ module.exports = defineConfig([
       'out/test/suite/pytestBddExecutionRetention.test.js',
       'out/test/suite/pytestBddReporter.test.js',
       'out/test/suite/pytestBddSelectionAndRerun.test.js',
+      'out/test/suite/pythonRuntimeOrchestration.test.js',
       'out/test/suite/pytestBddTestExplorer.test.js',
       'out/test/suite/crossPlatformRegression.test.js',
       'out/test/suite/multiRootConcurrentExecution.test.js',
