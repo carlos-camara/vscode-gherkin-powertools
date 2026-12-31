@@ -46,6 +46,7 @@ MAX_TRACEBACK_CHARS = 8000
 MAX_STACK_FRAMES = 40
 MAX_EVENT_BYTES = 32768
 MAX_DESELECTED_NODEIDS = 2000
+MAX_DESELECTED_SAMPLE_BYTES = 24576
 MAX_STEP_TEXT_CHARS = 2000
 MAX_LABEL_CHARS = 500
 MAX_TAGS_COUNT = 100
@@ -441,8 +442,8 @@ class _GherkinPowerToolsPytestReporter:
         }
         try:
             encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
-            if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
-                # Trim traceback/longrepr fields if serialized event exceeds hard cap
+            if len((encoded + "\n").encode("utf-8")) > MAX_EVENT_BYTES:
+                # Trim traceback/longrepr fields or deselected ID samples if serialized event exceeds hard cap
                 trimmed_data = dict(data)
                 if isinstance(trimmed_data.get("error"), dict):
                     err_copy = dict(trimmed_data["error"])
@@ -452,9 +453,25 @@ class _GherkinPowerToolsPytestReporter:
                     trimmed_data["error"] = err_copy
                 if "longrepr" in trimmed_data:
                     trimmed_data["longrepr"] = str(trimmed_data["longrepr"])[:2000] + "... [truncated]"
-                trimmed_data["truncated"] = True
-                envelope["data"] = trimmed_data
-                encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+                if isinstance(trimmed_data.get("bddNodeIds"), list):
+                    sample_copy = list(trimmed_data["bddNodeIds"])
+                    trimmed_data["bddNodeIds"] = sample_copy
+                    trimmed_data["bddSampleCount"] = len(sample_copy)
+                    trimmed_data["bddSampleTruncated"] = True
+                    envelope["data"] = trimmed_data
+                    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+                    while sample_copy and len((encoded + "\n").encode("utf-8")) > MAX_EVENT_BYTES:
+                        # Shrink by halving when far over budget, then pop one-by-one near boundary
+                        excess = len((encoded + "\n").encode("utf-8")) - MAX_EVENT_BYTES
+                        drop = max(1, len(sample_copy) // 2) if excess > 4096 and len(sample_copy) > 4 else 1
+                        del sample_copy[-drop:]
+                        trimmed_data["bddSampleCount"] = len(sample_copy)
+                        envelope["data"] = trimmed_data
+                        encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    trimmed_data["truncated"] = True
+                    envelope["data"] = trimmed_data
+                    encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
 
             line = encoded + "\n"
             line_bytes = len(line.encode("utf-8"))
@@ -601,22 +618,37 @@ class _GherkinPowerToolsPytestReporter:
                 self._ordinary_nodeids.add(nodeid)
 
     def pytest_deselected(self, items: List[Any]) -> None:
-        bdd_ids: List[str] = []
-        ordinary_count = 0
+        bdd_sample: List[str] = []
+        bdd_total = 0
+        ordinary_total = 0
+        sample_bytes = 2  # "[]"
+        sample_truncated = False
         for item in items:
             nodeid = str(getattr(item, "nodeid", "") or "")
             if _is_bdd_item(item):
-                if len(bdd_ids) < MAX_DESELECTED_NODEIDS:
-                    bdd_ids.append(nodeid)
+                bdd_total += 1
+                if not sample_truncated and len(bdd_sample) < MAX_DESELECTED_NODEIDS:
+                    encoded_item_bytes = len(
+                        json.dumps(nodeid, ensure_ascii=False).encode("utf-8")
+                    ) + (1 if bdd_sample else 0)
+                    if sample_bytes + encoded_item_bytes <= MAX_DESELECTED_SAMPLE_BYTES:
+                        bdd_sample.append(nodeid)
+                        sample_bytes += encoded_item_bytes
+                    else:
+                        sample_truncated = True
+                else:
+                    sample_truncated = True
             else:
-                ordinary_count += 1
+                ordinary_total += 1
         self._emit(
             "deselected",
             {
-                "count": len(items),
-                "bddCount": len(bdd_ids),
-                "ordinaryCount": ordinary_count,
-                "bddNodeIds": bdd_ids,
+                "count": bdd_total + ordinary_total,
+                "bddCount": bdd_total,
+                "ordinaryCount": ordinary_total,
+                "bddNodeIds": bdd_sample,
+                "bddSampleCount": len(bdd_sample),
+                "bddSampleTruncated": sample_truncated or (len(bdd_sample) < bdd_total),
             },
         )
 

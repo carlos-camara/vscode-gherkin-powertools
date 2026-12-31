@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+    MAX_PYTEST_EVENT_LINE_BYTES,
     PYTEST_EVENTS_CHANNEL_ENV,
     PYTEST_REPORTER_PLUGIN_MODULE,
     PytestBddEventNormalizer,
@@ -743,5 +744,345 @@ suite('Structured pytest-bdd Reporting Plugin & Event Normalizer', () => {
         assert.strictEqual(blockedRun.abortedBeforeStart, true);
         assert.ok(/chars/i.test(blockedRun.classifiedFailureMessage ?? '') && /bytes/i.test(blockedRun.classifiedFailureMessage ?? ''));
         assert.ok(!(blockedRun.classifiedFailureMessage ?? '').includes(secretUnrepMarker));
+    });
+
+    test('Massive deselections (2,150 long BDD examples + ordinary test with -m missing) keep bounded NDJSON lines and exact totals', async function () {
+        this.timeout(30000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddReporter.massiveDeselection', requirePytestBdd: true })) {
+            return;
+        }
+
+        const root = makeTempDir('gpt-desel-2150-');
+        writeFile(root, 'pytest.ini', '[pytest]\nmarkers =\n    missing: never applied marker\n');
+        const rowCount = 2150;
+        const rows = Array.from({ length: rowCount }, (_, i) => `      | lorem-ipsum-long-value-${i} |`).join('\n');
+        const featPath = writeFile(
+            root,
+            'features/desel.feature',
+            [
+                'Feature: Massive Deselection',
+                '  Scenario Outline: Filtered items',
+                '    Given value "<val>"',
+                '    Examples:',
+                '      | val |',
+                rows,
+                ''
+            ].join('\n')
+        );
+        const testFile = writeFile(
+            root,
+            'tests/test_desel.py',
+            [
+                'from pytest_bdd import given, parsers, scenarios',
+                "scenarios('../features/desel.feature')",
+                "@given(parsers.parse('value \"{val}\"'))",
+                'def step_val(val):',
+                '    assert val',
+                'def test_ordinary_sentinel():',
+                '    assert True',
+                ''
+            ].join('\n')
+        );
+
+        const eventsFile = path.join(root, 'desel-events.ndjson');
+        const pyPath = process.env.PYTHONPATH
+            ? `${ASSETS_DIR}${path.delimiter}${process.env.PYTHONPATH}`
+            : ASSETS_DIR;
+
+        // 1. Direct real pytest invocation with -m missing: compare serialized line bytes, pytest stdout, and normalizer totals
+        const runRes = cp.spawnSync(
+            localProbe.pythonExe!,
+            ['-m', 'pytest', '-q', '-m', 'missing', '-p', PYTEST_REPORTER_PLUGIN_MODULE, testFile],
+            {
+                cwd: root,
+                encoding: 'utf8',
+                shell: false,
+                env: {
+                    ...process.env,
+                    PYTHONDONTWRITEBYTECODE: '1',
+                    PYTHONPATH: pyPath,
+                    [PYTEST_EVENTS_CHANNEL_ENV]: eventsFile
+                }
+            }
+        );
+        assert.strictEqual(runRes.status, 5, `Expected pytest exit 5 (NO_TESTS_COLLECTED), got ${runRes.status}\n${runRes.stdout}\n${runRes.stderr}`);
+        assert.ok(
+            /\b2151 deselected\b/.test(runRes.stdout),
+            `Expected real pytest output to report 2151 deselected, got:\n${runRes.stdout}`
+        );
+
+        const rawContent = fs.readFileSync(eventsFile, 'utf8');
+        const rawLines = rawContent.split(/\r?\n/).filter(l => l.length > 0);
+        assert.ok(rawLines.length >= 2, 'Expected session_start, deselected, and session_finish frames');
+
+        let deselectedPayload: Record<string, unknown> | undefined;
+        for (const line of rawLines) {
+            const lineBytes = Buffer.byteLength(line + '\n', 'utf8');
+            assert.ok(
+                lineBytes <= 32768,
+                `Every serialized NDJSON event line must stay <= 32,768 UTF-8 bytes, got ${lineBytes} bytes`
+            );
+            assert.ok(
+                lineBytes <= MAX_PYTEST_EVENT_LINE_BYTES,
+                `Every serialized NDJSON event line must stay <= ${MAX_PYTEST_EVENT_LINE_BYTES} UTF-8 bytes, got ${lineBytes} bytes`
+            );
+            const parsed = JSON.parse(line) as { event: string; data: Record<string, unknown> };
+            if (parsed.event === 'deselected') {
+                deselectedPayload = parsed.data;
+            }
+        }
+
+        assert.ok(deselectedPayload, 'Expected deselected event in channel');
+        assert.strictEqual(deselectedPayload!.bddCount, 2150, 'deselected.bddCount must report exact 2,150 total, not capped sample length');
+        assert.strictEqual(deselectedPayload!.ordinaryCount, 1, 'deselected.ordinaryCount must count ordinary pytest sentinel separately');
+        assert.strictEqual(deselectedPayload!.count, 2151, 'deselected.count must equal exact total (2,150 BDD + 1 ordinary)');
+        assert.strictEqual(deselectedPayload!.bddSampleTruncated, true, 'Truncated sample must explicitly set bddSampleTruncated=true');
+        assert.ok(Array.isArray(deselectedPayload!.bddNodeIds), 'bddNodeIds sample must be an array');
+        assert.strictEqual(
+            deselectedPayload!.bddSampleCount,
+            (deselectedPayload!.bddNodeIds as unknown[]).length,
+            'bddSampleCount must match bddNodeIds.length'
+        );
+        assert.ok(
+            (deselectedPayload!.bddNodeIds as unknown[]).length < 2150,
+            'Sample must be capped below full 2,150 entries to stay within UTF-8 byte budget'
+        );
+
+        const normalizer = new PytestBddEventNormalizer({
+            runId: 'desel-2150-run',
+            expectedCaseCount: 2150
+        });
+        normalizer.feedChunk(rawContent);
+        const { summary } = normalizer.finalizeSession({ exitCode: runRes.status });
+
+        assert.strictEqual(summary.malformedEventCount, 0, `Unexpected diagnostics: ${JSON.stringify(summary.streamDiagnostics)}`);
+        assert.strictEqual(summary.bddCaseCount, 0);
+        assert.strictEqual(summary.deselectedBddCount, 2150, 'Normalizer must preserve exact 2,150 BDD deselection total');
+        assert.strictEqual(summary.deselectedOrdinaryCount, 1, 'Normalizer must preserve exact 1 ordinary deselection total');
+        assert.strictEqual(summary.runOutcome.noTestsCollected, true);
+        assert.strictEqual(summary.runOutcome.deselectedCount, 2150);
+        assert.ok(
+            summary.runOutcome.summaryMessage.includes('2150 deselected'),
+            `Expected runOutcome.summaryMessage to explain 2150 deselected, got: ${summary.runOutcome.summaryMessage}`
+        );
+
+        // 2. End-to-end adapter runTarget with -m missing explains filter conflict with 2,150 deselected and never broadens
+        const adapter = new PytestBddExecutionAdapter({
+            extensionPath: REPO_ROOT,
+            explicitInterpreter: localProbe.pythonExe!,
+            isWorkspaceTrustedOverride: true
+        });
+        const cts = new vscode.CancellationTokenSource();
+        const diags: Array<{ kind: string; message: string }> = [];
+        try {
+            const res = await adapter.runTarget({
+                runId: 'desel-adapter-run',
+                targetUri: vscode.Uri.file(featPath),
+                projectRootUri: vscode.Uri.file(root),
+                configService: { getEffectivePytestConfig: () => undefined } as any,
+                targetNodeIds: ['tests/test_desel.py::test_filtered_items'],
+                additionalArgs: ['-m', 'missing'],
+                token: cts.token,
+                resolveScenario: () => undefined,
+                onOutput: () => {},
+                onDiagnostic: d => diags.push({ kind: d.kind, message: d.message }),
+                onEvent: () => {}
+            });
+            assert.strictEqual(res.exitCode, 5, `Adapter must preserve exit 5 without broadening empty selection (msg=${res.classifiedFailureMessage ?? ''})`);
+            assert.strictEqual(res.executionEventsEmitted, 0, 'Empty selection must emit zero executed scenario events');
+            const filterDiag = diags.find(d => d.kind === 'filter_conflict');
+            assert.ok(filterDiag, `Expected filter_conflict diagnostic, got: ${JSON.stringify(diags)}`);
+            assert.ok(
+                filterDiag!.message.includes('2150 deselected') && filterDiag!.message.includes('-m'),
+                `Filter conflict message must cite 2150 deselected and -m filter, got: ${filterDiag!.message}`
+            );
+        } finally {
+            cts.dispose();
+            adapter.dispose();
+        }
+    });
+
+    test('Deselection boundary counts (0, 1, 1999, 2000, 2001, 2150), long/multibyte IDs, multi-event reconciliation, and legacy payloads', function () {
+        this.timeout(20000);
+        if (!ensureLocalPytestAvailable(localProbe, { context: 'pytestBddReporter.deselectionBoundaries' })) {
+            return;
+        }
+
+        // 1. Exercise Python reporter pytest_deselected directly across exact boundary counts and multibyte/long IDs
+        const script = [
+            'import json, os, sys, tempfile',
+            'from types import SimpleNamespace',
+            `sys.path.insert(0, ${JSON.stringify(ASSETS_DIR)})`,
+            'import vscode_pytest_bdd_reporter as rep',
+            'def run_case(bdd_ids, ordinary_count):',
+            '    with tempfile.TemporaryDirectory() as td:',
+            '        ev_path = os.path.join(td, "ev.ndjson")',
+            '        r = rep._GherkinPowerToolsPytestReporter(ev_path)',
+            '        r._open_channel()',
+            '        items = [SimpleNamespace(nodeid=nid, _pytest_bdd_scenario=object()) for nid in bdd_ids]',
+            '        items += [SimpleNamespace(nodeid=f"tests/test_ord.py::test_ord_{i}") for i in range(ordinary_count)]',
+            '        r.pytest_deselected(items)',
+            '        r._close_channel()',
+            '        raw = open(ev_path, "rb").read()',
+            '        lines = [ln for ln in raw.splitlines(True) if ln.strip()]',
+            '        assert len(lines) == 1, f"expected 1 line, got {len(lines)}"',
+            '        line_bytes = len(lines[0])',
+            '        env = json.loads(lines[0].decode("utf-8"))',
+            '        return {"lineBytes": line_bytes, "data": env["data"]}',
+            'results = {}',
+            'for n in [0, 1, 1999, 2000, 2001, 2150]:',
+            '    ids = [f"t.py::x[{i}]" for i in range(n)]',
+            '    results[f"short_{n}"] = run_case(ids, 2 if n > 0 else 0)',
+            '# Long + multibyte UTF-8 nodeids (4-byte emoji + 3-byte CJK + 2-byte Spanish)',
+            'mb_ids = [f"tests/test_mb.py::test_row[東京-mañana-🚀-{"あ" * 120}-{i}]" for i in range(120)]',
+            'results["multibyte_120"] = run_case(mb_ids, 3)',
+            '# Single near-max 3,500-char multibyte nodeid (>10 KiB each, 5 items -> >50 KiB if uncapped)',
+            'huge_mb = [f"tests/test_huge.py::test_h[{"漢" * 2000}-{i}]" for i in range(5)]',
+            'results["huge_multibyte_5"] = run_case(huge_mb, 1)',
+            'print(json.dumps(results, ensure_ascii=False))'
+        ].join('\n');
+
+        const pyRes = cp.spawnSync(localProbe.pythonExe!, ['-B', '-c', script], {
+            encoding: 'utf8',
+            shell: false
+        });
+        assert.strictEqual(pyRes.status, 0, `Python boundary harness failed: ${pyRes.stderr}`);
+        const cases = JSON.parse(pyRes.stdout.trim()) as Record<string, { lineBytes: number; data: Record<string, unknown> }>;
+
+        for (const n of [0, 1, 1999, 2000, 2001, 2150]) {
+            const c = cases[`short_${n}`];
+            const expectedOrd = n > 0 ? 2 : 0;
+            assert.ok(c.lineBytes <= 32768, `short_${n}: lineBytes ${c.lineBytes} exceeded 32,768`);
+            assert.strictEqual(c.data.bddCount, n, `short_${n}: exact bddCount must be ${n}`);
+            assert.strictEqual(c.data.ordinaryCount, expectedOrd, `short_${n}: exact ordinaryCount must be ${expectedOrd}`);
+            assert.strictEqual(c.data.count, n + expectedOrd, `short_${n}: total count mismatch`);
+            const sampleLen = (c.data.bddNodeIds as string[]).length;
+            assert.strictEqual(c.data.bddSampleCount, sampleLen);
+            assert.strictEqual(c.data.bddSampleTruncated, sampleLen < n, `short_${n}: bddSampleTruncated flag mismatch`);
+
+            // Feed into TS normalizer and verify exact count survives
+            const norm = new PytestBddEventNormalizer({ runId: `norm-${n}`, expectedCaseCount: n });
+            norm.feedChunk(
+                JSON.stringify({ schemaVersion: 1, seq: 1, ts: 1000, event: 'session_start', data: {} }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 2, ts: 1001, event: 'deselected', data: c.data }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 3, ts: 1002, event: 'session_finish', data: { exitStatus: 5 } }) + '\n'
+            );
+            const { summary } = norm.finalizeSession({ exitCode: 5 });
+            assert.strictEqual(summary.malformedEventCount, 0, `short_${n}: zero malformed events`);
+            assert.strictEqual(summary.deselectedBddCount, n, `short_${n}: normalizer must report exact ${n}`);
+            assert.strictEqual(summary.deselectedOrdinaryCount, expectedOrd);
+            norm.dispose();
+        }
+
+        // Multibyte cases: must stay <= 32,768 UTF-8 bytes while preserving exact totals
+        for (const [key, expectedBdd, expectedOrd] of [
+            ['multibyte_120', 120, 3],
+            ['huge_multibyte_5', 5, 1]
+        ] as const) {
+            const c = cases[key];
+            assert.ok(c.lineBytes <= 32768, `${key}: multibyte UTF-8 lineBytes ${c.lineBytes} exceeded 32,768`);
+            assert.strictEqual(c.data.bddCount, expectedBdd, `${key}: exact bddCount must be ${expectedBdd}`);
+            assert.strictEqual(c.data.ordinaryCount, expectedOrd);
+            assert.strictEqual(c.data.bddSampleTruncated, true, `${key}: multibyte sample must be marked truncated`);
+            const norm = new PytestBddEventNormalizer({ runId: `norm-${key}`, expectedCaseCount: expectedBdd });
+            norm.feedChunk(
+                JSON.stringify({ schemaVersion: 1, seq: 1, ts: 1000, event: 'session_start', data: {} }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 2, ts: 1001, event: 'deselected', data: c.data }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 3, ts: 1002, event: 'session_finish', data: { exitStatus: 5 } }) + '\n'
+            );
+            const { summary } = norm.finalizeSession({ exitCode: 5 });
+            assert.strictEqual(summary.malformedEventCount, 0);
+            assert.strictEqual(summary.deselectedBddCount, expectedBdd);
+            assert.strictEqual(summary.deselectedOrdinaryCount, expectedOrd);
+            norm.dispose();
+        }
+
+        // 2. Multiple deselected events + duplicate replay + legacy payloads (no double counting)
+        {
+            const norm = new PytestBddEventNormalizer({ runId: 'multi-desel', expectedCaseCount: 2150 });
+            norm.feedChunk(
+                JSON.stringify({ schemaVersion: 1, seq: 1, ts: 1000, event: 'session_start', data: {} }) + '\n' +
+                // Event 1: 1,500 deselected by -k (sampled to 2 IDs)
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 2,
+                    ts: 1001,
+                    event: 'deselected',
+                    data: {
+                        count: 1502,
+                        bddCount: 1500,
+                        ordinaryCount: 2,
+                        bddNodeIds: ['tests/test_a.py::test_1', 'tests/test_a.py::test_2'],
+                        bddSampleCount: 2,
+                        bddSampleTruncated: true
+                    }
+                }) + '\n' +
+                // Event 2: 650 additional deselected by -m (disjoint sample IDs)
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 3,
+                    ts: 1002,
+                    event: 'deselected',
+                    data: {
+                        count: 651,
+                        bddCount: 650,
+                        ordinaryCount: 1,
+                        bddNodeIds: ['tests/test_b.py::test_3', 'tests/test_b.py::test_4'],
+                        bddSampleCount: 2,
+                        bddSampleTruncated: true
+                    }
+                }) + '\n' +
+                // Event 3: Duplicate un-truncated event repeating already-counted IDs -> must add 0!
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 4,
+                    ts: 1003,
+                    event: 'deselected',
+                    data: {
+                        count: 2,
+                        bddCount: 2,
+                        ordinaryCount: 0,
+                        bddNodeIds: ['tests/test_a.py::test_1', 'tests/test_b.py::test_3'],
+                        bddSampleCount: 2,
+                        bddSampleTruncated: false
+                    }
+                }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 5, ts: 1004, event: 'session_finish', data: { exitStatus: 5 } }) + '\n'
+            );
+            const { summary } = norm.finalizeSession({ exitCode: 5 });
+            assert.strictEqual(summary.deselectedBddCount, 2150, 'Multi-event deselection must total 1500 + 650 without double counting duplicates');
+            assert.strictEqual(summary.deselectedOrdinaryCount, 3);
+            norm.dispose();
+        }
+
+        // 3. Legacy payload without bddCount / bddSampleTruncated (only bddNodeIds array)
+        {
+            const norm = new PytestBddEventNormalizer({ runId: 'legacy-desel', expectedCaseCount: 2 });
+            norm.feedChunk(
+                JSON.stringify({ schemaVersion: 1, seq: 1, ts: 1000, event: 'session_start', data: {} }) + '\n' +
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 2,
+                    ts: 1001,
+                    event: 'deselected',
+                    data: {
+                        bddNodeIds: ['tests/test_legacy.py::test_1', 'tests/test_legacy.py::test_2']
+                    }
+                }) + '\n' +
+                JSON.stringify({
+                    schemaVersion: 1,
+                    seq: 3,
+                    ts: 1002,
+                    event: 'deselected',
+                    data: {
+                        bddNodeIds: ['tests/test_legacy.py::test_2', 'tests/test_legacy.py::test_3']
+                    }
+                }) + '\n' +
+                JSON.stringify({ schemaVersion: 1, seq: 4, ts: 1003, event: 'session_finish', data: { exitStatus: 5 } }) + '\n'
+            );
+            const { summary } = norm.finalizeSession({ exitCode: 5 });
+            assert.strictEqual(summary.deselectedBddCount, 3, 'Legacy payloads must deduplicate overlapping bddNodeIds across events');
+            norm.dispose();
+        }
     });
 });
