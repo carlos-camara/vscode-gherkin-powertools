@@ -576,7 +576,13 @@ export function analyzePytestBddProjectHealth(
                         } else if (res.status === 'uncertain') {
                             anyUncertain = true;
                             uncertainReason = res.reasons.join('; ');
-                            if (res.uncertainDefinitions.some(d => d.compiled.decorator.parserKind === 'custom')) {
+                            if (
+                                res.uncertainDefinitions.some(
+                                    d =>
+                                        d.compiled.decorator.parserKind === 'custom' ||
+                                        d.compiled.reason === 'unsupported_regex_feature'
+                                )
+                            ) {
                                 uncertainKind = 'custom_parser';
                             } else if (res.uncertainDefinitions.some(d => d.compiled.decorator.evaluationStatus === 'dynamic')) {
                                 uncertainKind = 'dynamic_step_expression';

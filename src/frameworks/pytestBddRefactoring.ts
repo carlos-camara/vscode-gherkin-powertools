@@ -1143,7 +1143,11 @@ export function planPytestBddStepGeneration(options: {
         // Check existing resolved scope if provided (for literal/non-outline steps)
         if (existingScope && !OUTLINE_PLACEHOLDER_RE.test(stepText)) {
             const existingRes = resolveStepInScope(existingScope, keyword, stepText);
-            if (existingRes.status === 'resolved' || existingRes.status === 'ambiguous') {
+            if (
+                existingRes.status === 'resolved' ||
+                existingRes.status === 'ambiguous' ||
+                existingRes.status === 'uncertain'
+            ) {
                 skippedDuplicateCount++;
                 continue;
             }

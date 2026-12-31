@@ -526,9 +526,23 @@ def step_safe_re(x):
         ];
 
         // Optional live differential check against actual installed pytest-bdd
+        const pythonCandidates = [
+            process.env.GHERKIN_PT_PYTEST_BDD_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        const pythonBin =
+            pythonCandidates.find(cand => {
+                const probe = cp.spawnSync(cand, ['-c', 'import pytest_bdd'], {
+                    encoding: 'utf8',
+                    shell: false,
+                    windowsHide: true,
+                    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+                });
+                return probe.status === 0;
+            }) ?? 'python';
         let livePyResults: Array<{ matched: boolean; keys: string[] }> | undefined;
         const pyProbe = cp.spawnSync(
-            'python',
+            pythonBin,
             [
                 '-c',
                 [
@@ -548,6 +562,7 @@ def step_safe_re(x):
             {
                 encoding: 'utf8',
                 shell: false,
+                windowsHide: true,
                 env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
             }
         );
@@ -579,5 +594,343 @@ def step_safe_re(x):
                 );
             }
         }
+    });
+
+    test('aligns Unicode word, digit, complement, and explicit ASCII classes differentially across re, parse, and cfparse', () => {
+        const prefix = 'Testing ';
+        const samples = [
+            'hello_1',
+            'mañana',
+            '東京',
+            '١٢٣',
+            '123',
+            '___',
+            'e\u0301',
+            'man\u0303ana',
+            '---',
+            '!!!',
+            '   '
+        ] as const;
+
+        interface UnicodeDiffSpec {
+            readonly label: string;
+            readonly pythonSource: string;
+            readonly pyParserExpr: string;
+            readonly expectedMatches: readonly string[];
+        }
+
+        const specs: readonly UnicodeDiffSpec[] = [
+            {
+                label: 're \\w+ Unicode default',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\w+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\w+)")',
+                expectedMatches: ['hello_1', 'mañana', '東京', '١٢٣', '123', '___']
+            },
+            {
+                label: 're \\W+ Unicode default',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\W+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\W+)")',
+                expectedMatches: ['---', '!!!', '   ']
+            },
+            {
+                label: 're \\d+ Unicode default',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\d+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\d+)")',
+                expectedMatches: ['١٢٣', '123']
+            },
+            {
+                label: 're \\D+ Unicode default',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\D+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\D+)")',
+                expectedMatches: ['mañana', '東京', '___', 'e\u0301', 'man\u0303ana', '---', '!!!', '   ']
+            },
+            {
+                label: 're negated [^\\w-]+ Unicode class',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>[^\\w-]+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>[^\\w-]+)")',
+                expectedMatches: ['!!!', '   ']
+            },
+            {
+                label: 're negated [^\\W]+ single-class complement',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>[^\\W]+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>[^\\W]+)")',
+                expectedMatches: ['hello_1', 'mañana', '東京', '١٢٣', '123', '___']
+            },
+            {
+                label: 're positive [\\W_]+ union class',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>[\\W_]+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>[\\W_]+)")',
+                expectedMatches: ['___', '---', '!!!', '   ']
+            },
+            {
+                label: 're negated [^\\D0]+ Unicode digit minus literal',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>[^\\D0]+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>[^\\D0]+)")',
+                expectedMatches: ['١٢٣', '123']
+            },
+            {
+                label: 're \\w+ with flags=re.ASCII',
+                pythonSource:
+                    'import re\nfrom pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\w+)", flags=re.ASCII))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\w+)", flags=re.ASCII)',
+                expectedMatches: ['hello_1', '123', '___']
+            },
+            {
+                label: 're \\d+ with flags=re.A',
+                pythonSource:
+                    'import re\nfrom pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\d+)", flags=re.A))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?P<x>\\d+)", flags=re.A)',
+                expectedMatches: ['123']
+            },
+            {
+                label: 're \\w+ with leading inline (?a)',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"(?a)Testing (?P<x>\\w+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"(?a)Testing (?P<x>\\w+)")',
+                expectedMatches: ['hello_1', '123', '___']
+            },
+            {
+                label: 're \\w+ with scoped inline (?a:...)',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?a:(?P<x>\\w+))"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing (?a:(?P<x>\\w+))")',
+                expectedMatches: ['hello_1', '123', '___']
+            },
+            {
+                label: 're \\w+ with escaped non-syntax punctuation under /u',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing\\:(?P<x>\\w+)"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.re(r"Testing\\:(?P<x>\\w+)")',
+                expectedMatches: []
+            },
+            {
+                label: 'parse {x:w} Unicode word',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.parse("Testing {x:w}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.parse("Testing {x:w}")',
+                expectedMatches: ['hello_1', 'mañana', '東京', '١٢٣', '123', '___']
+            },
+            {
+                label: 'parse {x:W} Unicode non-word',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.parse("Testing {x:W}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.parse("Testing {x:W}")',
+                expectedMatches: ['---', '!!!', '   ']
+            },
+            {
+                label: 'parse {x:d} ASCII integer only',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.parse("Testing {x:d}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.parse("Testing {x:d}")',
+                expectedMatches: ['123']
+            },
+            {
+                label: 'parse {x:D} Unicode non-digit',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.parse("Testing {x:D}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.parse("Testing {x:D}")',
+                expectedMatches: ['mañana', '東京', '___', 'e\u0301', 'man\u0303ana', '---', '!!!', '   ']
+            },
+            {
+                label: 'parse {x:g} general number accepts Unicode digits',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.parse("Testing {x:g}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.parse("Testing {x:g}")',
+                expectedMatches: ['١٢٣', '123']
+            },
+            {
+                label: 'cfparse {x:w} Unicode word',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.cfparse("Testing {x:w}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.cfparse("Testing {x:w}")',
+                expectedMatches: ['hello_1', 'mañana', '東京', '١٢٣', '123', '___']
+            },
+            {
+                label: 'cfparse {x:W} Unicode non-word',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.cfparse("Testing {x:W}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.cfparse("Testing {x:W}")',
+                expectedMatches: ['---', '!!!', '   ']
+            },
+            {
+                label: 'cfparse {x:D} Unicode non-digit',
+                pythonSource:
+                    'from pytest_bdd import given, parsers\n@given(parsers.cfparse("Testing {x:D}"))\ndef s(x): pass\n',
+                pyParserExpr: 'parsers.cfparse("Testing {x:D}")',
+                expectedMatches: ['mañana', '東京', '___', 'e\u0301', 'man\u0303ana', '---', '!!!', '   ']
+            },
+            {
+                label: 'cfparse custom extra_types with \\w+ Unicode pattern',
+                pythonSource: [
+                    'from pytest_bdd import given, parsers',
+                    'def parse_word(text):',
+                    '    return text',
+                    'parse_word.pattern = r"\\w+"',
+                    '@given(parsers.cfparse("Testing {x:Word}", extra_types={"Word": parse_word}))',
+                    'def s(x): pass'
+                ].join('\n'),
+                pyParserExpr:
+                    'parsers.cfparse("Testing {x:Word}", extra_types={"Word": (lambda fn: (setattr(fn, "pattern", r"\\w+"), fn)[1])(lambda s: s)})',
+                expectedMatches: ['hello_1', 'mañana', '東京', '١٢٣', '123', '___']
+            }
+        ];
+
+        // Resolve live Python interpreter (matrix venv when set, else local python)
+        const pythonCandidates = [
+            process.env.GHERKIN_PT_PYTEST_BDD_PYTHON?.trim(),
+            ...(process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])
+        ].filter((v): v is string => Boolean(v));
+        const pythonBin = pythonCandidates.find(cand => {
+            const probe = cp.spawnSync(cand, ['-c', 'import pytest_bdd'], {
+                encoding: 'utf8',
+                shell: false,
+                windowsHide: true,
+                env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+            });
+            return probe.status === 0;
+        });
+
+        let liveMatrix: boolean[][] | undefined;
+        if (pythonBin) {
+            const pyProbe = cp.spawnSync(
+                pythonBin,
+                [
+                    '-c',
+                    [
+                        'import json, re, sys',
+                        'from pytest_bdd import parsers',
+                        'payload = json.loads(sys.argv[1])',
+                        'exprs = payload["exprs"]',
+                        'texts = payload["texts"]',
+                        'matrix = []',
+                        'for expr in exprs:',
+                        '    p = eval(expr, {"parsers": parsers, "re": re})',
+                        '    matrix.append([bool(p.is_matching(t)) for t in texts])',
+                        'print(json.dumps(matrix))'
+                    ].join('\n'),
+                    JSON.stringify({
+                        exprs: specs.map(s => s.pyParserExpr),
+                        texts: samples.map(s => `${prefix}${s}`)
+                    })
+                ],
+                {
+                    encoding: 'utf8',
+                    shell: false,
+                    windowsHide: true,
+                    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+                }
+            );
+            assert.strictEqual(
+                pyProbe.status,
+                0,
+                `Live pytest-bdd differential probe failed: ${pyProbe.stderr}`
+            );
+            liveMatrix = JSON.parse(pyProbe.stdout.trim()) as boolean[][];
+            assert.strictEqual(liveMatrix.length, specs.length);
+        }
+
+        for (let specIdx = 0; specIdx < specs.length; specIdx++) {
+            const spec = specs[specIdx];
+            const compiled = compileModule(spec.pythonSource, {
+                allowOutlinePlaceholders: false
+            })[0];
+            assert.ok(compiled && compiled.ok, `Expected '${spec.label}' to compile cleanly, got: ${compiled?.error}`);
+            const expectedSet = new Set(spec.expectedMatches);
+
+            for (let sampleIdx = 0; sampleIdx < samples.length; sampleIdx++) {
+                const sample = samples[sampleIdx];
+                const stepText = `${prefix}${sample}`;
+                const actual = matchPytestBddStep(compiled, stepText);
+                const expectedMatched = expectedSet.has(sample);
+
+                assert.strictEqual(
+                    actual.matched,
+                    expectedMatched,
+                    `Oracle mismatch for '${spec.label}' on sample '${sample}'`
+                );
+
+                if (liveMatrix) {
+                    assert.strictEqual(
+                        actual.matched,
+                        liveMatrix[specIdx][sampleIdx],
+                        `Live pytest-bdd differential mismatch for '${spec.label}' on sample '${sample}'`
+                    );
+                }
+            }
+        }
+
+        // Also check escaped colon matches literal ':' cleanly under /u
+        const colonCompiled = compileModule(
+            'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing\\:(?P<x>\\w+)"))\ndef s(x): pass\n',
+            { allowOutlinePlaceholders: false }
+        )[0];
+        assert.ok(colonCompiled.ok);
+        assert.strictEqual(matchPytestBddStep(colonCompiled, 'Testing:mañana').matched, true);
+        assert.strictEqual(matchPytestBddStep(colonCompiled, 'Testing:東京').matched, true);
+    });
+
+    test('returns explicit uncertain status for untranslatable regex features and flags without false undefined', () => {
+        const cases = [
+            {
+                label: 'negated \\W with additional element',
+                source: 'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>[^\\W_]+)"))\ndef s(x): pass\n'
+            },
+            {
+                label: 're.VERBOSE flag',
+                source: 'import re\nfrom pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\w+)", flags=re.VERBOSE))\ndef s(x): pass\n'
+            },
+            {
+                label: 're.LOCALE flag',
+                source: 'import re\nfrom pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\w+)", flags=re.LOCALE))\ndef s(x): pass\n'
+            },
+            {
+                label: 'dynamic flags variable',
+                source: 'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?P<x>\\w+)", flags=CUSTOM_FLAGS))\ndef s(x): pass\n'
+            },
+            {
+                label: 'leading inline (?x) verbose flag',
+                source: 'from pytest_bdd import given, parsers\n@given(parsers.re(r"(?x)Testing (?P<x>\\w+)"))\ndef s(x): pass\n'
+            },
+            {
+                label: 'scoped inline (?i:...) flag',
+                source: 'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing (?i:(?P<x>\\w+))"))\ndef s(x): pass\n'
+            },
+            {
+                label: 'Unicode word boundary \\b',
+                source: 'from pytest_bdd import given, parsers\n@given(parsers.re(r"Testing \\b(?P<x>\\w+)\\b"))\ndef s(x): pass\n'
+            }
+        ];
+
+        for (const c of cases) {
+            const compiled = compileModule(c.source, { allowOutlinePlaceholders: false });
+            assert.strictEqual(compiled.length, 1, `Expected 1 decorator for ${c.label}`);
+            assert.strictEqual(compiled[0].ok, false, `Expected '${c.label}' not to compile statically`);
+            assert.strictEqual(compiled[0].status, 'uncertain', `Expected '${c.label}' status='uncertain'`);
+            assert.strictEqual(compiled[0].canMatchUnknownSteps, true, `Expected '${c.label}' canMatchUnknownSteps=true`);
+
+            const res = resolvePytestBddStep('given', 'Testing mañana', compiled);
+            assert.strictEqual(
+                res.status,
+                'uncertain',
+                `Expected resolvePytestBddStep to return 'uncertain' (never 'undefined') for '${c.label}'`
+            );
+        }
+
+        // Contrast: explicit ASCII mode \\b IS faithful in JS and compiles normally
+        const asciiBoundary = compileModule(
+            'import re\nfrom pytest_bdd import given, parsers\n@given(parsers.re(r"Testing \\b(?P<x>\\w+)\\b", flags=re.ASCII))\ndef s(x): pass\n',
+            { allowOutlinePlaceholders: false }
+        )[0];
+        assert.strictEqual(asciiBoundary.ok, true, 'ASCII-mode \\b should compile cleanly');
+        assert.strictEqual(matchPytestBddStep(asciiBoundary, 'Testing hello_1').matched, true);
+        assert.strictEqual(matchPytestBddStep(asciiBoundary, 'Testing mañana').matched, false);
     });
 });

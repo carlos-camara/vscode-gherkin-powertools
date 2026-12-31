@@ -71,8 +71,12 @@ export interface PytestBddStepDecorator {
     readonly isInterpolatedFString: boolean;
     readonly quoteDelimiter?: PythonQuoteDelimiter;
     readonly stringPrefix?: string;
-    /** Regex flags extracted from `parsers.re(..., flags=...)` (`i`, `m`, `s`). */
+    /** Regex flags extracted from `parsers.re(..., flags=...)` (`i`, `m`, `s`, `a`, `u`). */
     readonly reFlags?: string;
+    /** True when `parsers.re(..., flags=...)` includes unsupported or dynamic flags (e.g. `re.VERBOSE`, `re.LOCALE`, variables). */
+    readonly hasUnsupportedReFlags?: boolean;
+    /** Raw `flags=...` expression when unsupported/dynamic flags were detected. */
+    readonly rawReFlags?: string;
     /** Static keys declared inside `extra_types={...}` on `parsers.parse`/`parsers.cfparse`. */
     readonly extraTypeNames: readonly string[];
     /** Static key -> raw Python expression map from `extra_types={...}` or `extra_types=dict(...)`. */
@@ -631,21 +635,95 @@ function parseStaticBoolLiteral(raw: string): boolean | undefined {
     return undefined;
 }
 
-function extractRegexFlags(rawFlagExpr: string): string | undefined {
-    if (!rawFlagExpr) {
-        return undefined;
+interface ExtractedRegexFlagsResult {
+    readonly flags?: string;
+    readonly unsupported: boolean;
+    readonly rawExpr?: string;
+}
+
+function stripOuterParens(expr: string): string {
+    let cur = expr.trim();
+    while (cur.startsWith('(') && cur.endsWith(')')) {
+        let depth = 0;
+        let wrapsAll = true;
+        for (let i = 0; i < cur.length; i++) {
+            const ch = cur[i];
+            if (ch === '(') {
+                depth++;
+            } else if (ch === ')') {
+                depth--;
+                if (depth === 0 && i < cur.length - 1) {
+                    wrapsAll = false;
+                    break;
+                }
+            }
+        }
+        if (!wrapsAll || depth !== 0) {
+            break;
+        }
+        cur = cur.slice(1, -1).trim();
     }
+    return cur;
+}
+
+function extractRegexFlags(rawFlagExpr: string): ExtractedRegexFlagsResult {
+    const cleaned = rawFlagExpr.replace(/#[^\r\n]*/g, '').trim();
+    if (!cleaned) {
+        return { unsupported: false };
+    }
+    const unwrapped = stripOuterParens(cleaned);
+    if (!unwrapped || unwrapped === '0' || unwrapped === 'None') {
+        return { unsupported: false };
+    }
+
+    const tokens = unwrapped.split('|').map(part => stripOuterParens(part));
     let flags = '';
-    if (/\b(?:re\.)?(?:IGNORECASE|I)\b/.test(rawFlagExpr)) {
-        flags += 'i';
+    let unsupported = false;
+
+    const addFlag = (f: string) => {
+        if (!flags.includes(f)) {
+            flags += f;
+        }
+    };
+
+    for (const token of tokens) {
+        if (!token) {
+            unsupported = true;
+            continue;
+        }
+        if (token === '0') {
+            continue;
+        }
+        const match = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:RegexFlag\.)?)?(IGNORECASE|I|MULTILINE|M|DOTALL|S|ASCII|A|UNICODE|U)$/.exec(
+            token
+        );
+        if (!match) {
+            unsupported = true;
+            continue;
+        }
+        const flagName = match[1];
+        if (flagName === 'IGNORECASE' || flagName === 'I') {
+            addFlag('i');
+        } else if (flagName === 'MULTILINE' || flagName === 'M') {
+            addFlag('m');
+        } else if (flagName === 'DOTALL' || flagName === 'S') {
+            addFlag('s');
+        } else if (flagName === 'ASCII' || flagName === 'A') {
+            addFlag('a');
+        } else if (flagName === 'UNICODE' || flagName === 'U') {
+            addFlag('u');
+        }
     }
-    if (/\b(?:re\.)?(?:MULTILINE|M)\b/.test(rawFlagExpr)) {
-        flags += 'm';
+
+    if (flags.includes('a') && flags.includes('u')) {
+        unsupported = true;
     }
-    if (/\b(?:re\.)?(?:DOTALL|S)\b/.test(rawFlagExpr)) {
-        flags += 's';
-    }
-    return flags || undefined;
+
+    return {
+        ...(flags ? { flags } : {}),
+        unsupported,
+        ...(unsupported ? { rawExpr: rawFlagExpr.trim() } : {})
+    };
 }
 
 interface MutableImportBindings {
@@ -1450,6 +1528,8 @@ function parseStepDecoratorCall(params: {
                 let extraTypeNames: string[] = [];
                 let extraTypeEntries: Record<string, string> = {};
                 let reFlags: string | undefined;
+                let hasUnsupportedReFlags = false;
+                let rawReFlags: string | undefined;
                 let caseSensitive: boolean | undefined;
                 for (const innerArg of innerArgs) {
                     if (innerArg.keyword === 'extra_types') {
@@ -1457,7 +1537,10 @@ function parseStepDecoratorCall(params: {
                         extraTypeNames = extracted.keys;
                         extraTypeEntries = extracted.entries;
                     } else if (innerArg.keyword === 'flags') {
-                        reFlags = extractRegexFlags(innerArg.rawValue);
+                        const parsedFlags = extractRegexFlags(innerArg.rawValue);
+                        reFlags = parsedFlags.flags;
+                        hasUnsupportedReFlags = parsedFlags.unsupported;
+                        rawReFlags = parsedFlags.rawExpr;
                     } else if (innerArg.keyword === 'case_sensitive') {
                         caseSensitive = parseStaticBoolLiteral(innerArg.rawValue);
                     }
@@ -1466,10 +1549,13 @@ function parseStepDecoratorCall(params: {
                     Object.keys(extraTypeEntries).length > 0 ? Object.freeze({ ...extraTypeEntries }) : undefined;
 
                 // Positional flags argument on `parsers.re(pattern, re.I)`
-                if (!reFlags && parserResolution && parserResolution.kind === 're') {
+                if (!reFlags && !hasUnsupportedReFlags && parserResolution && parserResolution.kind === 're') {
                     const positionalArgs = innerArgs.filter(a => a.keyword === undefined);
                     if (positionalArgs.length >= 2) {
-                        reFlags = extractRegexFlags(positionalArgs[1].rawValue);
+                        const parsedFlags = extractRegexFlags(positionalArgs[1].rawValue);
+                        reFlags = parsedFlags.flags;
+                        hasUnsupportedReFlags = parsedFlags.unsupported;
+                        rawReFlags = parsedFlags.rawExpr;
                     }
                 }
 
@@ -1528,6 +1614,8 @@ function parseStepDecoratorCall(params: {
                             ...(innerStr.quoteDelimiter ? { quoteDelimiter: innerStr.quoteDelimiter } : {}),
                             ...(innerStr.stringPrefix !== undefined ? { stringPrefix: innerStr.stringPrefix } : {}),
                             ...(reFlags ? { reFlags } : {}),
+                            ...(hasUnsupportedReFlags ? { hasUnsupportedReFlags: true } : {}),
+                            ...(rawReFlags ? { rawReFlags } : {}),
                             extraTypeNames: Object.freeze(extraTypeNames),
                             ...(frozenExtraTypeEntries ? { extraTypeEntries: frozenExtraTypeEntries } : {}),
                             converterNames: Object.freeze(converterNames),

@@ -567,4 +567,76 @@ def step_unsafe_big():
             'Outline exceeding row cap must surface bounded_outline_expansion uncertainty'
         );
     });
+
+    test('CLI/workspace health analytics resolves Unicode step classes and marks untranslatable regexes uncertain', async () => {
+        const featureUri = 'file:///ws/features/unicode_cli.feature';
+        const pyUri = 'file:///ws/tests/test_unicode_cli.py';
+        const featureSource = [
+            'Feature: Unicode CLI analytics',
+            '  Scenario: Unicode and uncertain patterns',
+            '    Given Testing mañana',
+            '    And Testing 東京',
+            '    When Digits ١٢٣',
+            '    Then NonWord ---',
+            '    And Complex token'
+        ].join('\n');
+        const pySource = [
+            'import re',
+            'from pytest_bdd import scenarios, given, when, then, parsers',
+            '',
+            'scenarios("../features/unicode_cli.feature")',
+            '',
+            '@given(parsers.re(r"Testing (?P<w>\\w+)"))',
+            'def step_w(w): pass',
+            '',
+            '@when(parsers.re(r"Digits (?P<d>\\d+)"))',
+            'def step_d(d): pass',
+            '',
+            '@then(parsers.parse("NonWord {x:W}"))',
+            'def step_nw(x): pass',
+            '',
+            '@then(parsers.re(r"Complex (?P<x>\\w+)", flags=re.VERBOSE))',
+            'def step_verbose(x): pass'
+        ].join('\n');
+
+        const parsed = await parseGherkin(featureSource);
+        assert.ok(parsed.document);
+        const ids = extractFeatureIdentitiesFromGherkinDocument(featureUri, parsed.document);
+        const analyzedFeature = extractAnalyzedFeatureFromGherkinDocument(featureUri, parsed.document);
+        assert.ok(analyzedFeature);
+
+        const modules = [{ uri: pyUri, relativePath: 'tests/test_unicode_cli.py', source: pySource }];
+        const bindingGraph = buildPytestBddBindingGraph({
+            projectRootUri: 'file:///ws',
+            features: [{ uri: featureUri, relativePath: 'features/unicode_cli.feature', scenarios: ids }],
+            modules,
+            configFiles: []
+        });
+        const visibilityIndex = buildPytestBddVisibilityIndex({
+            projectRootUri: 'file:///ws',
+            modules
+        });
+        const fixtureIndex = buildPytestBddFixtureIntelligenceIndex(
+            visibilityIndex,
+            new Map([[pyUri, pySource]])
+        );
+
+        const health = analyzePytestBddProjectHealth({
+            projectRootCanonicalUri: 'file:///ws',
+            bindingGraph,
+            visibilityIndex,
+            fixtureIndex,
+            features: [analyzedFeature]
+        });
+
+        assert.strictEqual(
+            health.undefinedSteps.length,
+            0,
+            `Expected zero undefined steps, got: ${health.undefinedSteps.map(s => s.text).join(', ')}`
+        );
+        assert.strictEqual(health.matchedStepCount, 4, 'Expected all 4 Unicode/digit/non-word steps to match');
+        assert.strictEqual(health.uncertainSteps.length, 1, 'Expected 1 uncertain step from re.VERBOSE');
+        assert.strictEqual(health.uncertainSteps[0].step.text, 'Complex token');
+        assert.strictEqual(health.staticCompleteness, 'partial');
+    });
 });
