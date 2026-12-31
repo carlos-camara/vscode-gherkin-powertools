@@ -234,7 +234,8 @@ suite('CLI SARIF, Markdown, Suppressions & Severity Gates Suite', () => {
         assert.ok(fs.existsSync(distCliPath), 'dist-cli/cli.js must exist after build:cli');
 
         // Build a 120-feature project (120 * 6 scenarios * 2 undefined steps = 1,440 undefined steps, >750 KiB SARIF / >400 KiB JSON)
-        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-cli-pipe-'));
+        // Resolve realpath so macOS /var -> /private/var symlink matches child process.cwd()
+        const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gherkin-pt-cli-pipe-')));
         try {
             const featDir = path.join(tmpRoot, 'features');
             fs.mkdirSync(featDir, { recursive: true });
