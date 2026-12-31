@@ -195,6 +195,7 @@ export interface PytestBddNormalizedSessionSummary {
     readonly bddCaseCount: number;
     readonly ordinaryItemCount: number;
     readonly deselectedBddCount: number;
+    readonly deselectedBddSampleTruncated: boolean;
     readonly deselectedOrdinaryCount: number;
     readonly collectionErrors: readonly PytestCollectionReport[];
     readonly runtimeUnsupportedModes: readonly PytestRuntimeUnsupportedMode[];
@@ -591,6 +592,8 @@ export class PytestBddEventNormalizer {
     private channelTruncatedReason?: string;
     private pendingSegmentRotation?: number;
     private totalRawEvents = 0;
+    private deselectedBddTotalCount = 0;
+    private deselectedBddSampleTruncated = false;
     private deselectedOrdinaryCount = 0;
     private ordinaryOverflowCount = 0;
     private backpressureDroppedEvents = 0;
@@ -696,6 +699,9 @@ export class PytestBddEventNormalizer {
         this.runtimeUnsupportedModes.length = 0;
         this.ordinaryNodeIds.clear();
         this.deselectedBddNodeIds.clear();
+        this.deselectedBddTotalCount = 0;
+        this.deselectedBddSampleTruncated = false;
+        this.deselectedOrdinaryCount = 0;
         this.nodeIdByRef.clear();
         this.normalizerDiagnostics.length = 0;
         this.pendingSegmentRotation = undefined;
@@ -901,18 +907,43 @@ export class PytestBddEventNormalizer {
         }
 
         if (event === 'deselected') {
+            const seenInEvent = new Set<string>();
+            let newUniqueInEvent = 0;
+            let dupFromPriorEvents = 0;
             if (Array.isArray(data.bddNodeIds)) {
                 for (const id of data.bddNodeIds) {
-                    if (this.deselectedBddNodeIds.size >= MAX_DESELECTED_TRACKED) {
-                        break;
-                    }
                     const safeId = validateSafeEventNodeId(id);
-                    if (safeId) {
-                        this.deselectedBddNodeIds.add(safeId);
+                    if (!safeId || seenInEvent.has(safeId)) {
+                        continue;
+                    }
+                    seenInEvent.add(safeId);
+                    if (this.deselectedBddNodeIds.has(safeId)) {
+                        dupFromPriorEvents++;
+                    } else {
+                        newUniqueInEvent++;
+                        if (this.deselectedBddNodeIds.size < MAX_DESELECTED_TRACKED) {
+                            this.deselectedBddNodeIds.add(safeId);
+                        }
                     }
                 }
             }
-            if (typeof data.ordinaryCount === 'number' && data.ordinaryCount > 0) {
+            const reportedBddCount =
+                typeof data.bddCount === 'number' && Number.isFinite(data.bddCount) && data.bddCount >= 0
+                    ? Math.floor(data.bddCount)
+                    : undefined;
+            const bddDelta =
+                reportedBddCount !== undefined
+                    ? Math.max(newUniqueInEvent, Math.max(0, reportedBddCount - dupFromPriorEvents))
+                    : newUniqueInEvent;
+            this.deselectedBddTotalCount += bddDelta;
+            if (
+                data.bddSampleTruncated === true ||
+                (reportedBddCount !== undefined && reportedBddCount > seenInEvent.size) ||
+                this.deselectedBddTotalCount > this.deselectedBddNodeIds.size
+            ) {
+                this.deselectedBddSampleTruncated = true;
+            }
+            if (typeof data.ordinaryCount === 'number' && Number.isFinite(data.ordinaryCount) && data.ordinaryCount > 0) {
                 this.deselectedOrdinaryCount += Math.floor(data.ordinaryCount);
             }
             return out;
@@ -1270,7 +1301,7 @@ export class PytestBddEventNormalizer {
             expectedCaseCount: this.expectedCaseCount,
             cases: caseOutcomesList,
             collectionErrors: this.collectionErrors,
-            deselectedCount: this.deselectedBddNodeIds.size,
+            deselectedCount: this.deselectedBddTotalCount,
             wasCancelled: options.wasCancelled,
             wasInterrupted: options.wasInterrupted,
             processError: options.processError,
@@ -1308,7 +1339,8 @@ export class PytestBddEventNormalizer {
             streamDiagnostics: combinedDiagnostics,
             bddCaseCount: this.finalizedOutcomes.size,
             ordinaryItemCount: this.ordinaryNodeIds.size + this.ordinaryOverflowCount,
-            deselectedBddCount: this.deselectedBddNodeIds.size,
+            deselectedBddCount: this.deselectedBddTotalCount,
+            deselectedBddSampleTruncated: this.deselectedBddSampleTruncated,
             deselectedOrdinaryCount: this.deselectedOrdinaryCount,
             collectionErrors: Object.freeze([...this.collectionErrors]),
             runtimeUnsupportedModes: Object.freeze([...this.runtimeUnsupportedModes]),
