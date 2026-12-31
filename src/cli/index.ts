@@ -35,6 +35,7 @@ import {
     validateOutputFilePath,
     writeFileAtomically
 } from './security';
+import { writeAllToStream, writeAllToStreamBestEffort } from './io';
 import pkg from '../../package.json';
 
 class NodeConfigurationLoader implements ConfigurationLoader {
@@ -46,6 +47,11 @@ class NodeConfigurationLoader implements ConfigurationLoader {
 
 const CLI_VERSION: string = (pkg as { version?: string }).version || '1.9.0';
 
+let pendingCommanderOut = '';
+let pendingCommanderErr = '';
+let desiredExitCode = 0;
+let stdoutStreamError: Error | undefined;
+
 const program = new Command();
 
 program
@@ -53,14 +59,27 @@ program
     .description('Gherkin PowerTools CLI — AST Formatter, BDD Anti-pattern Analyzer & SARIF Reporter')
     .version(CLI_VERSION)
     .configureOutput({
-        writeErr: (str: string) => process.stderr.write(sanitizeCliText(str, true))
+        writeOut: (str: string) => {
+            pendingCommanderOut += str;
+        },
+        writeErr: (str: string) => {
+            pendingCommanderErr += sanitizeCliText(str, true);
+        }
     })
     .exitOverride();
 
-function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): void {
+async function writeStdoutLine(text: string): Promise<void> {
+    await writeAllToStream(process.stdout, `${text}\n`);
+}
+
+async function writeStderrLine(text: string): Promise<void> {
+    await writeAllToStreamBestEffort(process.stderr, `${text}\n`);
+}
+
+async function warnCliConfigStatus(configService: ConfigurationService, workspaceRoot: string): Promise<void> {
     const status = configService.getLoadStatus(vscode.Uri.file(workspaceRoot));
     if (status.category !== 'ok' && status.category !== 'not_found') {
-        console.error(`[Warning] Project configuration (${status.category}): ${sanitizeCliText(status.message || status.code || 'using defaults')}`);
+        await writeStderrLine(`[Warning] Project configuration (${status.category}): ${sanitizeCliText(status.message || status.code || 'using defaults')}`);
     }
 }
 
@@ -142,13 +161,13 @@ function sanitizeMetricsForReport(metrics: ProjectHealthMetrics, workspaceRoot: 
 
 async function initializeEngines(silent: boolean = false) {
     if (!silent) {
-        console.error('[Info] Initializing Workspace Engine...');
+        await writeStderrLine('[Info] Initializing Workspace Engine...');
     }
     const diagCollection = vscode.languages.createDiagnosticCollection('gherkin-pt');
     const configLoader = new NodeConfigurationLoader();
     const configService = new ConfigurationService(diagCollection, configLoader);
     await configService.initialize();
-    warnCliConfigStatus(configService, process.cwd());
+    await warnCliConfigStatus(configService, process.cwd());
 
     discoveryService.configService = configService;
     featureDiscoveryService.configService = configService;
@@ -166,10 +185,9 @@ async function initializeEngines(silent: boolean = false) {
     return { graph, symbolCache, tagCache, configService, pytestBddEditor };
 }
 
-function handleCliError(prefix: string, err: unknown): never {
-    console.error(formatCliError(prefix, err));
-    const exitCode = err instanceof CliValidationError ? err.exitCode : 1;
-    process.exit(exitCode);
+async function handleCliError(prefix: string, err: unknown): Promise<void> {
+    await writeStderrLine(formatCliError(prefix, err));
+    desiredExitCode = err instanceof CliValidationError ? err.exitCode : 1;
 }
 
 program.command('analyze')
@@ -239,11 +257,11 @@ program.command('analyze')
             if (outputPath) {
                 writeFileAtomically(outputPath, `${renderedOutput}\n`);
             } else {
-                console.log(renderedOutput);
+                await writeStdoutLine(renderedOutput);
             }
-            process.exit(shouldFail ? 1 : 0);
+            desiredExitCode = shouldFail ? 1 : 0;
         } catch (e: unknown) {
-            handleCliError('Analysis failed', e);
+            await handleCliError('Analysis failed', e);
         }
     });
 
@@ -302,10 +320,11 @@ program.command('stats')
             if (outputPath) {
                 writeFileAtomically(outputPath, `${renderedOutput}\n`);
             } else {
-                console.log(renderedOutput);
+                await writeStdoutLine(renderedOutput);
             }
+            desiredExitCode = 0;
         } catch (e: unknown) {
-            handleCliError('Stats generation failed', e);
+            await handleCliError('Stats generation failed', e);
         }
     });
 
@@ -329,11 +348,11 @@ program.command('format')
             const configLoader = new NodeConfigurationLoader();
             const configService = new ConfigurationService(diagCollection, configLoader);
             await configService.initialize();
-            warnCliConfigStatus(configService, workspaceRoot);
+            await warnCliConfigStatus(configService, workspaceRoot);
             const formatter = new GherkinFormattingEditProvider(configService);
 
             if (files.length === 0) {
-                console.log('[Info] Searching for feature files...');
+                await writeStdoutLine('[Info] Searching for feature files...');
                 featureDiscoveryService.configService = configService;
                 const discovered = await featureDiscoveryService.getFeatureFiles();
                 targetFiles = discovered.filter(uri => {
@@ -346,7 +365,7 @@ program.command('format')
                 });
             }
 
-            console.log(`[Info] Formatting ${targetFiles.length} file(s)...`);
+            await writeStdoutLine(`[Info] Formatting ${targetFiles.length} file(s)...`);
 
             let unformattedCount = 0;
             const tokenSource = new vscode.CancellationTokenSource();
@@ -357,7 +376,7 @@ program.command('format')
 
                 if (edits && edits.length > 0) {
                     if (checkOnly) {
-                        console.log(`[Check] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)} needs formatting.`);
+                        await writeStdoutLine(`[Check] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)} needs formatting.`);
                         unformattedCount++;
                     } else {
                         const newText = edits[0].newText;
@@ -371,39 +390,85 @@ program.command('format')
                             preservedMode = 0o644;
                         }
                         writeFileAtomically(uri.fsPath, newText, fs, preservedMode);
-                        console.log(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
+                        await writeStdoutLine(`[Formatted] ${toSafeReportArtifactPath(uri.fsPath, workspaceRoot)}`);
                     }
                 }
             }
 
             if (checkOnly) {
                 if (unformattedCount > 0) {
-                    console.error(`\n[Error] ${unformattedCount} file(s) are not formatted properly.`);
-                    process.exit(1);
+                    await writeStderrLine(`\n[Error] ${unformattedCount} file(s) are not formatted properly.`);
+                    desiredExitCode = 1;
                 } else {
-                    console.log('\n[Ok] All files are properly formatted.');
+                    await writeStdoutLine('\n[Ok] All files are properly formatted.');
+                    desiredExitCode = 0;
                 }
             } else {
-                console.log('\n[Ok] Formatting complete.');
+                await writeStdoutLine('\n[Ok] Formatting complete.');
+                desiredExitCode = 0;
             }
         } catch (e: unknown) {
-            handleCliError('Format failed', e);
+            await handleCliError('Format failed', e);
         }
     });
 
-try {
-    program.parse(process.argv);
-} catch (err: unknown) {
-    const cmdErr = err as { code?: string; exitCode?: number };
-    if (
-        cmdErr?.exitCode === 0 ||
-        cmdErr?.code === 'commander.helpDisplayed' ||
-        cmdErr?.code === 'commander.version'
-    ) {
-        process.exit(0);
+async function flushCommanderOutput(): Promise<void> {
+    const outText = pendingCommanderOut;
+    const errText = pendingCommanderErr;
+    pendingCommanderOut = '';
+    pendingCommanderErr = '';
+    if (errText) {
+        await writeAllToStreamBestEffort(process.stderr, errText);
     }
-    if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
-        process.exit(2);
+    if (outText) {
+        await writeAllToStream(process.stdout, outText);
     }
-    handleCliError('CLI execution failed', err);
 }
+
+async function main(): Promise<void> {
+    const onStdoutError = (err: Error) => {
+        if (!stdoutStreamError) {
+            stdoutStreamError = err;
+        }
+    };
+    const onStderrError = () => {
+        // Ignore broken stderr pipe so primary exit status is preserved
+    };
+    process.stdout.on('error', onStdoutError);
+    process.stderr.on('error', onStderrError);
+
+    try {
+        await program.parseAsync(process.argv);
+        await flushCommanderOutput();
+    } catch (err: unknown) {
+        const cmdErr = err as { code?: string; exitCode?: number };
+        if (
+            cmdErr?.exitCode === 0 ||
+            cmdErr?.code === 'commander.helpDisplayed' ||
+            cmdErr?.code === 'commander.version'
+        ) {
+            try {
+                await flushCommanderOutput();
+                desiredExitCode = 0;
+            } catch (flushErr: unknown) {
+                await handleCliError('CLI output failed', flushErr);
+            }
+        } else if (typeof cmdErr?.code === 'string' && cmdErr.code.startsWith('commander.')) {
+            if (pendingCommanderErr) {
+                await writeAllToStreamBestEffort(process.stderr, pendingCommanderErr);
+                pendingCommanderErr = '';
+            }
+            desiredExitCode = 2;
+        } else {
+            await handleCliError('CLI execution failed', err);
+        }
+    } finally {
+        if (stdoutStreamError && desiredExitCode === 0) {
+            await writeStderrLine(formatCliError('Output stream failed', stdoutStreamError));
+            desiredExitCode = 1;
+        }
+        process.exitCode = desiredExitCode;
+    }
+}
+
+void main();
