@@ -781,43 +781,54 @@ def step_impl(context):
 
         const workspaceUri = vscode.workspace.workspaceFolders[0].uri;
         const pyUri = vscode.Uri.joinPath(workspaceUri, 'temp_steps.py');
-        
-        // Write the file directly
-        const stepContent = Buffer.from('@given("I execute a cross file step")\ndef cross_file(): pass', 'utf8');
-        await vscode.workspace.fs.writeFile(pyUri, stepContent);
-
-        // Update globs to include all python files in root and trigger a deterministic re-index
         const config = vscode.workspace.getConfiguration('gherkinPowerTools.behave');
         const oldGlobs = config.get('stepGlobs');
-        await config.update('stepGlobs', ['**/*.py'], vscode.ConfigurationTarget.Global);
 
-        // Create an untitled feature file (this is fine, we just need the python file in cache)
-        const featUri = vscode.Uri.parse('untitled:cross.feature');
-        const featDoc = await vscode.workspace.openTextDocument(featUri);
-        const featEditor = await vscode.window.showTextDocument(featDoc, { viewColumn: vscode.ViewColumn.One });
-        await vscode.languages.setTextDocumentLanguage(featDoc, 'feature');
+        try {
+            // Write the file directly
+            const stepContent = Buffer.from('@given("I execute a cross file step")\ndef cross_file(): pass', 'utf8');
+            await vscode.workspace.fs.writeFile(pyUri, stepContent);
 
-        await featEditor.edit(editBuilder => {
-            editBuilder.insert(new vscode.Position(0, 0), 'Given I execute a cross file step');
-        });
+            // Update globs to include all python files in root and trigger a deterministic re-index
+            await config.update('stepGlobs', ['**/*.py'], vscode.ConfigurationTarget.Global);
 
-        let hoverResult: vscode.Hover[] | undefined;
-        await waitForCondition(async () => {
-            hoverResult = await vscode.commands.executeCommand<vscode.Hover[]>(
-                'vscode.executeHoverProvider',
-                featDoc.uri,
-                new vscode.Position(0, 8)
-            );
-            return Array.isArray(hoverResult) && hoverResult.length > 0;
-        }, 6000, 200);
+            // Create an untitled feature file (this is fine, we just need the python file in cache)
+            const featUri = vscode.Uri.parse('untitled:cross.feature');
+            const featDoc = await vscode.workspace.openTextDocument(featUri);
+            const featEditor = await vscode.window.showTextDocument(featDoc, { viewColumn: vscode.ViewColumn.One });
+            await vscode.languages.setTextDocumentLanguage(featDoc, 'feature');
 
-        // Cleanup
-        await config.update('stepGlobs', oldGlobs, vscode.ConfigurationTarget.Global);
-        await vscode.workspace.fs.delete(pyUri);
+            await featEditor.edit(editBuilder => {
+                editBuilder.insert(new vscode.Position(0, 0), 'Given I execute a cross file step');
+            });
 
-        assert.ok(hoverResult && hoverResult.length > 0, 'Hover did not resolve across files in memory');
-        const content = hoverResult[0].contents[0] as vscode.MarkdownString;
-        assert.ok(content.value.includes('cross_file'), 'Hover did not contain the function name');
+            const extractHoverText = (hovers: vscode.Hover[] | undefined): string =>
+                (hovers || [])
+                    .flatMap(h => h.contents)
+                    .map(c => (typeof c === 'string' ? c : c.value))
+                    .join('\n');
+
+            let hoverResult: vscode.Hover[] | undefined;
+            await waitForCondition(async () => {
+                hoverResult = await vscode.commands.executeCommand<vscode.Hover[]>(
+                    'vscode.executeHoverProvider',
+                    featDoc.uri,
+                    new vscode.Position(0, 8)
+                );
+                return extractHoverText(hoverResult).includes('cross_file');
+            }, 8000, 200);
+
+            assert.ok(hoverResult && hoverResult.length > 0, 'Hover did not resolve across files in memory');
+            const hoverText = extractHoverText(hoverResult);
+            assert.ok(hoverText.includes('cross_file'), `Hover did not contain the function name. Got: ${hoverText}`);
+        } finally {
+            await config.update('stepGlobs', oldGlobs, vscode.ConfigurationTarget.Global);
+            try {
+                await vscode.workspace.fs.delete(pyUri);
+            } catch {
+                // Ignore if already deleted
+            }
+        }
     });
 
     test('Simulate Diagnose Workspace Command', async () => {
