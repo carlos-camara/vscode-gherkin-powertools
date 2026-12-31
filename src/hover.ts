@@ -8,7 +8,13 @@ import {
 import { SourceLocationPresenter } from './utils/sourceLocationPresenter';
 import { EnvironmentIndexService, EnvironmentSymbol } from './environmentIndex';
 import { astRepository } from './ast';
-import { expandOutlineRowEffectiveSteps } from './scenarioExpansion';
+import {
+    BackgroundInterpolationMode,
+    EffectiveOutlineRowExpansion,
+    OutlinePreviewFramework,
+    OutlineRowExpansionOptions,
+    expandOutlineRowEffectiveSteps
+} from './scenarioExpansion';
 import { describeUnsupportedMatcher } from './unsupportedMatcherDiagnostics';
 import { ResourceIdentity } from './utils/resourceIdentity';
 import { isLineInsideDocString, isPythonResourceUri } from './utils/sourceNavigation';
@@ -24,16 +30,36 @@ import {
     escapeMarkdownText
 } from './webview/security';
 
+export interface ScenarioOutlineRowPreviewResult {
+    readonly title: string;
+    readonly rendered: string;
+    readonly framework: OutlinePreviewFramework;
+    readonly backgroundInterpolationMode: BackgroundInterpolationMode;
+    readonly note?: string;
+    readonly expansion: EffectiveOutlineRowExpansion;
+}
+
 /**
  * Given a parsed Gherkin AST document and a 0-based line number inside a Scenario Outline's
  * `Examples` data row, returns a rendered Gherkin preview with inherited Feature/Rule
- * `Background` steps in exact execution order followed by interpolated Scenario steps.
+ * `Background` steps and authored Scenario steps in exact execution order, respecting the
+ * resolved framework's interpolation rules without invoking any Python interpreter.
  */
-export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: number): { title: string; rendered: string } | null {
-    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine);
+export function buildScenarioOutlineRowPreview(
+    docAST: any,
+    zeroBasedLine: number,
+    options?: OutlineRowExpansionOptions
+): ScenarioOutlineRowPreviewResult | null {
+    const expanded = expandOutlineRowEffectiveSteps(docAST, zeroBasedLine, options);
     if (!expanded) {
         return null;
     }
+
+    const bgIsDeclaredOnly =
+        expanded.backgroundInterpolationMode === 'uncertain_behave_version' ||
+        expanded.backgroundInterpolationMode === 'ambiguous_framework';
+    const bgSuffix = bgIsDeclaredOnly ? ' (declared source)' : '';
+    const ownSuffix = expanded.framework === 'ambiguous' ? ' (declared source)' : '';
 
     const lines: string[] = [];
     if (expanded.ruleName) {
@@ -42,24 +68,48 @@ export function buildScenarioOutlineRowPreview(docAST: any, zeroBasedLine: numbe
     lines.push(`Scenario: ${expanded.renderedScenarioName}`);
 
     if (expanded.featureBackgroundSteps.length > 0) {
-        lines.push('    # Inherited from Feature Background');
+        lines.push(`    # Inherited from Feature Background${bgSuffix}`);
         for (const step of expanded.featureBackgroundSteps) {
             lines.push(`    ${step.keyword}${step.text}`);
         }
     }
     if (expanded.ruleBackgroundSteps.length > 0) {
-        lines.push(`    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}`);
+        lines.push(
+            `    # Inherited from Rule Background${expanded.ruleName ? ` (${expanded.ruleName})` : ''}${bgSuffix}`
+        );
         for (const step of expanded.ruleBackgroundSteps) {
             lines.push(`    ${step.keyword}${step.text}`);
         }
+    }
+    if (
+        expanded.authoredSteps.length > 0 &&
+        (expanded.featureBackgroundSteps.length > 0 ||
+            expanded.ruleBackgroundSteps.length > 0 ||
+            expanded.framework === 'ambiguous')
+    ) {
+        lines.push(`    # Scenario Steps${ownSuffix}`);
     }
     for (const step of expanded.authoredSteps) {
         lines.push(`    ${step.keyword}${step.text}`);
     }
 
+    const noteParts: string[] = [];
+    if (expanded.interpolationWarning) {
+        noteParts.push(expanded.interpolationWarning);
+    }
+    if (expanded.missingPlaceholders.length > 0) {
+        noteParts.push(
+            `Missing Examples column(s) for placeholder(s): ${expanded.missingPlaceholders.map(p => `<${p}>`).join(', ')}.`
+        );
+    }
+
     return {
         title: `Scenario Outline Preview — Row ${expanded.rowIndex + 1}`,
-        rendered: lines.join('\n')
+        rendered: lines.join('\n'),
+        framework: expanded.framework,
+        backgroundInterpolationMode: expanded.backgroundInterpolationMode,
+        ...(noteParts.length > 0 ? { note: noteParts.join(' ') } : {}),
+        expansion: expanded
     };
 }
 
@@ -184,11 +234,20 @@ export class GherkinHoverProvider implements vscode.HoverProvider {
                 if (token?.isCancellationRequested) {
                     return undefined;
                 }
-                const preview = buildScenarioOutlineRowPreview(docAST, position.line);
+                const previewOptions: OutlineRowExpansionOptions =
+                    routing?.decision === 'pytest-bdd'
+                        ? { framework: 'pytest-bdd' }
+                        : routing?.decision === 'ambiguous'
+                          ? { framework: 'ambiguous' }
+                          : { framework: 'behave' };
+                const preview = buildScenarioOutlineRowPreview(docAST, position.line, previewOptions);
                 if (preview) {
                     const md = createUntrustedMarkdownString();
                     md.appendMarkdown(`**${escapeMarkdownText(preview.title)}**\n\n`);
                     md.appendCodeblock(preview.rendered, 'gherkin');
+                    if (preview.note) {
+                        md.appendMarkdown(`\n> ℹ️ ${escapeMarkdownText(preview.note)}\n`);
+                    }
                     return new vscode.Hover(md, document.lineAt(position.line).range);
                 }
             } catch {
