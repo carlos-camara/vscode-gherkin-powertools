@@ -490,7 +490,7 @@ export function getFailuresViewScript(): string {
                 : (failedStepLine ? ' · failed at line ' + failedStepLine : ''))
             : '';
 
-        const detailPane = '<div class="section-card" aria-label="Failure details">' +
+        const detailPane = '<section class="section-card" aria-label="Failure details">' +
             '<div class="failure-detail-header">' +
                 '<div style="min-width:0;flex:1 1 260px;">' +
                     '<div style="font-size:15px;font-weight:600;letter-spacing:-0.015em;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">' +
@@ -533,7 +533,7 @@ export function getFailuresViewScript(): string {
             (selected.output
                 ? '<details style="margin-top:12px;"><summary style="cursor:pointer;font-weight:600;font-size:12px;">Relevant Execution Output</summary><pre class="code-block">' + esc(selected.output) + '</pre></details>'
                 : '') +
-        '</div>';
+        '</section>';
 
         return clusterBarHtml + '<div class="failures-layout">' + listPane + detailPane + '</div>';
     }`;

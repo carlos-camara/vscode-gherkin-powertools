@@ -456,7 +456,7 @@ export function getTimelineViewScript(): string {
                 '<div class="map-header-left">' +
                     '<h3 class="section-title">Step Execution Timeline</h3>' +
                     '<span class="map-count-pill">' + steps.length + ' step' + (steps.length === 1 ? '' : 's') + '</span>' +
-                    '<span class="section-info-btn" tabindex="0" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline">' + svgIcon('info', 12) + '</span>' +
+                    '<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline" aria-expanded="false">' + svgIcon('info', 12) + '</button>' +
                 '</div>' +
                 '<span class="meta-pill">' + esc(modeNote) + '</span>' +
             '</div>' +

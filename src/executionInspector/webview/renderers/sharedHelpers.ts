@@ -1437,7 +1437,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         const stripSummary = failedSiblings.length > 0
             ? ('Outline Examples (' + siblings.length + ' · ' + failedSiblings.length + ' failed):')
             : ('Outline Examples (' + siblings.length + '):');
-        return '<div class="sibling-strip" aria-label="Scenario Outline examples">' +
+        return '<div class="sibling-strip" role="region" aria-label="Scenario Outline examples">' +
             '<span style="font-size:11px;color:var(--ei-muted);margin-right:4px;">' + esc(stripSummary) + '</span>' +
             visible.map(sib =>
                 '<button type="button" class="sibling-pill ' + safeCssToken(sib.status) + (sib.id === sc.id ? ' active' : '') + '" ' +
@@ -1583,7 +1583,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                 }
                 statusPill = '<button type="button" class="meta-pill clickable status-' + safeCssToken(run.status) + '"' + targetAction + ' title="' + escAttr(statusTooltip) + '" aria-label="' + escAttr(statusTooltip) + '">' + statusInner + '</button>';
             } else {
-                statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';
+                statusPill = '<span class="meta-pill status-' + safeCssToken(run.status) + '" role="status" title="' + escAttr('Execution status: ' + statusText) + '" aria-label="Execution status: ' + escAttr(statusText) + '">' + statusInner + '</span>';
             }
         }
 
@@ -1602,7 +1602,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
                         const badgeCls = r.isActive ? 'status-running' : (idx === 0 ? '' : 'historical');
                         const safeItemRunName = (typeof r.name === 'string' && r.name.trim()) ? r.name.trim() : ('Run #' + r.sequenceNumber);
                         return '<button type="button" role="option" tabindex="' + (isSel ? '0' : '-1') + '" aria-selected="' + (isSel ? 'true' : 'false') + '" class="run-picker-item' + (isSel ? ' selected' : '') + '" data-action="choose-run" data-run-id="' + escAttr(r.id) + '" title="' + escAttr(formatBoundedTooltip('#' + r.sequenceNumber + ' ' + safeItemRunName + ' (' + runStatusLabel(r.status) + ')')) + '">' +
-                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" title="' + escAttr(runStatusLabel(r.status)) + '" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
+                            '<span class="run-dot ' + safeCssToken(r.status) + '" style="margin-top:2px;" role="img" aria-label="Status: ' + escAttr(runStatusLabel(r.status)) + '">' + statusSymbol(r.status) + '</span>' +
                             '<span class="run-picker-item-body">' +
                                 '<span class="run-picker-item-top">' +
                                     '<span style="color:var(--ei-muted);flex-shrink:0;">#' + r.sequenceNumber + '</span>' +
@@ -1628,7 +1628,7 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
 
             pickerHtml = '<div class="run-picker-wrap">' +
                 '<button id="run-picker-trigger" type="button" class="run-picker-trigger" data-action="toggle-run-picker" aria-haspopup="listbox" aria-controls="run-picker-listbox" aria-expanded="' + (ui.runPickerOpen ? 'true' : 'false') + '" aria-label="' + escAttr('Select execution run: ' + triggerTitle) + '" title="' + escAttr(triggerTitle) + '">' +
-                    '<span class="run-dot ' + safeCssToken(run.status) + '" aria-hidden="true">' + statusSymbol(run.status) + '</span>' +
+                    '<span class="run-dot ' + safeCssToken(run.status) + '" role="img" aria-label="Status: ' + escAttr(runStatusLabel(run.status)) + '">' + statusSymbol(run.status) + '</span>' +
                     '<span class="run-picker-num">#' + run.sequenceNumber + '</span>' +
                     '<span class="run-picker-name">' + esc(formatBoundedCellText(safeActiveRunName, 64)) + '</span>' +
                     '<span class="run-picker-chevron">' + svgIcon('chevronDown', 12) + '</span>' +

@@ -420,6 +420,10 @@ export function getOutputAndEventsScript(): string {
             '<div style="font-weight:600;line-height:1.3;">' + esc(formatScenarioTitle(sc)) + '</div>' +
             '<div style="font-size:11px;color:var(--ei-muted);margin-top:2px;">' + esc(sc.featureName) + '</div>' +
             tagsHtml;
+        if (activePopoverTrigger && activePopoverTrigger !== cell) {
+            resetPopoverTriggerState(activePopoverTrigger);
+        }
+        activePopoverTrigger = cell;
         const rect = cell.getBoundingClientRect();
         const top = Math.max(8, rect.top > 120 ? rect.top - pop.offsetHeight - 8 : rect.bottom + 8);
         const popWidth = Math.min(315, Math.max(180, window.innerWidth - 16));
@@ -443,6 +447,19 @@ export function getOutputAndEventsScript(): string {
         pop.style.left = left + 'px';
         pop.setAttribute('aria-hidden', 'false');
         pop.classList.add('visible');
+    }
+
+    let activePopoverTrigger = null;
+    let popoverSuppressNextToggleClick = false;
+
+    function resetPopoverTriggerState(trigger) {
+        if (!trigger) { return; }
+        if (typeof trigger.getAttribute === 'function' && trigger.getAttribute('aria-expanded') !== null && typeof trigger.setAttribute === 'function') {
+            trigger.setAttribute('aria-expanded', 'false');
+        }
+        if (typeof trigger.removeAttribute === 'function') {
+            trigger.removeAttribute('aria-describedby');
+        }
     }
 
     function showInsightPopover(tile) {
@@ -543,15 +560,42 @@ export function getOutputAndEventsScript(): string {
         }
 
         pop.innerHTML = html;
+        if (activePopoverTrigger && activePopoverTrigger !== tile) {
+            resetPopoverTriggerState(activePopoverTrigger);
+        }
+        activePopoverTrigger = tile;
+        if (tile && typeof tile.getAttribute === 'function' && tile.getAttribute('aria-expanded') !== null && typeof tile.setAttribute === 'function') {
+            tile.setAttribute('aria-expanded', 'true');
+            tile.setAttribute('aria-describedby', 'map-popover');
+        }
         positionPopover(pop, tile);
     }
 
-    function hideMapPopover() {
+    function hideMapPopover(returnFocus) {
         const pop = document.getElementById('map-popover');
-        if (!pop) { return; }
-        pop.classList.remove('visible');
-        pop.setAttribute('aria-hidden', 'true');
+        const prevTrigger = activePopoverTrigger;
+        resetPopoverTriggerState(prevTrigger);
+        activePopoverTrigger = null;
+        popoverSuppressNextToggleClick = false;
+        if (pop) {
+            pop.classList.remove('visible');
+            pop.setAttribute('aria-hidden', 'true');
+        }
+        if (returnFocus && prevTrigger && typeof prevTrigger.focus === 'function') {
+            prevTrigger.focus();
+        }
     }
+
+    document.addEventListener('mousedown', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-action="toggle-insight"]') : null;
+        if (!btn) {
+            popoverSuppressNextToggleClick = false;
+            return;
+        }
+        const pop = document.getElementById('map-popover');
+        const alreadyOpen = Boolean(pop && pop.classList && pop.classList.contains('visible') && activePopoverTrigger === btn);
+        popoverSuppressNextToggleClick = !alreadyOpen;
+    });
 
     document.addEventListener('mouseover', (e) => {
         const cell = e.target && e.target.closest ? e.target.closest('[data-hover-scenario]') : null;
@@ -584,6 +628,21 @@ export function getOutputAndEventsScript(): string {
         const run = snapshot.selectedRun;
 
         switch (action) {
+            case 'toggle-insight': {
+                if (popoverSuppressNextToggleClick) {
+                    popoverSuppressNextToggleClick = false;
+                    showInsightPopover(target);
+                    break;
+                }
+                const pop = document.getElementById('map-popover');
+                const isSameOpen = Boolean(pop && pop.classList && pop.classList.contains('visible') && activePopoverTrigger === target);
+                if (isSameOpen) {
+                    hideMapPopover(true);
+                } else {
+                    showInsightPopover(target);
+                }
+                break;
+            }
             case 'toggle-run-picker': {
                 ui.runPickerOpen = !ui.runPickerOpen;
                 render({ onlySlot: 'toolbar' });
@@ -1310,12 +1369,12 @@ export function getOutputAndEventsScript(): string {
             }
         }
 
-        // 2. Escape dismisses visible hover/focus tooltip (WCAG 1.4.13) or closes output drawer returning focus
+        // 2. Escape dismisses visible hover/focus tooltip (WCAG 1.4.13) and returns focus to its trigger, or closes output drawer returning focus
         if (e.key === 'Escape') {
             const pop = document.getElementById('map-popover');
             if (pop && pop.classList && pop.classList.contains('visible')) {
                 e.preventDefault();
-                hideMapPopover();
+                hideMapPopover(true);
                 return;
             }
             const inOutputDrawer = target && typeof target.closest === 'function' ? target.closest('.output-drawer') : null;

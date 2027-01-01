@@ -744,17 +744,26 @@ button.insight-tile:hover { background: var(--ei-card-hover); border-color: var(
     justify-content: center;
     width: 19px;
     height: 19px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
     border-radius: 999px;
     color: var(--ei-muted);
-    opacity: 0.52;
-    cursor: help;
+    opacity: 0.65;
+    cursor: pointer;
     transition: opacity 120ms var(--ei-ease), background 120ms var(--ei-ease), color 120ms var(--ei-ease);
 }
 .section-info-btn:hover,
-.section-info-btn:focus-visible {
+.section-info-btn:focus-visible,
+.section-info-btn[aria-expanded="true"] {
     opacity: 1;
     background: var(--ei-hover);
     color: var(--ei-fg);
+}
+.section-info-btn:focus-visible {
+    outline: 2px solid var(--ei-focus);
+    outline-offset: 2px;
 }
 .section-header-right {
     display: inline-flex;
@@ -2790,6 +2799,18 @@ body.vscode-high-contrast .map-popover,
 body.vscode-high-contrast-light .map-popover {
     background: var(--vscode-editor-background);
 }
+body.vscode-high-contrast .progress-track,
+body.vscode-high-contrast-light .progress-track {
+    border: 1px solid var(--vscode-contrastBorder, currentColor);
+}
+body.vscode-high-contrast .section-info-btn:focus-visible,
+body.vscode-high-contrast-light .section-info-btn:focus-visible,
+body.vscode-high-contrast .section-info-btn[aria-expanded="true"],
+body.vscode-high-contrast-light .section-info-btn[aria-expanded="true"] {
+    outline: 2px solid var(--vscode-focusBorder, var(--vscode-contrastBorder, currentColor));
+    outline-offset: 2px;
+    color: var(--ei-fg);
+}
 
 body.vscode-high-contrast .btn:disabled,
 body.vscode-high-contrast-light .btn:disabled,
@@ -2890,8 +2911,12 @@ body.vscode-high-contrast-light .meta-pill.status-unknown {
 }
 
 @media (forced-colors: active) {
-    .map-cell, .meta-pill, .banner, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot {
+    .map-cell, .meta-pill, .banner, .btn, .section-card, .insight-tile, .hero-card, .segmented-control, .run-picker-trigger, .run-dot, .progress-track {
         border: 1px solid CanvasText;
+    }
+    .section-info-btn:focus-visible, .section-info-btn[aria-expanded="true"] {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
     }
     .btn:disabled, .chip:disabled, .page-btn:disabled {
         opacity: 1;
