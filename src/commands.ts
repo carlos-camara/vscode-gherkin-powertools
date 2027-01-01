@@ -57,12 +57,12 @@ export const GherkinPowerToolsCommands = {
     },
     runFeatureWithArgs: {
         id: 'gherkinPowerTools.runFeatureWithArgs',
-        title: 'Edit Feature...',
+        title: 'Edit Feature Test Arguments…',
         category: CommandCategory
     },
     runScenarioWithArgs: {
         id: 'gherkinPowerTools.runScenarioWithArgs',
-        title: 'Edit Scenario...',
+        title: 'Edit Scenario Test Arguments…',
         category: CommandCategory
     },
     debugFeature: {
@@ -87,7 +87,7 @@ export const GherkinPowerToolsCommands = {
     },
     testExplorerEditAndRun: {
         id: 'gherkinPowerTools.testExplorerEditAndRun',
-        title: 'Edit Behave args & Run',
+        title: 'Edit Test Arguments…',
         category: CommandCategory
     },
     extractStep: {

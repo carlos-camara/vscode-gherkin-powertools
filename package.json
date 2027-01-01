@@ -584,12 +584,12 @@
       },
       {
         "command": "gherkinPowerTools.runFeatureWithArgs",
-        "title": "Edit Feature...",
+        "title": "Edit Feature Test Arguments…",
         "category": "Gherkin PowerTools"
       },
       {
         "command": "gherkinPowerTools.runScenarioWithArgs",
-        "title": "Edit Scenario...",
+        "title": "Edit Scenario Test Arguments…",
         "category": "Gherkin PowerTools"
       },
       {
@@ -614,7 +614,7 @@
       },
       {
         "command": "gherkinPowerTools.testExplorerEditAndRun",
-        "title": "Edit Behave args & Run",
+        "title": "Edit Test Arguments…",
         "category": "Gherkin PowerTools",
         "icon": "$(edit)"
       },
