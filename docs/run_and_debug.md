@@ -171,7 +171,8 @@ You can also pass persistent arguments (like passing userdata to the environment
 ### Edit Test Arguments
 If you need to adjust Behave or `pytest-bdd` runner arguments on the fly (for example `--tags=@wip` for Behave or `-m smoke -v` for `pytest-bdd`), use the **Edit Test Arguments…** button in the Test Explorer toolbar (or **Edit Feature Test Arguments…** / **Edit Scenario Test Arguments…** from the Command Palette or Command Center).
 In a multi-root workspace with no unambiguous active editor, you are prompted to choose the target workspace folder first so arguments are never applied to the wrong project.
-You can choose **Just for this session** (scoped strictly in memory to the selected workspace folder and framework, snapshotted at launch, and cleared automatically if the folder is removed), **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` and clears that folder's session override), or **Reset to Workspace Settings** when an override is active.
+You can choose **Just for this session** (scoped strictly in memory to the selected workspace folder and framework, snapshotted at launch, and cleared automatically if the folder is removed).
+You can also choose **Save to Workspace** (persists non-sensitive arguments to `gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` and clears that folder's session override) or **Reset to Workspace Settings** when an override is active.
 Editing arguments never starts a test run automatically, and arguments containing secret-like values (such as `api_key=...`, `token=...`, or `password=...`) are kept in volatile session memory only and are never written to Workspace Settings.
 
 ### Process Execution & Argument Security
