@@ -34,6 +34,33 @@ export interface PytestBddOutlineRowSelectionInput {
     readonly totalDuplicateOccurrences?: number;
 }
 
+export interface PytestBddIndexingMetrics {
+    reportItemScans: number;
+    uriCanonicalizations: number;
+    bindingGroupBuilds: number;
+    indexBuilds: number;
+}
+
+export interface PytestBddIndexedBindingGroup {
+    readonly bindingKey: string;
+    readonly items: readonly PytestBddCollectedItem[];
+    readonly hasPartialOrEmptyParams: boolean;
+    readonly allOutlineNoParams: boolean;
+    readonly anyHasExampleIndex: boolean;
+    readonly allHaveExampleIndex: boolean;
+    readonly anyHasNonExampleParams: boolean;
+    readonly hasMaxColumnLegacyCandidate: boolean;
+    readonly truncatedItems: readonly PytestBddCollectedItem[];
+    readonly itemsByExampleIndex: ReadonlyMap<number, readonly PytestBddCollectedItem[]>;
+    readonly itemsByValueKey: ReadonlyMap<string, readonly PytestBddCollectedItem[]>;
+    readonly itemIndexInGroup: ReadonlyMap<PytestBddCollectedItem, number>;
+}
+
+export interface PytestBddScenarioRowIndex {
+    readonly totalItems: number;
+    readonly bindingGroups: readonly PytestBddIndexedBindingGroup[];
+}
+
 export interface PytestBddRowResolutionResult {
     readonly status: 'resolved' | 'ambiguous' | 'unmatched';
     readonly items: readonly PytestBddCollectedItem[];
@@ -335,6 +362,182 @@ function describeExampleTruncationReason(
     );
 }
 
+function isItemDefinitelyTruncated(item: PytestBddCollectedItem): boolean {
+    if (item.exampleParamsTruncated === true || item.exampleParamsTruncation?.truncated === true) {
+        return true;
+    }
+    if (item.exampleParamsTruncated === false || !item.exampleParams) {
+        return false;
+    }
+    return Object.values(item.exampleParams).some(
+        v => typeof v === 'string' && v.endsWith(PYTEST_TRUNCATED_CELL_SUFFIX)
+    );
+}
+
+function buildCanonicalExampleParamsKey(
+    exampleParams: Readonly<Record<string, string>> | undefined
+): string | undefined {
+    if (!exampleParams || typeof exampleParams !== 'object') {
+        return undefined;
+    }
+    const keys = Object.keys(exampleParams);
+    if (keys.length === 0) {
+        return undefined;
+    }
+    const pairs: Array<[string, string]> = [];
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== 'string' || key.trim().length === 0) {
+            return undefined;
+        }
+        const val = exampleParams[key];
+        if (typeof val !== 'string') {
+            return undefined;
+        }
+        pairs.push([key, val]);
+    }
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return JSON.stringify(pairs.map(([col, val]) => `${col}=${val}`));
+}
+
+/**
+ * Builds an immutable per-scenario outline row index in a single O(N) pass,
+ * precomputing binding groups, exact canonical value-key lookups, occurrence order,
+ * `exampleIndex` buckets, and truncation/completeness flags without ever reusing
+ * incomplete or truncated identities.
+ */
+export function buildPytestBddScenarioRowIndex(
+    scenarioCollectedItems: readonly PytestBddCollectedItem[],
+    options?: {
+        readonly metrics?: PytestBddIndexingMetrics;
+    }
+): PytestBddScenarioRowIndex {
+    if (options?.metrics) {
+        options.metrics.bindingGroupBuilds++;
+    }
+    if (scenarioCollectedItems.length === 0) {
+        return Object.freeze({
+            totalItems: 0,
+            bindingGroups: Object.freeze([])
+        });
+    }
+
+    const grouped = new Map<string, PytestBddCollectedItem[]>();
+    for (let i = 0; i < scenarioCollectedItems.length; i++) {
+        const item = scenarioCollectedItems[i];
+        const moduleKey = item.moduleCanonicalUri || item.modulePath || item.moduleRelPath || '';
+        const fnKey = item.functionName || '';
+        const key = `${moduleKey}::${fnKey}`;
+        let list = grouped.get(key);
+        if (!list) {
+            list = [];
+            grouped.set(key, list);
+        }
+        list.push(item);
+    }
+
+    const indexedGroups: PytestBddIndexedBindingGroup[] = [];
+    for (const [bindingKey, groupItems] of grouped.entries()) {
+        let withParamsCount = 0;
+        let withoutParamsCount = 0;
+        let hasEmptyParamsObject = false;
+        let allOutlineNoParams = true;
+        let anyHasExampleIndex = false;
+        let allHaveExampleIndex = true;
+        let anyHasNonExampleParams = false;
+        let hasMaxColumnLegacyCandidate = false;
+        const truncatedItems: PytestBddCollectedItem[] = [];
+        const itemsByExampleIndex = new Map<number, PytestBddCollectedItem[]>();
+        const itemsByValueKey = new Map<string, PytestBddCollectedItem[]>();
+        const itemIndexInGroup = new Map<PytestBddCollectedItem, number>();
+
+        for (let idx = 0; idx < groupItems.length; idx++) {
+            const item = groupItems[idx];
+            itemIndexInGroup.set(item, idx);
+
+            if (item.nonExampleParamNames.length > 0) {
+                anyHasNonExampleParams = true;
+            }
+            if (item.exampleIndex !== undefined) {
+                anyHasExampleIndex = true;
+                let idxBucket = itemsByExampleIndex.get(item.exampleIndex);
+                if (!idxBucket) {
+                    idxBucket = [];
+                    itemsByExampleIndex.set(item.exampleIndex, idxBucket);
+                }
+                idxBucket.push(item);
+            } else {
+                allHaveExampleIndex = false;
+            }
+
+            if (item.exampleParams !== undefined) {
+                withParamsCount++;
+                allOutlineNoParams = false;
+                const keys = Object.keys(item.exampleParams);
+                if (keys.length === 0) {
+                    hasEmptyParamsObject = true;
+                }
+                if (item.exampleParamsTruncated === undefined && keys.length === PYTEST_MAX_EXAMPLE_COLUMNS) {
+                    hasMaxColumnLegacyCandidate = true;
+                }
+                if (isItemDefinitelyTruncated(item)) {
+                    truncatedItems.push(item);
+                } else {
+                    const valueKey = buildCanonicalExampleParamsKey(item.exampleParams);
+                    if (valueKey !== undefined) {
+                        let bucket = itemsByValueKey.get(valueKey);
+                        if (!bucket) {
+                            bucket = [];
+                            itemsByValueKey.set(valueKey, bucket);
+                        }
+                        bucket.push(item);
+                    }
+                }
+            } else {
+                withoutParamsCount++;
+                if (!item.isOutline) {
+                    allOutlineNoParams = false;
+                }
+                if (item.exampleParamsTruncated === true || item.exampleParamsTruncation?.truncated === true) {
+                    truncatedItems.push(item);
+                }
+            }
+        }
+
+        const frozenByIndex = new Map<number, readonly PytestBddCollectedItem[]>();
+        for (const [k, v] of itemsByExampleIndex.entries()) {
+            frozenByIndex.set(k, Object.freeze(v));
+        }
+        const frozenByValue = new Map<string, readonly PytestBddCollectedItem[]>();
+        for (const [k, v] of itemsByValueKey.entries()) {
+            frozenByValue.set(k, Object.freeze(v));
+        }
+
+        indexedGroups.push(
+            Object.freeze({
+                bindingKey,
+                items: Object.freeze(groupItems),
+                hasPartialOrEmptyParams:
+                    (withParamsCount > 0 && withoutParamsCount > 0) || hasEmptyParamsObject,
+                allOutlineNoParams,
+                anyHasExampleIndex,
+                allHaveExampleIndex,
+                anyHasNonExampleParams,
+                hasMaxColumnLegacyCandidate,
+                truncatedItems: Object.freeze(truncatedItems),
+                itemsByExampleIndex: frozenByIndex,
+                itemsByValueKey: frozenByValue,
+                itemIndexInGroup
+            })
+        );
+    }
+
+    return Object.freeze({
+        totalItems: scenarioCollectedItems.length,
+        bindingGroups: Object.freeze(indexedGroups)
+    });
+}
+
 /**
  * Resolves the exact collected pytest items for a single Scenario Outline
  * `Examples:` row, handling:
@@ -346,9 +549,16 @@ function describeExampleTruncationReason(
  */
 export function resolvePytestBddRowItems(
     scenarioCollectedItems: readonly PytestBddCollectedItem[],
-    exampleRow: PytestBddOutlineRowSelectionInput
+    exampleRow: PytestBddOutlineRowSelectionInput,
+    options?: {
+        readonly scenarioRowIndex?: PytestBddScenarioRowIndex;
+        readonly metrics?: PytestBddIndexingMetrics;
+    }
 ): PytestBddRowResolutionResult {
-    if (scenarioCollectedItems.length === 0) {
+    const rowIndex =
+        options?.scenarioRowIndex ??
+        buildPytestBddScenarioRowIndex(scenarioCollectedItems, { metrics: options?.metrics });
+    if (rowIndex.totalItems === 0 || rowIndex.bindingGroups.length === 0) {
         return Object.freeze({
             status: 'unmatched',
             items: Object.freeze([]),
@@ -359,20 +569,7 @@ export function resolvePytestBddRowItems(
         });
     }
 
-    // Group collected items by distinct Python binding `(module, functionName)` so
-    // duplicate bindings never corrupt duplicate-row slicing or fixture multiplicity.
-    const bindingGroups = new Map<string, PytestBddCollectedItem[]>();
-    for (const item of scenarioCollectedItems) {
-        const moduleKey = item.moduleCanonicalUri || item.modulePath || item.moduleRelPath || '';
-        const fnKey = item.functionName || '';
-        const key = `${moduleKey}::${fnKey}`;
-        let list = bindingGroups.get(key);
-        if (!list) {
-            list = [];
-            bindingGroups.set(key, list);
-        }
-        list.push(item);
-    }
+    const bindingGroupCount = rowIndex.bindingGroups.length;
 
     // Refuse malformed, truncated, empty-header, or duplicate-header Examples rows
     // up front so they never match partially or fall through to positional slicing.
@@ -381,13 +578,14 @@ export function resolvePytestBddRowItems(
         return Object.freeze({
             status: 'ambiguous',
             items: Object.freeze([]),
-            bindingCount: bindingGroups.size,
+            bindingCount: bindingGroupCount,
             fixtureMultiplicationFactor: 0,
             multipliedByFixtures: false,
             reason: schemaCheck.reason
         });
     }
 
+    const rowValueKey = buildOutlineRowValueKey(exampleRow.columns, exampleRow.values);
     const totalDupes = Math.max(1, exampleRow.totalDuplicateOccurrences ?? 1);
     const dupeIndex = Math.max(0, exampleRow.duplicateOccurrenceIndex ?? 0);
     const resolvedItems: PytestBddCollectedItem[] = [];
@@ -395,15 +593,15 @@ export function resolvePytestBddRowItems(
     let maxFixtureFactor = 1;
     let hasParametrizedFixture = false;
 
-    for (const groupItems of bindingGroups.values()) {
-        const itemsWithParams = groupItems.filter(i => i.exampleParams !== undefined);
-        const itemsWithoutParams = groupItems.filter(i => i.exampleParams === undefined);
-        const hasEmptyParamsObject = itemsWithParams.some(i => Object.keys(i.exampleParams!).length === 0);
-        if ((itemsWithParams.length > 0 && itemsWithoutParams.length > 0) || hasEmptyParamsObject) {
+    for (let gIdx = 0; gIdx < rowIndex.bindingGroups.length; gIdx++) {
+        const group = rowIndex.bindingGroups[gIdx];
+        const groupItems = group.items;
+
+        if (group.hasPartialOrEmptyParams) {
             return Object.freeze({
                 status: 'ambiguous',
                 items: Object.freeze([]),
-                bindingCount: bindingGroups.size,
+                bindingCount: bindingGroupCount,
                 fixtureMultiplicationFactor: 0,
                 multipliedByFixtures: false,
                 reason:
@@ -412,15 +610,20 @@ export function resolvePytestBddRowItems(
             });
         }
 
-        const truncatedItems = groupItems.filter(i => isItemExampleParamsTruncated(i, exampleRow));
+        // Only rescan for 50-column legacy truncation when BOTH the group has a legacy 50-column
+        // candidate AND the current outline row actually exceeds 50 columns.
+        let truncatedItems: readonly PytestBddCollectedItem[] = group.truncatedItems;
+        if (group.hasMaxColumnLegacyCandidate && exampleRow.columns.length > PYTEST_MAX_EXAMPLE_COLUMNS) {
+            truncatedItems = groupItems.filter(i => isItemExampleParamsTruncated(i, exampleRow));
+        }
+
         if (truncatedItems.length > 0) {
-            const allHaveExampleIndex = groupItems.every(i => i.exampleIndex !== undefined);
-            if (allHaveExampleIndex) {
+            if (group.allHaveExampleIndex) {
                 if (!Number.isInteger(exampleRow.rowIndexInOutline) || exampleRow.rowIndexInOutline < 0) {
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -428,9 +631,7 @@ export function resolvePytestBddRowItems(
                             'Refresh Testing Explorer to recollect.'
                     });
                 }
-                const exactByIndex = groupItems.filter(
-                    i => i.exampleIndex === exampleRow.rowIndexInOutline
-                );
+                const exactByIndex = group.itemsByExampleIndex.get(exampleRow.rowIndexInOutline) ?? [];
                 if (exactByIndex.length === 0) {
                     continue;
                 }
@@ -443,7 +644,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -458,7 +659,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -487,7 +688,7 @@ export function resolvePytestBddRowItems(
                 return Object.freeze({
                     status: 'ambiguous',
                     items: Object.freeze([]),
-                    bindingCount: bindingGroups.size,
+                    bindingCount: bindingGroupCount,
                     fixtureMultiplicationFactor: 0,
                     multipliedByFixtures: false,
                     reason: describeExampleTruncationReason(consistentTruncated, exampleRow)
@@ -495,11 +696,11 @@ export function resolvePytestBddRowItems(
             }
         }
 
-        const valueMatches = groupItems.filter(
-            item =>
-                !isItemExampleParamsTruncated(item, exampleRow) &&
-                exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
-        );
+        const rawValueMatches = group.itemsByValueKey.get(rowValueKey) ?? [];
+        const valueMatches =
+            group.hasMaxColumnLegacyCandidate && exampleRow.columns.length > PYTEST_MAX_EXAMPLE_COLUMNS
+                ? rawValueMatches.filter(item => !isItemExampleParamsTruncated(item, exampleRow))
+                : rawValueMatches;
 
         if (valueMatches.length > 0) {
             const withExampleIndex = valueMatches.filter(i => i.exampleIndex !== undefined);
@@ -508,7 +709,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -520,7 +721,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -541,7 +742,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -571,7 +772,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -583,7 +784,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason:
@@ -597,7 +798,7 @@ export function resolvePytestBddRowItems(
                     return Object.freeze({
                         status: 'ambiguous',
                         items: Object.freeze([]),
-                        bindingCount: bindingGroups.size,
+                        bindingCount: bindingGroupCount,
                         fixtureMultiplicationFactor: 0,
                         multipliedByFixtures: false,
                         reason: `Duplicate Examples row #${dupeIndex + 1} could not be mapped cleanly; refusing to broaden scope.`
@@ -617,11 +818,13 @@ export function resolvePytestBddRowItems(
                 valueMatches.length > 1 &&
                 valueMatches.every(i => i.nonExampleParamNames.length === 0)
             ) {
-                const sameBefore = groupItems.filter(
-                    (item, idx) =>
-                        idx < exampleRow.rowIndexInOutline &&
-                        exampleParamsMatchOutlineRow(item.exampleParams, exampleRow.columns, exampleRow.values)
-                ).length;
+                let sameBefore = 0;
+                for (let m = 0; m < valueMatches.length; m++) {
+                    const origIdx = group.itemIndexInGroup.get(valueMatches[m]);
+                    if (origIdx !== undefined && origIdx < exampleRow.rowIndexInOutline) {
+                        sameBefore++;
+                    }
+                }
                 if (sameBefore < valueMatches.length) {
                     matchedBindings++;
                     resolvedItems.push(valueMatches[sameBefore]);
@@ -630,7 +833,7 @@ export function resolvePytestBddRowItems(
                 return Object.freeze({
                     status: 'ambiguous',
                     items: Object.freeze([]),
-                    bindingCount: bindingGroups.size,
+                    bindingCount: bindingGroupCount,
                     fixtureMultiplicationFactor: 0,
                     multipliedByFixtures: false,
                     reason: 'Duplicate Examples row index exceeded collected matches; refusing to broaden scope.'
@@ -651,18 +854,16 @@ export function resolvePytestBddRowItems(
         // Positional fallback ONLY when every collected item in this binding group is an
         // outline item lacking `exampleParams` AND `totalOutlineRows` + `rowIndexInOutline`
         // prove an exact alignment without fixture-ordering ambiguity.
-        const allOutlineNoParams = groupItems.every(i => i.isOutline && i.exampleParams === undefined);
-        if (!allOutlineNoParams) {
+        if (!group.allOutlineNoParams) {
             continue;
         }
 
-        const posWithIndex = groupItems.filter(i => i.exampleIndex !== undefined);
-        if (posWithIndex.length > 0) {
-            if (posWithIndex.length !== groupItems.length) {
+        if (group.anyHasExampleIndex) {
+            if (!group.allHaveExampleIndex) {
                 return Object.freeze({
                     status: 'ambiguous',
                     items: Object.freeze([]),
-                    bindingCount: bindingGroups.size,
+                    bindingCount: bindingGroupCount,
                     fixtureMultiplicationFactor: 0,
                     multipliedByFixtures: false,
                     reason:
@@ -670,7 +871,7 @@ export function resolvePytestBddRowItems(
                         'Refresh Testing Explorer to recollect.'
                 });
             }
-            const exactPos = groupItems.filter(i => i.exampleIndex === exampleRow.rowIndexInOutline);
+            const exactPos = group.itemsByExampleIndex.get(exampleRow.rowIndexInOutline) ?? [];
             if (exactPos.length > 0) {
                 matchedBindings++;
                 if (exactPos.length > maxFixtureFactor) {
@@ -698,7 +899,7 @@ export function resolvePytestBddRowItems(
             return Object.freeze({
                 status: 'ambiguous',
                 items: Object.freeze([]),
-                bindingCount: bindingGroups.size,
+                bindingCount: bindingGroupCount,
                 fixtureMultiplicationFactor: 0,
                 multipliedByFixtures: false,
                 reason:
@@ -710,12 +911,12 @@ export function resolvePytestBddRowItems(
         const perRow = groupItems.length / totalRows;
         if (
             totalRows > 1 &&
-            (perRow > 1 || groupItems.some(i => i.nonExampleParamNames.length > 0))
+            (perRow > 1 || group.anyHasNonExampleParams)
         ) {
             return Object.freeze({
                 status: 'ambiguous',
                 items: Object.freeze([]),
-                bindingCount: bindingGroups.size,
+                bindingCount: bindingGroupCount,
                 fixtureMultiplicationFactor: 0,
                 multipliedByFixtures: false,
                 reason:
@@ -729,7 +930,7 @@ export function resolvePytestBddRowItems(
             return Object.freeze({
                 status: 'ambiguous',
                 items: Object.freeze([]),
-                bindingCount: bindingGroups.size,
+                bindingCount: bindingGroupCount,
                 fixtureMultiplicationFactor: 0,
                 multipliedByFixtures: false,
                 reason: `Examples row #${exampleRow.rowIndexInOutline + 1} positional slice was incomplete; refusing to broaden scope.`

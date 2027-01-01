@@ -10,7 +10,12 @@ import type {
     PytestBddCollectedItem,
     PytestBddCollectionReport
 } from './pytestBddCollection';
-import { resolvePytestBddRowItems } from './pytestBddSelection';
+import {
+    PytestBddIndexingMetrics,
+    PytestBddScenarioRowIndex,
+    buildPytestBddScenarioRowIndex,
+    resolvePytestBddRowItems
+} from './pytestBddSelection';
 
 /**
  * Pure framework-aware Test Explorer metadata & state classifier.
@@ -137,17 +142,224 @@ export function createAmbiguousItemMetadata(
     });
 }
 
-function getCollectedItemsForFeature(
-    report: PytestBddCollectionReport | undefined,
-    featureCanonicalUri: string
-): readonly PytestBddCollectedItem[] {
-    if (!report) {
-        return [];
+export interface PytestBddCollectionScenarioIndexEntry {
+    readonly items: readonly PytestBddCollectedItem[];
+    readonly rowIndex: PytestBddScenarioRowIndex;
+    readonly unrepresentableItem?: PytestBddCollectedItem;
+    readonly hasUnresolvedDynamicMetadata: boolean;
+}
+
+export interface PytestBddCollectionLineIndex {
+    readonly items: readonly PytestBddCollectedItem[];
+    readonly outlineItems: readonly PytestBddCollectedItem[];
+    readonly byNormalizedScenarioName: ReadonlyMap<string, PytestBddCollectionScenarioIndexEntry>;
+}
+
+export interface PytestBddCollectionFeatureIndex {
+    readonly items: readonly PytestBddCollectedItem[];
+    readonly byScenarioLine: ReadonlyMap<number, PytestBddCollectionLineIndex>;
+}
+
+export interface PytestBddCollectionReportIndex {
+    readonly report: PytestBddCollectionReport;
+    readonly collectionId?: string;
+    readonly projectRootCanonicalUri: string;
+    readonly byFeatureCanonicalUri: ReadonlyMap<string, PytestBddCollectionFeatureIndex>;
+    readonly rawToCanonicalFeatureUri: ReadonlyMap<string, string>;
+}
+
+const collectionReportIndexCache = new WeakMap<PytestBddCollectionReport, PytestBddCollectionReportIndex>();
+
+/**
+ * Builds an immutable per-collection index in a single O(N) pass over `report.items`,
+ * indexing by canonical feature URI, 1-based scenario line, normalized scenario name,
+ * and precomputed per-binding/value/occurrence outline row lookups.
+ * Returns `undefined` if cancelled via `options.token`.
+ */
+export function createPytestBddCollectionReportIndex(
+    report: PytestBddCollectionReport,
+    options?: {
+        readonly token?: { readonly isCancellationRequested: boolean };
+        readonly metrics?: PytestBddIndexingMetrics;
     }
-    const target = canonicalizeResourceUri(featureCanonicalUri);
-    return report.items.filter(
-        item => item.featureCanonicalUri && canonicalizeResourceUri(item.featureCanonicalUri) === target
-    );
+): PytestBddCollectionReportIndex | undefined {
+    const token = options?.token;
+    const metrics = options?.metrics;
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
+    if (metrics) {
+        metrics.indexBuilds++;
+    }
+
+    const rawToCanonicalFeatureUri = new Map<string, string>();
+    const canonicalizeCached = (raw: string): string => {
+        const cached = rawToCanonicalFeatureUri.get(raw);
+        if (cached !== undefined) {
+            return cached;
+        }
+        if (metrics) {
+            metrics.uriCanonicalizations++;
+        }
+        const canonical = canonicalizeResourceUri(raw);
+        rawToCanonicalFeatureUri.set(raw, canonical);
+        if (canonical !== raw) {
+            rawToCanonicalFeatureUri.set(canonical, canonical);
+        }
+        return canonical;
+    };
+
+    interface MutableLineBucket {
+        items: PytestBddCollectedItem[];
+        outlineItems: PytestBddCollectedItem[];
+        byName: Map<string, PytestBddCollectedItem[]>;
+    }
+    interface MutableFeatureBucket {
+        items: PytestBddCollectedItem[];
+        byLine: Map<number, MutableLineBucket>;
+    }
+
+    const featureBuckets = new Map<string, MutableFeatureBucket>();
+    const items = report.items;
+    for (let i = 0; i < items.length; i++) {
+        if ((i & 255) === 0 && token?.isCancellationRequested) {
+            return undefined;
+        }
+        if (metrics) {
+            metrics.reportItemScans++;
+        }
+        const item = items[i];
+        if (!item.featureCanonicalUri) {
+            continue;
+        }
+        const featCanon = canonicalizeCached(item.featureCanonicalUri);
+        let featBucket = featureBuckets.get(featCanon);
+        if (!featBucket) {
+            featBucket = { items: [], byLine: new Map() };
+            featureBuckets.set(featCanon, featBucket);
+        }
+        featBucket.items.push(item);
+
+        if (typeof item.scenarioLine === 'number') {
+            let lineBucket = featBucket.byLine.get(item.scenarioLine);
+            if (!lineBucket) {
+                lineBucket = { items: [], outlineItems: [], byName: new Map() };
+                featBucket.byLine.set(item.scenarioLine, lineBucket);
+            }
+            lineBucket.items.push(item);
+            if (item.isOutline) {
+                lineBucket.outlineItems.push(item);
+            }
+            const normalizedName = normalizeScenarioNameForIdentity(item.scenarioName);
+            let nameList = lineBucket.byName.get(normalizedName);
+            if (!nameList) {
+                nameList = [];
+                lineBucket.byName.set(normalizedName, nameList);
+            }
+            nameList.push(item);
+        }
+    }
+
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
+
+    const byFeatureCanonicalUri = new Map<string, PytestBddCollectionFeatureIndex>();
+    for (const [featCanon, featBucket] of featureBuckets.entries()) {
+        if (token?.isCancellationRequested) {
+            return undefined;
+        }
+        const byScenarioLine = new Map<number, PytestBddCollectionLineIndex>();
+        for (const [lineNo, lineBucket] of featBucket.byLine.entries()) {
+            const byNormalizedScenarioName = new Map<string, PytestBddCollectionScenarioIndexEntry>();
+            for (const [normName, nameItems] of lineBucket.byName.entries()) {
+                const frozenItems = Object.freeze(nameItems);
+                const rowIndex = buildPytestBddScenarioRowIndex(frozenItems, { metrics });
+                let unrepresentableItem: PytestBddCollectedItem | undefined;
+                let hasUnresolvedDynamicMetadata = false;
+                for (let j = 0; j < frozenItems.length; j++) {
+                    const it = frozenItems[j];
+                    if (!unrepresentableItem && it.nodeidUnrepresentable) {
+                        unrepresentableItem = it;
+                    }
+                    if (it.dynamicMetadataUnresolved) {
+                        hasUnresolvedDynamicMetadata = true;
+                    }
+                }
+                byNormalizedScenarioName.set(
+                    normName,
+                    Object.freeze({
+                        items: frozenItems,
+                        rowIndex,
+                        ...(unrepresentableItem ? { unrepresentableItem } : {}),
+                        hasUnresolvedDynamicMetadata
+                    })
+                );
+            }
+            byScenarioLine.set(
+                lineNo,
+                Object.freeze({
+                    items: Object.freeze(lineBucket.items),
+                    outlineItems: Object.freeze(lineBucket.outlineItems),
+                    byNormalizedScenarioName
+                })
+            );
+        }
+        byFeatureCanonicalUri.set(
+            featCanon,
+            Object.freeze({
+                items: Object.freeze(featBucket.items),
+                byScenarioLine
+            })
+        );
+    }
+
+    if (token?.isCancellationRequested) {
+        return undefined;
+    }
+
+    const index: PytestBddCollectionReportIndex = Object.freeze({
+        report,
+        ...(report.collectionId ? { collectionId: report.collectionId } : {}),
+        projectRootCanonicalUri: report.projectRootCanonicalUri,
+        byFeatureCanonicalUri,
+        rawToCanonicalFeatureUri
+    });
+    collectionReportIndexCache.set(report, index);
+    return index;
+}
+
+function getOrBuildCollectionReportIndex(
+    report: PytestBddCollectionReport | undefined,
+    explicitIndex?: PytestBddCollectionReportIndex,
+    metrics?: PytestBddIndexingMetrics
+): PytestBddCollectionReportIndex | undefined {
+    if (!report) {
+        return undefined;
+    }
+    if (explicitIndex && explicitIndex.report === report) {
+        return explicitIndex;
+    }
+    const cached = collectionReportIndexCache.get(report);
+    if (cached) {
+        return cached;
+    }
+    return createPytestBddCollectionReportIndex(report, { metrics });
+}
+
+function resolveCanonicalFeatureUriForIndex(
+    featureCanonicalUri: string,
+    index: PytestBddCollectionReportIndex | undefined,
+    metrics?: PytestBddIndexingMetrics
+): string {
+    const cached = index?.rawToCanonicalFeatureUri.get(featureCanonicalUri);
+    if (cached !== undefined) {
+        return cached;
+    }
+    if (metrics) {
+        metrics.uriCanonicalizations++;
+    }
+    return canonicalizeResourceUri(featureCanonicalUri);
 }
 
 function normalizeScenarioNameForIdentity(name: string | undefined): string {
@@ -405,7 +617,9 @@ export function classifyPytestBddFeatureForTree(options: {
     readonly projectRootCanonicalUri: string;
     readonly bindingGraph: PytestBddBindingGraph;
     readonly collectionReport?: PytestBddCollectionReport;
+    readonly collectionIndex?: PytestBddCollectionReportIndex;
     readonly isCollectionStale?: boolean;
+    readonly metrics?: PytestBddIndexingMetrics;
     readonly parsedScenarios?: ReadonlyArray<{
         readonly line: number;
         readonly name: string;
@@ -418,10 +632,13 @@ export function classifyPytestBddFeatureForTree(options: {
         projectRootCanonicalUri,
         bindingGraph,
         collectionReport,
+        collectionIndex,
         isCollectionStale = false,
+        metrics,
         parsedScenarios
     } = options;
-    const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
+    const reportIndex = getOrBuildCollectionReportIndex(collectionReport, collectionIndex, metrics);
+    const normalizedFeature = resolveCanonicalFeatureUriForIndex(featureCanonicalUri, reportIndex, metrics);
     const featureState =
         getFeatureBindingState(bindingGraph, featureCanonicalUri) ??
         getFeatureBindingState(bindingGraph, normalizedFeature);
@@ -437,7 +654,7 @@ export function classifyPytestBddFeatureForTree(options: {
         new Set(staticBindings.map(b => b.functionName).filter((n): n is string => Boolean(n)))
     ).sort();
 
-    const collectedForFeature = getCollectedItemsForFeature(collectionReport, normalizedFeature);
+    const collectedForFeature = reportIndex?.byFeatureCanonicalUri.get(normalizedFeature)?.items ?? [];
     const collectedNodeIds = collectedForFeature.map(i => i.nodeid);
     const customParameterIds = Array.from(
         new Set(collectedForFeature.map(i => i.callspecId).filter((id): id is string => Boolean(id)))
@@ -654,7 +871,9 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     readonly scenarioOrdinal: number;
     readonly bindingGraph: PytestBddBindingGraph;
     readonly collectionReport?: PytestBddCollectionReport;
+    readonly collectionIndex?: PytestBddCollectionReportIndex;
     readonly isCollectionStale?: boolean;
+    readonly metrics?: PytestBddIndexingMetrics;
     readonly exampleRow?: {
         readonly columns: readonly string[];
         readonly values: readonly string[];
@@ -673,11 +892,14 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         scenarioOrdinal,
         bindingGraph,
         collectionReport,
+        collectionIndex,
         isCollectionStale = false,
+        metrics,
         exampleRow
     } = options;
 
-    const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
+    const reportIndex = getOrBuildCollectionReportIndex(collectionReport, collectionIndex, metrics);
+    const normalizedFeature = resolveCanonicalFeatureUriForIndex(featureCanonicalUri, reportIndex, metrics);
     const staticBindings = getScenarioBindings(
         bindingGraph,
         normalizedFeature,
@@ -695,21 +917,31 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
         new Set(staticBindings.map(b => b.functionName).filter((n): n is string => Boolean(n)))
     ).sort();
 
-    const collectedForFeature = getCollectedItemsForFeature(collectionReport, normalizedFeature);
     const normalizedScenarioName = normalizeScenarioNameForIdentity(scenarioName);
-    const sameLineItems = collectedForFeature.filter(item => item.scenarioLine === scenarioLine);
+    const lineIndex = reportIndex?.byFeatureCanonicalUri
+        .get(normalizedFeature)
+        ?.byScenarioLine.get(scenarioLine);
+    const sameLineItems = lineIndex?.items ?? [];
     const isOutlineKind = kind === 'outline' || kind === 'example';
     // Match scenario items strictly by verified (featureCanonicalUri, scenarioLine, identity)
-    // rather than falling back to line-only matches when a scenario was renamed or replaced.
-    let matchedCollected = sameLineItems.filter(item =>
-        collectedItemMatchesScenarioIdentity({
-            item,
-            scenarioName: normalizedScenarioName,
-            scenarioLine,
-            isOutline: isOutlineKind,
-            staticBindings
-        })
-    );
+    // using the precomputed immutable index instead of rescanning the full report per row.
+    const exactEntry = normalizedScenarioName
+        ? lineIndex?.byNormalizedScenarioName.get(normalizedScenarioName)
+        : undefined;
+    let matchedCollected: readonly PytestBddCollectedItem[] = exactEntry?.items ?? [];
+    let precomputedRowIndex: PytestBddScenarioRowIndex | undefined = exactEntry?.rowIndex;
+    if (matchedCollected.length === 0 && isOutlineKind && lineIndex && lineIndex.outlineItems.length > 0) {
+        matchedCollected = lineIndex.outlineItems.filter(item =>
+            collectedItemMatchesScenarioIdentity({
+                item,
+                scenarioName: normalizedScenarioName,
+                scenarioLine,
+                isOutline: true,
+                staticBindings
+            })
+        );
+        precomputedRowIndex = undefined;
+    }
     const hasContradictorySameLineItems = matchedCollected.length === 0 && sameLineItems.length > 0;
 
     const baseLabel = kind === 'outline' ? 'Scenario Outline' : kind === 'example' ? 'Example' : 'Scenario';
@@ -757,7 +989,10 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     // For an individual Scenario Outline example row, narrow strictly via exact
     // full-schema, duplicate-aware & fixture-multiplication-aware row resolution.
     if (kind === 'example' && exampleRow && matchedCollected.length > 0) {
-        const rowRes = resolvePytestBddRowItems(matchedCollected, exampleRow);
+        const rowRes = resolvePytestBddRowItems(matchedCollected, exampleRow, {
+            scenarioRowIndex: precomputedRowIndex,
+            metrics
+        });
         if (rowRes.status === 'ambiguous' || rowRes.status === 'unmatched') {
             const stateTag = rowRes.status === 'ambiguous' ? 'ambiguous' : 'unresolved';
             const metadata: TestItemFrameworkMetadata = Object.freeze({
@@ -785,22 +1020,26 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
                 description: `${baseLabel} · pytest-bdd (${stateTag})`
             });
         }
-        matchedCollected = [...rowRes.items];
+        matchedCollected = rowRes.items;
         bindingCount = rowRes.bindingCount;
         fixtureMultiplicationFactor = rowRes.fixtureMultiplicationFactor;
     } else if (matchedCollected.length > 0) {
-        const distinctBindings = new Set(
-            matchedCollected.map(
-                i => `${i.moduleCanonicalUri || i.modulePath || i.moduleRelPath || ''}::${i.functionName}`
-            )
-        );
-        bindingCount = distinctBindings.size;
+        if (precomputedRowIndex) {
+            bindingCount = precomputedRowIndex.bindingGroups.length;
+        } else {
+            const distinctBindings = new Set(
+                matchedCollected.map(
+                    i => `${i.moduleCanonicalUri || i.modulePath || i.moduleRelPath || ''}::${i.functionName}`
+                )
+            );
+            bindingCount = distinctBindings.size;
+        }
         if (
             kind === 'scenario' &&
-            distinctBindings.size > 0 &&
-            matchedCollected.length > distinctBindings.size
+            bindingCount > 0 &&
+            matchedCollected.length > bindingCount
         ) {
-            fixtureMultiplicationFactor = Math.ceil(matchedCollected.length / distinctBindings.size);
+            fixtureMultiplicationFactor = Math.ceil(matchedCollected.length / bindingCount);
         }
     }
 
