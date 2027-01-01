@@ -856,4 +856,330 @@ suite('Multi-Framework VS Code UX, Split Layout & Accessibility Suite', () => {
         assert.strictEqual(parsePersistedInspectorViewState({ version: 999, tab: 'bogus' }, wsSig), undefined);
         assert.strictEqual(parsePersistedInspectorViewState('not-an-object', wsSig), undefined);
     });
+
+    test('Execution Inspector progress bar and contextual help controls expose valid ARIA roles, accessible names, Escape dismissal, and focus return in Overview and Timeline', () => {
+        const store = new ExecutionResultStore({ maxCompletedRuns: 5 });
+        disposables.push(store);
+
+        const baseTs = 1_700_000_000_000;
+        const runId = 'a11y-18-cases';
+        store.applyEvent({
+            type: 'run_started',
+            runId,
+            name: 'Checkout Regression Suite',
+            framework: 'pytest-bdd',
+            mode: 'run',
+            workspaceId: 'file:///ws/project',
+            workspaceName: 'project',
+            capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+            totalSelected: 18,
+            timestamp: baseTs
+        });
+        for (let i = 1; i <= 18; i++) {
+            const scId = `sc-${i}`;
+            const feat = i <= 9 ? 'Checkout' : 'Inventory';
+            const featUri = `file:///ws/project/features/${feat.toLowerCase()}.feature`;
+            store.applyEvent({
+                type: 'scenario_started',
+                runId,
+                scenarioId: scId,
+                scenarioName: `Case ${i}`,
+                featureName: feat,
+                featureUri: featUri,
+                line: i * 4,
+                timestamp: baseTs + i * 10
+            });
+            store.applyEvent({
+                type: 'step_started',
+                runId,
+                scenarioId: scId,
+                stepId: `${scId}-st-1`,
+                keyword: 'Given',
+                text: `precondition ${i}`,
+                location: { uri: featUri, line: i * 4 + 1 },
+                timestamp: baseTs + i * 10 + 1
+            });
+            store.applyEvent({
+                type: 'step_finished',
+                runId,
+                scenarioId: scId,
+                stepId: `${scId}-st-1`,
+                text: `precondition ${i}`,
+                status: i === 18 ? 'failed' : 'passed',
+                durationMs: 12 + i,
+                error: i === 18 ? { message: 'AssertionError: expected 200' } : undefined,
+                endTime: baseTs + i * 10 + 5
+            });
+            store.applyEvent({
+                type: 'scenario_finished',
+                runId,
+                scenarioId: scId,
+                status: i === 18 ? 'failed' : 'passed',
+                durationMs: 15 + i,
+                endTime: baseTs + i * 10 + 6
+            });
+        }
+        store.applyEvent({
+            type: 'run_finished',
+            runId,
+            status: 'failed',
+            timestamp: baseTs + 500
+        });
+
+        const assertNoProhibitedAriaLabel = (html: string, viewLabel: string) => {
+            const allowedNamedRoles = new Set([
+                'region', 'group', 'img', 'status', 'progressbar', 'listbox', 'navigation',
+                'tablist', 'tab', 'dialog', 'alertdialog', 'tooltip', 'table', 'grid',
+                'treegrid', 'application', 'article', 'complementary', 'contentinfo',
+                'form', 'main', 'search', 'banner', 'button', 'checkbox', 'combobox',
+                'link', 'menuitem', 'option', 'radio', 'slider', 'spinbutton', 'switch', 'textbox'
+            ]);
+            const genericTagRe = /<(span|div)\b([^>]*)>/gi;
+            let m: RegExpExecArray | null;
+            while ((m = genericTagRe.exec(html)) !== null) {
+                const tag = m[1].toLowerCase();
+                const attrs = m[2];
+                if (!/\baria-label(?:ledby)?\s*=/.test(attrs)) {
+                    continue;
+                }
+                const roleMatch = attrs.match(/\brole\s*=\s*"([^"]+)"/i);
+                const role = roleMatch ? roleMatch[1].trim().toLowerCase() : '';
+                assert.ok(
+                    role && allowedNamedRoles.has(role),
+                    `${viewLabel}: <${tag}> with aria-label/aria-labelledby must have a naming-permitted ARIA role (found role="${role}" in <${tag}${attrs}>)`
+                );
+            }
+        };
+
+        const runInspectorView = (tab: 'overview' | 'timeline' | 'failures') => {
+            if (tab === 'timeline') {
+                store.selectScenario('sc-1', 'timeline');
+            } else if (tab === 'failures') {
+                store.selectScenario('sc-18', 'failures');
+            } else {
+                store.selectTab('overview');
+            }
+            const snap = buildInspectorSnapshot(store, runId, true);
+            const script = getExecutionInspectorScript(snap);
+
+            const listeners: Record<string, Array<(ev: any) => void>> = {};
+            let activeEl: any = null;
+            let liveAnnouncementCount = 0;
+
+            const makeEl = (tag: string, id = '', initialAttrs: Record<string, string> = {}) => {
+                const attrs: Record<string, string> = { ...initialAttrs };
+                const classes = new Set<string>((attrs.class || '').split(/\s+/).filter(Boolean));
+                let htmlVal = '';
+                let textVal = '';
+                const el: any = {
+                    tagName: tag.toUpperCase(),
+                    id,
+                    attrs,
+                    style: {} as Record<string, string>,
+                    offsetHeight: 90,
+                    offsetWidth: 260,
+                    get innerHTML() { return htmlVal; },
+                    set innerHTML(v: string) { htmlVal = v; },
+                    get textContent() { return textVal; },
+                    set textContent(v: string) {
+                        textVal = v;
+                        if (id === 'ei-live-region' && v) liveAnnouncementCount++;
+                    },
+                    focus: () => { activeEl = el; },
+                    getBoundingClientRect: () => ({ top: 40, bottom: 60, left: 20, right: 40, width: 20, height: 20 }),
+                    getAttribute: (k: string) => (k in attrs ? attrs[k] : null),
+                    setAttribute: (k: string, v: string) => { attrs[k] = String(v); },
+                    removeAttribute: (k: string) => { delete attrs[k]; },
+                    hasAttribute: (k: string) => k in attrs,
+                    closest: (sel: string) => {
+                        if (sel === '[data-action]' && attrs['data-action']) return el;
+                        if (sel === '[data-hover-insight]' && attrs['data-hover-insight']) return el;
+                        if (sel === '[data-hover-scenario], [data-hover-insight]' && attrs['data-hover-insight']) return el;
+                        return null;
+                    },
+                    contains: () => false,
+                    querySelector: () => null,
+                    querySelectorAll: () => [],
+                    classList: {
+                        add: (...c: string[]) => c.forEach(x => classes.add(x)),
+                        remove: (...c: string[]) => c.forEach(x => classes.delete(x)),
+                        contains: (c: string) => classes.has(c)
+                    }
+                };
+                return el;
+            };
+
+            const toolbarSlot = makeEl('div', 'ei-toolbar-slot');
+            const mainSlot = makeEl('main', 'ei-main-slot');
+            const mainContent = makeEl('div', 'ei-main-content');
+            const outputSlot = makeEl('div', 'ei-output-slot');
+            const liveRegion = makeEl('div', 'ei-live-region');
+            const mapPopover = makeEl('div', 'map-popover', { role: 'tooltip', 'aria-hidden': 'true' });
+            const app = makeEl('div', 'app');
+
+            const byId: Record<string, any> = {
+                app,
+                'ei-toolbar-slot': toolbarSlot,
+                'ei-main-slot': mainSlot,
+                'ei-main-content': mainContent,
+                'ei-output-slot': outputSlot,
+                'ei-live-region': liveRegion,
+                'map-popover': mapPopover
+            };
+
+            vm.runInNewContext(script, {
+                acquireVsCodeApi: () => ({
+                    postMessage: () => undefined,
+                    getState: () => undefined,
+                    setState: () => undefined
+                }),
+                document: {
+                    get activeElement() { return activeEl; },
+                    getElementById: (id: string) => byId[id] || null,
+                    querySelector: () => null,
+                    querySelectorAll: () => [],
+                    addEventListener: (type: string, fn: (ev: any) => void) => {
+                        if (!listeners[type]) listeners[type] = [];
+                        listeners[type].push(fn);
+                    }
+                },
+                window: {
+                    innerWidth: 1100,
+                    innerHeight: 800,
+                    matchMedia: () => ({ matches: false }),
+                    addEventListener: () => undefined
+                },
+                Date,
+                setTimeout,
+                clearTimeout,
+                setInterval,
+                clearInterval,
+                Map,
+                Set,
+                WeakMap
+            });
+
+            return {
+                toolbarHtml: toolbarSlot.innerHTML as string,
+                mainHtml: (mainContent.innerHTML || mainSlot.innerHTML) as string,
+                mapPopover,
+                listeners,
+                makeEl,
+                getActiveEl: () => activeEl,
+                getLiveAnnouncementCount: () => liveAnnouncementCount
+            };
+        };
+
+        // 1. Overview: named progressbar with unit, real <button> contextual helps, zero prohibited aria-label, Escape returns focus
+        const overview = runInspectorView('overview');
+        assert.ok(
+            overview.mainHtml.includes('id="ei-hero-run-title"'),
+            'Overview hero title must expose id="ei-hero-run-title" for progressbar aria-labelledby'
+        );
+        const progressMatch = overview.mainHtml.match(/<div class="progress-track"[^>]*role="progressbar"[^>]*>/);
+        assert.ok(progressMatch, 'Expected Overview progressbar element');
+        assert.ok(
+            progressMatch![0].includes('aria-labelledby="ei-hero-run-title"'),
+            `Progressbar must be labelled by visible hero title, got: ${progressMatch![0]}`
+        );
+        assert.ok(
+            /aria-valuetext="18 of 18 scenarios completed \(100%\)"/.test(progressMatch![0]),
+            `Progressbar must expose aria-valuetext with clear unit, got: ${progressMatch![0]}`
+        );
+
+        // Contextual helps in Overview must be real <button type="button">, never <span tabindex="0">
+        assert.strictEqual(overview.mainHtml.includes('<span class="section-info-btn"'), false, 'Overview contextual helps must not use generic <span>');
+        assert.ok(
+            overview.mainHtml.includes('<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="features" aria-label="About Feature Breakdown" aria-expanded="false">'),
+            'Overview Feature Breakdown help must be an accessible native button'
+        );
+        assert.ok(
+            overview.mainHtml.includes('<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="perf" aria-label="About Performance & Bottlenecks" aria-expanded="false">'),
+            'Overview Performance help must be an accessible native button'
+        );
+        assertNoProhibitedAriaLabel(overview.toolbarHtml + overview.mainHtml, 'Overview');
+
+        // Keyboard open via click/Enter + Escape dismissal returns focus and avoids live-region spam
+        const overviewHelpBtn = overview.makeEl('button', 'btn-help-features', {
+            class: 'section-info-btn',
+            'data-action': 'toggle-insight',
+            'data-hover-insight': 'features',
+            'aria-expanded': 'false'
+        });
+        overviewHelpBtn.focus();
+        (overview.listeners['click'] || []).forEach(fn => fn({ target: overviewHelpBtn, preventDefault: () => undefined }));
+        assert.strictEqual(overview.mapPopover.classList.contains('visible'), true, 'Activating help button must open tooltip popover');
+        assert.strictEqual(overview.mapPopover.getAttribute('aria-hidden'), 'false');
+        assert.strictEqual(overviewHelpBtn.getAttribute('aria-expanded'), 'true');
+        assert.strictEqual(overviewHelpBtn.getAttribute('aria-describedby'), 'map-popover');
+        assert.strictEqual(overview.getLiveAnnouncementCount(), 0, 'Opening tooltip must not spam live-region announcements');
+
+        // Simulate focus drifting away, then press Escape -> closes popover and returns focus to triggering help button
+        overview.makeEl('div', 'other').focus();
+        let escPrevented = false;
+        (overview.listeners['keydown'] || []).forEach(fn => fn({
+            key: 'Escape',
+            target: overview.getActiveEl(),
+            preventDefault: () => { escPrevented = true; }
+        }));
+        assert.strictEqual(escPrevented, true, 'Escape must dismiss visible help popover');
+        assert.strictEqual(overview.mapPopover.classList.contains('visible'), false);
+        assert.strictEqual(overview.mapPopover.getAttribute('aria-hidden'), 'true');
+        assert.strictEqual(overviewHelpBtn.getAttribute('aria-expanded'), 'false');
+        assert.strictEqual(overviewHelpBtn.getAttribute('aria-describedby'), null);
+        assert.strictEqual(overview.getActiveEl(), overviewHelpBtn, 'Escape must return focus to the help button');
+
+        // 2. Timeline: real <button> contextual help, zero prohibited aria-label, Escape returns focus
+        const timeline = runInspectorView('timeline');
+        assert.strictEqual(timeline.mainHtml.includes('<span class="section-info-btn"'), false, 'Timeline contextual help must not use generic <span>');
+        assert.ok(
+            timeline.mainHtml.includes('<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="timeline" aria-label="How to read Step Execution Timeline" aria-expanded="false">'),
+            'Timeline contextual help must be an accessible native button'
+        );
+        assertNoProhibitedAriaLabel(timeline.toolbarHtml + timeline.mainHtml, 'Timeline');
+
+        const timelineHelpBtn = timeline.makeEl('button', 'btn-help-timeline', {
+            class: 'section-info-btn',
+            'data-action': 'toggle-insight',
+            'data-hover-insight': 'timeline',
+            'aria-expanded': 'false'
+        });
+        timelineHelpBtn.focus();
+        (timeline.listeners['click'] || []).forEach(fn => fn({ target: timelineHelpBtn, preventDefault: () => undefined }));
+        assert.strictEqual(timeline.mapPopover.classList.contains('visible'), true);
+        assert.strictEqual(timelineHelpBtn.getAttribute('aria-expanded'), 'true');
+        assert.strictEqual(timelineHelpBtn.getAttribute('aria-describedby'), 'map-popover');
+
+        (timeline.listeners['keydown'] || []).forEach(fn => fn({
+            key: 'Escape',
+            target: timelineHelpBtn,
+            preventDefault: () => undefined
+        }));
+        assert.strictEqual(timeline.mapPopover.classList.contains('visible'), false);
+        assert.strictEqual(timelineHelpBtn.getAttribute('aria-expanded'), 'false');
+        assert.strictEqual(timeline.getActiveEl(), timelineHelpBtn, 'Escape in Timeline must return focus to help button');
+
+        // 3. Failures view also has zero prohibited aria-label on generic elements
+        const failures = runInspectorView('failures');
+        assertNoProhibitedAriaLabel(failures.toolbarHtml + failures.mainHtml, 'Failures');
+        assert.ok(
+            failures.mainHtml.includes('<section class="section-card" aria-label="Failure details">'),
+            'Failures detail pane must use semantic <section> instead of generic <div> with aria-label'
+        );
+
+        // 4. CSS preserves native button reset + crisp focus-visible + high-contrast rules for .section-info-btn and .progress-track
+        const inspectorCss = getExecutionInspectorStyles();
+        assert.ok(
+            inspectorCss.includes('.section-info-btn') && inspectorCss.includes('background: transparent;'),
+            '.section-info-btn must reset native button background to preserve visual density'
+        );
+        assert.ok(
+            inspectorCss.includes('body.vscode-high-contrast .progress-track'),
+            'High-contrast styles must border .progress-track'
+        );
+        assert.ok(
+            inspectorCss.includes('.section-info-btn:focus-visible'),
+            'Contextual help buttons must expose an explicit :focus-visible outline'
+        );
+    });
 });

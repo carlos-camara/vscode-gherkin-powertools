@@ -132,7 +132,7 @@ export function getOverviewViewScript(): string {
                 pills.push('<span class="meta-pill ' + (faster ? 'delta-good' : '') + '" title="' + esc(partialTimingTitle) + '">' + (faster ? '-' + fmtMs(Math.abs(delta.commonAccumulatedDurationDeltaMs)) : '+' + fmtMs(delta.commonAccumulatedDurationDeltaMs)) + ' acc. (' + delta.commonMeasuredDurationCount + '/' + delta.matchedCount + ' common)</span>');
             }
             if (pills.length > 0) {
-                deltaHtml = '<div class="hero-deltas" aria-label="Comparison with previous run">' + pills.join('') + '</div>';
+                deltaHtml = '<div class="hero-deltas" role="group" aria-label="Comparison with previous run">' + pills.join('') + '</div>';
             }
         }
 
@@ -187,7 +187,7 @@ export function getOverviewViewScript(): string {
 
         const heroBentoHtml = '<section class="hero-bento" aria-label="Run overview">' +
             '<div class="hero-card tone-' + safeCssToken(run.status) + '">' +
-                '<div class="ring-box" aria-label="Pass rate ' + (passRateNum !== null ? passRateNum + '%' : 'unavailable') + '">' +
+                '<div class="ring-box" role="group" aria-label="Pass rate ' + (passRateNum !== null ? passRateNum + '%' : 'unavailable') + '">' +
                     '<svg class="ring-svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="' + escAttr('Execution breakdown: ' + (passRateNum !== null ? passRateNum + '% pass rate, ' : 'pass rate unavailable, ') + c.passed + ' passed, ' + failedTotal + ' failed, ' + c.running + ' running, ' + c.skipped + ' skipped') + '">' +
                         '<circle class="ring-track" cx="48" cy="48" r="' + radius + '"/>' +
                         (passArc > 0 ? '<circle class="ring-seg" cx="48" cy="48" r="' + radius + '" stroke="var(--ei-passed)" stroke-dasharray="' + passArc.toFixed(1) + ' ' + circ.toFixed(1) + '" stroke-dashoffset="0"/>' : '') +
@@ -202,7 +202,7 @@ export function getOverviewViewScript(): string {
                 '</div>' +
                 '<div style="min-width:0;">' +
                     '<div class="hero-title-row">' +
-                        '<h2 class="hero-title" title="' + escAttr(formatBoundedTooltip((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber))) + '">' + esc(formatBoundedCellText((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber), 140)) + '</h2>' +
+                        '<h2 class="hero-title" id="ei-hero-run-title" title="' + escAttr(formatBoundedTooltip((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber))) + '">' + esc(formatBoundedCellText((run.name && run.name.trim()) ? run.name.trim() : ('Run #' + run.sequenceNumber), 140)) + '</h2>' +
                         '<span style="font-size:11.5px;color:var(--ei-muted);">' + esc(new Date(run.startTime).toLocaleTimeString()) + '</span>' +
                     '</div>' +
                     '<div class="hero-meta">' +
@@ -217,7 +217,7 @@ export function getOverviewViewScript(): string {
                             })()
                             : '') +
                     '</div>' +
-                    '<div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(c.progressPercent) + '">' +
+                    '<div class="progress-track" role="progressbar" aria-labelledby="ei-hero-run-title" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(c.progressPercent) + '" aria-valuetext="' + escAttr(c.completed + ' of ' + c.total + ' scenarios completed (' + Math.round(c.progressPercent) + '%)') + '">' +
                         '<div class="progress-seg-passed" style="width:' + pct(c.passed) + '"></div>' +
                         '<div class="progress-seg-failed" style="width:' + pct(c.failed) + '"></div>' +
                         '<div class="progress-seg-errored" style="width:' + pct(c.errored) + '"></div>' +
@@ -239,7 +239,7 @@ export function getOverviewViewScript(): string {
                     '</div>' +
                 '</div>' +
             '</div>' +
-            '<div class="insights-bento" aria-label="Key execution insights">' +
+            '<div class="insights-bento" role="region" aria-label="Key execution insights">' +
                 '<div class="insight-tile" tabindex="0" data-hover-insight="results">' +
                     '<div class="kpi-label"><span class="kpi-label-left"><span style="color:var(--ei-passed);">' + svgIcon('check', 12) + '</span><span>Results</span></span><span style="display:inline-flex;align-items:center;gap:4px;">' + secondaryResultFilterHtml + '<span class="kpi-info-hint" aria-hidden="true">' + svgIcon('info', 11) + '</span></span></div>' +
                     '<div class="results-split">' +
@@ -821,7 +821,7 @@ export function getOverviewViewScript(): string {
                         '</button>' +
                         '<span class="map-count-pill">' + features.length + '</span>' +
                         (perf.measuredScenarios > 0 ? '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;" title="Feature durations are accumulated scenario times (' + esc(timingProvenanceLabel(perf.scenarioTimingSource)) + ')">Acc. · ' + esc(timingProvenanceLabel(perf.scenarioTimingSource)) + '</span>' : '') +
-                        '<span class="section-info-btn" tabindex="0" data-hover-insight="features" aria-label="About Feature Breakdown">' + svgIcon('info', 12) + '</span>' +
+                        '<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="features" aria-label="About Feature Breakdown" aria-expanded="false">' + svgIcon('info', 12) + '</button>' +
                         (activeFeatureFilter ? '<button type="button" class="map-reset-btn" data-action="clear-map-search">Reset</button>' : '') +
                     '</div>' +
                     (!featCollapsed && features.length > 1
@@ -1282,7 +1282,7 @@ export function getOverviewViewScript(): string {
                             '<h3 class="section-title">Performance & Bottlenecks</h3>' +
                         '</button>' +
                         '<span class="meta-pill" style="padding:1px 7px;font-size:10.5px;" title="Timing provenance for this chart">' + esc(perfProvenanceText) + '</span>' +
-                        '<span class="section-info-btn" tabindex="0" data-hover-insight="perf" aria-label="About Performance & Bottlenecks">' + svgIcon('info', 12) + '</span>' +
+                        '<button type="button" class="section-info-btn" data-action="toggle-insight" data-hover-insight="perf" aria-label="About Performance & Bottlenecks" aria-expanded="false">' + svgIcon('info', 12) + '</button>' +
                     '</div>' +
                     (!perfCollapsed
                         ? '<div class="mini-seg" role="group" aria-label="Performance view">' +
