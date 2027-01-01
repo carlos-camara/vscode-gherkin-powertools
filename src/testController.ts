@@ -156,6 +156,8 @@ export class GherkinTestController {
     private testItemFrameworkMetaById = new Map<string, TestItemFrameworkMetadata>();
     private pytestBddCollectionReportsByRoot = new Map<string, PytestBddCollectionReport>();
     private stalePytestBddRoots = new Set<string>();
+    private pytestBddCollectionGenerationByRoot = new Map<string, number>();
+    private nextPytestBddCollectionGeneration = 1;
     private activeStepDecoration: vscode.TextEditorDecorationType;
     private focusDecoration: vscode.TextEditorDecorationType;
     private stepDurationDecoration: vscode.TextEditorDecorationType;
@@ -311,8 +313,7 @@ export class GherkinTestController {
             } else if (e.type === 'pytestBddScopeInvalidated') {
                 const invalidatedRoot = canonicalizeResourceUri(e.projectRootCanonicalUri);
                 const hadCachedCollection = this.pytestBddCollectionReportsByRoot.has(invalidatedRoot);
-                this.stalePytestBddRoots.add(invalidatedRoot);
-                this.pytestBddCollectionReportsByRoot.delete(invalidatedRoot);
+                this.invalidatePytestBddCollectionRoot(invalidatedRoot, { dropCachedReport: true });
 
                 let hasPytestItemsUnderRoot = hadCachedCollection;
                 const toRefresh: vscode.TestItem[] = [];
@@ -486,6 +487,11 @@ export class GherkinTestController {
             this.clearFrameworkMetadataForFile(id);
         }
         const normalizedRoot = canonicalizeResourceUri(canonicalRoot);
+        for (const trackedRoot of Array.from(this.pytestBddCollectionGenerationByRoot.keys())) {
+            if (ResourceIdentity.isUriUnderRoot(trackedRoot, normalizedRoot) || trackedRoot === normalizedRoot) {
+                this.pytestBddCollectionGenerationByRoot.delete(trackedRoot);
+            }
+        }
         for (const cachedRoot of Array.from(this.pytestBddCollectionReportsByRoot.keys())) {
             if (ResourceIdentity.isUriUnderRoot(cachedRoot, normalizedRoot) || cachedRoot === normalizedRoot) {
                 this.pytestBddCollectionReportsByRoot.delete(cachedRoot);
@@ -614,6 +620,7 @@ export class GherkinTestController {
         this.testItemFrameworkMetaById.clear();
         this.pytestBddCollectionReportsByRoot.clear();
         this.stalePytestBddRoots.clear();
+        this.pytestBddCollectionGenerationByRoot.clear();
         this.eventBusDisposable?.dispose();
         this.eventBusDisposable = undefined;
         this.eventBus = undefined;
@@ -833,12 +840,12 @@ export class GherkinTestController {
         }
     }
 
-    private async discoverAllFilesInWorkspace() {
-        if (this.disposed) {
+    private async discoverAllFilesInWorkspace(token?: vscode.CancellationToken) {
+        if (this.disposed || token?.isCancellationRequested) {
             return;
         }
         const files = await featureDiscoveryService.getFeatureFiles();
-        if (this.disposed) {
+        if (this.disposed || token?.isCancellationRequested) {
             return;
         }
         const discoveredIds = new Set(files.map(f => getCanonicalId(f)));
@@ -852,7 +859,7 @@ export class GherkinTestController {
             this.removeFile(staleUri);
         }
         for (const file of files) {
-            if (this.disposed) {
+            if (this.disposed || token?.isCancellationRequested) {
                 return;
             }
             await this.parseTestsInFileContents(this.getOrCreateFile(file));
@@ -1018,6 +1025,110 @@ export class GherkinTestController {
         return undefined;
     }
 
+    private bumpPytestBddCollectionGeneration(rootCanon: string): number {
+        const next = this.nextPytestBddCollectionGeneration++;
+        this.pytestBddCollectionGenerationByRoot.set(rootCanon, next);
+        return next;
+    }
+
+    private invalidatePytestBddCollectionRoot(
+        rootCanon: string,
+        options?: { readonly dropCachedReport?: boolean }
+    ): void {
+        this.bumpPytestBddCollectionGeneration(rootCanon);
+        this.stalePytestBddRoots.add(rootCanon);
+        if (options?.dropCachedReport) {
+            this.pytestBddCollectionReportsByRoot.delete(rootCanon);
+        }
+    }
+
+    private isPytestBddCollectionGenerationCurrent(
+        rootCanon: string,
+        expectedGeneration: number,
+        rootUri: vscode.Uri,
+        hadWorkspaceFolder: boolean,
+        token?: vscode.CancellationToken
+    ): boolean {
+        if (this.disposed || token?.isCancellationRequested) {
+            return false;
+        }
+        if (this.pytestBddCollectionGenerationByRoot.get(rootCanon) !== expectedGeneration) {
+            return false;
+        }
+        if (hadWorkspaceFolder && !vscode.workspace.getWorkspaceFolder(rootUri)) {
+            return false;
+        }
+        return true;
+    }
+
+    private commitPytestBddCollectionResult(params: {
+        readonly rootCanon: string;
+        readonly rootUri: vscode.Uri;
+        readonly expectedGeneration: number;
+        readonly hadWorkspaceFolder: boolean;
+        readonly result: PytestBddCollectionResult;
+        readonly token?: vscode.CancellationToken;
+    }): 'accepted' | 'rejected_stale_or_cancelled' | 'failed_without_report' {
+        const { rootCanon, rootUri, expectedGeneration, hadWorkspaceFolder, result, token } = params;
+        if (
+            !this.isPytestBddCollectionGenerationCurrent(
+                rootCanon,
+                expectedGeneration,
+                rootUri,
+                hadWorkspaceFolder,
+                token
+            )
+        ) {
+            return 'rejected_stale_or_cancelled';
+        }
+        if (result.report) {
+            this.pytestBddCollectionReportsByRoot.set(rootCanon, result.report);
+            this.stalePytestBddRoots.delete(rootCanon);
+            return 'accepted';
+        }
+        // Valid (non-superseded) refresh or recollection failed without a report:
+        // drop previous cached inventory and mark the root stale so stale nodeids cannot launch.
+        this.pytestBddCollectionReportsByRoot.delete(rootCanon);
+        this.stalePytestBddRoots.add(rootCanon);
+        return 'failed_without_report';
+    }
+
+    private async rebuildItemsUnderPytestBddRoot(
+        rootCanonical: string,
+        expectedGeneration: number,
+        rootUri: vscode.Uri,
+        hadWorkspaceFolder: boolean,
+        token?: vscode.CancellationToken
+    ): Promise<boolean> {
+        const matchingItems: vscode.TestItem[] = [];
+        this.controller.items.forEach(item => {
+            if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, rootCanonical)) {
+                matchingItems.push(item);
+            }
+        });
+        for (const item of matchingItems) {
+            if (
+                !this.isPytestBddCollectionGenerationCurrent(
+                    rootCanonical,
+                    expectedGeneration,
+                    rootUri,
+                    hadWorkspaceFolder,
+                    token
+                )
+            ) {
+                return false;
+            }
+            await this.parseTestsInFileContents(item);
+        }
+        return this.isPytestBddCollectionGenerationCurrent(
+            rootCanonical,
+            expectedGeneration,
+            rootUri,
+            hadWorkspaceFolder,
+            token
+        );
+    }
+
     /**
      * Marks a `pytest-bdd` project root's cached collection report as stale so the
      * next trusted Run or Rerun triggers exact recollection before launching pytest.
@@ -1027,7 +1138,7 @@ export class GherkinTestController {
             return;
         }
         const rootCanonical = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(projectRootUri));
-        this.stalePytestBddRoots.add(rootCanonical);
+        this.invalidatePytestBddCollectionRoot(rootCanonical);
     }
 
     /**
@@ -1039,10 +1150,22 @@ export class GherkinTestController {
         return this.stalePytestBddRoots.has(rootCanonical);
     }
 
+    /**
+     * Returns the currently cached `PytestBddCollectionReport` for `projectRootUri`, if any.
+     */
+    public getPytestBddCollectionReport(projectRootUri: vscode.Uri): PytestBddCollectionReport | undefined {
+        const rootCanonical = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(projectRootUri));
+        return this.pytestBddCollectionReportsByRoot.get(rootCanonical);
+    }
+
     private markCachedPytestBddRootsStaleForUri(uri: vscode.Uri): void {
-        for (const cachedRoot of this.pytestBddCollectionReportsByRoot.keys()) {
-            if (ResourceIdentity.isUriUnderRoot(uri, cachedRoot)) {
-                this.stalePytestBddRoots.add(cachedRoot);
+        const trackedRoots = new Set<string>([
+            ...this.pytestBddCollectionReportsByRoot.keys(),
+            ...this.pytestBddCollectionGenerationByRoot.keys()
+        ]);
+        for (const trackedRoot of trackedRoots) {
+            if (ResourceIdentity.isUriUnderRoot(uri, trackedRoot)) {
+                this.invalidatePytestBddCollectionRoot(trackedRoot);
             }
         }
     }
@@ -1060,21 +1183,32 @@ export class GherkinTestController {
             return;
         }
         const rootCanonical = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(projectRootUri));
-        this.pytestBddCollectionReportsByRoot.set(rootCanonical, report);
-        this.stalePytestBddRoots.delete(rootCanonical);
-
-        const matchingItems: vscode.TestItem[] = [];
-        this.controller.items.forEach(item => {
-            if (item.uri && ResourceIdentity.isUriUnderRoot(item.uri, rootCanonical)) {
-                matchingItems.push(item);
+        const generation = this.bumpPytestBddCollectionGeneration(rootCanonical);
+        const hadWorkspaceFolder = Boolean(vscode.workspace.getWorkspaceFolder(projectRootUri));
+        const outcome = this.commitPytestBddCollectionResult({
+            rootCanon: rootCanonical,
+            rootUri: projectRootUri,
+            expectedGeneration: generation,
+            hadWorkspaceFolder,
+            result: {
+                ok: true,
+                framework: 'pytest-bdd',
+                status: 'ok',
+                reasonCode: 'ok',
+                spawnedProcess: false,
+                message: 'Applied trusted pytest-bdd collection report.',
+                report
             }
         });
-        for (const item of matchingItems) {
-            if (this.disposed) {
-                return;
-            }
-            await this.parseTestsInFileContents(item);
+        if (outcome !== 'accepted') {
+            return;
         }
+        await this.rebuildItemsUnderPytestBddRoot(
+            rootCanonical,
+            generation,
+            projectRootUri,
+            hadWorkspaceFolder
+        );
     }
 
     /**
@@ -1096,6 +1230,9 @@ export class GherkinTestController {
         }
         this.pytestBddEditor?.invalidateAll();
 
+        let attemptedPytestRoots = 0;
+        let acceptedOrValidFailedRoots = 0;
+
         if (
             options?.collectTrustedPytestBdd &&
             vscode.workspace.isTrusted &&
@@ -1111,6 +1248,9 @@ export class GherkinTestController {
                     return;
                 }
                 const routing = await this.pytestBddEditor.resolveRoutingForUri(fileUri, token);
+                if (this.disposed || token?.isCancellationRequested) {
+                    return;
+                }
                 if (routing.decision === 'pytest-bdd') {
                     const rootCanon = canonicalizeResourceUri(routing.snapshot.projectRootCanonicalUri);
                     if (!pytestProjectRoots.has(rootCanon)) {
@@ -1119,32 +1259,51 @@ export class GherkinTestController {
                 }
             }
 
-            for (const [rootCanon, rootUri] of pytestProjectRoots.entries()) {
-                if (this.disposed || token?.isCancellationRequested) {
-                    return;
-                }
-                const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
-                const pytestSessionArgs = snapshotExecutionAdditionalArgs(rootUri, this.configService, 'pytest-bdd', wsFolder);
-                const result = await this.pytestBddCollector({
-                    trusted: true,
-                    trigger: 'test_refresh',
-                    workspaceFolder: wsFolder,
-                    projectRootUri: rootUri,
-                    projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
-                    configService: this.configService,
-                    additionalArguments: pytestSessionArgs.length > 0 ? pytestSessionArgs : undefined,
-                    explicitInterpreter: options.explicitInterpreter,
-                    extensionPath: options.extensionPath ?? this.extensionPath,
-                    token
-                });
-                if (result.report) {
-                    this.pytestBddCollectionReportsByRoot.set(rootCanon, result.report);
-                    this.stalePytestBddRoots.delete(rootCanon);
-                }
-            }
+            attemptedPytestRoots = pytestProjectRoots.size;
+            const rootOutcomes = await Promise.all(
+                Array.from(pytestProjectRoots.entries()).map(async ([rootCanon, rootUri]) => {
+                    if (this.disposed || token?.isCancellationRequested) {
+                        return 'rejected_stale_or_cancelled' as const;
+                    }
+                    const generation = this.bumpPytestBddCollectionGeneration(rootCanon);
+                    const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
+                    const hadWorkspaceFolder = Boolean(wsFolder);
+                    const pytestSessionArgs = snapshotExecutionAdditionalArgs(rootUri, this.configService, 'pytest-bdd', wsFolder);
+                    const result = await this.pytestBddCollector({
+                        trusted: true,
+                        trigger: 'test_refresh',
+                        workspaceFolder: wsFolder,
+                        projectRootUri: rootUri,
+                        projectRootPath: rootUri.scheme === 'file' ? rootUri.fsPath : undefined,
+                        configService: this.configService,
+                        additionalArguments: pytestSessionArgs.length > 0 ? pytestSessionArgs : undefined,
+                        explicitInterpreter: options.explicitInterpreter,
+                        extensionPath: options.extensionPath ?? this.extensionPath,
+                        token
+                    });
+                    return this.commitPytestBddCollectionResult({
+                        rootCanon,
+                        rootUri,
+                        expectedGeneration: generation,
+                        hadWorkspaceFolder,
+                        result,
+                        token
+                    });
+                })
+            );
+            acceptedOrValidFailedRoots = rootOutcomes.filter(
+                outcome => outcome === 'accepted' || outcome === 'failed_without_report'
+            ).length;
         }
 
-        await this.discoverAllFilesInWorkspace();
+        if (this.disposed || token?.isCancellationRequested) {
+            return;
+        }
+        if (attemptedPytestRoots > 0 && acceptedOrValidFailedRoots === 0) {
+            return;
+        }
+
+        await this.discoverAllFilesInWorkspace(token);
     }
 
     private async parseTestsInDocumentContent(
@@ -1855,7 +2014,9 @@ export class GherkinTestController {
             if (this.disposed || token?.isCancellationRequested) {
                 return { ok: false, reason: 'pytest-bdd recollection was cancelled.' };
             }
+            const generation = this.bumpPytestBddCollectionGeneration(rootCanon);
             const wsFolder = vscode.workspace.getWorkspaceFolder(rootUri);
+            const hadWorkspaceFolder = Boolean(wsFolder);
             const pytestSessionArgs = snapshotExecutionAdditionalArgs(rootUri, this.configService, 'pytest-bdd', wsFolder);
             const result = await this.pytestBddCollector({
                 trusted: true,
@@ -1868,16 +2029,48 @@ export class GherkinTestController {
                 extensionPath: this.extensionPath,
                 token
             });
-            if (result.report) {
-                await this.applyPytestBddCollectionReport(rootUri, result.report);
-            } else {
-                // Never fall back to stale nodeids when recollection fails
-                this.pytestBddCollectionReportsByRoot.delete(rootCanon);
+            const outcome = this.commitPytestBddCollectionResult({
+                rootCanon,
+                rootUri,
+                expectedGeneration: generation,
+                hadWorkspaceFolder,
+                result,
+                token
+            });
+            if (outcome === 'rejected_stale_or_cancelled') {
+                return {
+                    ok: false,
+                    reason: token?.isCancellationRequested
+                        ? 'pytest-bdd recollection was cancelled.'
+                        : 'pytest-bdd recollection was superseded by a newer change or refresh; refusing to run stale nodeids.'
+                };
+            }
+            if (outcome === 'failed_without_report') {
+                await this.rebuildItemsUnderPytestBddRoot(
+                    rootCanon,
+                    generation,
+                    rootUri,
+                    hadWorkspaceFolder,
+                    token
+                );
                 return {
                     ok: false,
                     reason:
                         result.message ||
                         'pytest-bdd recollection failed after workspace edits; refusing to run stale nodeids.'
+                };
+            }
+            const rebuiltCurrent = await this.rebuildItemsUnderPytestBddRoot(
+                rootCanon,
+                generation,
+                rootUri,
+                hadWorkspaceFolder,
+                token
+            );
+            if (!rebuiltCurrent) {
+                return {
+                    ok: false,
+                    reason: 'pytest-bdd recollection was superseded or cancelled while refreshing test items.'
                 };
             }
         }

@@ -6,6 +6,9 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
     PYTEST_COLLECTOR_PLUGIN_MODULE,
+    PytestBddCollectionOptions,
+    PytestBddCollectionReport,
+    PytestBddCollectionResult,
     PytestBddTestCollectionAdapter,
     buildPytestCollectionArgv,
     collectPytestBddScenarios,
@@ -15,7 +18,13 @@ import {
 import { buildPytestBddBindingGraph } from '../../frameworks/pytestBddBindings';
 import { resolvePytestBddRowItems } from '../../frameworks/pytestBddSelection';
 import { classifyPytestBddScenarioOrExampleForTree } from '../../frameworks/testExplorerMetadata';
+import { ConfigurationService } from '../../configuration';
+import { WorkspaceEventBus } from '../../eventBus';
+import { featureDiscoveryService } from '../../featureDiscovery';
+import { PytestBddEditorIntelligenceService } from '../../frameworks/pytestBddEditorService';
+import { GherkinTestController } from '../../testController';
 import { canonicalizeResourceUri } from '../../utils/uriCanonicalizer';
+import { ResourceIdentity } from '../../utils/resourceIdentity';
 
 import { ensureLocalPytestAvailable, probeLocalPytest } from './helpers/pytestProbe';
 
@@ -985,5 +994,474 @@ suite('Trusted pytest-bdd Collection Bridge', () => {
             [nonTrunc50Item.nodeid],
             '51-column truncated item must never match a 50-column Examples block row'
         );
+    });
+
+    // -----------------------------------------------------------------------
+    // 10. Deterministic Refresh Generation & Lifecycle Isolation (Barrier Races)
+    // -----------------------------------------------------------------------
+
+    test('prevents late, invalidated, cancelled, removed, or failed collections from overwriting newer reports while keeping sibling roots independent', async () => {
+        interface Deferred<T> {
+            readonly promise: Promise<T>;
+            readonly resolve: (value: T) => void;
+        }
+        function createDeferred<T>(): Deferred<T> {
+            let resolveFn!: (value: T) => void;
+            const promise = new Promise<T>((resolve) => {
+                resolveFn = resolve;
+            });
+            return { promise, resolve: resolveFn };
+        }
+
+        const rootADir = makeTempProject('pytest-col-race-a-');
+        const rootBDir = makeTempProject('pytest-col-race-b-');
+        const featAPath = writeFile(
+            rootADir,
+            'features/checkout.feature',
+            'Feature: Checkout\n  Scenario: Pay\n    Given a cart\n'
+        );
+        const pyAPath = writeFile(
+            rootADir,
+            'tests/test_checkout.py',
+            'from pytest_bdd import scenarios\nscenarios("../features/checkout.feature")\n'
+        );
+        writeFile(rootADir, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+
+        const featBPath = writeFile(
+            rootBDir,
+            'features/billing.feature',
+            'Feature: Billing\n  Scenario: Invoice\n    Given an invoice\n'
+        );
+        const pyBPath = writeFile(
+            rootBDir,
+            'tests/test_billing.py',
+            'from pytest_bdd import scenarios\nscenarios("../features/billing.feature")\n'
+        );
+        writeFile(rootBDir, 'pyproject.toml', '[project]\ndependencies = ["pytest-bdd>=8.1.0"]\n');
+
+        const rootAUri = vscode.Uri.file(rootADir);
+        const rootBUri = vscode.Uri.file(rootBDir);
+        const featAUri = vscode.Uri.file(featAPath);
+        const featBUri = vscode.Uri.file(featBPath);
+        const rootACanon = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(rootAUri));
+        const rootBCanon = canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(rootBUri));
+
+        const makeReport = (
+            rootDir: string,
+            rootCanon: string,
+            featPath: string,
+            pyPath: string,
+            collectionId: string,
+            nodeid: string,
+            collectionErrors: Array<{ nodeid?: string; location?: string; message: string }> = []
+        ): PytestBddCollectionReport => {
+            const normalized = normalizePytestBddCollectionPayload(
+                {
+                    schemaVersion: 1,
+                    exitStatus: collectionErrors.length > 0 ? 2 : 0,
+                    rootPath: rootDir,
+                    ordinaryPytestItemCount: 0,
+                    deselectedBddCount: 0,
+                    deselectedOrdinaryCount: 0,
+                    bddItems: [
+                        {
+                            nodeid,
+                            modulePath: pyPath,
+                            functionName: nodeid.split('::').pop() || 'test_case',
+                            featurePath: featPath,
+                            scenarioName: featPath.includes('billing') ? 'Invoice' : 'Pay',
+                            scenarioLine: 2,
+                            isOutline: false,
+                            nonExampleParamNames: []
+                        }
+                    ],
+                    collectionErrors
+                },
+                {
+                    projectRootPath: rootDir,
+                    projectRootCanonicalUri: rootCanon,
+                    collectionId
+                }
+            );
+            assert.strictEqual(normalized.ok, true);
+            return (normalized as { ok: true; report: PytestBddCollectionReport }).report;
+        };
+
+        const activeFeatureFiles: vscode.Uri[] = [featAUri];
+        const origGetFeatureFiles = featureDiscoveryService.getFeatureFiles;
+        (featureDiscoveryService as any).getFeatureFiles = async () => [...activeFeatureFiles];
+
+        const diag = vscode.languages.createDiagnosticCollection('col-race-test');
+        const configService = new ConfigurationService(diag, { async load() { return null; } });
+        const eventBus = new WorkspaceEventBus();
+        const editorService = new PytestBddEditorIntelligenceService();
+        const graphA = buildPytestBddBindingGraph({
+            projectRootUri: rootACanon,
+            features: [],
+            modules: []
+        });
+        const graphB = buildPytestBddBindingGraph({
+            projectRootUri: rootBCanon,
+            features: [],
+            modules: []
+        });
+        const mockEditorRouting = {
+            invalidateAll: () => undefined,
+            resolveRoutingForUri: async (uri: vscode.Uri) => {
+                const isB = ResourceIdentity.isUriUnderRoot(uri, rootBCanon);
+                return {
+                    decision: 'pytest-bdd' as const,
+                    snapshot: {
+                        projectRootUri: isB ? rootBUri : rootAUri,
+                        projectRootCanonicalUri: isB ? rootBCanon : rootACanon,
+                        bindingGraph: isB ? graphB : graphA,
+                        diagnostics: []
+                    }
+                };
+            }
+        } as unknown as PytestBddEditorIntelligenceService;
+
+        const makeCollectionResult = (
+            report: PytestBddCollectionReport | undefined,
+            overrides?: Partial<PytestBddCollectionResult>
+        ): PytestBddCollectionResult => ({
+            ok: overrides?.ok ?? Boolean(report),
+            framework: 'pytest-bdd',
+            status: overrides?.status ?? (report ? 'ok' : 'collection_failed'),
+            reasonCode: overrides?.reasonCode ?? (report ? 'ok' : 'collection_errors'),
+            spawnedProcess: true,
+            message: overrides?.message ?? (report ? 'Collected' : 'Collection failed'),
+            report
+        });
+
+        let collectorImpl: (opts: PytestBddCollectionOptions) => Promise<PytestBddCollectionResult> = async () =>
+            makeCollectionResult(undefined, { ok: false, message: 'unconfigured' });
+
+        const controller = new GherkinTestController(
+            { subscriptions: [] } as unknown as vscode.ExtensionContext,
+            configService,
+            `col-race-${Date.now()}`,
+            undefined,
+            undefined,
+            mockEditorRouting,
+            (opts) => collectorImpl(opts)
+        );
+        controller.setEventBus(eventBus);
+
+        const priv = controller as any;
+        const cachedReports = priv.pytestBddCollectionReportsByRoot as Map<string, PytestBddCollectionReport>;
+
+        let treeRebuildCount = 0;
+        const origDiscover = priv.discoverAllFilesInWorkspace.bind(controller);
+        priv.discoverAllFilesInWorkspace = async (...args: any[]) => {
+            treeRebuildCount++;
+            return origDiscover(...args);
+        };
+
+        const getScenarioNodeIds = (featUri: vscode.Uri): string[] => {
+            const rawCtrl = priv.controller as vscode.TestController;
+            const fileItem = rawCtrl.items.get(ResourceIdentity.getCanonicalUriString(featUri));
+            if (!fileItem) {
+                return [];
+            }
+            const ids = new Set<string>();
+            const visit = (item: vscode.TestItem) => {
+                const meta = controller.getTestItemFrameworkMetadata(item);
+                if (meta?.collectedNodeIds && meta.collectedNodeIds.length > 0) {
+                    for (const nid of meta.collectedNodeIds) {
+                        ids.add(nid);
+                    }
+                }
+                item.children.forEach(visit);
+            };
+            visit(fileItem);
+            return Array.from(ids);
+        };
+
+        try {
+            // 1. Out-of-order refreshes: start A then B for rootA; resolve B (new) first, then A (old)
+            const startedA1 = createDeferred<void>();
+            const startedB1 = createDeferred<void>();
+            const gateA1 = createDeferred<PytestBddCollectionResult>();
+            const gateB1 = createDeferred<PytestBddCollectionResult>();
+            let callIdx = 0;
+            collectorImpl = async () => {
+                callIdx++;
+                if (callIdx === 1) {
+                    startedA1.resolve();
+                    return gateA1.promise;
+                }
+                startedB1.resolve();
+                return gateB1.promise;
+            };
+
+            treeRebuildCount = 0;
+            const runA1 = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedA1.promise;
+            const runB1 = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedB1.promise;
+
+            gateB1.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'new', 'tests/test_checkout.py::test_pay_new')
+                )
+            );
+            await runB1;
+            assert.strictEqual(cachedReports.get(rootACanon)?.collectionId, 'new');
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), false);
+            assert.strictEqual(treeRebuildCount, 1, 'B should trigger one tree rebuild');
+
+            gateA1.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'old', 'tests/test_checkout.py::test_pay_old')
+                )
+            );
+            await runA1;
+
+            assert.strictEqual(
+                cachedReports.get(rootACanon)?.collectionId,
+                'new',
+                'Out-of-order older refresh A must NOT overwrite newer report B'
+            );
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), false);
+            assert.strictEqual(treeRebuildCount, 1, 'Superseded older refresh A must NOT trigger a stale tree rebuild');
+            assert.deepStrictEqual(getScenarioNodeIds(featAUri), ['tests/test_checkout.py::test_pay_new']);
+
+            // 2. Reverse resolution order while overlapping: A starts, B starts, A resolves first, then B resolves
+            const startedA2 = createDeferred<void>();
+            const startedB2 = createDeferred<void>();
+            const gateA2 = createDeferred<PytestBddCollectionResult>();
+            const gateB2 = createDeferred<PytestBddCollectionResult>();
+            let callIdx2 = 0;
+            collectorImpl = async () => {
+                callIdx2++;
+                if (callIdx2 === 1) {
+                    startedA2.resolve();
+                    return gateA2.promise;
+                }
+                startedB2.resolve();
+                return gateB2.promise;
+            };
+
+            treeRebuildCount = 0;
+            const runA2 = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedA2.promise;
+            const runB2 = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedB2.promise;
+
+            gateA2.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'old-2', 'tests/test_checkout.py::test_pay_old_2')
+                )
+            );
+            await runA2;
+            assert.strictEqual(
+                cachedReports.get(rootACanon)?.collectionId,
+                'new',
+                'Already-superseded A resolving before B must NOT overwrite cache with old-2'
+            );
+            assert.strictEqual(treeRebuildCount, 0, 'Already-superseded A must NOT rebuild tree before B finishes');
+
+            gateB2.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'new-2', 'tests/test_checkout.py::test_pay_new_2')
+                )
+            );
+            await runB2;
+            assert.strictEqual(cachedReports.get(rootACanon)?.collectionId, 'new-2');
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), false);
+            assert.strictEqual(treeRebuildCount, 1);
+            assert.deepStrictEqual(getScenarioNodeIds(featAUri), ['tests/test_checkout.py::test_pay_new_2']);
+
+            // 3. conftest.py invalidation while A is in-flight preserves stale flag and prevents write
+            const startedInv = createDeferred<void>();
+            const gateInv = createDeferred<PytestBddCollectionResult>();
+            collectorImpl = async () => {
+                startedInv.resolve();
+                return gateInv.promise;
+            };
+
+            treeRebuildCount = 0;
+            const runInv = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedInv.promise;
+
+            eventBus.publish({
+                type: 'pytestBddScopeInvalidated',
+                projectRootCanonicalUri: rootACanon,
+                reason: 'conftest_changed',
+                scope: 'project',
+                invalidatedFeatureUris: [],
+                invalidatedModuleUris: [],
+                invalidatedConftestUris: []
+            });
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), true);
+
+            gateInv.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'pre-conftest', 'tests/test_checkout.py::test_pre_conftest')
+                )
+            );
+            await runInv;
+
+            assert.strictEqual(
+                cachedReports.get(rootACanon),
+                undefined,
+                'Collection started before conftest.py change must NOT write stale report'
+            );
+            assert.strictEqual(
+                controller.isPytestBddRootStale(rootAUri),
+                true,
+                'conftest.py invalidation during collection must preserve stale flag'
+            );
+            assert.strictEqual(treeRebuildCount, 0);
+
+            // 4. Cancellation before collector returns must NOT write an active report or clear stale flag
+            const startedCancel = createDeferred<void>();
+            const gateCancel = createDeferred<PytestBddCollectionResult>();
+            collectorImpl = async () => {
+                startedCancel.resolve();
+                return gateCancel.promise;
+            };
+
+            const cts = new vscode.CancellationTokenSource();
+            treeRebuildCount = 0;
+            const runCancel = controller.refreshTestExplorer(cts.token, { collectTrustedPytestBdd: true });
+            await startedCancel.promise;
+            cts.cancel();
+            gateCancel.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'cancelled-late', 'tests/test_checkout.py::test_cancelled')
+                )
+            );
+            await runCancel;
+            cts.dispose();
+
+            assert.strictEqual(cachedReports.get(rootACanon), undefined, 'Cancelled collection must NOT leave an active report');
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), true, 'Cancelled collection must NOT clear stale flag');
+            assert.strictEqual(treeRebuildCount, 0);
+
+            // 5. Valid refresh failing without report invalidates previous inventory; partial report with collectionErrors stays visible
+            collectorImpl = async () =>
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'good-before-fail', 'tests/test_checkout.py::test_good')
+                );
+            await controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            assert.strictEqual(cachedReports.get(rootACanon)?.collectionId, 'good-before-fail');
+            assert.strictEqual(controller.isPytestBddRootStale(rootAUri), false);
+
+            collectorImpl = async () =>
+                makeCollectionResult(undefined, {
+                    ok: false,
+                    message: 'pytest exited with syntax error and no report'
+                });
+            await controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            assert.strictEqual(
+                cachedReports.get(rootACanon),
+                undefined,
+                'Collector returning no report on a valid refresh must clear previous cached inventory'
+            );
+            assert.strictEqual(
+                controller.isPytestBddRootStale(rootAUri),
+                true,
+                'Collector returning no report on a valid refresh must mark root stale'
+            );
+            assert.deepStrictEqual(getScenarioNodeIds(featAUri), [], 'Cleared inventory must not revive old nodeids in tree');
+
+            // Partial report with collectionErrors remains stored and visible
+            collectorImpl = async () =>
+                makeCollectionResult(
+                    makeReport(
+                        rootADir,
+                        rootACanon,
+                        featAPath,
+                        pyAPath,
+                        'partial-with-err',
+                        'tests/test_checkout.py::test_partial_ok',
+                        [{ location: 'tests/test_broken.py', message: 'ImportError: missing dep' }]
+                    ),
+                    { ok: false, message: 'Partial collection errors' }
+                );
+            await controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            assert.strictEqual(cachedReports.get(rootACanon)?.collectionId, 'partial-with-err');
+            assert.strictEqual(cachedReports.get(rootACanon)?.collectionErrors.length, 1);
+
+            // 6. Removed root A while in-flight must NOT revive old IDs, while sibling root B completes independently
+            activeFeatureFiles.splice(0, activeFeatureFiles.length, featAUri, featBUri);
+            const startedRootA = createDeferred<void>();
+            const gateRootA = createDeferred<PytestBddCollectionResult>();
+            const gateRootB = createDeferred<PytestBddCollectionResult>();
+            collectorImpl = async (opts) => {
+                const rootStr = opts.projectRootUri
+                    ? canonicalizeResourceUri(ResourceIdentity.getCanonicalUriString(opts.projectRootUri))
+                    : '';
+                if (rootStr === rootACanon) {
+                    startedRootA.resolve();
+                    return gateRootA.promise;
+                }
+                return gateRootB.promise;
+            };
+
+            const multiRun = controller.refreshTestExplorer(undefined, { collectTrustedPytestBdd: true });
+            await startedRootA.promise;
+
+            // Remove root A while root A's collector is still blocked; root B succeeds independently
+            activeFeatureFiles.splice(0, activeFeatureFiles.length, featBUri);
+            controller.removeUnderRoot(rootAUri);
+            gateRootB.resolve(
+                makeCollectionResult(
+                    makeReport(rootBDir, rootBCanon, featBPath, pyBPath, 'root-b-ok', 'tests/test_billing.py::test_invoice')
+                )
+            );
+            gateRootA.resolve(
+                makeCollectionResult(
+                    makeReport(rootADir, rootACanon, featAPath, pyAPath, 'root-a-revived', 'tests/test_checkout.py::test_revived')
+                )
+            );
+            await multiRun;
+
+            assert.strictEqual(cachedReports.get(rootACanon), undefined, 'Removed root A must NEVER be revived by late collector');
+            assert.deepStrictEqual(getScenarioNodeIds(featAUri), [], 'Removed root A must NOT reappear in Test Explorer');
+            assert.strictEqual(cachedReports.get(rootBCanon)?.collectionId, 'root-b-ok', 'Sibling root B must complete independently');
+            assert.strictEqual(controller.isPytestBddRootStale(rootBUri), false);
+            assert.deepStrictEqual(getScenarioNodeIds(featBUri), ['tests/test_billing.py::test_invoice']);
+
+            // 7. Invalidation during recollectStalePytestBddItems rejects late report and refuses stale launch
+            controller.markPytestBddRootStale(rootBUri);
+            const rawCtrl = priv.controller as vscode.TestController;
+            const fileItemB = rawCtrl.items.get(ResourceIdentity.getCanonicalUriString(featBUri));
+            assert.ok(fileItemB, 'Expected root B file TestItem');
+            const startedRecollect = createDeferred<void>();
+            const gateRecollect = createDeferred<PytestBddCollectionResult>();
+            collectorImpl = async () => {
+                startedRecollect.resolve();
+                return gateRecollect.promise;
+            };
+            const recollectPromise = priv.recollectStalePytestBddItems([fileItemB]) as Promise<{ ok: boolean; reason?: string }>;
+            await startedRecollect.promise;
+            eventBus.publish({
+                type: 'pytestBddScopeInvalidated',
+                projectRootCanonicalUri: rootBCanon,
+                reason: 'conftest_changed',
+                scope: 'project',
+                invalidatedFeatureUris: [],
+                invalidatedModuleUris: [],
+                invalidatedConftestUris: []
+            });
+            gateRecollect.resolve(
+                makeCollectionResult(
+                    makeReport(rootBDir, rootBCanon, featBPath, pyBPath, 'stale-recollect', 'tests/test_billing.py::test_stale_recollect')
+                )
+            );
+            const recollectOutcome = await recollectPromise;
+            assert.strictEqual(recollectOutcome.ok, false, 'Superseded recollection must refuse execution');
+            assert.strictEqual(controller.getPytestBddCollectionReport(rootBUri), undefined, 'Superseded recollection must not write report');
+            assert.strictEqual(controller.isPytestBddRootStale(rootBUri), true, 'Superseded recollection must keep stale flag');
+        } finally {
+            (featureDiscoveryService as any).getFeatureFiles = origGetFeatureFiles;
+            controller.dispose();
+            editorService.dispose();
+            eventBus.dispose();
+            diag.dispose();
+        }
     });
 });
