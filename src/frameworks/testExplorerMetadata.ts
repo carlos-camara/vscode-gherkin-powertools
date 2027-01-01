@@ -150,6 +150,143 @@ function getCollectedItemsForFeature(
     );
 }
 
+function normalizeScenarioNameForIdentity(name: string | undefined): string {
+    return String(name ?? '').trim();
+}
+
+function matchesStaticBindingEvidence(
+    item: PytestBddCollectedItem,
+    staticBindings: readonly PytestBddResolvedScenarioBinding[]
+): boolean {
+    if (staticBindings.length === 0) {
+        return false;
+    }
+    const itemModuleCanonical = item.moduleCanonicalUri
+        ? canonicalizeResourceUri(item.moduleCanonicalUri)
+        : undefined;
+    const itemModuleRel = item.moduleRelPath?.replace(/\\/g, '/');
+    const itemFunc = item.functionName?.trim();
+
+    return staticBindings.some(binding => {
+        const bindingModuleCanonical = canonicalizeResourceUri(binding.moduleCanonicalUri);
+        const bindingModuleRel = binding.moduleRelativePath.replace(/\\/g, '/');
+        const moduleMatches = Boolean(
+            (itemModuleCanonical && itemModuleCanonical === bindingModuleCanonical) ||
+            (itemModuleRel && itemModuleRel === bindingModuleRel)
+        );
+        if (!moduleMatches) {
+            return false;
+        }
+        if (binding.bindingKind === 'scenario_decorator' && binding.functionName) {
+            return Boolean(itemFunc && itemFunc === binding.functionName);
+        }
+        return binding.bindingKind === 'scenarios_bulk';
+    });
+}
+
+function interpolateOutlineScenarioTemplate(
+    templateScenarioName: string,
+    exampleParams: Readonly<Record<string, string>> | undefined
+): string | undefined {
+    if (!exampleParams) {
+        return undefined;
+    }
+    return templateScenarioName.replace(/<([^<>]+)>/g, (match, key: string) => {
+        if (Object.prototype.hasOwnProperty.call(exampleParams, key)) {
+            return String(exampleParams[key]);
+        }
+        return match;
+    });
+}
+
+function matchesOutlineTemplateName(
+    templateScenarioName: string,
+    collectedItem: PytestBddCollectedItem
+): boolean {
+    const templateTrimmed = normalizeScenarioNameForIdentity(templateScenarioName);
+    const collectedTrimmed = normalizeScenarioNameForIdentity(collectedItem.scenarioName);
+    if (!templateTrimmed || !collectedTrimmed || !collectedItem.isOutline) {
+        return false;
+    }
+    if (templateTrimmed === collectedTrimmed) {
+        return true;
+    }
+    if (!/<[^<>]+>/.test(templateTrimmed)) {
+        return false;
+    }
+    if (collectedItem.exampleParams && !collectedItem.exampleParamsTruncated) {
+        const rendered = interpolateOutlineScenarioTemplate(templateTrimmed, collectedItem.exampleParams);
+        if (rendered === collectedTrimmed) {
+            return true;
+        }
+    }
+    const parts = templateTrimmed.split(/<[^<>]+>/g);
+    const placeholderCount = parts.length - 1;
+    if (placeholderCount <= 0 || placeholderCount > 12) {
+        return false;
+    }
+    // Require at least one non-whitespace literal anchor so a bare "<x>" never matches unrelated names
+    if (!parts.some(p => p.trim().length > 0)) {
+        return false;
+    }
+    let pos = 0;
+    for (let i = 0; i < parts.length; i++) {
+        const literal = parts[i];
+        if (i === 0) {
+            if (literal.length > 0 && !collectedTrimmed.startsWith(literal)) {
+                return false;
+            }
+            pos = literal.length;
+        } else if (i === parts.length - 1) {
+            if (literal.length > 0) {
+                if (!collectedTrimmed.endsWith(literal) || collectedTrimmed.length - literal.length < pos) {
+                    return false;
+                }
+            }
+        } else if (literal.length > 0) {
+            const idx = collectedTrimmed.indexOf(literal, pos);
+            if (idx === -1) {
+                return false;
+            }
+            pos = idx + literal.length;
+        }
+    }
+    return true;
+}
+
+function collectedItemMatchesScenarioIdentity(params: {
+    readonly item: PytestBddCollectedItem;
+    readonly scenarioName: string;
+    readonly scenarioLine: number;
+    readonly isOutline: boolean;
+    readonly staticBindings: readonly PytestBddResolvedScenarioBinding[];
+}): boolean {
+    const { item, scenarioName, scenarioLine, isOutline, staticBindings } = params;
+    if (item.scenarioLine !== scenarioLine) {
+        return false;
+    }
+    const normalizedExpected = normalizeScenarioNameForIdentity(scenarioName);
+    const normalizedCollected = normalizeScenarioNameForIdentity(item.scenarioName);
+    if (!normalizedExpected || !normalizedCollected) {
+        return false;
+    }
+    if (normalizedCollected === normalizedExpected) {
+        return true;
+    }
+    if (!isOutline || !item.isOutline) {
+        return false;
+    }
+    if (!matchesOutlineTemplateName(normalizedExpected, item)) {
+        return false;
+    }
+    const exactExampleMatch = Boolean(
+        item.exampleParams &&
+        !item.exampleParamsTruncated &&
+        interpolateOutlineScenarioTemplate(normalizedExpected, item.exampleParams) === normalizedCollected
+    );
+    return exactExampleMatch || matchesStaticBindingEvidence(item, staticBindings);
+}
+
 function formatBindingModulesShort(relPaths: readonly string[]): string {
     if (relPaths.length === 0) {
         return '';
@@ -269,6 +406,11 @@ export function classifyPytestBddFeatureForTree(options: {
     readonly bindingGraph: PytestBddBindingGraph;
     readonly collectionReport?: PytestBddCollectionReport;
     readonly isCollectionStale?: boolean;
+    readonly parsedScenarios?: ReadonlyArray<{
+        readonly line: number;
+        readonly name: string;
+        readonly isOutline: boolean;
+    }>;
 }): PytestBddFeatureTreeSummary {
     const {
         fileName,
@@ -276,7 +418,8 @@ export function classifyPytestBddFeatureForTree(options: {
         projectRootCanonicalUri,
         bindingGraph,
         collectionReport,
-        isCollectionStale = false
+        isCollectionStale = false,
+        parsedScenarios
     } = options;
     const normalizedFeature = canonicalizeResourceUri(featureCanonicalUri);
     const featureState =
@@ -306,6 +449,57 @@ export function classifyPytestBddFeatureForTree(options: {
     const hasCollectionErrors = Boolean(
         collectionReport && collectionReport.collectionErrors.length > 0 && collectedNodeIds.length === 0
     );
+
+    const hasContradictoryCollectedItems = Boolean(
+        parsedScenarios &&
+        collectedForFeature.length > 0 &&
+        collectedForFeature.some(item => {
+            if (typeof item.scenarioLine !== 'number') {
+                return false;
+            }
+            const matchingParsed = parsedScenarios.find(sc => sc.line === item.scenarioLine);
+            if (!matchingParsed) {
+                return true;
+            }
+            return !collectedItemMatchesScenarioIdentity({
+                item,
+                scenarioName: matchingParsed.name,
+                scenarioLine: matchingParsed.line,
+                isOutline: matchingParsed.isOutline,
+                staticBindings
+            });
+        })
+    );
+
+    if (hasContradictoryCollectedItems) {
+        const modHint = formatBindingModulesShort(bindingModuleRelativePaths);
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, []);
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'static_uncollected',
+            runnable: false,
+            nonRunnableReason:
+                `Collected pytest-bdd metadata for "${fileName}" does not match the current scenarios in this file. Refresh or recollect pytest-bdd in a trusted workspace before running or debugging.`,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            ...(bindingLocations.length > 0 ? { bindingLocations } : {}),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            stale: true,
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            fileDescription: modHint
+                ? `${fileName} · pytest-bdd (${modHint} · stale)`
+                : `${fileName} · pytest-bdd (stale · recollection required)`,
+            featureDescription: 'Feature · pytest-bdd (stale · recollection required)'
+        });
+    }
 
     if (collectedNodeIds.length > 0) {
         const bindingLocations = resolvePytestBddBindingLocations(staticBindings, collectedForFeature);
@@ -502,18 +696,60 @@ export function classifyPytestBddScenarioOrExampleForTree(options: {
     ).sort();
 
     const collectedForFeature = getCollectedItemsForFeature(collectionReport, normalizedFeature);
-    // Match scenario items strictly by exact 1-based scenarioLine when available
-    let matchedCollected = collectedForFeature.filter(
-        item => item.scenarioLine === scenarioLine && item.scenarioName === scenarioName
+    const normalizedScenarioName = normalizeScenarioNameForIdentity(scenarioName);
+    const sameLineItems = collectedForFeature.filter(item => item.scenarioLine === scenarioLine);
+    const isOutlineKind = kind === 'outline' || kind === 'example';
+    // Match scenario items strictly by verified (featureCanonicalUri, scenarioLine, identity)
+    // rather than falling back to line-only matches when a scenario was renamed or replaced.
+    let matchedCollected = sameLineItems.filter(item =>
+        collectedItemMatchesScenarioIdentity({
+            item,
+            scenarioName: normalizedScenarioName,
+            scenarioLine,
+            isOutline: isOutlineKind,
+            staticBindings
+        })
     );
-    if (matchedCollected.length === 0) {
-        matchedCollected = collectedForFeature.filter(
-            item => item.scenarioLine === scenarioLine
-        );
-    }
+    const hasContradictorySameLineItems = matchedCollected.length === 0 && sameLineItems.length > 0;
 
     const baseLabel = kind === 'outline' ? 'Scenario Outline' : kind === 'example' ? 'Example' : 'Scenario';
     const dynamicBindingPossible = bindingGraph.hasDynamicBindings;
+
+    if (hasContradictorySameLineItems) {
+        const collectedNames = Array.from(
+            new Set(
+                sameLineItems
+                    .map(i => normalizeScenarioNameForIdentity(i.scenarioName))
+                    .filter(Boolean)
+            )
+        );
+        const mismatchDetail =
+            collectedNames.length > 0
+                ? `Collected pytest-bdd metadata at line ${scenarioLine} belongs to "${collectedNames.join('", "')}", not "${normalizedScenarioName || 'Unnamed Scenario'}".`
+                : `Collected pytest-bdd metadata at line ${scenarioLine} does not match "${normalizedScenarioName || 'Unnamed Scenario'}".`;
+        const bindingLocations = resolvePytestBddBindingLocations(staticBindings, []);
+        const metadata: TestItemFrameworkMetadata = Object.freeze({
+            frameworkId: 'pytest-bdd',
+            projectRootCanonicalUri,
+            state: 'static_uncollected',
+            runnable: false,
+            nonRunnableReason: `${mismatchDetail} Refresh or recollect pytest-bdd in a trusted workspace before running or debugging.`,
+            bindingModuleRelativePaths: Object.freeze(bindingModuleRelativePaths),
+            bindingModuleCanonicalUris: Object.freeze(bindingModuleCanonicalUris),
+            bindingSymbolNames: Object.freeze(bindingSymbolNames),
+            ...(bindingLocations.length > 0 ? { bindingLocations } : {}),
+            collectedNodeIds: Object.freeze([]),
+            customParameterIds: Object.freeze([]),
+            ...(collectionReport?.collectionId ? { collectionId: collectionReport.collectionId } : {}),
+            stale: true,
+            dynamicBindingPossible,
+            hasUnresolvedDynamicMetadata: false
+        });
+        return Object.freeze({
+            metadata,
+            description: `${baseLabel} · pytest-bdd (stale · recollection required)`
+        });
+    }
 
     let bindingCount: number | undefined;
     let fixtureMultiplicationFactor: number | undefined;
