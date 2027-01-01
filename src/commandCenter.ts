@@ -34,13 +34,13 @@ export async function showCommandCenter() {
             commandId: GherkinPowerToolsCommands.runScenario.id
         },
         {
-            label: '$(gear) Edit Feature...',
-            description: 'Run feature with custom arguments',
+            label: '$(gear) Edit Feature Test Arguments…',
+            description: 'Edit runner arguments without starting a test run',
             commandId: GherkinPowerToolsCommands.runFeatureWithArgs.id
         },
         {
-            label: '$(gear) Edit Scenario...',
-            description: 'Run scenario with custom arguments',
+            label: '$(gear) Edit Scenario Test Arguments…',
+            description: 'Edit runner arguments without starting a test run',
             commandId: GherkinPowerToolsCommands.runScenarioWithArgs.id
         },
         {

@@ -789,12 +789,21 @@ export async function runBehave(uri: vscode.Uri, line: number | undefined, confi
 export async function promptExecutionArgs(
     uri: vscode.Uri,
     configService: ConfigurationService,
-    framework: 'behave' | 'pytest-bdd' = 'behave'
+    framework: 'behave' | 'pytest-bdd' = 'behave',
+    workspaceFolderOverride?: vscode.WorkspaceFolder
 ): Promise<void> {
     if (!requireWorkspaceTrust('execution')) {
         return;
     }
-    const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
+    const workspaceFolder =
+        workspaceFolderOverride ??
+        vscode.workspace.getWorkspaceFolder(uri) ??
+        vscode.workspace.workspaceFolders?.find(folder => {
+            const folderStr = folder.uri.toString();
+            const prefix = folderStr.endsWith('/') ? folderStr : `${folderStr}/`;
+            const targetStr = uri.toString();
+            return targetStr === folderStr || targetStr.startsWith(prefix);
+        });
     const existingSessionArgs = getSessionExecutionArgs(uri, framework, workspaceFolder);
     const config = configService.getConfiguration(uri);
 
@@ -810,11 +819,15 @@ export async function promptExecutionArgs(
     const exampleHint = framework === 'pytest-bdd' ? '-m smoke -v' : '--tags=@wip --no-capture';
     const settingsSection = framework === 'pytest-bdd' ? 'gherkinPowerTools.pytest' : 'gherkinPowerTools.behave';
 
+    const title = workspaceFolder
+        ? `Edit ${displayFramework} Test Arguments (${workspaceFolder.name})`
+        : `Edit ${displayFramework} Test Arguments`;
     const scopeLabel = workspaceFolder ? ` for "${workspaceFolder.name}"` : '';
     const newArgsStr = await vscode.window.showInputBox({
-        prompt: `Edit ${displayFramework} additional arguments${scopeLabel} (e.g., ${exampleHint})`,
+        title,
+        prompt: `Edit ${displayFramework} additional arguments${scopeLabel} (e.g., ${exampleHint}). Does not start a test run.`,
         value: defaultArgsStr,
-        placeHolder: "Enter additional arguments..."
+        placeHolder: 'Enter additional arguments...'
     });
 
     if (newArgsStr !== undefined) {
@@ -822,7 +835,7 @@ export async function promptExecutionArgs(
             ? ['Save to Workspace', 'Just for this session', 'Reset to Workspace Settings']
             : ['Save to Workspace', 'Just for this session'];
         const action = await vscode.window.showInformationMessage(
-            `Execution arguments updated${scopeLabel}. Do you want to save them permanently to your Workspace Settings?`,
+            `Update ${displayFramework} execution arguments${scopeLabel}? Changes apply to future runs without launching tests now.`,
             ...actions
         );
 
@@ -839,19 +852,24 @@ export async function promptExecutionArgs(
             const target = workspaceFolder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace;
             await vscode.workspace.getConfiguration(settingsSection, uri).update('additionalArguments', argsArray, target);
             clearSessionExecutionArgs(uri, framework, workspaceFolder);
-            vscode.window.showInformationMessage('Execution arguments saved.');
+            vscode.window.showInformationMessage(`${displayFramework} execution arguments saved${scopeLabel}.`);
         } else if (action === 'Just for this session') {
             setSessionExecutionArgs(uri, newArgsStr, framework, workspaceFolder);
-            vscode.window.showInformationMessage('Execution arguments updated for this session.');
+            vscode.window.showInformationMessage(`${displayFramework} execution arguments updated for this session${scopeLabel}.`);
         } else if (action === 'Reset to Workspace Settings') {
             clearSessionExecutionArgs(uri, framework, workspaceFolder);
-            vscode.window.showInformationMessage('Session execution arguments reset to Workspace Settings.');
+            vscode.window.showInformationMessage(`${displayFramework} session execution arguments reset to Workspace Settings${scopeLabel}.`);
         }
     }
 }
 
-export async function runBehaveWithPrompt(uri: vscode.Uri, _line: number | undefined, configService: ConfigurationService) {
-    return promptExecutionArgs(uri, configService, 'behave');
+export async function runBehaveWithPrompt(
+    uri: vscode.Uri,
+    _line: number | undefined,
+    configService: ConfigurationService,
+    workspaceFolder?: vscode.WorkspaceFolder
+) {
+    return promptExecutionArgs(uri, configService, 'behave', workspaceFolder);
 }
 
 export function parseArgsStringToVector(argsString: string): string[] {

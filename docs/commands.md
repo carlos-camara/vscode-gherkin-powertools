@@ -186,13 +186,13 @@ Gherkin PowerTools contributes several commands to improve your workflow. All co
 
 ---
 
-## Edit Behave args & Run
+## Edit Test Arguments…
 - **Identifier**: `gherkinPowerTools.testExplorerEditAndRun`
 - **Where it appears**: Testing Sidebar Title Menu (hidden from Command Palette).
 - **Required context**: Active Testing view.
-- **Input**: Opens an interactive dialog to enter additional runner arguments for the active workspace folder (for example `--tags=@wip` for Behave or `-k checkout -m smoke` for `pytest-bdd`).
-- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` via **Save to Workspace**), apply them in memory for the current folder and framework (**Just for this session**), or clear an override (**Reset to Workspace Settings**).
-  Secrets are never persisted to settings, and this command does not automatically trigger a test run.
+- **Input**: Resolves the active editor's workspace folder (or prompts with a workspace folder picker in multi-root workspaces when no unambiguous editor is active) and opens an interactive dialog showing the resolved framework (`Behave` or `pytest-bdd`) and folder name to enter additional runner arguments (for example `--tags=@wip` for Behave or `-k checkout -m smoke` for `pytest-bdd`).
+- **Result**: Prompts to save non-sensitive arguments to the active framework's workspace setting (`gherkinPowerTools.behave.additionalArguments` or `gherkinPowerTools.pytest.additionalArguments` via **Save to Workspace**), apply them in memory for the selected folder and framework (**Just for this session**), or clear an override (**Reset to Workspace Settings**).
+  Secrets are never persisted to settings, and this command only edits arguments without launching a test run.
 - **Related setting**: `gherkinPowerTools.behave.additionalArguments`, `gherkinPowerTools.pytest.additionalArguments`
 - **Default shortcut**: None.
 
@@ -238,10 +238,10 @@ These commands are invoked from the Test Explorer tree, editor gutter play/debug
 - **Identifier**: `gherkinPowerTools.debugScenario`
 - **Result**: Launches the Python debugger for a single Scenario or Scenario Outline.
 
-### Edit Feature / Edit Scenario
+### Edit Feature Test Arguments… / Edit Scenario Test Arguments…
 - **Identifiers**: `gherkinPowerTools.runFeatureWithArgs` / `gherkinPowerTools.runScenarioWithArgs`
-- **Titles**: `Edit Feature...` / `Edit Scenario...`
-- **Result**: Interactively prompts for custom CLI arguments before running or debugging the target test.
+- **Titles**: `Edit Feature Test Arguments…` / `Edit Scenario Test Arguments…`
+- **Result**: Opens the edit-only runner arguments dialog for the resolved workspace folder and framework (`Behave` or `pytest-bdd`), prompting for a folder first in multi-root workspaces when no unambiguous editor is active. Updates session memory or Workspace Settings for future runs without launching a test process.
 
 ---
 
