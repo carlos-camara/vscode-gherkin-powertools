@@ -1345,6 +1345,35 @@ export class GherkinTestController {
             const featureCanonical = canonicalizeResourceUri(targetKey);
             let pytestCollectionReport: PytestBddCollectionReport | undefined;
 
+            const parsedScenarios: Array<{ readonly line: number; readonly name: string; readonly isOutline: boolean }> = [];
+            if (docAST?.feature?.children) {
+                const featLang = typeof docAST.feature.language === 'string' ? docAST.feature.language : undefined;
+                const pushParsedScenario = (sc: any) => {
+                    if (typeof sc?.location?.line !== 'number') {
+                        return;
+                    }
+                    const scIsOutline =
+                        dialectService.isScenarioOutlineKeyword(sc.keyword, featLang) ||
+                        (Array.isArray(sc.examples) && sc.examples.length > 0);
+                    parsedScenarios.push({
+                        line: sc.location.line,
+                        name: String(sc.name || '').trim(),
+                        isOutline: scIsOutline
+                    });
+                };
+                for (const child of docAST.feature.children) {
+                    if (child.scenario) {
+                        pushParsedScenario(child.scenario);
+                    } else if (child.rule && Array.isArray(child.rule.children)) {
+                        for (const ruleChild of child.rule.children) {
+                            if (ruleChild.scenario) {
+                                pushParsedScenario(ruleChild.scenario);
+                            }
+                        }
+                    }
+                }
+            }
+
             if (routing.decision === 'ambiguous') {
                 const ambMeta = createAmbiguousItemMetadata(
                     routing.candidateFrameworkIds,
@@ -1364,7 +1393,8 @@ export class GherkinTestController {
                     projectRootCanonicalUri: rootCanon,
                     bindingGraph: routing.snapshot.bindingGraph,
                     collectionReport: pytestCollectionReport,
-                    isCollectionStale: isRootStale
+                    isCollectionStale: isRootStale,
+                    parsedScenarios
                 });
                 fileItem.description = featureSummary.fileDescription;
                 if (featureSummary.errorMessage) {
@@ -1394,7 +1424,8 @@ export class GherkinTestController {
                     projectRootCanonicalUri: rootCanon,
                     bindingGraph: routing.snapshot.bindingGraph,
                     collectionReport: pytestCollectionReport,
-                    isCollectionStale: isRootStale
+                    isCollectionStale: isRootStale,
+                    parsedScenarios
                 });
                 featureItem.description = featureSummary.featureDescription;
                 this.testItemFrameworkMetaById.set(featureItem.id, featureSummary.metadata);

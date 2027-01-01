@@ -927,4 +927,322 @@ suite('Framework-Aware Native Test Explorer Integration', () => {
         assert.strictEqual(scenarioCls.metadata.bindingLocations?.[0]?.lineUnavailable, true);
         assert.strictEqual(scenarioCls.metadata.bindingLocations?.[0]?.moduleRelativePath, 'tests/nested/test_auth.py');
     });
+
+    test('rejects stale same-line scenario matches on rename/replacement across Run and Debug while preserving duplicate Rule names, Outline templates, and undo/recollection convergence', async () => {
+        const root = makeTempProject('gherkin-te-same-line-');
+        const featPath = writeFile(
+            root,
+            'features/a.feature',
+            'Feature: Checkout\n  Scenario: Old\n    Given a cart\n'
+        );
+        const pyPath = writeFile(
+            root,
+            'tests/test_file.py',
+            'from pytest_bdd import scenarios\nscenarios("a.feature")\n'
+        );
+        writeFile(root, 'pyproject.toml', '[tool.pytest.ini_options]\ntestpaths = ["tests"]\nbdd_features_base_dir = "features"\n');
+
+        const rootUri = vscode.Uri.file(root);
+        const featUri = vscode.Uri.file(featPath);
+        const rootCanon = rootUri.toString();
+        const featCanon = featUri.toString();
+        const emptyGraph = buildPytestBddBindingGraph({
+            projectRootUri: rootCanon,
+            features: [],
+            modules: []
+        });
+
+        const makeReport = (
+            collectionId: string,
+            bddItems: Array<{
+                nodeid: string;
+                functionName: string;
+                scenarioName: string;
+                scenarioLine: number;
+                isOutline?: boolean;
+                exampleParams?: Record<string, string>;
+            }>
+        ) => {
+            const norm = normalizePytestBddCollectionPayload(
+                {
+                    schemaVersion: 1,
+                    exitStatus: 0,
+                    rootPath: root,
+                    ordinaryPytestItemCount: 0,
+                    deselectedBddCount: 0,
+                    deselectedOrdinaryCount: 0,
+                    bddItems: bddItems.map(item => ({
+                        nodeid: item.nodeid,
+                        modulePath: pyPath,
+                        functionName: item.functionName,
+                        featurePath: featPath,
+                        scenarioName: item.scenarioName,
+                        scenarioLine: item.scenarioLine,
+                        isOutline: Boolean(item.isOutline),
+                        ...(item.exampleParams ? { exampleParams: item.exampleParams } : {}),
+                        nonExampleParamNames: []
+                    }))
+                },
+                { projectRootPath: root, projectRootCanonicalUri: rootCanon, collectionId }
+            );
+            assert.strictEqual(norm.ok, true);
+            return (norm as { ok: true; report: ReturnType<typeof normalizePytestBddCollectionPayload> extends infer _ ? any : never }).report;
+        };
+
+        // 1. Direct classifier check: Scenario "New" on line 2 with report containing only "Old" on line 2 (even with isCollectionStale=false)
+        const oldOnlyReport = makeReport('col-old', [
+            {
+                nodeid: 'tests/test_file.py::test_old',
+                functionName: 'test_old',
+                scenarioName: 'Old',
+                scenarioLine: 2
+            }
+        ]);
+        const mismatchedCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'New',
+            scenarioLine: 2,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: oldOnlyReport,
+            isCollectionStale: false
+        });
+        assert.strictEqual(mismatchedCls.metadata.runnable, false, 'Replaced scenario on same line must NOT be runnable');
+        assert.deepStrictEqual(mismatchedCls.metadata.collectedNodeIds, [], 'Replaced scenario must NOT inherit test_old nodeid');
+        assert.strictEqual(mismatchedCls.metadata.stale, true, 'Contradictory same-line metadata must mark item stale for recollection');
+        assert.notStrictEqual(mismatchedCls.metadata.state, 'collected');
+
+        // 2. Duplicate scenario names in different Rules + valid Outline template parametrization continue to match
+        const rulesAndOutlineReport = makeReport('col-rules-outline', [
+            {
+                nodeid: 'tests/test_file.py::test_rule_a_same',
+                functionName: 'test_rule_a_same',
+                scenarioName: 'Shared Name',
+                scenarioLine: 4
+            },
+            {
+                nodeid: 'tests/test_file.py::test_rule_b_same',
+                functionName: 'test_rule_b_same',
+                scenarioName: 'Shared Name',
+                scenarioLine: 9
+            },
+            {
+                nodeid: 'tests/test_file.py::test_pay[10]',
+                functionName: 'test_pay',
+                scenarioName: 'Pay 10',
+                scenarioLine: 14,
+                isOutline: true,
+                exampleParams: { amount: '10' }
+            },
+            {
+                nodeid: 'tests/test_file.py::test_pay[25]',
+                functionName: 'test_pay',
+                scenarioName: 'Pay 25',
+                scenarioLine: 14,
+                isOutline: true,
+                exampleParams: { amount: '25' }
+            }
+        ]);
+        const ruleACls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'Shared Name',
+            scenarioLine: 4,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: rulesAndOutlineReport
+        });
+        const ruleBCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'scenario',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'Shared Name',
+            scenarioLine: 9,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: rulesAndOutlineReport
+        });
+        assert.deepStrictEqual(ruleACls.metadata.collectedNodeIds, ['tests/test_file.py::test_rule_a_same']);
+        assert.deepStrictEqual(ruleBCls.metadata.collectedNodeIds, ['tests/test_file.py::test_rule_b_same']);
+
+        const outlineCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'outline',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'Pay <amount>',
+            scenarioLine: 14,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: rulesAndOutlineReport
+        });
+        assert.strictEqual(outlineCls.metadata.runnable, true, 'Legitimate Outline template name variation must stay runnable');
+        assert.deepStrictEqual(outlineCls.metadata.collectedNodeIds, [
+            'tests/test_file.py::test_pay[10]',
+            'tests/test_file.py::test_pay[25]'
+        ]);
+
+        const outlineRowCls = classifyPytestBddScenarioOrExampleForTree({
+            kind: 'example',
+            featureCanonicalUri: featCanon,
+            projectRootCanonicalUri: rootCanon,
+            scenarioName: 'Pay <amount>',
+            scenarioLine: 14,
+            scenarioOrdinal: 0,
+            bindingGraph: emptyGraph,
+            collectionReport: rulesAndOutlineReport,
+            exampleRow: {
+                columns: ['amount'],
+                values: ['25'],
+                rowIndexInOutline: 1,
+                totalOutlineRows: 2
+            }
+        });
+        assert.strictEqual(outlineRowCls.metadata.runnable, true);
+        assert.deepStrictEqual(outlineRowCls.metadata.collectedNodeIds, ['tests/test_file.py::test_pay[25]']);
+
+        // 3. End-to-end GherkinTestController lifecycle: before edit -> replace in place -> Run & Debug refuse test_old ->
+        //    insert above + undo -> fresh recollection converges and executes ONLY new nodeid
+        const launchedRuns: Array<{ mode: 'run' | 'debug'; nodeIds: readonly string[] }> = [];
+        const behaveAdapter = createTrackingAdapter('behave', 'behave', 'Python Behave', []);
+        const pytestAdapter: ExecutionAdapter = {
+            id: 'pytest-bdd',
+            frameworkKey: 'pytest-bdd',
+            displayName: 'pytest-bdd',
+            capabilities: PYTEST_BDD_EXECUTION_CAPABILITIES,
+            async runTarget(ctx) {
+                launchedRuns.push({ mode: 'run', nodeIds: [...(ctx.targetNodeIds ?? [])] });
+                return { exitCode: 0, executionEventsEmitted: 1 };
+            },
+            async debugTarget(ctx) {
+                launchedRuns.push({ mode: 'debug', nodeIds: [...(ctx.targetNodeIds ?? [])] });
+                return { exitCode: 0, executionEventsEmitted: 1 };
+            }
+        };
+        const registry = new ExecutionAdapterRegistry(behaveAdapter);
+        registry.register(pytestAdapter);
+
+        const configService = createConfigService();
+        const editorService = new PytestBddEditorIntelligenceService(configService);
+        disposables.push(editorService);
+
+        const origGetWsFolder = vscode.workspace.getWorkspaceFolder;
+        const origShowWarn = vscode.window.showWarningMessage;
+        const warnings: string[] = [];
+        (vscode.workspace as any).getWorkspaceFolder = () => ({
+            uri: rootUri,
+            name: 'same-line-root',
+            index: 0
+        });
+        (vscode.window as any).showWarningMessage = (msg: string) => {
+            warnings.push(msg);
+            return Promise.resolve(undefined);
+        };
+
+        let nextCollectorReport = oldOnlyReport;
+        let collectorCalls = 0;
+        const controller = new GherkinTestController(
+            createMockContext(),
+            configService,
+            `same-line-e2e-${Date.now()}`,
+            undefined,
+            registry,
+            editorService,
+            async () => {
+                collectorCalls++;
+                return {
+                    ok: true,
+                    framework: 'pytest-bdd',
+                    status: 'ok',
+                    reasonCode: 'ok',
+                    spawnedProcess: true,
+                    message: 'Collected',
+                    report: nextCollectorReport
+                };
+            }
+        );
+        disposables.push(controller);
+
+        const findScenarioAtLine = (line: number): vscode.TestItem => {
+            const found = collectAllItems(controller).find(i => i.id.endsWith(`#scenario:${line}`));
+            assert.ok(found, `Expected scenario TestItem at line ${line}`);
+            return found!;
+        };
+
+        try {
+            // Initial healthy state: Scenario "Old" at line 2 -> collected & runnable with test_old
+            await controller.indexFeatureFile(featUri);
+            await controller.applyPytestBddCollectionReport(rootUri, oldOnlyReport);
+            const initialOldMeta = controller.getTestItemFrameworkMetadata(findScenarioAtLine(2));
+            assert.strictEqual(initialOldMeta?.frameworkId, 'pytest-bdd', 'Expected pytest-bdd routing for temp fixture');
+            assert.strictEqual(initialOldMeta?.runnable, true);
+            assert.deepStrictEqual(initialOldMeta?.collectedNodeIds, ['tests/test_file.py::test_old']);
+
+            // Replace Scenario "Old" -> "New" at the SAME line 2 without marking root stale first
+            writeFile(root, 'features/a.feature', 'Feature: Checkout\n  Scenario: New\n    Given a cart\n');
+            await controller.indexFeatureFile(featUri);
+            const replacedMeta = controller.getTestItemFrameworkMetadata(findScenarioAtLine(2));
+            assert.strictEqual(replacedMeta?.runnable, false, 'Replaced scenario at line 2 must not be runnable before recollection');
+            assert.deepStrictEqual(replacedMeta?.collectedNodeIds, [], 'Replaced scenario must not carry test_old');
+            assert.strictEqual(replacedMeta?.stale, true);
+            const featureItemAfterReplace = collectAllItems(controller).find(i => i.id.endsWith('#feature'));
+            assert.ok(featureItemAfterReplace, 'Expected parent feature item');
+            const featureMetaAfterReplace = controller.getTestItemFrameworkMetadata(featureItemAfterReplace!);
+            assert.strictEqual(featureMetaAfterReplace?.runnable, false, 'Feature with contradictory collected scenario must not be runnable before recollection');
+            assert.deepStrictEqual(featureMetaAfterReplace?.collectedNodeIds, [], 'Feature must not expose stale test_old nodeid');
+
+            // Both Run and Debug trigger recollection; if collector still only knows "Old", NEITHER executes test_old!
+            launchedRuns.length = 0;
+            const runWhileUnbound = await controller.rerunTarget(featUri, 2);
+            assert.strictEqual(runWhileUnbound.executed, false, 'Run must refuse when recollected report only has Old');
+            const debugWhileUnbound = await controller.debugTarget(featUri, 2);
+            assert.strictEqual(debugWhileUnbound.executed, false, 'Debug must refuse when recollected report only has Old');
+            assert.strictEqual(launchedRuns.length, 0, 'test_old must NEVER be launched by Run or Debug');
+            assert.ok(collectorCalls >= 2, 'Both Run and Debug must trigger fresh recollection for contradictory item');
+            assert.ok(warnings.length >= 2, 'Refused Run and Debug must surface clear warning');
+
+            // Insert a new scenario above (shifting New to line 5), then undo back to line 2
+            writeFile(
+                root,
+                'features/a.feature',
+                'Feature: Checkout\n  Scenario: Inserted\n    Given setup\n\n  Scenario: New\n    Given a cart\n'
+            );
+            await controller.indexFeatureFile(featUri);
+            assert.strictEqual(controller.getTestItemFrameworkMetadata(findScenarioAtLine(2))?.runnable, false);
+            assert.deepStrictEqual(controller.getTestItemFrameworkMetadata(findScenarioAtLine(2))?.collectedNodeIds, []);
+            assert.strictEqual(controller.getTestItemFrameworkMetadata(findScenarioAtLine(5))?.runnable, false);
+
+            // Undo insertion (back to Scenario: New at line 2) and simulate updated pytest collection with test_new
+            writeFile(root, 'features/a.feature', 'Feature: Checkout\n  Scenario: New\n    Given a cart\n');
+            await controller.indexFeatureFile(featUri);
+            nextCollectorReport = makeReport('col-new', [
+                {
+                    nodeid: 'tests/test_file.py::test_new',
+                    functionName: 'test_new',
+                    scenarioName: 'New',
+                    scenarioLine: 2
+                }
+            ]);
+
+            // Run & Debug now converge cleanly and execute ONLY test_new
+            launchedRuns.length = 0;
+            const runAfterRecollect = await controller.rerunTarget(featUri, 2);
+            assert.strictEqual(runAfterRecollect.executed, true, 'Run should succeed after valid recollection binds New');
+            const debugAfterRecollect = await controller.debugTarget(featUri, 2);
+            assert.strictEqual(debugAfterRecollect.executed, true, 'Debug should succeed after valid recollection binds New');
+
+            const convergedMeta = controller.getTestItemFrameworkMetadata(findScenarioAtLine(2));
+            assert.strictEqual(convergedMeta?.runnable, true);
+            assert.deepStrictEqual(convergedMeta?.collectedNodeIds, ['tests/test_file.py::test_new']);
+            assert.deepStrictEqual(launchedRuns, [
+                { mode: 'run', nodeIds: ['tests/test_file.py::test_new'] },
+                { mode: 'debug', nodeIds: ['tests/test_file.py::test_new'] }
+            ]);
+        } finally {
+            (vscode.workspace as any).getWorkspaceFolder = origGetWsFolder;
+            (vscode.window as any).showWarningMessage = origShowWarn;
+        }
+    });
 });
