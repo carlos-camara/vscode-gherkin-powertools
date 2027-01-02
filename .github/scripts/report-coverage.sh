@@ -10,22 +10,59 @@ if [ ! -f "$COVERAGE_FILE" ]; then
     exit 1
 fi
 
-# Extract coverage metrics using jq
-LINES_PCT=$(jq -r '.total.lines.pct' "$COVERAGE_FILE")
-STMTS_PCT=$(jq -r '.total.statements.pct' "$COVERAGE_FILE")
-FUNCS_PCT=$(jq -r '.total.functions.pct' "$COVERAGE_FILE")
-BRNCH_PCT=$(jq -r '.total.branches.pct' "$COVERAGE_FILE")
+# Extract coverage metrics, denominators, and source counts using jq
+LINES_TOTAL=$(jq -r '.total.lines.total // 0' "$COVERAGE_FILE")
+LINES_COVERED=$(jq -r '.total.lines.covered // 0' "$COVERAGE_FILE")
+LINES_PCT=$(jq -r 'if .total.lines.pct == null then "N/A" else (.total.lines.pct | tostring) end' "$COVERAGE_FILE")
+
+STMTS_TOTAL=$(jq -r '.total.statements.total // 0' "$COVERAGE_FILE")
+STMTS_COVERED=$(jq -r '.total.statements.covered // 0' "$COVERAGE_FILE")
+STMTS_PCT=$(jq -r 'if .total.statements.pct == null then "N/A" else (.total.statements.pct | tostring) end' "$COVERAGE_FILE")
+
+FUNCS_TOTAL=$(jq -r '.total.functions.total // 0' "$COVERAGE_FILE")
+FUNCS_COVERED=$(jq -r '.total.functions.covered // 0' "$COVERAGE_FILE")
+FUNCS_PCT=$(jq -r 'if .total.functions.pct == null then "N/A" else (.total.functions.pct | tostring) end' "$COVERAGE_FILE")
+
+BRNCH_TOTAL=$(jq -r '.total.branches.total // 0' "$COVERAGE_FILE")
+BRNCH_COVERED=$(jq -r '.total.branches.covered // 0' "$COVERAGE_FILE")
+BRNCH_PCT=$(jq -r 'if .total.branches.pct == null then "N/A" else (.total.branches.pct | tostring) end' "$COVERAGE_FILE")
+
+RETAINED_SOURCES=$(jq -r '.total.metadata.retainedSourceCount // ([keys[] | select(. != "total")] | length)' "$COVERAGE_FILE")
+DISCARDED_SOURCES=$(jq -r '.total.metadata.discardedSourceCount // 0' "$COVERAGE_FILE")
+
+# Reject empty or unmeasured reports before publishing any PR comment
+if [ "$RETAINED_SOURCES" -le 0 ] || [ "$LINES_TOTAL" -le 0 ] || [ "$LINES_PCT" = "N/A" ]; then
+    echo "❌ Invalid coverage report: retainedSources=$RETAINED_SOURCES, measurableLines=$LINES_TOTAL. Refusing to publish fabricated percentages."
+    exit 1
+fi
+
+format_metric_display() {
+    local pct="$1"
+    local total="$2"
+    if [ "$total" -le 0 ] || [ "$pct" = "N/A" ]; then
+        echo "N/A (no measurable items)"
+    else
+        echo "${pct}%"
+    fi
+}
+
+LINES_DISPLAY=$(format_metric_display "$LINES_PCT" "$LINES_TOTAL")
+STMTS_DISPLAY=$(format_metric_display "$STMTS_PCT" "$STMTS_TOTAL")
+FUNCS_DISPLAY=$(format_metric_display "$FUNCS_PCT" "$FUNCS_TOTAL")
+BRNCH_DISPLAY=$(format_metric_display "$BRNCH_PCT" "$BRNCH_TOTAL")
 
 # Generate the markdown table for the comment
 MARKDOWN_BODY=$(cat <<EOF
 ## 📊 Code Coverage Report
 
-| Metric | Percentage |
-|---|---|
-| **Lines** | ${LINES_PCT}% |
-| **Statements** | ${STMTS_PCT}% |
-| **Functions** | ${FUNCS_PCT}% |
-| **Branches** | ${BRNCH_PCT}% |
+**Production sources:** ${RETAINED_SOURCES} retained (${DISCARDED_SOURCES} discarded)
+
+| Metric | Coverage | Covered / Total |
+|---|---|---|
+| **Lines** | ${LINES_DISPLAY} | ${LINES_COVERED} / ${LINES_TOTAL} |
+| **Statements** | ${STMTS_DISPLAY} | ${STMTS_COVERED} / ${STMTS_TOTAL} |
+| **Functions** | ${FUNCS_DISPLAY} | ${FUNCS_COVERED} / ${FUNCS_TOTAL} |
+| **Branches** | ${BRNCH_DISPLAY} | ${BRNCH_COVERED} / ${BRNCH_TOTAL} |
 EOF
 )
 
@@ -50,11 +87,16 @@ fi
 
 # Fail the build if line or branch coverage drops below minimum thresholds
 if (( $(echo "$LINES_PCT < $MIN_COVERAGE" | bc -l) )); then
-    echo "❌ Line coverage ($LINES_PCT%) is below the minimum threshold ($MIN_COVERAGE%)."
+    echo "❌ Line coverage ($LINES_PCT%, $LINES_COVERED/$LINES_TOTAL) is below the minimum threshold ($MIN_COVERAGE%)."
     exit 1
 fi
-if (( $(echo "$BRNCH_PCT < $MIN_BRANCH_COVERAGE" | bc -l) )); then
-    echo "❌ Branch coverage ($BRNCH_PCT%) is below the minimum threshold ($MIN_BRANCH_COVERAGE%)."
-    exit 1
+if [ "$BRNCH_TOTAL" -le 0 ] || [ "$BRNCH_PCT" = "N/A" ]; then
+    echo "ℹ️ Branch coverage unavailable (0/0 measurable branches reported by runtime; skipping MIN_BRANCH_COVERAGE=${MIN_BRANCH_COVERAGE}% threshold instead of fabricating 100%)."
+    echo "✅ Code coverage (Sources: $RETAINED_SOURCES, Lines: $LINES_PCT% [$LINES_COVERED/$LINES_TOTAL] >= $MIN_COVERAGE%, Branches: N/A [0/0]) meets minimum line threshold."
+else
+    if (( $(echo "$BRNCH_PCT < $MIN_BRANCH_COVERAGE" | bc -l) )); then
+        echo "❌ Branch coverage ($BRNCH_PCT%, $BRNCH_COVERED/$BRNCH_TOTAL) is below the minimum threshold ($MIN_BRANCH_COVERAGE%)."
+        exit 1
+    fi
+    echo "✅ Code coverage (Sources: $RETAINED_SOURCES, Lines: $LINES_PCT% [$LINES_COVERED/$LINES_TOTAL] >= $MIN_COVERAGE%, Branches: $BRNCH_PCT% [$BRNCH_COVERED/$BRNCH_TOTAL] >= $MIN_BRANCH_COVERAGE%) meets minimum thresholds."
 fi
-echo "✅ Code coverage (Lines: $LINES_PCT% >= $MIN_COVERAGE%, Branches: $BRNCH_PCT% >= $MIN_BRANCH_COVERAGE%) meets minimum thresholds."

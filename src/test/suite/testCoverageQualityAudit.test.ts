@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -229,6 +230,426 @@ suite('Test Coverage & Test Quality Audit', () => {
 
             assert.strictEqual(activeDispose.calledOnce, true, 'dispose() must release active editor listener');
             assert.strictEqual(selectionDispose.calledOnce, true, 'dispose() must release selection listener');
+        });
+    });
+
+    suite('Coverage Post-Processor Validation (scripts/filter-lcov.js)', () => {
+        const filterScriptPath = path.join(repoRoot, 'scripts', 'filter-lcov.js');
+
+        function runFilterInTempDir(setupFn: (tmpDir: string) => void): {
+            tmpDir: string;
+            result: cp.SpawnSyncReturns<string>;
+            cleanup: () => void;
+        } {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-filter-lcov-'));
+            fs.mkdirSync(path.join(tmpDir, 'coverage'), { recursive: true });
+            setupFn(tmpDir);
+            const result = cp.spawnSync(process.execPath, [filterScriptPath], {
+                cwd: tmpDir,
+                encoding: 'utf8'
+            });
+            return {
+                tmpDir,
+                result,
+                cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true })
+            };
+        }
+
+        function buildLcovRecord(
+            filePath: string,
+            linesTotal: number,
+            linesCovered: number,
+            branchesTotal: number = 0,
+            branchesCovered: number = 0,
+            functionsTotal: number = 1,
+            functionsCovered: number = 1
+        ): string {
+            const out = ['TN:', `SF:${filePath}`];
+            for (let i = 1; i <= functionsTotal; i++) {
+                out.push(`FN:${i},fn_${i}`);
+                out.push(`FNDA:${i <= functionsCovered ? 1 : 0},fn_${i}`);
+            }
+            out.push(`FNF:${functionsTotal}`);
+            out.push(`FNH:${functionsCovered}`);
+            for (let i = 1; i <= linesTotal; i++) {
+                out.push(`DA:${i},${i <= linesCovered ? 1 : 0}`);
+            }
+            out.push(`LF:${linesTotal}`);
+            out.push(`LH:${linesCovered}`);
+            out.push(`BRF:${branchesTotal}`);
+            out.push(`BRH:${branchesCovered}`);
+            out.push('end_of_record');
+            return out.join('\n') + '\n';
+        }
+
+        function buildSummaryEntry(
+            linesTotal: number,
+            linesCovered: number,
+            branchesTotal: number = 0,
+            branchesCovered: number = 0,
+            functionsTotal: number = 1,
+            functionsCovered: number = 1
+        ) {
+            const pct = (covered: number, total: number) =>
+                total > 0 ? Number(((covered / total) * 100).toFixed(2)) : 100;
+            return {
+                lines: { total: linesTotal, covered: linesCovered, skipped: 0, pct: pct(linesCovered, linesTotal) },
+                statements: { total: linesTotal, covered: linesCovered, skipped: 0, pct: pct(linesCovered, linesTotal) },
+                functions: { total: functionsTotal, covered: functionsCovered, skipped: 0, pct: pct(functionsCovered, functionsTotal) },
+                branches: { total: branchesTotal, covered: branchesCovered, skipped: 0, pct: pct(branchesCovered, branchesTotal) }
+            };
+        }
+
+        function parseRetainedLcovMetrics(lcovContent: string): {
+            sources: string[];
+            linesTotal: number;
+            linesCovered: number;
+        } {
+            const sources: string[] = [];
+            let linesTotal = 0;
+            let linesCovered = 0;
+            for (const rawLine of lcovContent.replace(/\r\n/g, '\n').split('\n')) {
+                if (rawLine.startsWith('SF:')) {
+                    const normalized = rawLine.slice(3).replace(/\\/g, '/');
+                    const match = normalized.match(/(?:^|\/)(src\/.+)$/);
+                    sources.push(match ? match[1] : normalized);
+                } else if (rawLine.startsWith('LF:')) {
+                    linesTotal += Number(rawLine.slice(3));
+                } else if (rawLine.startsWith('LH:')) {
+                    linesCovered += Number(rawLine.slice(3));
+                }
+            }
+            return { sources: sources.sort(), linesTotal, linesCovered };
+        }
+
+        test('Rejects empty coverage, test-only coverage, missing summary, inconsistent LCOV, zero measurable lines, and missing source maps without overwriting inputs', () => {
+            // 1. Exact reproduction: empty LCOV (`TN:`) and empty summary (`{"total":{}}`)
+            {
+                const origLcov = 'TN:\n';
+                const origSummary = JSON.stringify({ total: {} });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Empty coverage report must fail instead of fabricating 100%');
+                    assert.strictEqual(
+                        fs.readFileSync(path.join(run.tmpDir, 'coverage', 'lcov.info'), 'utf8'),
+                        origLcov,
+                        'Original lcov.info must not be overwritten on validation failure'
+                    );
+                    assert.strictEqual(
+                        fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'),
+                        origSummary,
+                        'Original coverage-summary.json must not be overwritten on validation failure'
+                    );
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 2. Test-only & script-only files (all sources discarded)
+            {
+                const origLcov =
+                    buildLcovRecord('C:\\repo\\src\\test\\suite\\parser.test.ts', 12, 12, 2, 2) +
+                    buildLcovRecord('/repo/scripts/helper.js', 5, 5, 0, 0);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    'C:\\repo\\src\\test\\suite\\parser.test.ts': buildSummaryEntry(12, 12, 2, 2),
+                    '/repo/scripts/helper.js': buildSummaryEntry(5, 5, 0, 0)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Test-only coverage must fail when no production sources remain');
+                    assert.ok(
+                        run.result.stderr.includes('discarded') || run.result.stderr.includes('production'),
+                        'Error output must report discarded-file diagnostics'
+                    );
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'), origSummary);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 3. Missing coverage-summary.json
+            {
+                const origLcov = buildLcovRecord('/repo/src/parser.ts', 10, 9, 2, 2);
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Missing coverage-summary.json must fail');
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'lcov.info'), 'utf8'), origLcov);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 4. Inconsistent LCOV: truncated record missing end_of_record
+            {
+                const origLcov = 'TN:\nSF:/repo/src/parser.ts\nDA:1,1\nLF:1\nLH:1\n';
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/parser.ts': buildSummaryEntry(1, 1, 0, 0)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Unterminated LCOV record must fail');
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'lcov.info'), 'utf8'), origLcov);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 5. Inconsistent LCOV vs JSON: mismatched source set and mismatched line denominators
+            {
+                const origLcov = buildLcovRecord('/repo/src/parser.ts', 10, 8, 2, 2);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/parser.ts': buildSummaryEntry(4, 4, 2, 2)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'LCOV/JSON denominator mismatch must fail');
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'), origSummary);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 6. Retained production file with zero measurable lines (`LF:0` / `lines.total: 0`)
+            {
+                const origLcov = buildLcovRecord('/repo/src/typesOnly.ts', 0, 0, 0, 0, 0, 0);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/typesOnly.ts': buildSummaryEntry(0, 0, 0, 0, 0, 0)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Zero measurable lines must fail validation');
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 7. Disabled or missing source maps in project directory
+            {
+                const origLcov = buildLcovRecord('/repo/src/parser.ts', 5, 5, 2, 2);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/parser.ts': buildSummaryEntry(5, 5, 2, 2)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                    fs.writeFileSync(
+                        path.join(dir, 'tsconfig.json'),
+                        JSON.stringify({ compilerOptions: { outDir: 'out', sourceMap: false } }),
+                        'utf8'
+                    );
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Disabled sourceMap in tsconfig.json must fail validation');
+                    assert.ok(run.result.stderr.toLowerCase().includes('source map'), 'Stderr must explain disabled source maps');
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 8. Compiled out/ JS file missing its sibling .js.map
+            {
+                const origLcov = buildLcovRecord('/repo/src/parser.ts', 5, 5, 2, 2);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/parser.ts': buildSummaryEntry(5, 5, 2, 2)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                    fs.writeFileSync(
+                        path.join(dir, 'tsconfig.json'),
+                        JSON.stringify({ compilerOptions: { outDir: 'out', sourceMap: true } }),
+                        'utf8'
+                    );
+                    fs.mkdirSync(path.join(dir, 'out'), { recursive: true });
+                    fs.writeFileSync(path.join(dir, 'out', 'parser.js'), 'exports.parse = () => {};\n', 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Missing .js.map for compiled production JS must fail validation');
+                    assert.ok(run.result.stderr.includes('without source maps'), 'Stderr must identify missing source maps');
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 9. Mismatched retained source file sets between LCOV and JSON summary
+            {
+                const origLcov = buildLcovRecord('/repo/src/alpha.ts', 5, 5, 0, 0);
+                const origSummary = JSON.stringify({
+                    total: {},
+                    '/repo/src/beta.ts': buildSummaryEntry(5, 5, 0, 0)
+                });
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Mismatched source sets between LCOV and JSON must fail');
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'lcov.info'), 'utf8'), origLcov);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 10. Invalid JSON in coverage-summary.json
+            {
+                const origLcov = buildLcovRecord('/repo/src/alpha.ts', 5, 5, 0, 0);
+                const origSummary = '{ broken json';
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), origLcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), origSummary, 'utf8');
+                });
+                try {
+                    assert.notStrictEqual(run.result.status, 0, 'Malformed coverage-summary.json must fail');
+                    assert.strictEqual(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'), origSummary);
+                } finally {
+                    run.cleanup();
+                }
+            }
+        });
+
+        test('Preserves Windows and Unix production paths, genuine 100% coverage, branchless no-data semantics, source map checks, and discarded diagnostics', () => {
+            // 1. Mixed Windows & Unix paths with discarded test/build/dependency/script files
+            {
+                const lcov =
+                    buildLcovRecord('C:\\repo\\src\\parser.ts', 10, 8, 4, 3, 2, 2) +
+                    buildLcovRecord('/repo/src/utils/helper.ts', 6, 6, 2, 2, 1, 1) +
+                    buildLcovRecord('C:\\repo\\src\\test\\suite\\parser.test.ts', 20, 20, 4, 4, 3, 3) +
+                    buildLcovRecord('/repo/node_modules/pkg/src/index.ts', 5, 5, 0, 0, 1, 1) +
+                    buildLcovRecord('C:\\repo\\out\\parser.js', 10, 8, 4, 3, 2, 2) +
+                    buildLcovRecord('/repo/scripts/filter-lcov.js', 8, 8, 2, 2, 1, 1);
+                const summaryInput = {
+                    total: {},
+                    'C:\\repo\\src\\parser.ts': buildSummaryEntry(10, 8, 4, 3, 2, 2),
+                    '/repo/src/utils/helper.ts': buildSummaryEntry(6, 6, 2, 2, 1, 1),
+                    'C:\\repo\\src\\test\\suite\\parser.test.ts': buildSummaryEntry(20, 20, 4, 4, 3, 3),
+                    '/repo/node_modules/pkg/src/index.ts': buildSummaryEntry(5, 5, 0, 0, 1, 1),
+                    'C:\\repo\\out\\parser.js': buildSummaryEntry(10, 8, 4, 3, 2, 2),
+                    '/repo/scripts/filter-lcov.js': buildSummaryEntry(8, 8, 2, 2, 1, 1)
+                };
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), lcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), JSON.stringify(summaryInput), 'utf8');
+                });
+                try {
+                    assert.strictEqual(run.result.status, 0, `Expected exit 0, stderr: ${run.result.stderr}`);
+                    const outLcov = fs.readFileSync(path.join(run.tmpDir, 'coverage', 'lcov.info'), 'utf8');
+                    const outSummary = JSON.parse(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'));
+
+                    const lcovMetrics = parseRetainedLcovMetrics(outLcov);
+                    const summaryKeys = Object.keys(outSummary)
+                        .filter(k => k !== 'total')
+                        .map(k => {
+                            const norm = k.replace(/\\/g, '/');
+                            const m = norm.match(/(?:^|\/)(src\/.+)$/);
+                            return m ? m[1] : norm;
+                        })
+                        .sort();
+                    assert.deepStrictEqual(lcovMetrics.sources, ['src/parser.ts', 'src/utils/helper.ts']);
+                    assert.deepStrictEqual(summaryKeys, lcovMetrics.sources);
+                    assert.strictEqual(outSummary.total.lines.total, lcovMetrics.linesTotal);
+                    assert.strictEqual(outSummary.total.lines.covered, lcovMetrics.linesCovered);
+                    assert.strictEqual(outSummary.total.lines.pct, 87.5);
+                    assert.strictEqual(outSummary.total.lines.status, 'measured');
+                    assert.strictEqual(outSummary.total.branches.total, 6);
+                    assert.strictEqual(outSummary.total.branches.covered, 5);
+                    assert.strictEqual(outSummary.total.branches.pct, 83.33);
+                    assert.strictEqual(outSummary.total.metadata.retainedSourceCount, 2);
+                    assert.strictEqual(outSummary.total.metadata.discardedSourceCount, 4);
+                    assert.deepStrictEqual(outSummary.total.metadata.denominators.lines, { covered: 14, total: 16 });
+                    assert.deepStrictEqual(outSummary.total.metadata.lcovDenominators.lines, { covered: 14, total: 16 });
+                    assert.strictEqual(outSummary.total.metadata.discardedByReason['test-file'], 1);
+                    assert.strictEqual(outSummary.total.metadata.discardedByReason['dependency'], 1);
+                    assert.strictEqual(outSummary.total.metadata.discardedByReason['build-output'], 1);
+                    assert.strictEqual(outSummary.total.metadata.discardedByReason['script-file'], 1);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 2. Genuine 100% coverage across all four metrics
+            {
+                const lcov = buildLcovRecord('/repo/src/full.ts', 12, 12, 4, 4, 3, 3);
+                const summaryInput = {
+                    total: {},
+                    '/repo/src/full.ts': buildSummaryEntry(12, 12, 4, 4, 3, 3)
+                };
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), lcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), JSON.stringify(summaryInput), 'utf8');
+                });
+                try {
+                    assert.strictEqual(run.result.status, 0, `Expected exit 0, stderr: ${run.result.stderr}`);
+                    const outSummary = JSON.parse(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'));
+                    assert.strictEqual(outSummary.total.lines.pct, 100);
+                    assert.strictEqual(outSummary.total.statements.pct, 100);
+                    assert.strictEqual(outSummary.total.functions.pct, 100);
+                    assert.strictEqual(outSummary.total.branches.pct, 100);
+                    assert.strictEqual(outSummary.total.branches.status, 'measured');
+                    assert.strictEqual(outSummary.total.metadata.retainedSourceCount, 1);
+                } finally {
+                    run.cleanup();
+                }
+            }
+
+            // 3. Valid straight-line production file with zero branches + verified source maps
+            {
+                const lcov = buildLcovRecord('C:\\repo\\src\\constants.ts', 8, 8, 0, 0, 2, 2);
+                const summaryInput = {
+                    total: {},
+                    'C:\\repo\\src\\constants.ts': buildSummaryEntry(8, 8, 0, 0, 2, 2)
+                };
+                const run = runFilterInTempDir(dir => {
+                    fs.writeFileSync(path.join(dir, 'coverage', 'lcov.info'), lcov, 'utf8');
+                    fs.writeFileSync(path.join(dir, 'coverage', 'coverage-summary.json'), JSON.stringify(summaryInput), 'utf8');
+                    fs.writeFileSync(
+                        path.join(dir, 'tsconfig.json'),
+                        JSON.stringify({ compilerOptions: { outDir: 'out', sourceMap: true } }),
+                        'utf8'
+                    );
+                    fs.mkdirSync(path.join(dir, 'out'), { recursive: true });
+                    fs.writeFileSync(path.join(dir, 'out', 'constants.js'), 'exports.A = 1;\n//# sourceMappingURL=constants.js.map\n', 'utf8');
+                    fs.writeFileSync(path.join(dir, 'out', 'constants.js.map'), '{"version":3,"sources":["../src/constants.ts"]}', 'utf8');
+                });
+                try {
+                    assert.strictEqual(run.result.status, 0, `Expected exit 0 for branchless file, stderr: ${run.result.stderr}`);
+                    const outSummary = JSON.parse(fs.readFileSync(path.join(run.tmpDir, 'coverage', 'coverage-summary.json'), 'utf8'));
+                    assert.strictEqual(outSummary.total.lines.pct, 100);
+                    assert.strictEqual(outSummary.total.lines.status, 'measured');
+                    assert.strictEqual(outSummary.total.branches.total, 0);
+                    assert.strictEqual(outSummary.total.branches.pct, null, 'Zero-branch denominator must report null (no_data) instead of invented 100%');
+                    assert.strictEqual(outSummary.total.branches.status, 'no_data');
+                    assert.strictEqual(outSummary.total.branches.reason, 'zero_denominator');
+                    assert.strictEqual(outSummary['C:\\repo\\src\\constants.ts'].branches.pct, null);
+                    assert.strictEqual(outSummary.total.metadata.sourceMaps.status, 'ok');
+                    assert.strictEqual(outSummary.total.metadata.sourceMaps.compiledJsCount, 1);
+                    assert.strictEqual(outSummary.total.metadata.sourceMaps.missingSourceMapCount, 0);
+                } finally {
+                    run.cleanup();
+                }
+            }
         });
     });
 });
