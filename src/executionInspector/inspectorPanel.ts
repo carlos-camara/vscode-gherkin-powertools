@@ -31,7 +31,11 @@ export {
     validateInspectorHostMessage,
     validateInspectorMessage
 } from './webview/messageValidation';
-export { buildInspectorSnapshot } from './webview/viewModels';
+export {
+    LAZY_SCENARIO_DETAIL_THRESHOLD,
+    buildInspectorSnapshot,
+    buildScenarioDetailView
+} from './webview/viewModels';
 export { getExecutionInspectorStyles } from './webview/styles';
 export {
     buildInspectorCsp,

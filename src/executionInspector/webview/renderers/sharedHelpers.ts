@@ -123,6 +123,11 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         }
     }
     const requestedStepImpls = new Set();
+    const requestedScenarioDetails = new Set();
+    const requestedRunOutputs = new Set();
+    let activeRevision = (snapshot && typeof snapshot.revision === 'number' && Number.isInteger(snapshot.revision) && snapshot.revision >= 1)
+        ? snapshot.revision
+        : 1;
     let liveClockInterval = null;
     let resizeDebounceTimer = null;
     let lastRenderedTab = null;
@@ -307,6 +312,15 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         return status === 'failed' || status === 'errored' || status === 'undefined' || status === 'ambiguous';
     }
 
+    function getScenarioFreshness(run, sc) {
+        if (!sc) { return null; }
+        if (sc.sourceFreshness) { return sc.sourceFreshness; }
+        if (run && run.sourceFreshnessByUri && sc.featureUri && Object.prototype.hasOwnProperty.call(run.sourceFreshnessByUri, sc.featureUri)) {
+            return run.sourceFreshnessByUri[sc.featureUri];
+        }
+        return null;
+    }
+
     function formatScenarioTitle(sc) {
         if (!sc || typeof sc !== 'object') { return 'Unnamed Scenario'; }
         const cleanName = typeof sc.scenarioName === 'string'
@@ -482,7 +496,8 @@ export function getSharedHelpersScript(serializedSnapshot: string): string {
         let best = null;
         let bestDur = -1;
         for (const sc of list) {
-            if (sc.steps && sc.steps.length > 0) {
+            const hasSteps = (sc.steps && sc.steps.length > 0) || (typeof sc.stepCount === 'number' && sc.stepCount > 0);
+            if (hasSteps) {
                 const dur = typeof sc.durationMs === 'number' ? sc.durationMs : -1;
                 if (!best || dur > bestDur) {
                     best = sc;

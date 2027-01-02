@@ -1021,14 +1021,21 @@ export function getOverviewViewScript(): string {
 
                     failBodyHtml = rootCauseRowHtml +
                         visibleFailures.map(sc => {
-                            const failedStep = sc.steps.find(st => isFail(st.status));
+                            const failedStep = sc.steps.find(st => isFail(st.status)) || sc.failedStepSummary || null;
                             const errLine = extractErrorHeadline(sc);
                             const isInfra = sc.status === 'errored';
                             const isReg = regressionSet.has(sc.id);
-                            const passedCount = sc.steps.filter(st => st.status === 'passed').length;
-                            const failedCount = sc.steps.filter(st => isFail(st.status)).length;
-                            const skippedCount = sc.steps.filter(st => st.status === 'skipped').length;
-                            const stepPillsHtml = sc.steps.length > 0
+                            const hasStepsMeta = sc.steps.length > 0 || Boolean(sc.stepCounts);
+                            const passedCount = sc.steps.length > 0
+                                ? sc.steps.filter(st => st.status === 'passed').length
+                                : (sc.stepCounts ? sc.stepCounts.passed : 0);
+                            const failedCount = sc.steps.length > 0
+                                ? sc.steps.filter(st => isFail(st.status)).length
+                                : (sc.stepCounts ? sc.stepCounts.failed : 0);
+                            const skippedCount = sc.steps.length > 0
+                                ? sc.steps.filter(st => st.status === 'skipped').length
+                                : (sc.stepCounts ? sc.stepCounts.skipped : 0);
+                            const stepPillsHtml = hasStepsMeta
                                 ? '<span class="feature-counts">' +
                                     (passedCount > 0 ? '<span class="feature-stat-pill passed">' + passedCount + ' ✓</span>' : '') +
                                     (failedCount > 0 ? '<span class="feature-stat-pill failed">' + failedCount + ' ✗</span>' : '') +
@@ -1036,12 +1043,13 @@ export function getOverviewViewScript(): string {
                                   '</span>'
                                 : '';
 
-                            const isDeletedSc = Boolean(sc.sourceFreshness && sc.sourceFreshness.state === 'deleted');
+                            const scFreshness = getScenarioFreshness(run, sc);
+                            const isDeletedSc = Boolean(scFreshness && scFreshness.state === 'deleted');
                             const canRerunSc = Boolean(snapshot.isWorkspaceTrusted && !run.isActive && !isDeletedSc && sc.featureUri && (!sc.isOutlineExample || run.capabilities.outlineExampleGranularity));
                             const canDebugSc = Boolean(canRerunSc && run.capabilities.debugging);
                             const errLoc = (failedStep && failedStep.error && failedStep.error.location) || (sc.error && sc.error.location);
                             const srcUri = (errLoc && errLoc.uri) || sc.featureUri || (failedStep && failedStep.location && failedStep.location.uri);
-                            const srcLine = (errLoc && errLoc.line) || (failedStep && failedStep.location && failedStep.location.line) || sc.line || 1;
+                            const srcLine = (errLoc && errLoc.line) || (failedStep && failedStep.location && failedStep.location.line) || (failedStep && failedStep.line) || sc.line || 1;
 
                             return '<div class="failure-summary-card" role="group" aria-label="Failed scenario: ' + esc(formatScenarioTitle(sc)) + '">' +
                                 '<button type="button" class="failure-card-main" data-action="open-failure-scenario" data-scenario-id="' + esc(sc.id) + '">' +
