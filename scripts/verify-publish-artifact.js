@@ -33,6 +33,16 @@ function validateProvenancePayload(provenance) {
     if (typeof provenance.sha256 !== 'string' || !SAFE_SHA256_RE.test(provenance.sha256)) {
         throw new Error(`Invalid provenance.sha256: "${String(provenance.sha256)}"`);
     }
+    const schemaVersion = typeof provenance.provenanceSchemaVersion === 'number'
+        ? provenance.provenanceSchemaVersion
+        : 1;
+    if (provenance.releaseNotesSha256 !== undefined && provenance.releaseNotesSha256 !== null) {
+        if (typeof provenance.releaseNotesSha256 !== 'string' || !SAFE_SHA256_RE.test(provenance.releaseNotesSha256)) {
+            throw new Error(`Invalid provenance.releaseNotesSha256: "${String(provenance.releaseNotesSha256)}"`);
+        }
+    } else if (schemaVersion >= 2) {
+        throw new Error('provenance.json (schema v2) is missing required 64-hex releaseNotesSha256.');
+    }
     return provenance;
 }
 
@@ -95,7 +105,39 @@ function loadAndVerifyLocalArtifact(options = {}) {
         );
     }
 
-    return { resolvedRoot, provenance, vsixPath, actualSha256 };
+    // 3. Verify release_notes.md binding whenever notes are required, present on disk, or recorded in provenance
+    const notesPath = path.resolve(resolvedRoot, 'release_notes.md');
+    const notesExist = fs.existsSync(notesPath) && fs.statSync(notesPath).isFile();
+    const shouldVerifyNotes = Boolean(
+        options.requireReleaseNotes ||
+        notesExist ||
+        provenance.releaseNotesSha256 ||
+        (typeof provenance.provenanceSchemaVersion === 'number' && provenance.provenanceSchemaVersion >= 2)
+    );
+    let actualReleaseNotesSha256 = null;
+    if (shouldVerifyNotes) {
+        if (!notesExist) {
+            throw new Error(`release_notes.md not found at ${notesPath}. Refusing to publish without verified release notes.`);
+        }
+        const notesRaw = fs.readFileSync(notesPath);
+        if (notesRaw.toString('utf8').trim().length === 0) {
+            throw new Error(`release_notes.md at ${notesPath} is empty. Refusing to publish empty release notes.`);
+        }
+        actualReleaseNotesSha256 = crypto.createHash('sha256').update(notesRaw).digest('hex');
+        if (!provenance.releaseNotesSha256) {
+            if (!options.allowLegacyProvenance) {
+                throw new Error(
+                    'provenance.json uses legacy v1 schema without releaseNotesSha256; refusing to publish unverified release_notes.md.'
+                );
+            }
+        } else if (actualReleaseNotesSha256.toLowerCase() !== provenance.releaseNotesSha256.toLowerCase()) {
+            throw new Error(
+                `Release Notes Hash Mismatch! Expected ${provenance.releaseNotesSha256}, actual ${actualReleaseNotesSha256}. release_notes.md was swapped or modified after candidate verification.`
+            );
+        }
+    }
+
+    return { resolvedRoot, provenance, vsixPath, actualSha256, notesPath, actualReleaseNotesSha256 };
 }
 
 /**
@@ -395,7 +437,10 @@ function ensureGitHubRelease(options = {}) {
     const execFileSyncFn = options.execFileSyncFn || execFileSync;
     const dryRun = Boolean(options.dryRun);
     const { repository } = resolveRequiredPublishContext(options);
-    const { resolvedRoot, provenance } = loadAndVerifyLocalArtifact(options);
+    const { resolvedRoot, provenance, notesPath } = loadAndVerifyLocalArtifact({
+        ...options,
+        requireReleaseNotes: true
+    });
 
     const tagCheck = verifyRemoteTagTarget({
         repository,
@@ -433,20 +478,20 @@ function ensureGitHubRelease(options = {}) {
         return { status: 'exists', created: false, dryRun, tagCheck };
     }
 
-    const notesPath = path.join(resolvedRoot, 'release_notes.md');
-    if (!fs.existsSync(notesPath)) {
-        throw new Error(`release_notes.md not found at ${notesPath}.`);
+    const resolvedNotesPath = notesPath || path.join(resolvedRoot, 'release_notes.md');
+    if (!fs.existsSync(resolvedNotesPath)) {
+        throw new Error(`release_notes.md not found at ${resolvedNotesPath}.`);
     }
 
     if (dryRun) {
-        console.log(`🧪 Dry-run: GitHub Release ${provenance.tag} would be created from ${notesPath}.`);
+        console.log(`🧪 Dry-run: GitHub Release ${provenance.tag} would be created from ${resolvedNotesPath}.`);
         return { status: 'absent', created: false, dryRun: true, tagCheck };
     }
 
     console.log(`🚀 Creating GitHub Release ${provenance.tag}...`);
     execFileSyncFn(
         'gh',
-        ['release', 'create', provenance.tag, '--notes-file', notesPath],
+        ['release', 'create', provenance.tag, '--notes-file', resolvedNotesPath],
         { encoding: 'utf8', shell: false, stdio: ['pipe', 'pipe', 'pipe'] }
     );
     console.log(`✅ Created GitHub Release ${provenance.tag}.`);
@@ -516,13 +561,13 @@ if (require.main === module) {
     try {
         const { mode, dryRun } = parseCliArgs(process.argv.slice(2));
         if (mode === 'verify') {
-            verifyPublishArtifact();
+            verifyPublishArtifact({ requireReleaseNotes: true });
         } else if (mode === 'ensure-tag') {
-            ensureReleaseTag({ dryRun });
+            ensureReleaseTag({ dryRun, requireReleaseNotes: true });
         } else if (mode === 'ensure-release') {
-            ensureGitHubRelease({ dryRun });
+            ensureGitHubRelease({ dryRun, requireReleaseNotes: true });
         } else if (mode === 'upload-asset') {
-            uploadReleaseAsset({ dryRun });
+            uploadReleaseAsset({ dryRun, requireReleaseNotes: true });
         } else {
             throw new Error(`Unsupported mode "${mode}". Expected verify, ensure-tag, ensure-release, or upload-asset.`);
         }

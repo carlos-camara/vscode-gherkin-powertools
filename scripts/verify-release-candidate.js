@@ -10,6 +10,11 @@ const {
     readZipEntries,
     readZipEntryText
 } = require('./verify-reproducible-build');
+const {
+    PROVENANCE_SCHEMA_VERSION,
+    extractReleaseNotesForVersion,
+    computeReleaseNotesSha256
+} = require('./verify-release-notes');
 
 const SAFE_TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SAFE_SHA1_RE = /^[a-f0-9]{40}$/i;
@@ -155,47 +160,12 @@ function verifyReleaseCandidate(options = {}) {
         throw new Error(`Failed to extract and verify VSIX manifest: ${err.message}`);
     }
 
-    // 4. Extract Changelog Entry (and enforce single heading + GitHub Releases 125k char limit)
-    const changelog = fs.readFileSync(changelogPath, 'utf8');
-    const lines = changelog.split(/\r?\n/);
-    let capturing = false;
-    let matchCount = 0;
-    const notes = [];
-    for (const line of lines) {
-        if (line.startsWith(`## [${version}]`)) {
-            matchCount++;
-            if (matchCount === 1) {
-                capturing = true;
-                continue;
-            }
-            capturing = false;
-            continue;
-        }
-        if (capturing && line.startsWith('## [')) {
-            capturing = false;
-            continue;
-        }
-        if (capturing) {
-            notes.push(line);
-        }
-    }
-
-    if (matchCount === 0 || notes.join('\n').trim().length === 0) {
-        throw new Error(`Changelog mismatch: No entry found in CHANGELOG.md for version [${version}].`);
-    }
-    if (matchCount > 1) {
-        throw new Error(`Changelog error: Duplicate version header found in CHANGELOG.md for [${version}].`);
-    }
-
-    const extractedReleaseNotes = notes.join('\n').trim();
-    if (extractedReleaseNotes.length > 120000) {
-        throw new Error(
-            `Release notes for [${version}] are ${extractedReleaseNotes.length} characters, exceeding GitHub Releases' safe 120,000-character limit.`
-        );
-    }
-
-    fs.writeFileSync(path.join(workspaceRoot, 'release_notes.md'), extractedReleaseNotes);
-    console.log(`✅ Changelog entry extracted (${extractedReleaseNotes.length} chars).`);
+    // 4. Extract Changelog Entry via centralized extractor and bind its SHA-256 digest
+    const extractedReleaseNotes = extractReleaseNotesForVersion(changelogPath, version);
+    const releaseNotesPath = path.join(workspaceRoot, 'release_notes.md');
+    fs.writeFileSync(releaseNotesPath, extractedReleaseNotes, 'utf8');
+    const releaseNotesSha256 = computeReleaseNotesSha256(fs.readFileSync(releaseNotesPath));
+    console.log(`✅ Changelog entry extracted (${extractedReleaseNotes.length} chars, sha256=${releaseNotesSha256}).`);
 
     // 5. Get source commit
     const commitSha = (
@@ -236,14 +206,16 @@ function verifyReleaseCandidate(options = {}) {
     fs.writeFileSync(path.join(workspaceRoot, 'checksums.txt'), checksumContent);
     console.log(`✅ checksums.txt written successfully.`);
 
-    // 9. Write Provenance Data (including canonical payload digest & toolchain versions)
+    // 9. Write Provenance Data (including release_notes.md SHA-256, canonical payload digest & toolchain versions)
     const contentDigest = computeCanonicalContentDigest(vsixEntries);
     const toolchain = collectToolchainVersions(workspaceRoot);
     const provenance = {
+        provenanceSchemaVersion: PROVENANCE_SCHEMA_VERSION,
         version: version,
         tag: tag,
         vsixName: vsixFilename,
         sha256: sha256,
+        releaseNotesSha256: releaseNotesSha256,
         contentDigest: contentDigest,
         commit: commitSha,
         toolchain: toolchain

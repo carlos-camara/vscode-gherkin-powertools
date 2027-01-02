@@ -59,15 +59,20 @@ function createValidArtifactFixture(
     const recordedSha = overrides?.tamperSha256 ?? actualSha;
     const omit = new Set(overrides?.omitFiles ?? []);
 
+    const notes = overrides?.releaseNotes ?? `### Added\n- Verified release candidate ${version}\n`;
+    const releaseNotesSha256 = sha256Buffer(notes);
+
     if (!omit.has('vsix')) {
         fs.writeFileSync(path.join(baseDir, vsixName), vsixBytes);
     }
     if (!omit.has('provenance.json')) {
         const provenance = {
+            provenanceSchemaVersion: 2,
             version,
             tag: `v${version}`,
             vsixName,
             sha256: recordedSha,
+            releaseNotesSha256,
             commit,
             timestamp: '2026-12-21T18:00:00.000Z'
         };
@@ -78,7 +83,6 @@ function createValidArtifactFixture(
         fs.writeFileSync(path.join(baseDir, 'checksums.txt'), checksumLine, 'utf8');
     }
     if (!omit.has('release_notes.md')) {
-        const notes = overrides?.releaseNotes ?? `### Added\n- Verified release candidate ${version}\n`;
         fs.writeFileSync(path.join(baseDir, 'release_notes.md'), notes, 'utf8');
     }
 

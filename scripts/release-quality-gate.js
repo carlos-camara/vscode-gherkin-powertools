@@ -211,6 +211,36 @@ function verifyReleaseArtifacts(artifactDir, options = {}) {
         return { passed: false, violations };
     }
 
+    // Bind release_notes.md to provenance.releaseNotesSha256 (distinguishing legacy v1 records explicitly)
+    const actualReleaseNotesSha256 = computeSha256(releaseNotesPath);
+    const provenanceSchemaVersion = typeof provenance.provenanceSchemaVersion === 'number'
+        ? provenance.provenanceSchemaVersion
+        : 1;
+    if (provenance.releaseNotesSha256 === undefined || provenance.releaseNotesSha256 === null || provenance.releaseNotesSha256 === '') {
+        const isHistoricalV1 = provenanceSchemaVersion < 2;
+        if (!(isHistoricalV1 && options.allowLegacyProvenance === true)) {
+            violations.push({
+                code: 'MISSING_RELEASE_NOTES_DIGEST',
+                artifact: 'release_notes.md',
+                message: isHistoricalV1
+                    ? 'provenance.json uses legacy v1 schema without releaseNotesSha256; rebuild candidate with current tooling.'
+                    : 'provenance.json (schema v2) is missing required 64-hex releaseNotesSha256.'
+            });
+        }
+    } else if (typeof provenance.releaseNotesSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(provenance.releaseNotesSha256)) {
+        violations.push({
+            code: 'INVALID_RELEASE_NOTES_DIGEST',
+            artifact: 'release_notes.md',
+            message: `provenance.json has invalid releaseNotesSha256 '${String(provenance.releaseNotesSha256)}' (expected 64-hex SHA-256).`
+        });
+    } else if (actualReleaseNotesSha256.toLowerCase() !== provenance.releaseNotesSha256.toLowerCase()) {
+        violations.push({
+            code: 'RELEASE_NOTES_HASH_MISMATCH',
+            artifact: 'release_notes.md',
+            message: `SHA-256 mismatch for 'release_notes.md' (provenance=${provenance.releaseNotesSha256}, actual=${actualReleaseNotesSha256}).`
+        });
+    }
+
     if (options.expectedVersion && provenance.version !== options.expectedVersion) {
         violations.push({
             code: 'VERSION_MISMATCH',
@@ -289,7 +319,12 @@ function verifyReleaseArtifacts(artifactDir, options = {}) {
                 String(smokeReport.sha256 || '').toLowerCase() !== actualSha256.toLowerCase() ||
                 String(smokeReport.commit || '').toLowerCase() !== provenance.commit.toLowerCase() ||
                 smokeReport.vsixName !== provenance.vsixName ||
-                smokeReport.version !== provenance.version
+                smokeReport.version !== provenance.version ||
+                (
+                    provenance.releaseNotesSha256 &&
+                    smokeReport.releaseNotesSha256 &&
+                    String(smokeReport.releaseNotesSha256).toLowerCase() !== String(provenance.releaseNotesSha256).toLowerCase()
+                )
             ) {
                 violations.push({
                     code: 'STALE_SMOKE_REPORT',
