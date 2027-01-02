@@ -4,6 +4,11 @@ import {
     PYTEST_TRUNCATED_CELL_SUFFIX,
     type PytestBddCollectedItem
 } from './pytestBddCollection';
+import {
+    PYTEST_NON_FILTER_VALUE_FLAGS,
+    formatSafePytestFilterForDiagnostic,
+    parsePytestFilterArgAt
+} from './pytestFilterNormalization';
 import { validatePytestNodeId } from './pytestNodeIdContract';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
@@ -1136,72 +1141,9 @@ export function resolvePytestBddSelectionPlan(options: {
 }
 
 /**
- * Known pytest CLI flags that consume the immediately following argv token as
- * their option value (so that value is not misclassified as a stray positional path).
- */
-const PYTEST_VALUE_FLAGS = new Set<string>([
-    '-k',
-    '-m',
-    '-c',
-    '--config-file',
-    '-o',
-    '--override-ini',
-    '-p',
-    '-n',
-    '--numprocesses',
-    '--dist',
-    '-W',
-    '--pythonwarnings',
-    '--rootdir',
-    '--basetemp',
-    '--confcutdir',
-    '--ignore',
-    '--ignore-glob',
-    '--deselect',
-    '--tb',
-    '--capture',
-    '--show-capture',
-    '--color',
-    '--code-highlight',
-    '--maxfail',
-    '--durations',
-    '--durations-min',
-    '--junitxml',
-    '--junit-prefix',
-    '--log-level',
-    '--log-format',
-    '--log-date-format',
-    '--log-cli-level',
-    '--log-cli-format',
-    '--log-cli-date-format',
-    '--log-file',
-    '--log-file-level',
-    '--log-file-format',
-    '--log-file-date-format',
-    '--lfnf',
-    '--last-failed-no-failures',
-    '--verbosity',
-    '--assert',
-    '--import-mode',
-    '--doctest-glob',
-    '--doctest-report',
-    '--timeout',
-    '--timeout-method',
-    '--cov',
-    '--cov-report',
-    '--cov-config',
-    '--cov-fail-under',
-    '--html',
-    '--reruns',
-    '--reruns-delay',
-    '-r',
-    '--pastebin',
-    '--result-log'
-]);
-
-/**
  * Inspects user-supplied pytest `additionalArguments`:
- * - Extracts active `-k` and `-m` filters (preserving them untouched).
+ * - Extracts active `-k` and `-m` filters across separated, `=`, and attached
+ *   short-option forms (preserving the actual argv untouched).
  * - Flags stray positional arguments that would broaden pytest execution beyond
  *   the exact collected BDD `nodeid`s passed after `--`.
  * - Optionally checks simple single-token `-k` / `-m` filters against targeted
@@ -1231,31 +1173,17 @@ export function inspectPytestUserFilters(
             }
             break;
         }
-        if (token === '-k' || token === '-m') {
-            const next = i + 1 < args.length ? String(args[i + 1] ?? '').trim() : '';
-            if (next) {
-                activeFilters.push({ flag: token, expression: next });
-                i++;
+        const parsedFilter = parsePytestFilterArgAt(args, i);
+        if (parsedFilter) {
+            if ((parsedFilter.flag === '-k' || parsedFilter.flag === '-m') && parsedFilter.expression) {
+                activeFilters.push({ flag: parsedFilter.flag, expression: parsedFilter.expression });
             }
-            continue;
-        }
-        if (token.startsWith('-k=')) {
-            const expr = token.slice(3).trim();
-            if (expr) {
-                activeFilters.push({ flag: '-k', expression: expr });
-            }
-            continue;
-        }
-        if (token.startsWith('-m=')) {
-            const expr = token.slice(3).trim();
-            if (expr) {
-                activeFilters.push({ flag: '-m', expression: expr });
-            }
+            i += parsedFilter.consumedTokens - 1;
             continue;
         }
         if (token.startsWith('-')) {
             // Skip value for known two-token option flags when not using `=`
-            if (!token.includes('=') && PYTEST_VALUE_FLAGS.has(token) && i + 1 < args.length) {
+            if (!token.includes('=') && PYTEST_NON_FILTER_VALUE_FLAGS.has(token) && i + 1 < args.length) {
                 i++;
             }
             continue;
@@ -1277,13 +1205,14 @@ export function inspectPytestUserFilters(
                 if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(expr)) {
                     continue;
                 }
+                const displayFilter = formatSafePytestFilterForDiagnostic(filter.flag, expr);
                 if (filter.flag === '-m') {
                     const anyHasMarker = scopedItems.some(item =>
                         item.markers.some(m => m === expr) || item.tags.some(t => t.replace(/^@/, '') === expr)
                     );
                     if (!anyHasMarker) {
                         staticConflicts.push(
-                            `User filter "-m ${expr}" does not match markers on any of the ${scopedItems.length} selected pytest-bdd nodeid(s).`
+                            `User filter (${displayFilter}) does not match markers on any of the ${scopedItems.length} selected pytest-bdd nodeid(s).`
                         );
                     }
                 } else if (filter.flag === '-k') {
@@ -1296,7 +1225,7 @@ export function inspectPytestUserFilters(
                     );
                     if (!anyMatchesKeyword) {
                         staticConflicts.push(
-                            `User filter "-k ${expr}" does not match any of the ${scopedItems.length} selected pytest-bdd nodeid(s).`
+                            `User filter (${displayFilter}) does not match any of the ${scopedItems.length} selected pytest-bdd nodeid(s).`
                         );
                     }
                 }
@@ -1314,6 +1243,7 @@ export function inspectPytestUserFilters(
 /**
  * Formats an actionable conflict message when user `-k` / `-m` filters deselect
  * targeted pytest-bdd nodeids during execution (e.g. exit code 5 or partial deselection).
+ * Redacts private or non-allowlisted filter expressions automatically.
  */
 export function buildPytestFilterConflictMessage(options: {
     readonly activeFilters: readonly PytestActiveUserFilter[];
@@ -1321,7 +1251,9 @@ export function buildPytestFilterConflictMessage(options: {
     readonly deselectedBddCount: number;
     readonly executedBddCount: number;
 }): string {
-    const filterList = options.activeFilters.map(f => `${f.flag} ${JSON.stringify(f.expression)}`).join(', ');
+    const filterList = options.activeFilters
+        .map(f => formatSafePytestFilterForDiagnostic(f.flag, f.expression))
+        .join(', ');
     if (options.executedBddCount === 0) {
         return (
             `User pytest filter (${filterList}) deselected all ${options.requestedNodeCount} selected pytest-bdd target(s)` +

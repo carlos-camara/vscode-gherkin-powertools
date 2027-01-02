@@ -8,7 +8,6 @@ import { logger } from './logger';
 import { ConfigurationService } from './configuration';
 import {
     ExecutionReservation,
-    containsSensitiveExecutionArg,
     isDeletedWorkspaceFeatureFile,
     snapshotExecutionAdditionalArgs,
     tryReserveExecution
@@ -28,7 +27,9 @@ import {
     NormalizedExecutionEvent,
     SourceFileSnapshot,
     SourceLocationRef,
+    buildSafeSelectionFilterSummary,
     extractPytestNodeIdDisplayMeta,
+    extractSafeSelectionFilters,
     isFailureStatus,
     isSensitiveExampleColumn,
     stripAnsi
@@ -3069,9 +3070,8 @@ export class GherkinTestController {
                     const firstItemArgs = batchItems.length > 0
                         ? (launchAdditionalArgsByItem.get(batchItems[0]) ?? [])
                         : [];
-                    const hasSelectionFilterArg = firstItemArgs.some(arg =>
-                        /^(-t|--tags|-n|--name|--include|--exclude|--stage|-m|-k|--deselect)(=|$)/i.test(arg.trim())
-                    );
+                    const filterAnalysis = extractSafeSelectionFilters(firstItemArgs, { framework: adapter.id });
+                    const hasSelectionFilterArg = filterAnalysis.hasSelectionFilter;
                     const isFullWorkspaceRun =
                         batches.length === 1 &&
                         (!request.include || request.include.length === 0) &&
@@ -3086,11 +3086,7 @@ export class GherkinTestController {
                         selectedCount: enqueuedDescriptors.length,
                         additionalArgs: firstItemArgs
                     });
-                    const safeFilterSummary = fingerprint.selection.safeFilters.length > 0
-                        ? fingerprint.selection.safeFilters.join(' ')
-                        : (hasSelectionFilterArg && !containsSensitiveExecutionArg(firstItemArgs)
-                            ? firstItemArgs.join(' ')
-                            : undefined);
+                    const safeFilterSummary = buildSafeSelectionFilterSummary(filterAnalysis);
                     const configuredEnvId = firstUri
                         ? adapter.resolveEnvironmentId?.(firstUri, this.configService)
                         : undefined;

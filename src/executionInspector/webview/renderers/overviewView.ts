@@ -209,6 +209,9 @@ export function getOverviewViewScript(): string {
                         '<span>' + esc(run.framework + (run.fingerprint && run.fingerprint.frameworkVersion ? ' ' + run.fingerprint.frameworkVersion : '')) + (run.mode === 'debug' ? ' · Debug' : '') + '</span>' +
                         (run.workspaceName ? '<span>· ' + esc(run.workspaceName) + '</span>' : '') +
                         '<span title="Completed ' + c.completed + ' of ' + c.total + ' · Executed ' + c.executed + ' · Discovered ' + c.discovered + ' · Selected ' + c.selected + '">· <strong>' + c.completed + '/' + c.total + '</strong> (' + c.progressPercent + '%) · ' + c.executed + ' executed' + (c.discovered !== c.selected ? ' · ' + c.discovered + ' discovered / ' + c.selected + ' selected' : '') + '</span>' +
+                        (run.selection && run.selection.filterSummary
+                            ? '<span title="' + escAttr('Active selection filter: ' + formatBoundedTooltip(run.selection.filterSummary)) + '">· Filter: ' + esc(formatBoundedCellText(run.selection.filterSummary, 80)) + '</span>'
+                            : '') +
                         (run.fingerprint
                             ? (function () {
                                 const fp = run.fingerprint;
