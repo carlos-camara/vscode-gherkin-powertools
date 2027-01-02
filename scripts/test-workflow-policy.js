@@ -488,7 +488,12 @@ function auditReleaseWorkflow(file, doc, triggers, violations) {
 
     // Verify live publish steps enforce refs/heads/main
     const mutatingSteps = publishSteps.filter(
-      (s) => s && typeof s.run === 'string' && /(gh\s+release\s+(create|upload)|git\s+push|git\/refs)/i.test(s.run)
+      (s) =>
+        s &&
+        typeof s.run === 'string' &&
+        /(gh\s+release\s+(create|upload)|git\s+push|git\/refs|verify-publish-artifact\.js\s+--mode\s+(ensure-tag|ensure-release|upload-asset))/i.test(
+          s.run
+        )
     );
     if (mutatingSteps.length === 0) {
       violations.push({

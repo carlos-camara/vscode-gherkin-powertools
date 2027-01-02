@@ -345,41 +345,16 @@ jobs:
         if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG=$(node -p "require('./provenance.json').tag")
-          COMMIT_SHA=$(node -p "require('./provenance.json').commit")
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > /dev/null 2>&1; then
-            echo "Tag $TAG already exists."
-          else
-            echo "Creating tag $TAG at $COMMIT_SHA..."
-            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f ref="refs/tags/${TAG}" \
-              -f sha="${COMMIT_SHA}"
-          fi
+        run: node scripts/verify-publish-artifact.js --mode ensure-tag
 
       - name: 🚀 Ensure GitHub Release
         if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG=$(node -p "require('./provenance.json').tag")
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "Release $TAG already exists."
-          else
-            echo "Creating release $TAG..."
-            gh release create "$TAG" --notes-file release_notes.md
-          fi
+        run: node scripts/verify-publish-artifact.js --mode ensure-release
 
       - name: 📎 Upload VSIX Asset
         if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ -f "skip_upload.marker" ]; then
-            echo "Skipping upload because identical asset already exists."
-            exit 0
-          fi
-          TAG=$(node -p "require('./provenance.json').tag")
-          VSIX=$(node -p "require('./provenance.json').vsixName")
-          echo "Uploading verified asset $VSIX to release $TAG..."
-          gh release upload "$TAG" "$VSIX"
+        run: node scripts/verify-publish-artifact.js --mode upload-asset
