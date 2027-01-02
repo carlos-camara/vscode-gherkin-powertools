@@ -586,4 +586,321 @@ suite('Mandatory Release Quality Gate Test Suite', () => {
         assert.ok(bypassAudit.violations.some((v: GateViolation) => v.code === 'PUBLISH_MISSING_MATRIX_DEPENDENCY'));
         assert.ok(bypassAudit.violations.some((v: GateViolation) => v.code === 'MISSING_MATRIX_REPORTS_REQUIREMENT'));
     });
+
+    test('Release tag provenance distinguishes confirmed absence from failed Git/gh lookups, dereferences annotated tags, blocks TOCTOU drift, and preserves dry-run safety', () => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const publishVerifier = require('../../../scripts/verify-publish-artifact.js');
+        const candidateScriptPath = path.join(REPO_ROOT, 'scripts', 'verify-release-candidate.js');
+        const candidateSrc = fs.readFileSync(candidateScriptPath, 'utf8');
+
+        // 1. Candidate script must NOT swallow git ls-remote lookup failures as tag absence
+        assert.strictEqual(
+            candidateSrc.includes('Assuming it does not exist'),
+            false,
+            'verify-release-candidate.js must never assume tag absence when git ls-remote fails'
+        );
+
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const candidateVerifier = require('../../../scripts/verify-release-candidate.js');
+        assert.strictEqual(
+            typeof candidateVerifier.verifyRemoteTagProvenance,
+            'function',
+            'verify-release-candidate.js must export verifyRemoteTagProvenance'
+        );
+
+        const expectedCommit = '1111111111111111111111111111111111111111';
+        const otherCommit = '9999999999999999999999999999999999999999';
+        const tagObjSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        const tag = 'v9.9.9-test';
+
+        // 2. Build-time Git double tests (verifyRemoteTagProvenance)
+        // 2a. Confirmed absence (git ls-remote --exit-code returns exit 2 with empty stderr/stdout)
+        const gitAbsent = candidateVerifier.verifyRemoteTagProvenance({
+            tag,
+            commitSha: expectedCommit,
+            execFileSyncFn: () => {
+                throw Object.assign(new Error('Command failed with exit code 2'), {
+                    status: 2,
+                    stdout: '',
+                    stderr: ''
+                });
+            }
+        });
+        assert.strictEqual(gitAbsent.status, 'absent');
+
+        // 2b. Transient network / auth error (exit 128) must FAIL CLOSED, never assume absence
+        assert.throws(
+            () =>
+                candidateVerifier.verifyRemoteTagProvenance({
+                    tag,
+                    commitSha: expectedCommit,
+                    execFileSyncFn: () => {
+                        throw Object.assign(new Error('fatal: unable to access'), {
+                            status: 128,
+                            stdout: '',
+                            stderr: 'fatal: unable to access https://github.example/repo.git: Could not resolve host'
+                        });
+                    }
+                }),
+            /Refusing to assume the tag is absent|Failed to query remote tag/i
+        );
+
+        // 2c. Lightweight tag matching expected commit
+        const gitLightweightOk = candidateVerifier.verifyRemoteTagProvenance({
+            tag,
+            commitSha: expectedCommit,
+            execFileSyncFn: () => `${expectedCommit}\trefs/tags/${tag}\n`
+        });
+        assert.strictEqual(gitLightweightOk.status, 'matches');
+        assert.strictEqual(gitLightweightOk.isAnnotated, false);
+
+        // 2d. Annotated tag dereferenced via ^{} matching expected commit
+        const gitAnnotatedOk = candidateVerifier.verifyRemoteTagProvenance({
+            tag,
+            commitSha: expectedCommit,
+            execFileSyncFn: () =>
+                `${tagObjSha}\trefs/tags/${tag}\n${expectedCommit}\trefs/tags/${tag}^{}\n`
+        });
+        assert.strictEqual(gitAnnotatedOk.status, 'matches');
+        assert.strictEqual(gitAnnotatedOk.isAnnotated, true);
+
+        // 2e. Mismatched commit (both lightweight and annotated) must fail closed with retry guidance
+        assert.throws(
+            () =>
+                candidateVerifier.verifyRemoteTagProvenance({
+                    tag,
+                    commitSha: expectedCommit,
+                    execFileSyncFn: () =>
+                        `${tagObjSha}\trefs/tags/${tag}\n${otherCommit}\trefs/tags/${tag}^{}\n`
+                }),
+            /Tag Provenance Mismatch/i
+        );
+
+        // 3. Publish-time gh double tests (verifyPublishArtifact, ensureReleaseTag, ensureGitHubRelease, uploadReleaseAsset)
+        assert.strictEqual(typeof publishVerifier.verifyRemoteTagTarget, 'function');
+        assert.strictEqual(typeof publishVerifier.ensureReleaseTag, 'function');
+        assert.strictEqual(typeof publishVerifier.ensureGitHubRelease, 'function');
+        assert.strictEqual(typeof publishVerifier.uploadReleaseAsset, 'function');
+
+        const artifactDir = makeTempDir('gpt-rel01-publish-');
+        const fixture = createValidArtifactFixture(artifactDir, {
+            version: '9.9.9-test',
+            commit: expectedCommit
+        });
+        const baseEnv: NodeJS.ProcessEnv = {
+            GITHUB_SHA: expectedCommit,
+            GITHUB_REPOSITORY: 'fake-owner/fake-repo',
+            GH_TOKEN: 'fake-token-never-sent'
+        };
+
+        // 3a. Failed gh tag lookup (HTTP 503) blocks verifyPublishArtifact AND blocks publish operations
+        {
+            const mutatingCalls: string[] = [];
+            const fakeGh503 = (_cmd: string, args: string[]) => {
+                if (args.includes('--method') || (args[0] === 'release' && (args[1] === 'create' || args[1] === 'upload'))) {
+                    mutatingCalls.push(args.join(' '));
+                }
+                throw Object.assign(new Error('HTTP 503 Service Unavailable'), {
+                    stderr: 'gh: Service Unavailable (HTTP 503)'
+                });
+            };
+            assert.throws(
+                () =>
+                    publishVerifier.verifyPublishArtifact({
+                        workspaceRoot: artifactDir,
+                        env: baseEnv,
+                        execFileSyncFn: fakeGh503
+                    }),
+                /503|Failed to query remote tag/i
+            );
+            assert.throws(
+                () =>
+                    publishVerifier.ensureReleaseTag({
+                        workspaceRoot: artifactDir,
+                        env: baseEnv,
+                        execFileSyncFn: fakeGh503
+                    }),
+                /503|Failed to query remote tag/i
+            );
+            assert.strictEqual(mutatingCalls.length, 0, 'Transient tag lookup error must never perform mutating gh calls');
+        }
+
+        // 3b. Annotated tag dereference succeeds when underlying commit matches, fails when different
+        {
+            const resolvedOk = publishVerifier.verifyRemoteTagTarget({
+                repository: 'fake-owner/fake-repo',
+                tag: `v${fixture.version}`,
+                expectedCommit,
+                execFileSyncFn: (_cmd: string, args: string[]) => {
+                    const endpoint = args[1];
+                    if (endpoint.endsWith(`/git/ref/tags/v${fixture.version}`)) {
+                        return JSON.stringify({ object: { type: 'tag', sha: tagObjSha } });
+                    }
+                    if (endpoint.endsWith(`/git/tags/${tagObjSha}`)) {
+                        return JSON.stringify({ object: { type: 'commit', sha: expectedCommit } });
+                    }
+                    throw new Error(`Unexpected gh call: ${args.join(' ')}`);
+                }
+            });
+            assert.strictEqual(resolvedOk.status, 'matches');
+            assert.strictEqual(resolvedOk.isAnnotated, true);
+            assert.strictEqual(resolvedOk.resolvedCommitSha, expectedCommit);
+
+            assert.throws(
+                () =>
+                    publishVerifier.verifyRemoteTagTarget({
+                        repository: 'fake-owner/fake-repo',
+                        tag: `v${fixture.version}`,
+                        expectedCommit,
+                        execFileSyncFn: (_cmd: string, args: string[]) => {
+                            const endpoint = args[1];
+                            if (endpoint.endsWith(`/git/ref/tags/v${fixture.version}`)) {
+                                return JSON.stringify({ object: { type: 'tag', sha: tagObjSha } });
+                            }
+                            if (endpoint.endsWith(`/git/tags/${tagObjSha}`)) {
+                                return JSON.stringify({ object: { type: 'commit', sha: otherCommit } });
+                            }
+                            throw new Error(`Unexpected gh call: ${args.join(' ')}`);
+                        }
+                    }),
+                /Tag Provenance Mismatch/i
+            );
+        }
+
+        // 3c. TOCTOU: tag absent during build, then mutated to a different commit before publish -> blocks release & upload
+        {
+            let remoteTagSha: string | null = null;
+            const mutatingCalls: string[] = [];
+
+            // Build-time check sees confirmed absence
+            const buildRes = candidateVerifier.verifyRemoteTagProvenance({
+                tag: `v${fixture.version}`,
+                commitSha: expectedCommit,
+                execFileSyncFn: () => {
+                    if (!remoteTagSha) {
+                        throw Object.assign(new Error('exit 2'), { status: 2, stdout: '', stderr: '' });
+                    }
+                    return `${remoteTagSha}\trefs/tags/v${fixture.version}\n`;
+                }
+            });
+            assert.strictEqual(buildRes.status, 'absent');
+
+            // Tag changes on remote before publish runs
+            remoteTagSha = otherCommit;
+
+            const ghToctou = (_cmd: string, args: string[]) => {
+                if (args[0] === 'api' && args[1].includes('/git/ref/tags/')) {
+                    return JSON.stringify({ object: { type: 'commit', sha: remoteTagSha } });
+                }
+                if (args.includes('--method') || (args[0] === 'release' && (args[1] === 'create' || args[1] === 'upload'))) {
+                    mutatingCalls.push(args.join(' '));
+                }
+                throw Object.assign(new Error('HTTP 404 Not Found'), { stderr: 'HTTP 404 Not Found' });
+            };
+
+            assert.throws(
+                () => publishVerifier.ensureReleaseTag({ workspaceRoot: artifactDir, env: baseEnv, execFileSyncFn: ghToctou }),
+                /Tag Provenance Mismatch/i
+            );
+            assert.throws(
+                () => publishVerifier.ensureGitHubRelease({ workspaceRoot: artifactDir, env: baseEnv, execFileSyncFn: ghToctou }),
+                /Tag Provenance Mismatch/i
+            );
+            assert.throws(
+                () => publishVerifier.uploadReleaseAsset({ workspaceRoot: artifactDir, env: baseEnv, execFileSyncFn: ghToctou }),
+                /Tag Provenance Mismatch/i
+            );
+            assert.strictEqual(mutatingCalls.length, 0, 'TOCTOU tag mismatch must never create a tag, create a release, or upload VSIX');
+        }
+
+        // 3d. Dry-run executes validation with zero external mutating calls even when tag/release are absent
+        {
+            const mutatingCalls: string[] = [];
+            const ghAbsentAll = (_cmd: string, args: string[]) => {
+                if (args.includes('--method') || (args[0] === 'release' && (args[1] === 'create' || args[1] === 'upload'))) {
+                    mutatingCalls.push(args.join(' '));
+                    return '';
+                }
+                throw Object.assign(new Error('HTTP 404 Not Found'), { stderr: 'HTTP 404 Not Found' });
+            };
+
+            const dryTag = publishVerifier.ensureReleaseTag({
+                workspaceRoot: artifactDir,
+                env: baseEnv,
+                dryRun: true,
+                execFileSyncFn: ghAbsentAll
+            });
+            assert.strictEqual(dryTag.dryRun, true);
+            assert.strictEqual(dryTag.created, false);
+            assert.strictEqual(mutatingCalls.length, 0, 'Dry-run must produce zero external mutating calls');
+        }
+
+        // 3e. Live flow with confirmed 404 creates tag once, then verifies tag match before creating release and uploading VSIX
+        {
+            let remoteTagSha: string | null = null;
+            let releaseExists = false;
+            const uploadedAssets: string[] = [];
+            const fakeGhStateful = (_cmd: string, args: string[]) => {
+                if (args[0] === 'api' && args[1] === '--method' && args[2] === 'POST') {
+                    const shaArg = args.find(a => a.startsWith('sha='));
+                    remoteTagSha = shaArg ? shaArg.slice(4) : null;
+                    return JSON.stringify({ ref: `refs/tags/v${fixture.version}`, object: { type: 'commit', sha: remoteTagSha } });
+                }
+                if (args[0] === 'api' && args[1].includes('/git/ref/tags/')) {
+                    if (!remoteTagSha) {
+                        throw Object.assign(new Error('HTTP 404 Not Found'), { stderr: 'HTTP 404 Not Found' });
+                    }
+                    return JSON.stringify({ object: { type: 'commit', sha: remoteTagSha } });
+                }
+                if (args[0] === 'release' && args[1] === 'view') {
+                    if (!releaseExists) {
+                        throw Object.assign(new Error('release not found'), { stderr: 'release not found' });
+                    }
+                    return JSON.stringify({ tagName: `v${fixture.version}`, assets: [] });
+                }
+                if (args[0] === 'release' && args[1] === 'create') {
+                    releaseExists = true;
+                    return 'https://github.example/releases/v9.9.9-test';
+                }
+                if (args[0] === 'release' && args[1] === 'upload') {
+                    uploadedAssets.push(args[3]);
+                    return '';
+                }
+                throw new Error(`Unexpected gh invocation: ${args.join(' ')}`);
+            };
+
+            const tagRes = publishVerifier.ensureReleaseTag({
+                workspaceRoot: artifactDir,
+                env: baseEnv,
+                execFileSyncFn: fakeGhStateful
+            });
+            assert.strictEqual(tagRes.created, true);
+            assert.strictEqual(remoteTagSha, expectedCommit);
+
+            const relRes = publishVerifier.ensureGitHubRelease({
+                workspaceRoot: artifactDir,
+                env: baseEnv,
+                execFileSyncFn: fakeGhStateful
+            });
+            assert.strictEqual(relRes.created, true);
+
+            const upRes = publishVerifier.uploadReleaseAsset({
+                workspaceRoot: artifactDir,
+                env: baseEnv,
+                execFileSyncFn: fakeGhStateful
+            });
+            assert.strictEqual(upRes.uploaded, true);
+            assert.strictEqual(uploadedAssets.length, 1);
+        }
+
+        // 4. release.yml must invoke tag-verified publish modes instead of blindly accepting any existing tag
+        const releaseWorkflow = fs.readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
+        assert.strictEqual(
+            releaseWorkflow.includes('echo "Tag $TAG already exists."'),
+            false,
+            'release.yml must not blindly accept an existing tag without commit SHA comparison'
+        );
+        assert.ok(releaseWorkflow.includes('--mode ensure-tag'));
+        assert.ok(releaseWorkflow.includes('--mode ensure-release'));
+    });
 });
