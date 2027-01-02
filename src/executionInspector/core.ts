@@ -3,7 +3,7 @@ import {
     PYTEST_NON_FILTER_VALUE_FLAGS,
     isSafePytestFilterExpression,
     parsePytestFilterArgAt
-} from '../frameworks/pytestFilterNormalization';
+} from './selectionFilters';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 

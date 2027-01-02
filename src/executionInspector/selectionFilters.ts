@@ -1,11 +1,11 @@
 /**
- * Pure, VS Code-free normalization and allowlist validation helpers for pytest
- * selection filter options (`-m`, `-k`, and `--deselect`).
+ * Pure, VS Code-free normalization and allowlist validation helpers for
+ * selection filter CLI options (`-m`, `-k`, and `--deselect`).
  *
- * Keeps the raw argument vector passed to pytest untouched while giving
- * `pytestBddSelection`, `executionInspector/core`, and `testController` a
- * single consistent parser for separated (`-m expr`), equals (`-m=expr`), and
- * attached (`-mexpr`) forms.
+ * Keeps the raw argument vector passed to the test runner untouched while
+ * giving selection inspection, Execution Inspector fingerprints, and the test
+ * controller a single consistent parser for separated (`-m expr`), equals
+ * (`-m=expr`), and attached (`-mexpr`) forms.
  */
 
 export type PytestFilterFlag = '-k' | '-m';

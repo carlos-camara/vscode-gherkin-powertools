@@ -8,7 +8,7 @@ import {
     PYTEST_NON_FILTER_VALUE_FLAGS,
     formatSafePytestFilterForDiagnostic,
     parsePytestFilterArgAt
-} from './pytestFilterNormalization';
+} from '../executionInspector/selectionFilters';
 import { validatePytestNodeId } from './pytestNodeIdContract';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 
