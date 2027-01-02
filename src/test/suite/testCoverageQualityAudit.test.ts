@@ -652,4 +652,294 @@ suite('Test Coverage & Test Quality Audit', () => {
             }
         });
     });
+
+    suite('Coverage Threshold Gate Validation (.github/scripts/report-coverage.sh)', () => {
+        const reportShPath = path.join(repoRoot, '.github', 'scripts', 'report-coverage.sh');
+        const reportJsPath = path.join(repoRoot, 'scripts', 'report-coverage.js');
+
+        function findWorkingBash(): string | undefined {
+            const candidates = process.platform === 'win32'
+                ? ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files (x86)\\Git\\bin\\bash.exe', 'bash']
+                : ['bash', '/usr/bin/bash', '/bin/bash'];
+            for (const candidate of candidates) {
+                if (candidate.includes(path.sep) && !fs.existsSync(candidate)) {
+                    continue;
+                }
+                const probe = cp.spawnSync(candidate, ['-c', 'exit 0'], { encoding: 'utf8' });
+                if (probe.status === 0 && !probe.error) {
+                    return candidate;
+                }
+            }
+            return undefined;
+        }
+
+        function writeTempSummary(payload: unknown): { filePath: string; cleanup: () => void } {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-report-cov-'));
+            const filePath = path.join(dir, 'coverage-summary.json');
+            fs.writeFileSync(
+                filePath,
+                typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2),
+                'utf8'
+            );
+            return {
+                filePath,
+                cleanup: () => fs.rmSync(dir, { recursive: true, force: true })
+            };
+        }
+
+        function makeSummaryPayload(options: {
+            linesPct: unknown;
+            branchesPct: unknown;
+            linesTotal?: number;
+            linesCovered?: number;
+            branchesTotal?: number;
+            branchesCovered?: number;
+            retainedSourceCount?: number;
+        }) {
+            const linesTotal = options.linesTotal ?? 10000;
+            const linesCovered = options.linesCovered ?? (typeof options.linesPct === 'number' ? Math.round((options.linesPct / 100) * linesTotal) : 0);
+            const branchesTotal = options.branchesTotal ?? 10000;
+            const branchesCovered = options.branchesCovered ?? (typeof options.branchesPct === 'number' ? Math.round((options.branchesPct / 100) * branchesTotal) : 0);
+            return {
+                total: {
+                    lines: { total: linesTotal, covered: linesCovered, skipped: 0, pct: options.linesPct },
+                    statements: { total: linesTotal, covered: linesCovered, skipped: 0, pct: options.linesPct },
+                    functions: { total: 100, covered: 90, skipped: 0, pct: 90 },
+                    branches: { total: branchesTotal, covered: branchesCovered, skipped: 0, pct: options.branchesPct },
+                    metadata: {
+                        retainedSourceCount: options.retainedSourceCount ?? 1,
+                        discardedSourceCount: 0
+                    }
+                },
+                'src/parser.ts': {
+                    lines: { total: linesTotal, covered: linesCovered, skipped: 0, pct: options.linesPct },
+                    statements: { total: linesTotal, covered: linesCovered, skipped: 0, pct: options.linesPct },
+                    functions: { total: 100, covered: 90, skipped: 0, pct: 90 },
+                    branches: { total: branchesTotal, covered: branchesCovered, skipped: 0, pct: options.branchesPct }
+                }
+            };
+        }
+
+        function runReportSh(
+            bashExe: string,
+            coverageFile: string,
+            envOverrides: Record<string, string | undefined> = {}
+        ): cp.SpawnSyncReturns<string> {
+            const env: NodeJS.ProcessEnv = {
+                ...process.env,
+                COVERAGE_FILE: coverageFile,
+                IS_SAME_REPO_PR: 'false',
+                MIN_COVERAGE: '70.0',
+                MIN_BRANCH_COVERAGE: '75.0',
+                ...envOverrides
+            };
+            delete env.PR_NUMBER;
+            delete env.GITHUB_TOKEN;
+            return cp.spawnSync(bashExe, [reportShPath], {
+                cwd: repoRoot,
+                encoding: 'utf8',
+                env
+            });
+        }
+
+        test('Deterministic Node validator enforces exact thresholds (69.99/70, 74.99/75, equality, both low) and rejects null, missing, non-numeric, and out-of-range inputs', () => {
+            assert.ok(fs.existsSync(reportJsPath), 'scripts/report-coverage.js validator must exist');
+
+            const runNodeGate = (
+                coverageFile: string,
+                extraEnv: Record<string, string> = {}
+            ) => {
+                const env: NodeJS.ProcessEnv = {
+                    ...process.env,
+                    COVERAGE_FILE: coverageFile,
+                    MIN_COVERAGE: '70.0',
+                    MIN_BRANCH_COVERAGE: '75.0',
+                    ...extraEnv
+                };
+                delete env.PR_NUMBER;
+                delete env.GITHUB_TOKEN;
+                return cp.spawnSync(process.execPath, [reportJsPath], {
+                    cwd: repoRoot,
+                    encoding: 'utf8',
+                    env
+                });
+            };
+
+            // Boundary checks
+            const cases: Array<{
+                name: string;
+                payload: unknown;
+                expectPass: boolean;
+                expectStderr?: string;
+                expectStdout?: string;
+            }> = [
+                {
+                    name: 'lines 69.99 below 70 threshold',
+                    payload: makeSummaryPayload({ linesPct: 69.99, branchesPct: 75 }),
+                    expectPass: false,
+                    expectStderr: 'Line coverage'
+                },
+                {
+                    name: 'lines 70 exact equality with branches 75 exact equality',
+                    payload: makeSummaryPayload({ linesPct: 70, branchesPct: 75 }),
+                    expectPass: true,
+                    expectStdout: 'Code Coverage Report'
+                },
+                {
+                    name: 'branches 74.99 below 75 threshold',
+                    payload: makeSummaryPayload({ linesPct: 70, branchesPct: 74.99 }),
+                    expectPass: false,
+                    expectStderr: 'Branch coverage'
+                },
+                {
+                    name: 'both metrics low (5% lines and 5% branches)',
+                    payload: makeSummaryPayload({ linesPct: 5, branchesPct: 5 }),
+                    expectPass: false,
+                    expectStderr: 'Line coverage'
+                },
+                {
+                    name: 'valid 0/0 runtime branches (pct null) with passing lines',
+                    payload: makeSummaryPayload({ linesPct: 95.1, branchesPct: null, branchesTotal: 0, branchesCovered: 0 }),
+                    expectPass: true,
+                    expectStdout: 'N/A (no measurable items)'
+                },
+                {
+                    name: 'null lines pct rejected',
+                    payload: makeSummaryPayload({ linesPct: null, branchesPct: 80 }),
+                    expectPass: false,
+                    expectStderr: 'lines'
+                },
+                {
+                    name: 'null branches pct with non-zero branch denominator rejected',
+                    payload: makeSummaryPayload({ linesPct: 80, branchesPct: null, branchesTotal: 50, branchesCovered: 40 }),
+                    expectPass: false,
+                    expectStderr: 'branches'
+                },
+                {
+                    name: 'non-numeric pct string rejected',
+                    payload: makeSummaryPayload({ linesPct: '85', branchesPct: 80 }),
+                    expectPass: false,
+                    expectStderr: 'lines'
+                },
+                {
+                    name: 'negative percentage out of range rejected',
+                    payload: makeSummaryPayload({ linesPct: -0.01, branchesPct: 80 }),
+                    expectPass: false,
+                    expectStderr: 'lines'
+                },
+                {
+                    name: 'percentage above 100 out of range rejected',
+                    payload: makeSummaryPayload({ linesPct: 100.01, branchesPct: 80 }),
+                    expectPass: false,
+                    expectStderr: 'lines'
+                },
+                {
+                    name: 'missing required metric fields rejected',
+                    payload: { total: { lines: { total: 10, covered: 10, pct: 100 } }, 'src/a.ts': {} },
+                    expectPass: false,
+                    expectStderr: 'statements'
+                }
+            ];
+
+            for (const tc of cases) {
+                const tmp = writeTempSummary(tc.payload);
+                try {
+                    const res = runNodeGate(tmp.filePath);
+                    if (tc.expectPass) {
+                        assert.strictEqual(res.status, 0, `${tc.name} must pass (stderr: ${res.stderr})`);
+                        if (tc.expectStdout) {
+                            assert.ok(res.stdout.includes(tc.expectStdout), `${tc.name} stdout must include "${tc.expectStdout}"`);
+                        }
+                    } else {
+                        assert.notStrictEqual(res.status, 0, `${tc.name} must fail`);
+                        assert.ok(!res.stdout.includes('meets minimum thresholds'), `${tc.name} must never claim thresholds were met`);
+                        if (tc.expectStderr) {
+                            assert.ok(res.stderr.includes(tc.expectStderr), `${tc.name} stderr must mention "${tc.expectStderr}", got: ${res.stderr}`);
+                        }
+                    }
+                } finally {
+                    tmp.cleanup();
+                }
+            }
+
+            // Invalid threshold environment variables must fail
+            const validTmp = writeTempSummary(makeSummaryPayload({ linesPct: 90, branchesPct: 90 }));
+            try {
+                const badMin = runNodeGate(validTmp.filePath, { MIN_COVERAGE: 'not-a-number' });
+                assert.notStrictEqual(badMin.status, 0, 'Non-numeric MIN_COVERAGE must fail');
+                const outOfRangeMin = runNodeGate(validTmp.filePath, { MIN_BRANCH_COVERAGE: '120' });
+                assert.notStrictEqual(outOfRangeMin.status, 0, 'Out-of-range MIN_BRANCH_COVERAGE must fail');
+            } finally {
+                validTmp.cleanup();
+            }
+        });
+
+        test('report-coverage.sh enforces thresholds without bc, fails when comparator tool is missing, and skips PR comments with IS_SAME_REPO_PR=false', () => {
+            const shSource = fs.readFileSync(reportShPath, 'utf8');
+            assert.ok(!/\bbc\b/.test(shSource), 'report-coverage.sh must not rely on external bc for numeric threshold comparison');
+            assert.ok(shSource.includes('report-coverage.js'), 'report-coverage.sh must delegate threshold validation to scripts/report-coverage.js');
+
+            const bashExe = findWorkingBash();
+            if (!bashExe) {
+                assert.strictEqual(
+                    process.env.CI === 'true',
+                    false,
+                    'A working bash executable is required in CI to execute .github/scripts/report-coverage.sh'
+                );
+                return;
+            }
+
+            // 1. Exact reproduction: 5% lines & 5% branches without bc must FAIL (never exit 0)
+            {
+                const tmp = writeTempSummary(makeSummaryPayload({ linesPct: 5, branchesPct: 5 }));
+                try {
+                    const res = runReportSh(bashExe, tmp.filePath);
+                    assert.notStrictEqual(res.status, 0, '5% coverage must fail even when bc is unavailable');
+                    assert.ok(res.stdout.includes('Skipping PR coverage comment'), 'Must skip PR comments when IS_SAME_REPO_PR=false and PR_NUMBER is unset');
+                    assert.ok(!res.stdout.includes('meets minimum thresholds'), 'Must never print success when below threshold');
+                    assert.ok(res.stderr.includes('Line coverage') && res.stderr.includes('Branch coverage'), 'Must report both low metrics in diagnostics');
+                } finally {
+                    tmp.cleanup();
+                }
+            }
+
+            // 2. Boundary checks: 69.99/70 (fail), 74.99/75 (fail), 70/75 exact equality (pass)
+            {
+                const lowLine = writeTempSummary(makeSummaryPayload({ linesPct: 69.99, branchesPct: 75 }));
+                const lowBranch = writeTempSummary(makeSummaryPayload({ linesPct: 70, branchesPct: 74.99 }));
+                const exactPass = writeTempSummary(makeSummaryPayload({ linesPct: 70, branchesPct: 75 }));
+                try {
+                    assert.notStrictEqual(runReportSh(bashExe, lowLine.filePath).status, 0, '69.99% lines vs 70% must fail');
+                    assert.notStrictEqual(runReportSh(bashExe, lowBranch.filePath).status, 0, '74.99% branches vs 75% must fail');
+                    const passRes = runReportSh(bashExe, exactPass.filePath);
+                    assert.strictEqual(passRes.status, 0, `70% lines & 75% branches exact equality must pass (stderr: ${passRes.stderr})`);
+                    assert.ok(passRes.stdout.includes('| **Lines** | 70% |'));
+                    assert.ok(passRes.stdout.includes('| **Branches** | 75% |'));
+                    assert.ok(passRes.stdout.includes('Skipping PR coverage comment'));
+                } finally {
+                    lowLine.cleanup();
+                    lowBranch.cleanup();
+                    exactPass.cleanup();
+                }
+            }
+
+            // 3. Missing comparator tool must fail with non-zero exit code and diagnostic output
+            {
+                const tmp = writeTempSummary(makeSummaryPayload({ linesPct: 95, branchesPct: 95 }));
+                try {
+                    const missingToolRes = runReportSh(bashExe, tmp.filePath, {
+                        NODE_BIN: 'nonexistent-coverage-comparator-binary-xyz'
+                    });
+                    assert.notStrictEqual(missingToolRes.status, 0, 'Missing comparator binary must fail instead of returning success');
+                    assert.ok(
+                        missingToolRes.stderr.includes('not available') || missingToolRes.stderr.includes('not found'),
+                        `Missing comparator tool must write diagnostic error to stderr, got: ${missingToolRes.stderr}`
+                    );
+                    assert.ok(!missingToolRes.stdout.includes('meets minimum'), 'Must never claim success when comparator is missing');
+                } finally {
+                    tmp.cleanup();
+                }
+            }
+        });
+    });
 });
