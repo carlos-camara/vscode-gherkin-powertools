@@ -71,17 +71,14 @@ import {
     resolvePytestBddSelectionPlan
 } from './frameworks/pytestBddSelection';
 import { evaluatePytestExecutionMode } from './frameworks/pytestExecutionModeGuard';
+import {
+    collectExecutableLeafTargets,
+    isExecutableLeafTestTarget,
+    isTestTargetKind,
+    planExecutionTargets
+} from './executionTargetPlanner';
 
-function isTestItemKind(
-    item: Pick<vscode.TestItem, 'description'> | undefined,
-    kind: 'Feature' | 'Rule' | 'Scenario' | 'Scenario Outline' | 'Examples' | 'Example'
-): boolean {
-    const desc = item?.description;
-    if (!desc) {
-        return false;
-    }
-    return desc === kind || desc.startsWith(`${kind} ·`);
-}
+const isTestItemKind = isTestTargetKind;
 
 /** Extracts the scenario line number from a TestItem ID of the form `uri#scenario:LINE` */
 export function extractLineFromId(id: string): number | undefined {
@@ -2202,40 +2199,7 @@ export class GherkinTestController {
     }
 
     private collectExecutableLeafItems(roots: vscode.TestItem[]): vscode.TestItem[] {
-        const result: vscode.TestItem[] = [];
-        const seen = new Set<string>();
-
-        const visit = (node: vscode.TestItem) => {
-            if (node.id.includes('#error:')) {
-                return;
-            }
-            const realChildren: vscode.TestItem[] = [];
-            node.children.forEach(child => {
-                if (!child.id.includes('#error:')) {
-                    realChildren.push(child);
-                }
-            });
-
-            if (realChildren.length === 0) {
-                if (
-                    node.id.includes('#scenario:') &&
-                    !isTestItemKind(node, 'Scenario Outline') &&
-                    !seen.has(node.id)
-                ) {
-                    seen.add(node.id);
-                    result.push(node);
-                }
-                return;
-            }
-            for (const child of realChildren) {
-                visit(child);
-            }
-        };
-
-        for (const root of roots) {
-            visit(root);
-        }
-        return result;
+        return collectExecutableLeafTargets(roots);
     }
 
     public getAdapterRegistry(): ExecutionAdapterRegistry {
@@ -2425,78 +2389,11 @@ export class GherkinTestController {
             return false;
         }
 
-        const includeRoots: vscode.TestItem[] = [];
-        if (request.include) {
-            includeRoots.push(...request.include);
-        } else {
-            this.controller.items.forEach(item => includeRoots.push(item));
-        }
-
-        const excludedIds = new Set<string>(request.exclude?.map(i => i.id) ?? []);
-        const hasExcludedDescendant = (node: vscode.TestItem): boolean => {
-            if (excludedIds.has(node.id)) {
-                return true;
-            }
-            let found = false;
-            node.children.forEach(child => {
-                if (!found && !child.id.includes('#error:') && hasExcludedDescendant(child)) {
-                    found = true;
-                }
-            });
-            return found;
-        };
-
-        // Resolve exact execution targets honoring `request.exclude` and decomposing
-        // `#examples:` tables or partially-excluded containers into exact non-excluded
-        // subtrees/leaves so excluded tests are never executed and scope is never broadened.
-        const executionItems: vscode.TestItem[] = [];
-        const seenExecutionIds = new Set<string>();
-        const collectExecutionTargets = (node: vscode.TestItem) => {
-            if (node.id.includes('#error:') || excludedIds.has(node.id)) {
-                return;
-            }
-            const realChildren: vscode.TestItem[] = [];
-            node.children.forEach(child => {
-                if (!child.id.includes('#error:')) {
-                    realChildren.push(child);
-                }
-            });
-
-            if (node.id.includes('#examples:')) {
-                for (const child of realChildren) {
-                    collectExecutionTargets(child);
-                }
-                return;
-            }
-
-            if (isTestItemKind(node, 'Scenario Outline')) {
-                const outlineLeaves = this.collectExecutableLeafItems([node]);
-                if (outlineLeaves.length === 0) {
-                    return; // Empty Examples table(s): no executable rows
-                }
-            }
-
-            if (realChildren.length > 0 && hasExcludedDescendant(node)) {
-                for (const child of realChildren) {
-                    collectExecutionTargets(child);
-                }
-                return;
-            }
-
-            if (!seenExecutionIds.has(node.id)) {
-                seenExecutionIds.add(node.id);
-                executionItems.push(node);
-            }
-        };
-        for (const root of includeRoots) {
-            if (root.id.includes('#error:')) {
-                if (!excludedIds.has(root.id) && root.parent) {
-                    collectExecutionTargets(root.parent);
-                }
-                continue;
-            }
-            collectExecutionTargets(root);
-        }
+        const { includeRoots, excludedIds, executionItems } = planExecutionTargets({
+            include: request.include,
+            allRootItems: this.controller.items,
+            exclude: request.exclude
+        });
 
         if (token.isCancellationRequested) {
             if (mode === 'run') {
@@ -2518,9 +2415,9 @@ export class GherkinTestController {
             return false;
         }
 
-        let resolvedExecutionItems: vscode.TestItem[] = executionItems;
+        let resolvedExecutionItems: vscode.TestItem[] = [...executionItems];
         if (mode === 'run' || mode === 'debug') {
-            const recollected = await this.recollectStalePytestBddItems(executionItems, token);
+            const recollected = await this.recollectStalePytestBddItems(resolvedExecutionItems, token);
             if (!recollected.ok) {
                 vscode.window.showWarningMessage(recollected.reason);
                 return false;
@@ -2812,26 +2709,7 @@ export class GherkinTestController {
         const finalizedNativeItems = new Set<string>();
         let anyDebugAborted = false;
 
-        const isExecutableLeafTestItem = (node: vscode.TestItem): boolean => {
-            if (node.id.includes('#error:') || !node.id.includes('#scenario:')) {
-                return false;
-            }
-            if (
-                isTestItemKind(node, 'Scenario Outline') ||
-                isTestItemKind(node, 'Examples') ||
-                isTestItemKind(node, 'Feature') ||
-                isTestItemKind(node, 'Rule')
-            ) {
-                return false;
-            }
-            let hasRealChild = false;
-            node.children.forEach(child => {
-                if (!child.id.includes('#error:')) {
-                    hasRealChild = true;
-                }
-            });
-            return !hasRealChild;
-        };
+        const isExecutableLeafTestItem = isExecutableLeafTestTarget;
 
         const findItemByIdRecursive = (parent: vscode.TestItem, targetId: string): vscode.TestItem | undefined => {
             if (parent.id === targetId && isExecutableLeafTestItem(parent)) {
