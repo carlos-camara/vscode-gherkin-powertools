@@ -365,6 +365,8 @@ suite('Execution Test Suite', () => {
         
         let errorMessageShown = false;
         let commandExecuted = '';
+        const originalShowErrorMessage = vscode.window.showErrorMessage;
+        const originalExecuteCommand = vscode.commands.executeCommand;
         (vscode.window as any).showErrorMessage = async (_msg: string, _action: string) => {
             errorMessageShown = true;
             return 'Install Python Extension';
@@ -372,13 +374,17 @@ suite('Execution Test Suite', () => {
         (vscode.commands as any).executeCommand = async (cmd: string, arg: string) => {
             commandExecuted = `${cmd}:${arg}`;
         };
-        
-        const uri = vscode.Uri.file('/workspace/features/test.feature');
-        await debugBehave(uri, undefined, mockConfigService);
-        
-        assert.strictEqual(startDebuggingCalledWith, undefined, 'startDebugging should NOT have been called');
-        assert.strictEqual(errorMessageShown, true, 'Error message should be shown prompting installation');
-        assert.strictEqual(commandExecuted, 'extension.open:ms-python.python');
+        try {
+            const uri = vscode.Uri.file('/workspace/features/test.feature');
+            await debugBehave(uri, undefined, mockConfigService);
+
+            assert.strictEqual(startDebuggingCalledWith, undefined, 'startDebugging should NOT have been called');
+            assert.strictEqual(errorMessageShown, true, 'Error message should be shown prompting installation');
+            assert.strictEqual(commandExecuted, 'extension.open:ms-python.python');
+        } finally {
+            (vscode.window as any).showErrorMessage = originalShowErrorMessage;
+            (vscode.commands as any).executeCommand = originalExecuteCommand;
+        }
     });
     test('runBehaveForTestRun parses NDJSON events and separates standard output', async () => {
         const { runBehaveForTestRun } = require('../../execution');
