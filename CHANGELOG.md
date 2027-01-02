@@ -6,7 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 🔗 **[Read the full release notes on GitHub](https://github.com/carlos-camara/vscode-gherkin-powertools/releases)**
 
-## [1.9.0] - 2026-12-30
+## [1.9.0] - 2027-01-02
+
+### 🧭 Upgrade & Quickstart Guide
+
+- **Existing Behave Users (v1.8.9 -> v1.9.0):** Upgrading is backwards-compatible with zero breaking changes. Existing Behave commands, `gherkinPowerTools.behave.*` settings, `.gherkin-powertoolsrc.json` / `behave.ini` project configs, Test Explorer trees, and Execution Inspector workflows continue working unchanged. In mixed Behave + `pytest-bdd` workspaces, framework ownership is isolated per project root via `gherkinPowerTools.framework` (`"auto"`, `"behave"`, or `"pytest-bdd"`).
+- **What `pytest-bdd` Users Gain:** Static editor intelligence without executing workspace code (Go to Definition, Hover, Autocomplete, `conftest.py` Fixture Intelligence, Quick Fixes, and safe step rename), exact `nodeid` Test Explorer collection and execution (keeping ordinary `pytest` unit tests untouched), integrated debugging (`ms-python.debugpy` or `ms-python.python`), Execution Inspector analytics, Project Health Dashboard, Impact Analysis, and static CLI/SARIF reporting.
+- **Verified Prerequisites (no auto-install):** VS Code `>= 1.93.0` (and Node.js `>= 18.0.0` for the standalone `@carlos-camara/gherkin-pt` CLI). CI verifies pinned pairs on Python `3.10.0` / `3.13.17`: Behave (`behave==1.2.6` / `1.3.3`) and `pytest-bdd` (`pytest==8.3.5` + `pytest-bdd==8.1.0`, `pytest==9.2.0` + `pytest-bdd==9.0.1`).
+
+#### First `pytest-bdd` Run Walkthrough (Real Fixture Example)
+
+Using a standard `pytest-bdd` layout such as `src/test/fixtures/python-bdd/pytest_bdd_project/pyproject.toml` (`bdd_features_base_dir = "features"`, `testpaths = ["tests"]`) and `src/test/fixtures/python-bdd/pytest_bdd_project/features/outlines_and_duplicates.feature`:
+
+1. **Framework detection:** Open the workspace folder. Static detection identifies `pytest-bdd` automatically when `gherkinPowerTools.framework` is `"auto"` (without importing or running workspace Python). If a root contains both Behave and `pytest-bdd` signals, set `gherkinPowerTools.framework` explicitly for that folder.
+2. **Interpreter selection & readiness check:** Select your project virtual environment in VS Code (or configure `gherkinPowerTools.pytest.pythonInterpreter`) and run **Gherkin PowerTools: Diagnose Workspace** from the Command Palette to verify resolved framework ownership, interpreter path, and installed `pytest` / `pytest-bdd` versions.
+3. **Workspace Trust:** Trust the workspace when prompted. In Restricted Mode, editing, formatting, linting, and static navigation stay enabled while trusted collection, execution, debugging, and cross-file writes remain blocked.
+4. **First collection & recovering a stale collection:** Open the VS Code **Testing** view and click **Refresh** to run trusted `python -m pytest --collect-only` collection. Collected scenarios and `Examples:` rows appear with exact `nodeid` bindings while ordinary pytest tests (such as `src/test/fixtures/python-bdd/pytest_bdd_project/tests/test_ordinary_sentinel.py`) stay excluded. After editing `.feature` files, `conftest.py`, or test modules, if a tree node shows as stale, click **Refresh** in **Testing** (or launch Run/Debug to trigger scoped automatic recollection before execution).
+5. **Run a single `Examples:` row:** In `src/test/fixtures/python-bdd/pytest_bdd_project/features/outlines_and_duplicates.feature`, expand `Multi-block pricing check with duplicate rows` -> `Examples: Standard tier` and run the failing row `| pro \| partner | 25 | 20 |` from the Testing tree or editor gutter (or run **Gherkin PowerTools: Run Scenario**; use **Gherkin PowerTools: Edit Test Arguments…** to adjust session arguments before running). Visible result: only that row's exact pytest `nodeid` runs, and its failing status appears in Testing and the editor gutter without running duplicate rows or ordinary pytest tests.
+6. **Locate and inspect the failure:** Run **Gherkin PowerTools: Show Execution Failures** (or **Gherkin PowerTools: Open Execution Inspector** / **Gherkin PowerTools: Inspect Latest Execution**) to inspect the assertion headline, failure phase (`step`, `setup`, or `teardown`), clickable Python/Gherkin stack links, and direct **Rerun** / **Debug** controls.
+
+#### Documentation Links
+
+- [Compatibility & Supported Toolchain Matrix](https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/docs/compatibility.md) (`docs/compatibility.md`)
+- [Python `pytest-bdd` Guide](https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/docs/pytest_bdd.md) (`docs/pytest_bdd.md`)
+- [Troubleshooting Guide](https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/docs/troubleshooting.md) (`docs/troubleshooting.md`)
+- [Run & Debug Guide](https://github.com/carlos-camara/vscode-gherkin-powertools/blob/main/docs/run_and_debug.md) (`docs/run_and_debug.md`)
+
+---
 
 ### 🚀 Added
 - **Isolated Upgrade & Rollback Verification Tooling (`scripts/verify-release-recovery.js`, `docs/release_recovery.md`, `src/test/suite/releaseRollbackRecovery.test.ts`, `src/test/suite/multiFrameworkUxAccessibility.test.ts`, #893)**: Added a reusable isolated VS Code profile upgrade-and-rollback round-trip drill (`executeIsolatedUpgradeAndRollbackDrill`) verifying that Behave and `pytest-bdd` settings survive upgrades and downgrades intact, extended `evaluateBadCandidateStopPublish` and `docs/release_recovery.md` to cover `python-bdd-matrix` stop-publish enforcement and `pytest-bdd` recovery triage, and stabilized split-editor focus assertions in `multiFrameworkUxAccessibility.test.ts` under heavy Extension Host load.
