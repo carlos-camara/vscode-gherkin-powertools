@@ -1,4 +1,9 @@
 import * as crypto from 'crypto';
+import {
+    PYTEST_NON_FILTER_VALUE_FLAGS,
+    isSafePytestFilterExpression,
+    parsePytestFilterArgAt
+} from './selectionFilters';
 import { canonicalizeResourceUri } from '../utils/uriCanonicalizer';
 import type { HistoricalExecutionIdentitySnapshot } from '../frameworks/identities';
 
@@ -993,21 +998,77 @@ const SAFE_LANG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/;
 const SAFE_VERSION_PATTERN = /^[0-9A-Za-z][0-9A-Za-z._+\-\s/]{0,63}$/;
 const SAFE_PROFILE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:()-]{0,63}$/;
 
+export const OMITTED_SELECTION_FILTER_SUMMARY = 'Filtered (filter details omitted)';
+
+export interface SafeSelectionFilterOptions {
+    readonly framework?: string;
+}
+
+export interface SafeSelectionFilterExtraction {
+    safeFilters: string[];
+    omittedUnsafeArgs: boolean;
+    /** True whenever a selection-narrowing filter argument was detected, even if its value was omitted for privacy. */
+    hasSelectionFilter: boolean;
+    /** Count of selection-narrowing filters whose values could not be published safely. */
+    omittedFilterCount: number;
+}
+
 /**
- * Extracts strictly allowlisted Gherkin/Behave selection filters from raw
- * command-line arguments. Arbitrary flags, userdata (`-D`/`--define`), raw
- * paths, and secret-like values are unconditionally excluded and flagged via
+ * Formats a public, privacy-safe selection filter summary from an extraction
+ * result. Never falls back to raw command-line arguments when filter values
+ * were omitted for privacy.
+ */
+export function buildSafeSelectionFilterSummary(
+    extracted: SafeSelectionFilterExtraction
+): string | undefined {
+    if (extracted.safeFilters.length > 0) {
+        if (extracted.omittedFilterCount > 0) {
+            return `${extracted.safeFilters.join(' ')} (+${extracted.omittedFilterCount} omitted filter${extracted.omittedFilterCount === 1 ? '' : 's'})`;
+        }
+        return extracted.safeFilters.join(' ');
+    }
+    if (extracted.hasSelectionFilter) {
+        return OMITTED_SELECTION_FILTER_SUMMARY;
+    }
+    return undefined;
+}
+
+const BEHAVE_OMITTED_SELECTION_FLAGS = new Set([
+    '--name',
+    '--include',
+    '--exclude',
+    '-i',
+    '-e'
+]);
+
+/**
+ * Extracts strictly allowlisted Gherkin/Behave/pytest selection filters from
+ * raw command-line arguments while tracking whether any selection-narrowing
+ * filter was active independently of whether its value is safe to publish.
+ * Arbitrary flags, userdata (`-D`/`--define`), raw paths, and secret-like
+ * values are unconditionally excluded from `safeFilters` and flagged via
  * `omittedUnsafeArgs: true`.
  */
 export function extractSafeSelectionFilters(
-    args: readonly string[] | undefined
-): { safeFilters: string[]; omittedUnsafeArgs: boolean } {
+    args: readonly string[] | undefined,
+    options?: SafeSelectionFilterOptions
+): SafeSelectionFilterExtraction {
     if (!args || args.length === 0) {
-        return { safeFilters: [], omittedUnsafeArgs: false };
+        return {
+            safeFilters: [],
+            omittedUnsafeArgs: false,
+            hasSelectionFilter: false,
+            omittedFilterCount: 0
+        };
     }
 
     const safe: string[] = [];
     let omittedUnsafeArgs = false;
+    let hasSelectionFilter = false;
+    let omittedFilterCount = 0;
+    const isPytestFramework =
+        typeof options?.framework === 'string' &&
+        options.framework.toLowerCase().includes('pytest');
 
     const isSafeTagValue = (val: string): boolean => {
         const trimmed = val.trim();
@@ -1035,16 +1096,54 @@ export function extractSafeSelectionFilters(
         return false;
     };
 
+    const isOmittedSelectionFlag = (flagLower: string): boolean =>
+        BEHAVE_OMITTED_SELECTION_FLAGS.has(flagLower) ||
+        (!isPytestFramework && flagLower === '-n');
+
     for (let i = 0; i < args.length; i++) {
         const raw = typeof args[i] === 'string' ? args[i].trim() : '';
         if (!raw) {
             continue;
         }
+        if (raw === '--') {
+            for (let j = i + 1; j < args.length; j++) {
+                if (typeof args[j] === 'string' && args[j].trim().length > 0) {
+                    omittedUnsafeArgs = true;
+                    break;
+                }
+            }
+            break;
+        }
+
+        // Pytest-specific selection filter normalization (-m, -k in separated/=/attached forms, and --deselect)
+        const parsedPytestFilter = parsePytestFilterArgAt(args, i);
+        if (parsedPytestFilter) {
+            if (parsedPytestFilter.expression.length > 0) {
+                hasSelectionFilter = true;
+                if (
+                    (parsedPytestFilter.flag === '-m' || parsedPytestFilter.flag === '-k') &&
+                    isSafePytestFilterExpression(parsedPytestFilter.expression)
+                ) {
+                    safe.push(`${parsedPytestFilter.flag}=${parsedPytestFilter.expression}`);
+                } else {
+                    omittedUnsafeArgs = true;
+                    omittedFilterCount++;
+                }
+            } else {
+                omittedUnsafeArgs = true;
+            }
+            i += parsedPytestFilter.consumedTokens - 1;
+            continue;
+        }
+
         const lower = raw.toLowerCase();
 
         // Allowlisted boolean flags
         if (SAFE_BOOLEAN_SELECTION_FLAGS.has(lower)) {
             safe.push(lower);
+            if (lower === '--wip') {
+                hasSelectionFilter = true;
+            }
             continue;
         }
 
@@ -1057,32 +1156,79 @@ export function extractSafeSelectionFilters(
             continue;
         }
 
-        // Handle `--flag=value` forms for strictly allowlisted flags
+        // Handle `--flag=value` forms
         const eqIdx = raw.indexOf('=');
         if (eqIdx > 0) {
             const flagPart = raw.slice(0, eqIdx).trim().toLowerCase();
             const valPart = raw.slice(eqIdx + 1).trim();
             const canonicalFlag = flagPart === '-t' ? '--tags' : flagPart;
-            if ((canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang' || canonicalFlag === '-m' || canonicalFlag === '-k') && isSafeFlagValue(canonicalFlag, valPart)) {
-                safe.push(`${canonicalFlag}=${valPart}`);
+            if (isOmittedSelectionFlag(canonicalFlag)) {
+                omittedUnsafeArgs = true;
+                if (valPart.length > 0) {
+                    hasSelectionFilter = true;
+                    omittedFilterCount++;
+                }
+            } else if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') {
+                const narrowsSelection = canonicalFlag === '--tags' || canonicalFlag === '--stage';
+                if (narrowsSelection && valPart.length > 0) {
+                    hasSelectionFilter = true;
+                }
+                if (isSafeFlagValue(canonicalFlag, valPart)) {
+                    safe.push(`${canonicalFlag}=${valPart}`);
+                } else {
+                    omittedUnsafeArgs = true;
+                    if (narrowsSelection && valPart.length > 0) {
+                        omittedFilterCount++;
+                    }
+                }
             } else {
                 omittedUnsafeArgs = true;
             }
             continue;
         }
 
-        // Handle `--flag value` two-token forms for strictly allowlisted flags
-        const canonicalFlag = lower === '-t' ? '--tags' : lower;
-        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang' || canonicalFlag === '-m' || canonicalFlag === '-k') {
+        // Handle non-allowlisted Behave selection filters (`--name`, `--include`, `--exclude`, `-n`, `-i`, `-e`)
+        if (isOmittedSelectionFlag(lower)) {
             const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
-            if (nextVal && !nextVal.startsWith('-') && isSafeFlagValue(canonicalFlag, nextVal)) {
-                safe.push(`${canonicalFlag}=${nextVal}`);
+            omittedUnsafeArgs = true;
+            if (nextVal && !nextVal.startsWith('-')) {
+                hasSelectionFilter = true;
+                omittedFilterCount++;
+                i++;
+            }
+            continue;
+        }
+
+        // Handle `--flag value` two-token forms for strictly allowlisted Behave flags
+        const canonicalFlag = lower === '-t' ? '--tags' : lower;
+        if (canonicalFlag === '--tags' || canonicalFlag === '--stage' || canonicalFlag === '--lang') {
+            const narrowsSelection = canonicalFlag === '--tags' || canonicalFlag === '--stage';
+            const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
+            if (nextVal && !nextVal.startsWith('-')) {
+                if (narrowsSelection) {
+                    hasSelectionFilter = true;
+                }
+                if (isSafeFlagValue(canonicalFlag, nextVal)) {
+                    safe.push(`${canonicalFlag}=${nextVal}`);
+                } else {
+                    omittedUnsafeArgs = true;
+                    if (narrowsSelection) {
+                        omittedFilterCount++;
+                    }
+                }
                 i++;
             } else {
                 omittedUnsafeArgs = true;
-                if (nextVal && !nextVal.startsWith('-')) {
-                    i++;
-                }
+            }
+            continue;
+        }
+
+        // Skip value token for known non-filter pytest value flags so their argument is not misclassified
+        if (PYTEST_NON_FILTER_VALUE_FLAGS.has(raw)) {
+            omittedUnsafeArgs = true;
+            const nextVal = i + 1 < args.length && typeof args[i + 1] === 'string' ? args[i + 1].trim() : '';
+            if (nextVal && !nextVal.startsWith('-')) {
+                i++;
             }
             continue;
         }
@@ -1092,7 +1238,12 @@ export function extractSafeSelectionFilters(
     }
 
     const deduped = Array.from(new Set(safe)).sort((a, b) => a.localeCompare(b));
-    return { safeFilters: deduped, omittedUnsafeArgs };
+    return {
+        safeFilters: deduped,
+        omittedUnsafeArgs,
+        hasSelectionFilter,
+        omittedFilterCount
+    };
 }
 
 /**
@@ -1146,22 +1297,26 @@ export function buildExecutionFingerprint(input: ExecutionFingerprintInput): Exe
     const defaultProfile = `${framework.toLowerCase().replace(/[^a-z0-9._-]+/g, '-') || 'unknown'}:${modeSuffix}`;
     const profile = sanitizeSafeProfileIdentifier(input.profile, defaultProfile);
 
-    const selectionKind: RunSelectionKind = input.selectionKind === 'full' ? 'full' : 'partial';
     const selectedCount = typeof input.selectedCount === 'number' && Number.isFinite(input.selectedCount) && input.selectedCount >= 0
         ? Math.floor(input.selectedCount)
         : 0;
 
     let safeFilters: string[] = [];
     let omittedUnsafeArgs = Boolean(input.omittedUnsafeArgs);
+    let hasSelectionFilter = false;
     if (input.additionalArgs !== undefined) {
-        const extracted = extractSafeSelectionFilters(input.additionalArgs);
+        const extracted = extractSafeSelectionFilters(input.additionalArgs, { framework });
         safeFilters = extracted.safeFilters;
         omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+        hasSelectionFilter = extracted.hasSelectionFilter;
     } else if (input.safeFilters !== undefined) {
-        const extracted = extractSafeSelectionFilters(input.safeFilters);
+        const extracted = extractSafeSelectionFilters(input.safeFilters, { framework });
         safeFilters = extracted.safeFilters;
         omittedUnsafeArgs = omittedUnsafeArgs || extracted.omittedUnsafeArgs;
+        hasSelectionFilter = extracted.hasSelectionFilter;
     }
+    const selectionKind: RunSelectionKind =
+        input.selectionKind === 'full' && !hasSelectionFilter ? 'full' : 'partial';
 
     const frozenFilters = Object.freeze([...safeFilters]);
     const selection: ExecutionFingerprintSelection = Object.freeze({

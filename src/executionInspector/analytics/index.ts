@@ -348,6 +348,13 @@ export function formatExecutionSummaryMarkdown(
         lines.push(`- **Fingerprint:** ${safeFingerprintId}${safeFingerprintDetail ? ` (${safeFingerprintDetail})` : ''}`);
     }
 
+    if (run.selection?.filterSummary) {
+        const safeSelectionFilter = formatMarkdownProseLabel(run.selection.filterSummary, 160, '');
+        if (safeSelectionFilter) {
+            lines.push(`- **Selection Filter:** ${safeSelectionFilter}`);
+        }
+    }
+
     if (availability.isIncompleteRun) {
         const incParts: string[] = [];
         if (counts.unreportedSelected > 0) {

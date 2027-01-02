@@ -5,13 +5,22 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { ConfigurationService } from '../../configuration';
 import { clearAllExecutionReservations } from '../../execution';
-import { createPytestBddExecutionAdapter } from '../../executionInspector/pytestBddAdapter';
+import {
+    buildPytestExecutionArgv,
+    createPytestBddExecutionAdapter
+} from '../../executionInspector/pytestBddAdapter';
+import {
+    buildPytestFilterConflictMessage,
+    inspectPytestUserFilters
+} from '../../frameworks/pytestBddSelection';
 import { PYTEST_BDD_EXECUTION_CAPABILITIES } from '../../executionInspector/pytestOutcomes';
 import { BEHAVE_CAPABILITIES } from '../../executionInspector/behaveAdapter';
 import {
     ExecutionRun,
+    OMITTED_SELECTION_FILTER_SUMMARY,
     ScenarioExecution,
     buildExecutionFingerprint,
+    buildSafeSelectionFilterSummary,
     buildSanitizedExecutionReport,
     computeCumulativeStepCosts,
     computeExecutionCounts,
@@ -19,6 +28,8 @@ import {
     computeRunAnalytics,
     computeRunComparisonDelta,
     escapeCsvField,
+    extractSafeSelectionFilters,
+    formatExecutionFingerprintSummary,
     formatExecutionReportCsv,
     formatExecutionReportJson,
     formatExecutionSummaryMarkdown,
@@ -974,5 +985,418 @@ suite('Extended Comparisons, Step Costs & Sanitized Reports', () => {
         } finally {
             store.dispose();
         }
+    });
+
+    test('normalizes separated, equals, and attached pytest -m/-k filters consistently across argv, fingerprints, comparisons, and sanitized reports without leaking private values', () => {
+        const baselineNodeIds = Array.from({ length: 19 }, (_, idx) =>
+            idx < 6
+                ? `tests/test_passing.py::test_passing_${idx + 1}`
+                : idx < 11
+                    ? `tests/test_pricing.py::test_pricing_${idx - 5}`
+                    : `tests/test_other.py::test_other_${idx - 10}`
+        );
+        const baselineScenarios: PartialScenarioInput[] = baselineNodeIds.map((nodeid, idx) => ({
+            id: `sc-${idx + 1}`,
+            scenarioId: `sc-${idx + 1}`,
+            scenarioName: idx < 6 ? `Passing case ${idx + 1}` : idx < 11 ? `Pricing case ${idx - 5}` : `Other case ${idx - 10}`,
+            featureId: 'file:///ws/features/suite.feature',
+            featureName: 'Suite',
+            featureUri: 'file:///ws/features/suite.feature',
+            line: idx + 3,
+            status: 'passed',
+            runtimeNodeId: nodeid,
+            bindingName: nodeid
+        }));
+        const baselineRun = makeBaseRun({
+            id: 'pytest-baseline-19',
+            sequenceNumber: 1,
+            name: 'Full 19-case suite',
+            framework: 'pytest-bdd',
+            selection: { kind: 'full' },
+            totalSelected: 19,
+            scenarios: baselineScenarios,
+            fingerprint: buildExecutionFingerprint({
+                framework: 'pytest-bdd',
+                frameworkVersion: '8.1.0',
+                project: 'pricing-suite',
+                mode: 'run',
+                selectionKind: 'full',
+                selectedCount: 19
+            })
+        });
+
+        const equivalentGroups: Array<{
+            label: string;
+            flag: '-m' | '-k';
+            expression: string;
+            expectedSafeFilter: string;
+            selectedSubset: PartialScenarioInput[];
+            variants: string[][];
+        }> = [
+            {
+                label: 'simple -m filter',
+                flag: '-m',
+                expression: 'passing',
+                expectedSafeFilter: '-m=passing',
+                selectedSubset: baselineScenarios.slice(0, 6),
+                variants: [['-m', 'passing'], ['-m=passing'], ['-mpassing']]
+            },
+            {
+                label: 'simple -k filter',
+                flag: '-k',
+                expression: 'pricing',
+                expectedSafeFilter: '-k=pricing',
+                selectedSubset: baselineScenarios.slice(6, 11),
+                variants: [['-k', 'pricing'], ['-k=pricing'], ['-kpricing']]
+            },
+            {
+                label: 'compound -m filter',
+                flag: '-m',
+                expression: 'passing and not slow',
+                expectedSafeFilter: '-m=passing and not slow',
+                selectedSubset: baselineScenarios.slice(0, 6),
+                variants: [
+                    ['-m', 'passing and not slow'],
+                    ['-m=passing and not slow'],
+                    ['-mpassing and not slow']
+                ]
+            },
+            {
+                label: 'compound -k filter',
+                flag: '-k',
+                expression: '(pricing or checkout) and not legacy',
+                expectedSafeFilter: '-k=(pricing or checkout) and not legacy',
+                selectedSubset: baselineScenarios.slice(6, 11),
+                variants: [
+                    ['-k', '(pricing or checkout) and not legacy'],
+                    ['-k=(pricing or checkout) and not legacy'],
+                    ['-k(pricing or checkout) and not legacy']
+                ]
+            }
+        ];
+
+        for (const group of equivalentGroups) {
+            const observedArgvs: string[][] = [];
+            const observedPublicSummaries: string[] = [];
+            const observedFingerprintIds: string[] = [];
+
+            for (const [variantIndex, variantArgs] of group.variants.entries()) {
+                // 1. Preserve the exact user argument vector passed to pytest
+                const built = buildPytestExecutionArgv({
+                    nodeIds: baselineNodeIds,
+                    additionalArguments: variantArgs
+                });
+                assert.strictEqual(built.ok, true, `${group.label} variant ${variantArgs.join(' ')} must build valid argv`);
+                if (!built.ok) {
+                    continue;
+                }
+                const separatorIdx = built.args.indexOf('--');
+                assert.ok(separatorIdx > 0, 'built argv must include -- separator before nodeids');
+                const userSlice = built.args.slice(separatorIdx - variantArgs.length, separatorIdx);
+                assert.deepStrictEqual(
+                    userSlice,
+                    variantArgs,
+                    `${group.label} must preserve exact user argv tokens without rewriting them`
+                );
+                observedArgvs.push([...built.args]);
+
+                // 2. Active user filter inspection matches identically across forms
+                const inspection = inspectPytestUserFilters(variantArgs);
+                assert.deepStrictEqual(
+                    inspection.activeFilters,
+                    [{ flag: group.flag, expression: group.expression }],
+                    `${group.label} (${variantArgs.join(' ')}) must normalize to active filter ${group.flag} ${group.expression}`
+                );
+                assert.deepStrictEqual(inspection.strayPositionalArgs, []);
+
+                // 3. Safe filter extraction and execution fingerprint match identically
+                const extracted = extractSafeSelectionFilters(variantArgs);
+                assert.deepStrictEqual(
+                    extracted.safeFilters,
+                    [group.expectedSafeFilter],
+                    `${group.label} (${variantArgs.join(' ')}) must emit canonical safe filter ${group.expectedSafeFilter}`
+                );
+                assert.strictEqual(
+                    extracted.omittedUnsafeArgs,
+                    false,
+                    `${group.label} (${variantArgs.join(' ')}) should not mark allowlisted filter as omitted`
+                );
+
+                const fp = buildExecutionFingerprint({
+                    framework: 'pytest-bdd',
+                    frameworkVersion: '8.1.0',
+                    project: 'pricing-suite',
+                    mode: 'run',
+                    // Even if caller passes 'full', an active selection filter forces partial scope
+                    selectionKind: 'full',
+                    selectedCount: group.selectedSubset.length,
+                    additionalArgs: variantArgs
+                });
+                assert.strictEqual(fp.selection.kind, 'partial', `${group.label} must be classified as partial selection`);
+                assert.deepStrictEqual(fp.selection.safeFilters, [group.expectedSafeFilter]);
+                observedFingerprintIds.push(fp.id);
+
+                // 4. Comparison and public Inspector report stay consistent and explain narrowed subset
+                const filteredRun = makeBaseRun({
+                    id: `pytest-filtered-${group.flag}-${variantIndex}`,
+                    sequenceNumber: 2,
+                    name: `Filtered (${group.label})`,
+                    framework: 'pytest-bdd',
+                    selection: {
+                        kind: fp.selection.kind,
+                        filterSummary: fp.selection.safeFilters.join(' ')
+                    },
+                    totalSelected: group.selectedSubset.length,
+                    scenarios: group.selectedSubset,
+                    fingerprint: fp
+                });
+                const delta = computeRunComparisonDelta(filteredRun, baselineRun);
+                assert.ok(delta, 'Comparison delta must be produced against full baseline');
+                assert.strictEqual(delta.comparability, 'partial');
+                assert.ok(delta.comparabilityReasons.includes('partial_selection'));
+                assert.strictEqual(delta.removedScenarioIds.length, 0, 'Filtered run must not label unselected baseline scenarios as removed');
+                assert.strictEqual(
+                    delta.notSelectedScenarioIds.length,
+                    baselineScenarios.length - group.selectedSubset.length
+                );
+
+                const report = buildSanitizedExecutionReport(filteredRun, delta);
+                assert.strictEqual(report.run.selectionFilterSummary, group.expectedSafeFilter);
+                assert.strictEqual(report.comparison?.comparability, 'partial');
+                assert.strictEqual(report.comparison?.removedCount, 0);
+                assert.strictEqual(
+                    report.comparison?.notSelectedCount,
+                    baselineScenarios.length - group.selectedSubset.length
+                );
+                observedPublicSummaries.push(
+                    `${formatExecutionFingerprintSummary(fp)} | ${report.run.selectionFilterSummary} | ${formatExecutionSummaryMarkdown(filteredRun, delta)}`
+                );
+            }
+
+            assert.strictEqual(observedArgvs.length, group.variants.length);
+            assert.strictEqual(
+                new Set(observedFingerprintIds).size,
+                1,
+                `${group.label} equivalent forms must yield identical ExecutionFingerprint IDs`
+            );
+            assert.strictEqual(
+                new Set(observedPublicSummaries).size,
+                1,
+                `${group.label} equivalent forms must yield identical public Inspector summaries`
+            );
+        }
+
+        // 5. Combined attached filters (-mpassing -kpricing)
+        const combinedInspect = inspectPytestUserFilters(['-mpassing', '-kpricing']);
+        assert.deepStrictEqual(combinedInspect.activeFilters, [
+            { flag: '-m', expression: 'passing' },
+            { flag: '-k', expression: 'pricing' }
+        ]);
+        const combinedSafe = extractSafeSelectionFilters(['-mpassing', '-kpricing']);
+        assert.deepStrictEqual(combinedSafe.safeFilters, ['-k=pricing', '-m=passing']);
+        assert.strictEqual(combinedSafe.omittedUnsafeArgs, false);
+
+        // 6. No-match conflict detection works identically for attached -mmissing / -kmissing
+        const mockCollected = [
+            {
+                nodeid: 'tests/test_passing.py::test_passing_1',
+                featurePath: '/ws/features/suite.feature',
+                featureUri: 'file:///ws/features/suite.feature',
+                scenarioName: 'Passing case 1',
+                scenarioLine: 3,
+                markers: ['passing'],
+                tags: ['@passing'],
+                isOutline: false
+            }
+        ] as any;
+        const missingMarkerInspect = inspectPytestUserFilters(['-mmissing'], mockCollected);
+        assert.deepStrictEqual(missingMarkerInspect.activeFilters, [{ flag: '-m', expression: 'missing' }]);
+        assert.strictEqual(missingMarkerInspect.staticConflicts.length, 1);
+        const missingKeywordInspect = inspectPytestUserFilters(['-kmissing'], mockCollected);
+        assert.deepStrictEqual(missingKeywordInspect.activeFilters, [{ flag: '-k', expression: 'missing' }]);
+        assert.strictEqual(missingKeywordInspect.staticConflicts.length, 1);
+
+        // 7. Unpublishable / private filter values mark selection as partial without revealing excluded values
+        const privateCases: Array<{ args: string[]; forbiddenSubstring: string }> = [
+            { args: ['-ktoken=secret123'], forbiddenSubstring: 'secret123' },
+            { args: ['-k/Users/alice/private'], forbiddenSubstring: '/Users/alice/private' },
+            { args: ['-mapi_key_prod'], forbiddenSubstring: 'api_key_prod' },
+            { args: ['--deselect', 'tests/private/test_auth.py::test_secret'], forbiddenSubstring: 'test_secret' }
+        ];
+        for (const privateCase of privateCases) {
+            const built = buildPytestExecutionArgv({
+                nodeIds: baselineNodeIds.slice(0, 2),
+                additionalArguments: privateCase.args
+            });
+            assert.strictEqual(built.ok, true, `Private filter ${privateCase.args.join(' ')} must still pass through argv intact`);
+            const extracted = extractSafeSelectionFilters(privateCase.args, { framework: 'pytest-bdd' });
+            assert.deepStrictEqual(extracted.safeFilters, [], `Private filter ${privateCase.args.join(' ')} must not enter safeFilters`);
+            assert.strictEqual(extracted.omittedUnsafeArgs, true);
+            assert.strictEqual(extracted.hasSelectionFilter, true);
+            assert.strictEqual(extracted.omittedFilterCount, 1);
+
+            const publicSummary = buildSafeSelectionFilterSummary(extracted);
+            assert.strictEqual(publicSummary, OMITTED_SELECTION_FILTER_SUMMARY);
+            assert.ok(!publicSummary.includes(privateCase.forbiddenSubstring), 'Public filter summary must never fall back to raw omitted args');
+
+            const fp = buildExecutionFingerprint({
+                framework: 'pytest-bdd',
+                project: 'pricing-suite',
+                mode: 'run',
+                selectionKind: 'full',
+                selectedCount: 2,
+                additionalArgs: privateCase.args
+            });
+            assert.strictEqual(
+                fp.selection.kind,
+                'partial',
+                `Private filter ${privateCase.args.join(' ')} must still mark selection as partial`
+            );
+            const fpSummary = formatExecutionFingerprintSummary(fp);
+            assert.ok(!fpSummary.includes(privateCase.forbiddenSubstring), 'Fingerprint summary must never reveal omitted filter value');
+
+            const privateRun = makeBaseRun({
+                id: `pytest-private-${privateCase.forbiddenSubstring.replace(/[^a-z0-9]/gi, '_')}`,
+                sequenceNumber: 3,
+                name: 'Private filtered run',
+                framework: 'pytest-bdd',
+                selection: {
+                    kind: fp.selection.kind,
+                    filterSummary: publicSummary
+                },
+                totalSelected: 2,
+                scenarios: baselineScenarios.slice(0, 2),
+                fingerprint: fp
+            });
+            const privateDelta = computeRunComparisonDelta(privateRun, baselineRun);
+            assert.ok(privateDelta);
+            assert.strictEqual(privateDelta.comparability, 'partial');
+            assert.ok(privateDelta.comparabilityReasons.includes('partial_selection'));
+            assert.strictEqual(privateDelta.removedScenarioIds.length, 0);
+            assert.strictEqual(privateDelta.notSelectedScenarioIds.length, 17);
+
+            const privateReport = buildSanitizedExecutionReport(privateRun, privateDelta);
+            assert.strictEqual(privateReport.run.selectionFilterSummary, OMITTED_SELECTION_FILTER_SUMMARY);
+            const privateJson = JSON.stringify(privateReport);
+            const privateMd = formatExecutionSummaryMarkdown(privateRun, privateDelta);
+            assert.ok(!privateJson.includes(privateCase.forbiddenSubstring), 'Sanitized JSON report must never leak omitted filter value');
+            assert.ok(!privateMd.includes(privateCase.forbiddenSubstring), 'Markdown summary must never leak omitted filter value');
+            assert.ok(
+                privateMd.includes('Selection Filter:') && privateMd.includes('filter details omitted'),
+                'Markdown summary must explain that filter details were omitted'
+            );
+
+            // ExecutionInspectorController exports also surface the redacted filter notice without leaking excluded values
+            const overviewStore = new ExecutionResultStore();
+            try {
+                const controller = new ExecutionInspectorController(
+                    overviewStore,
+                    { async getStepDefinitions() { return []; } } as any,
+                    {
+                        rerunTarget: async () => ({ executed: true }),
+                        debugTarget: async () => ({ executed: true })
+                    },
+                    0
+                );
+                overviewStore.applyEvent({
+                    type: 'run_started',
+                    runId: privateRun.id,
+                    name: privateRun.name,
+                    framework: privateRun.framework,
+                    mode: privateRun.mode,
+                    workspaceId: privateRun.workspaceId,
+                    workspaceName: privateRun.workspaceName,
+                    capabilities: privateRun.capabilities,
+                    selection: privateRun.selection,
+                    fingerprint: privateRun.fingerprint,
+                    totalSelected: privateRun.totalSelected,
+                    timestamp: privateRun.startTime
+                });
+                overviewStore.applyEvent({
+                    type: 'run_finished',
+                    runId: privateRun.id,
+                    timestamp: privateRun.endTime ?? privateRun.startTime + 100
+                });
+                const storedPrivate = overviewStore.getRun(privateRun.id);
+                assert.ok(storedPrivate, 'Inspector store must retain the filtered run');
+                assert.strictEqual(storedPrivate.selection?.kind, 'partial');
+                assert.strictEqual(storedPrivate.selection?.filterSummary, OMITTED_SELECTION_FILTER_SUMMARY);
+                const ctrlJson = controller.buildJsonExport(privateRun.id);
+                const ctrlMd = controller.buildMarkdownExport(privateRun.id);
+                assert.ok(ctrlJson && ctrlJson.includes(OMITTED_SELECTION_FILTER_SUMMARY));
+                assert.ok(ctrlMd && ctrlMd.includes('Selection Filter:') && ctrlMd.includes('filter details omitted'));
+                assert.ok(
+                    !ctrlJson.includes(privateCase.forbiddenSubstring) && !ctrlMd.includes(privateCase.forbiddenSubstring),
+                    'Inspector exports must never reveal omitted filter value'
+                );
+                controller.dispose();
+            } finally {
+                overviewStore.dispose();
+            }
+
+            const inspected = inspectPytestUserFilters(privateCase.args);
+            if (inspected.activeFilters.length > 0) {
+                const conflictMsg = buildPytestFilterConflictMessage({
+                    activeFilters: inspected.activeFilters,
+                    requestedNodeCount: 2,
+                    deselectedBddCount: 2,
+                    executedBddCount: 0
+                });
+                assert.ok(
+                    !conflictMsg.includes(privateCase.forbiddenSubstring),
+                    'Filter conflict message must never reveal private/unpublishable filter value'
+                );
+            }
+        }
+
+        // Mixed safe + private filter retains safe text and counts the omitted filter without leaking it
+        const mixedExtracted = extractSafeSelectionFilters(['-mpassing', '-ktoken=secret123'], { framework: 'pytest-bdd' });
+        assert.deepStrictEqual(mixedExtracted.safeFilters, ['-m=passing']);
+        assert.strictEqual(mixedExtracted.hasSelectionFilter, true);
+        assert.strictEqual(mixedExtracted.omittedFilterCount, 1);
+        assert.strictEqual(buildSafeSelectionFilterSummary(mixedExtracted), '-m=passing (+1 omitted filter)');
+
+        // Tokens after `--` are positional targets, not filter options
+        const afterDashExtracted = extractSafeSelectionFilters(['--', '-mpassing'], { framework: 'pytest-bdd' });
+        assert.strictEqual(afterDashExtracted.hasSelectionFilter, false);
+        assert.deepStrictEqual(afterDashExtracted.safeFilters, []);
+        assert.strictEqual(afterDashExtracted.omittedUnsafeArgs, true);
+        assert.deepStrictEqual(inspectPytestUserFilters(['--', '-mpassing']).activeFilters, []);
+        assert.deepStrictEqual(inspectPytestUserFilters(['--', '-mpassing']).strayPositionalArgs, ['-mpassing']);
+
+        // 8. Unrelated options must NOT trigger active filters or falsely downgrade full runs to partial
+        const unrelatedCases: string[][] = [
+            ['-v', '--tb=short', '--maxfail=1', '--markers'],
+            ['-o', 'markers=passing', '-rA'],
+            ['-x'],
+            ['-n', 'auto'],
+            ['-M', 'passing'],
+            ['-K', 'pricing']
+        ];
+        for (const unrelated of unrelatedCases) {
+            const extractedUnrelated = extractSafeSelectionFilters(unrelated, { framework: 'pytest-bdd' });
+            assert.strictEqual(
+                extractedUnrelated.hasSelectionFilter,
+                false,
+                `Unrelated options (${unrelated.join(' ')}) must not set hasSelectionFilter`
+            );
+            const fp = buildExecutionFingerprint({
+                framework: 'pytest-bdd',
+                project: 'pricing-suite',
+                mode: 'run',
+                selectionKind: 'full',
+                selectedCount: 19,
+                additionalArgs: unrelated
+            });
+            assert.strictEqual(
+                fp.selection.kind,
+                'full',
+                `Unrelated options (${unrelated.join(' ')}) must not mark a full suite as partial`
+            );
+        }
+        assert.deepStrictEqual(inspectPytestUserFilters(['-v', '--tb=short', '--maxfail=1', '--markers']).activeFilters, []);
+        assert.deepStrictEqual(inspectPytestUserFilters(['-o', 'markers=passing', '-rA']).activeFilters, []);
+        assert.deepStrictEqual(inspectPytestUserFilters(['-M', 'passing']).activeFilters, []);
+        assert.deepStrictEqual(inspectPytestUserFilters(['-K', 'pricing']).activeFilters, []);
     });
 });
